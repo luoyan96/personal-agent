@@ -3719,3 +3719,9 @@ PR #305 的 `2bf23305` 在 GitHub Windows 客户端任务卡和对话历史准�
 与工作台派工 PR #305 的主线合并提交 `a8cca4c8` 整合后，服务契约为 0.61.0，沿用 SQLite 迁移 052。手动打开的工作台通过响应头 `X-AcceptCat-Scoped-Memory: files-v1` 协商分域记忆。文件派工继续通过请求头 `X-AcceptCat-Workbench-Jobs: jobs-v1` 读取获准的任务执行范围。
 
 本机 Windows 组合检查确认助理私聊可回看分域记忆，文件请求和自动领取仍只按本轮授权处理。定向桌面检查 41 项通过，覆盖版本协商、自动领取、DOCX 与 PPTX 交付。重新生成的 OpenAPI 和合成样例已通过 0.61.0 一致性检查。记录保存在 D:/deepseek-agent/.runtime/deepchat-release-1.0.12/。
+
+## 2026-12-01 · DeepChat 1.0.12 正式发布
+
+- 按 #303、#305、#306 的顺序合并，经 #307 固定 Windows 安装包和官网入口。后端提交 5be380ac，Windows 发布提交 b643f5f5。API 契约 0.61.0，SQLite 迁移 052。发布前停止两个业务写入服务，同时备份 SQLite 与含 Markdown 记忆的业务目录，隔离校验后再恢复服务。
+- 首次云端预检缺少桌面集成测试文件，第二次缺少研究技能的模块链接。补齐测试容器的文件和链接后重新验证同一镜像源码。生产公网验证就绪接口无异常，旧会话和新记忆接口继续要求登录。之前的失败记录、云端回执和公开校验结果保存在 Git 外 D:/deepseek-agent/.runtime/deepchat-release-1.0.12/。
+- Windows 安装包取自 GitHub Actions，通过隔离启动、源码树比对、差分更新与完整 SHA-256 校验。官网和兼容入口都可直接下载。原 Android 0.4.0 ARM64 预览包与旧 Windows 入口继续提供。本次未代用户用真实账号、手机和模型做对话验收。 [发布说明](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.12)

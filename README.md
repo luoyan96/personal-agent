@@ -9,10 +9,10 @@
 
 <p align="center">
   <a href="https://deepchat.acceptcat.com/">产品官网</a>
-  · <a href="https://deepchat.acceptcat.com/download/DeepChat_1.0.10.exe">下载 Windows 版 · 1.0.10</a>
+  · <a href="https://deepchat.acceptcat.com/download/DeepChat_1.0.12.exe">下载 Windows 版 · 1.0.12</a>
   · <a href="https://deepchat.acceptcat.com/download/DeepChat-0.4.0-preview-arm64.apk">下载 Android ARM64 预览版 · 0.4.0</a>
   · <a href="#第一次使用">第一次使用</a>
-  · <a href="https://github.com/luoyan96/personal-agent/releases/tag/v1.0.10">发布说明</a>
+  · <a href="https://github.com/luoyan96/personal-agent/releases/tag/v1.0.12">发布说明</a>
 </p>
 
 ## 下周组会，汇报一下项目进展
@@ -23,7 +23,7 @@
 
 **小林点开邀请，就知道这周要交什么。** 老师把这条讨论安排成任务，小林从群里的邀请直接进入。周五交初稿、汇报只有十分钟、要比较哪两轮实验，都能回到原来的讨论核对。
 
-**两篇论文可以从资料页带进组会任务。** 小林在团队资料库勾选两篇 PDF，问页面底部的个人助理：“两篇用的对照方法有什么不同？”切到任务页，再说“把刚才两篇加入组会准备任务”。核对并确认后，原文件和来源版本都保存在这台电脑的任务工作区。
+**两篇论文可以从资料页带进组会任务。** 小林在团队资料库勾选两篇 PDF，确认加入组会准备任务。原文件和来源版本保存在这台电脑的任务工作区。小林也可以在「消息」里的个人助理私聊委托文件工作，完成后从私聊打开对应任务查看过程和交付。
 
 **准备汇报时，助理接得上前面的话。** 小林从任务打开 DeepChat 工作台，问：“十分钟怎么安排？我最想讲清楚换条件前后的差别。”助理能接着这项任务的讨论，参考任务里选好的实验记录和组会模板。模板放在课题组的 GitHub 仓库里，组里换了新版，同步后就能选用。小林之前纠正过助理：“帮我列汇报提纲时，先讲结论，再讲过程。”这次允许使用的这条习惯也会跟过来。
 
