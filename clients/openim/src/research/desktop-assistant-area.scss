@@ -65,14 +65,31 @@
 }
 
 .desktop-assistant-reply {
+  display: flex;
+  flex-direction: column;
   max-height: min(230px, 28vh);
-  overflow: auto;
   margin-bottom: 8px;
   padding: 7px 10px;
   border-radius: 9px;
   background: #f3f7fa;
   font-size: 13px;
   overflow-wrap: anywhere;
+
+  &[data-collapsed="true"] {
+    margin-bottom: 2px;
+    padding-block: 0;
+    background: transparent;
+  }
+
+  > .ant-btn {
+    flex-shrink: 0;
+    align-self: flex-end;
+  }
+}
+
+.desktop-assistant-reply-body {
+  min-height: 0;
+  overflow: auto;
 
   > p {
     margin: 0;

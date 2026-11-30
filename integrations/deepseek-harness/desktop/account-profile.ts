@@ -6,7 +6,7 @@ import { nativeTaskContextPlugin, buildNativeTaskContextClient } from './native-
 import { workbenchBrandClient } from './workbench-brand';
 
 /** Official --patch overlay; the user's profile and installed plugin list remain owned by DSH. */
-export async function prepareAccountProfile(home: string, gateway: { baseURL: string; protocol: string; provider?: string; model: string; maxTokens: number }, avatar?: string) {
+export async function prepareAccountProfile(home: string, gateway: { baseURL: string; protocol: string; provider?: string; model: string; maxTokens: number }, avatar?: string, documentsDirectory?: string) {
   // Official model metadata checked 2026-10-28: https://api-docs.deepseek.com/api/list-models/
   // Keep unknown/custom providers conservative; a matching model name alone is not authority.
   const contextWindow = gateway.provider === 'deepseek' && ['deepseek-flash', 'deepseek-v4-pro'].includes(gateway.model) ? 1048576 : 65536;
@@ -44,6 +44,8 @@ export async function prepareAccountProfile(home: string, gateway: { baseURL: st
     // DeepChat handles onboarding. Suppress only the pinned DSH rc.3 product notice
     // through its public settings field; tool permissions and other prompts stay intact.
     { id: 'ui-settings-general', config: { welcomeNoticeVersion: '2026-09-28.1' } },
+    // rc.3 uses this public override only when no default has yet been registered.
+    ...(documentsDirectory ? [{ id: 'workspace-controller', config: { documentsDirectory } }] : []),
     ...(profileExists?[{ insert: [{ id:'acceptcat-task-context', name:'acceptcat-task-context', config:{baseURL:gateway.baseURL} }] }]:[]),
   ];
   await fs.mkdir(home, { recursive: true });

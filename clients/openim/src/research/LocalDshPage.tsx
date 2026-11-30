@@ -2,7 +2,7 @@ import deepchatAvatar from "@/assets/avatar/dafeiyu.png";
 import { Alert, Button, Drawer, Input, Spin } from "antd";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
-import { ExportOutlined } from "@ant-design/icons";
+import { ExportOutlined, FolderOpenOutlined } from "@ant-design/icons";
 import { TaskRevisionWorkbench, type WorkbenchRevision } from "./TaskRevisionWorkbench";
 import { taskStatusFailure, taskStatusRouteMatches } from "./task-status-read";
 import {
@@ -121,6 +121,7 @@ export function LocalDshPage() {
   const [briefRecord, setBrief] = useState<TaskBrief & { scope: string }>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [openingDefaultWorkspace, setOpeningDefaultWorkspace] = useState("");
   const [tasksOpen, setTasksOpen] = useState(false);
   const [sourcesOpen, setSourcesOpen] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -163,6 +164,21 @@ export function LocalDshPage() {
       : undefined;
   const instruction =
     instructionRecord?.key === instructionKey ? instructionRecord : undefined;
+
+  const openDefaultWorkspace = async () => {
+    if (!memberId || !bridge?.openDefaultWorkspace) return;
+    setOpeningDefaultWorkspace(routeScope);
+    setError("");
+    try {
+      await bridge.openDefaultWorkspace(memberId);
+    } catch (failure) {
+      if (alive.current && visibleScope.current === routeScope)
+        setError(taskStatusFailure(failure, "无法打开默认工作文件夹。"));
+    } finally {
+      setOpeningDefaultWorkspace((scope) => scope === routeScope ? "" : scope);
+    }
+  };
+
   useEffect(() => {
     const draft = instructionKey
       ? readWorkbenchInstruction(sessionStorage, instructionKey)
@@ -679,6 +695,12 @@ export function LocalDshPage() {
       <header className="local-dsh-header">
         <h1 className="deepchat-brand"><img src={deepchatAvatar} alt="" />DeepChat</h1>
         <nav aria-label="科研工作入口">
+          {!target && memberId && state?.pageReady && state.accountId === memberId && bridge?.openDefaultWorkspace && (
+            <Button icon={<FolderOpenOutlined />} loading={openingDefaultWorkspace === routeScope}
+              onClick={() => void openDefaultWorkspace()}>
+              打开默认工作文件夹
+            </Button>
+          )}
           {target && brief && (
             <Link to={workbenchTaskPath(target.taskId, target.kind) + (outputs.length ? "&delivery=1" : "")}>
               {outputs.length ? `带 ${outputs.length} 份成果回任务` : "返回当前任务"}

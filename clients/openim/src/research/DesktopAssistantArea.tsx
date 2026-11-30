@@ -4,6 +4,7 @@ import { Button, Input } from "antd";
 import {
   type FormEvent,
   type ReactNode,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -78,6 +79,8 @@ function AssistantTurn({ reply }: { reply: AssistantReply }) {
   const generation = useResearchStore((state) => state.generation);
   const manager = useResearchStore((state) => state.actor?.isLabManager ?? false);
   const [lastTurn, setLastTurn] = useState(reply.turn);
+  const [collapsed, setCollapsed] = useState(false);
+  const replyBodyId = useId();
   const turnId = lastTurn?.id;
   const turnRead = useResearchRead(
     async (signal) => {
@@ -123,39 +126,60 @@ function AssistantTurn({ reply }: { reply: AssistantReply }) {
     registerAgentProgress(generation, reply.imId, next);
     setLastTurn(next);
   };
+  const readError = turnRead.error || messageRead.error;
+  const canCollapse = Boolean(messageRead.data) && !readError;
+  const bodyHidden = canCollapse && collapsed;
 
   return (
-    <div className="desktop-assistant-reply" aria-live="polite">
-      {turnRead.error || messageRead.error ? (
-        <div className="desktop-assistant-status" role="alert">
-          <span>{turnRead.error || messageRead.error}</span>
-          <Button
-            type="link"
-            size="small"
-            onClick={() => void (turnRead.error ? turnRead : messageRead).refresh()}
-          >
-            重新读取
-          </Button>
-        </div>
-      ) : messageRead.data ? (
-        <SafeMessageMarkdown text={messageRead.data} />
-      ) : messageRead.data === null ? (
-        <p role="status">这条回复已撤回或正文不可用。</p>
-      ) : !turn || messageId || isPendingAgentReply(turn.status) ? (
-        <p role="status">
-          {!turn ? "消息已保存。" : messageId ? "正在读取助理回复…" : "助理正在回复…"}
-        </p>
-      ) : null}
-      {turn && <PersonalReceiptCard turn={turn} compact />}
-      {turn && !messageId && (
-        <ResearchTurnStatus
-          turn={turn}
-          manager={manager}
-          compact
-          hideLabel={isPendingAgentReply(turn.status)}
-          onRetried={retry}
-        />
+    <div className="desktop-assistant-reply" data-collapsed={bodyHidden}>
+      {canCollapse && (
+        <Button
+          type="link"
+          size="small"
+          aria-expanded={!bodyHidden}
+          aria-controls={replyBodyId}
+          onClick={() => setCollapsed((current) => !current)}
+        >
+          {bodyHidden ? "展开回复" : "收起回复"}
+        </Button>
       )}
+      <div
+        className="desktop-assistant-reply-body"
+        id={replyBodyId}
+        aria-live="polite"
+        hidden={bodyHidden}
+      >
+        {readError ? (
+          <div className="desktop-assistant-status" role="alert">
+            <span>{readError}</span>
+            <Button
+              type="link"
+              size="small"
+              onClick={() => void (turnRead.error ? turnRead : messageRead).refresh()}
+            >
+              重新读取
+            </Button>
+          </div>
+        ) : messageRead.data ? (
+          <SafeMessageMarkdown text={messageRead.data} />
+        ) : messageRead.data === null ? (
+          <p role="status">这条回复已撤回或正文不可用。</p>
+        ) : !turn || messageId || isPendingAgentReply(turn.status) ? (
+          <p role="status">
+            {!turn ? "消息已保存。" : messageId ? "正在读取助理回复…" : "助理正在回复…"}
+          </p>
+        ) : null}
+        {turn && <PersonalReceiptCard turn={turn} compact />}
+        {turn && !messageId && (
+          <ResearchTurnStatus
+            turn={turn}
+            manager={manager}
+            compact
+            hideLabel={isPendingAgentReply(turn.status)}
+            onRetried={retry}
+          />
+        )}
+      </div>
     </div>
   );
 }

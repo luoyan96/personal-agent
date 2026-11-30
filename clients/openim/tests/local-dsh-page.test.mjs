@@ -114,6 +114,7 @@ function host({
   withDocuments = false,
   returned = false,
   initialPanel,
+  defaultWorkspaceAccount,
 } = {}) {
   let index = 0,
     tree;
@@ -131,7 +132,8 @@ function host({
   const values = new URLSearchParams(params);
   const navigate = (...args) => calls.push(["navigate", ...args]);
   const bridge = {
-    status: async () => ({ pageReady: !!initialPanel, phase: "running", workbenchPanel: initialPanel }),
+    status: async () => ({ pageReady: !!(initialPanel || defaultWorkspaceAccount), phase: "running", workbenchPanel: initialPanel, accountId: defaultWorkspaceAccount }),
+    ...(defaultWorkspaceAccount ? { openDefaultWorkspace: async (memberId) => calls.push(["default-folder", memberId]) } : {}),
     onWorkbenchPanel: listener => { panelListener = listener; return () => { panelListener = undefined; }; },
     show: async () => {},
     taskStatus: async () => {
@@ -254,7 +256,7 @@ function host({
     "./team-material-selection": selection,
     "./local-dsh-context": helper,
     "./task-status-read": loadHelper("task-status-read.ts"),
-    "@ant-design/icons": { ExportOutlined: "ExportIcon" },
+    "@ant-design/icons": { ExportOutlined: "ExportIcon", FolderOpenOutlined: "FolderOpenIcon" },
     "./native-workbench-handoff": {
       readWorkbenchServiceOrigin: async () => service.origin,
       readNativeWorkbenchHandoff: () => ({
@@ -363,6 +365,22 @@ test("workbench header pairs DeepChat with the assistant avatar and keeps the ta
   assert.ok(find(header, node => node.props.children === "任务与交付").length);
   assert.ok(find(header, node => node.props.to === "/library").length);
 });
+
+test("the workbench offers to open the default folder only for its connected account", async () => {
+  const openFolder = (tree) => find(tree, node => node.props.children === "打开默认工作文件夹");
+  const page = host({ params: "", defaultWorkspaceAccount: "member_1" });
+  page.render();
+  const [button] = openFolder(await page.settle());
+  button.props.onClick();
+  assert.deepEqual(page.calls.find(([verb]) => verb === "default-folder"), ["default-folder", "member_1"]);
+  page.store.actor = { member: { id: "member_2", labId: "lab_1" } };
+  page.store.generation++;
+  assert.equal(openFolder(page.render()).length, 0);
+  const taskPage = host({ defaultWorkspaceAccount: "member_1" });
+  taskPage.render();
+  assert.equal(openFolder(await taskPage.settle()).length, 0);
+});
+
 test("arrival restores exact task, imports pinned materials and attaches context without a model prompt", async () => {
   const page = host({
     params:

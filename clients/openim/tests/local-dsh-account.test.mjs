@@ -142,13 +142,15 @@ test('managed account overlay preserves user plugins and contains only a credent
   const built = buildLocalDshRuntime(client), runtime = { exports: {} };
   vm.runInNewContext(built.outputFiles[0].text, { module: runtime, exports: runtime.exports, require, process, Buffer,TextEncoder, URL, setTimeout, clearTimeout });
   writeFileSync(path.join(home, 'cordis.patch.yml'), 'synthetic user plugin settings');
-  const file = await runtime.exports.prepareAccountProfile(home, { baseURL: 'http://127.0.0.1:4321', model: 'synthetic-model', protocol: 'openai-completions', maxTokens: 8192 });
+  const documentsDirectory = path.join(home, 'synthetic personal data');
+  const file = await runtime.exports.prepareAccountProfile(home, { baseURL: 'http://127.0.0.1:4321', model: 'synthetic-model', protocol: 'openai-completions', maxTokens: 8192 }, undefined, documentsDirectory);
   const entries = JSON.parse(readFileSync(file, 'utf8'));
   assert.equal(entries[0].config.providers.acceptcat.displayName, 'DeepChat');
   assert.equal(entries[0].config.providers.acceptcat.models[0].name, 'synthetic-model · DeepChat');
   assert.equal(entries[0].config.providers.acceptcat.apiKeyEnv, 'ACCEPTCAT_DSH_TOKEN');
   assert.equal(entries[0].config.providers.acceptcat.retryPolicy.maxRetries, 0);
   assert.equal(entries[1].config.provider, 'acceptcat');
+  assert.deepEqual(entries.find(entry => entry.id === 'workspace-controller'), { id: 'workspace-controller', config: { documentsDirectory } });
   assert.equal(readFileSync(path.join(home, 'cordis.patch.yml'), 'utf8'), 'synthetic user plugin settings');
   for (const [provider, model, contextWindow] of [
     ['deepseek', 'deepseek-flash', 1048576], ['deepseek', 'deepseek-v4-pro', 1048576],

@@ -16,6 +16,7 @@ export type LocalDshSnapshot = {
 export type DshBounds = { x: number; y: number; width: number; height: number };
 export type LocalDshBridge = {
   onWorkbenchPanel?: (listener: (panel: WorkbenchPanelSnapshot) => void) => () => void;
+  openDefaultWorkspace?: (memberId: string) => Promise<void>;
   taskReadDocument?: (target: TaskTarget, name: string) => Promise<TaskDocument>;
   taskSaveDocument: (target: TaskTarget, name: string, text: string, digest: string) => Promise<TaskDocument>;
   taskOpenDocument: (target: TaskTarget, name: string) => Promise<void>;

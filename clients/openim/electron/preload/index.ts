@@ -237,6 +237,7 @@ const Api: IElectronAPI = {
     connect: () => ipcRenderer.invoke("local-dsh-connect"),
     disconnect: () => ipcRenderer.invoke("local-dsh-disconnect"),
     start: () => ipcRenderer.invoke("local-dsh-start"),
+    openDefaultWorkspace: (memberId) => ipcRenderer.invoke("local-dsh-open-default-workspace", memberId),
     stop: () => ipcRenderer.invoke("local-dsh-stop"),
     show: (bounds) => ipcRenderer.invoke("local-dsh-show", bounds),
   },

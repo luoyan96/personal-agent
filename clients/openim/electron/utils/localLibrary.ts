@@ -198,19 +198,41 @@ export async function localLibraryPaths(userData: string, rels: string[]) {
   ).file));
 }
 
-export async function ensurePersonalLibrary(userData: string, identity: string) {
+async function ensureOrdinaryDirectory(directory: string) {
+  await fs.mkdir(directory, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "EEXIST") throw error;
+  });
+  const info = await fs.lstat(directory);
+  if (!info.isDirectory() || info.isSymbolicLink())
+    throw new Error("个人资料路径必须是普通文件夹。");
+}
+
+async function ensurePersonalAccountDirectory(userData: string, identity: string) {
   if (!/^[a-f0-9]{64}$/.test(identity)) throw new Error("无法核对资料账号。");
   const home = await personalLibraryHome(userData);
   const account = path.join(home, identity);
-  const root = path.join(account, "myfiles");
-  for (const directory of [home, account, root]) {
-    await fs.mkdir(directory, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "EEXIST") throw error;
+  for (const directory of [home, account]) await ensureOrdinaryDirectory(directory);
+  return account;
+}
+
+export async function personalWorkbenchDocumentsDirectory(userData: string, identity: string) {
+  const account = await ensurePersonalAccountDirectory(userData, identity);
+  const parent = path.join(account, "deepseek-harness");
+  // DSH rc.3 creates and registers this fixed subdirectory when its history permits.
+  for (const directory of [parent, path.join(parent, "default-workspace")]) {
+    const info = await fs.lstat(directory).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
     });
-    const info = await fs.lstat(directory);
-    if (!info.isDirectory() || info.isSymbolicLink())
-      throw new Error("个人资料路径必须是普通文件夹。");
+    if (info && (!info.isDirectory() || info.isSymbolicLink()))
+      throw new Error("默认工作文件夹路径必须是普通文件夹。");
   }
+  return account;
+}
+
+export async function ensurePersonalLibrary(userData: string, identity: string) {
+  const account = await ensurePersonalAccountDirectory(userData, identity);
+  const root = path.join(account, "myfiles");
+  await ensureOrdinaryDirectory(root);
   if (path.relative(root, await fs.realpath(root)))
     throw new Error("个人资料路径必须是普通文件夹。");
   await fs.access(root, constants.R_OK | constants.W_OK);
