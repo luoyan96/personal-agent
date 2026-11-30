@@ -51,6 +51,20 @@ test("only the file name is shown, never the absolute path", () => {
   assert.equal(libraryFileName("组会母版.pptx"), "组会母版.pptx");
 });
 
+test("the default workspace stays beside myfiles inside the authorized account directory", async (t) => {
+  const userData = await realpath(await mkdtemp(path.join(tmpdir(), "workbench-folders-")));
+  t.after(() => rm(userData, { recursive: true, force: true }));
+  const alice = "a".repeat(64), bob = "b".repeat(64);
+  const aliceFiles = await library.ensurePersonalLibrary(userData, alice);
+  const aliceDocuments = await library.personalWorkbenchDocumentsDirectory(userData, alice);
+  const bobDocuments = await library.personalWorkbenchDocumentsDirectory(userData, bob);
+  assert.equal(aliceDocuments, path.dirname(aliceFiles));
+  assert.notEqual(aliceDocuments, bobDocuments);
+  const harnessFolder = path.join(bobDocuments, "deepseek-harness");
+  await symlink(aliceDocuments, harnessFolder, process.platform === "win32" ? "junction" : "dir");
+  await assert.rejects(library.personalWorkbenchDocumentsDirectory(userData, bob), /普通文件夹/);
+});
+
 test("scanning lists documents and images, skips noise and stays relative", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "local-library-"));
   try {

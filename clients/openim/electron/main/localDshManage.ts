@@ -1,6 +1,7 @@
 import { app, BrowserView, BrowserWindow, dialog, ipcMain, nativeImage, session, shell } from "electron";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { lstat, realpath } from "node:fs/promises";
 import { authority } from "./localFolderManage";
 import { dshAccount, createDshRelay } from "./localDshAccount";
 import { registerDshWorkbenchMaterialBridge } from "./dshWorkbenchMaterials";
@@ -9,6 +10,7 @@ import { registerTaskDshBridge } from './taskDshManage';
 import type { DshBounds } from "../../src/types/localDsh";
 import type { WorkbenchPanelId, WorkbenchPanelSnapshot } from "../../../../integrations/deepseek-harness/desktop/workbench-panel";
 import { ensureResearchPlugin, ensureTaskContextPlugin, researchPlugin } from "../utils/dshPlugin";
+import { personalWorkbenchDocumentsDirectory } from "../utils/localLibrary";
 // Built independently by vite.config.ts; the packaged module has no repository-relative imports.
 const { LocalDshRuntime, prepareAccountProfile, dshBrowserCompatibility, allowedWorkbenchPanel } = require("./localDshRuntime") as typeof import("../../../../integrations/deepseek-harness/desktop/local-runtime");
 
@@ -133,6 +135,10 @@ export function registerLocalDshBridge() {
       const next = await dshAccount(event);
       if (epoch !== generation) return;
       if (!next.metadata.enabled) throw Error('请先在 DeepChat「我的 → 模型设置」启用并选择默认模型，然后点击重试。');
+      const prepareProfile = async (home: string, baseURL: string) => {
+        const documentsDirectory = await personalWorkbenchDocumentsDirectory(app.getPath('userData'), next.identity);
+        return prepareAccountProfile(home, { ...next.metadata, baseURL }, avatar, documentsDirectory);
+      };
       if (!account || account.identity !== next.identity || account.lease !== next.lease || account.metadata.fingerprint !== next.metadata.fingerprint || runtime.state.phase !== 'running') {
         disposeView(); await clearAccount();
         await runtime.stop();
@@ -145,7 +151,7 @@ export function registerLocalDshBridge() {
         relay = connection; account = next;
         unwatchAccount = next.watch(() => { void verifyAccount(next).catch(() => {}); });
         const home = path.join(app.getPath('userData'), 'local-dsh', 'accounts', next.identity);
-        const patch = await prepareAccountProfile(home, { ...next.metadata, baseURL: connection.baseURL }, avatar);
+        const patch = await prepareProfile(home, connection.baseURL);
         if (epoch !== generation) return;
         runtime = new LocalDshRuntime(directory, home,
           () => { if (runtime.state.phase !== 'running') disposeView(); }, { patch, token: connection.secret });
@@ -166,7 +172,7 @@ export function registerLocalDshBridge() {
       if (first.reason === "profile 尚未创建") {
         await runtime.stop();
         await ensure();
-        await prepareAccountProfile(runtime.state.home,{...next.metadata,baseURL:relay!.baseURL}, avatar);
+        await prepareProfile(runtime.state.home, relay!.baseURL);
         url = await runtime.start();
       }
       // Do not mount a late startup over another conversation or a replaced document.
@@ -313,6 +319,50 @@ export function registerLocalDshBridge() {
   ipcMain.handle('local-dsh-connect', async (event) => { authorize(event, false); await start(event); return snapshot(); });
   ipcMain.handle('local-dsh-disconnect', async (event) => { authorize(event, false); await stop(); });
   ipcMain.handle("local-dsh-start", async (event) => { authorize(event); await start(event); return snapshot(); });
+  ipcMain.handle("local-dsh-open-default-workspace", async (event, memberId: unknown) => {
+    const { contents } = authorize(event);
+    const current = view, currentAccount = account, host = viewHost, epoch = generation;
+    if (!current || !currentAccount || !host || host.event.sender !== contents || currentAccount.metadata.memberId !== memberId)
+      throw Error("工作台尚未连接当前账号。");
+    const assertCurrent = () => {
+      if (epoch !== generation || current !== view || currentAccount !== account || !pageReady || current.webContents.isDestroyed())
+        throw Error("工作台连接已变化，请重新打开工作台。");
+      authorize(event);
+    };
+    const valid = async () => {
+      assertCurrent();
+      await verifyAccount(currentAccount);
+      assertCurrent();
+    };
+    await valid();
+    const method = "workspace/initializeDefault";
+    let directory: unknown;
+    try {
+      // This documented RPC reuses the registered default, including an older path or title.
+      const response = await current.webContents.session.fetch(`${host.origin}/api/${method}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: host.origin },
+        body: JSON.stringify({ type: "client-request", rpcId: randomUUID(), method, payload: { args: {} } }),
+        credentials: "include",
+        redirect: "error",
+        signal: AbortSignal.timeout(10000),
+      });
+      const { result } = await response.json();
+      if (!response.ok || result?.ok !== true) throw Error();
+      directory = result.value?.workspace?.path;
+    } catch {
+      throw Error("暂时无法读取默认工作文件夹，请重试。");
+    }
+    await valid();
+    if (directory === undefined) throw Error("当前账号没有默认工作文件夹，可继续使用已选的工作区或选择文件夹。");
+    const folderError = "默认工作文件夹无法打开，请检查它是否仍在原处。";
+    if (typeof directory !== "string" || !path.isAbsolute(directory)) throw Error(folderError);
+    const info = await lstat(directory).catch(() => undefined);
+    const resolved = info?.isDirectory() && !info.isSymbolicLink() ? await realpath(directory).catch(() => undefined) : undefined;
+    if (!resolved || path.relative(directory, resolved)) throw Error(folderError);
+    await valid();
+    if (await shell.openPath(resolved)) throw Error(folderError);
+  });
   ipcMain.handle("local-dsh-stop", async (event) => {
     authorize(event);
     const result = await dialog.showMessageBox(owner!, {

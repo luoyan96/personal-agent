@@ -2,6 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import path from 'node:path';
+import { mkdtemp, mkdir, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -69,15 +71,17 @@ const managed = (await esbuild.build({entryPoints:[path.join(client,'electron/ma
   }}],
 })).outputFiles[0].text;
 
-test('the DSH main frame exclusively reads and refreshes the current account feed without leaking a late recommendation', async () => {
+test('the DSH and host operations are scoped to their frames and current account', async (t) => {
   const handlers=new Map();let view,valid=true,materials,hostUrl='http://app/#/dsh',afterPick=()=>{},selection={canceled:false,filePaths:['C:\\synthetic']},picks=0;
-  const requests=[],events=[],hostEvents=[]; let accountChanged;
+  const requests=[],events=[],hostEvents=[],opened=[],profileOverlays=[]; let accountChanged,workspaceRequest;
+  const userData = await realpath(await mkdtemp(path.join(tmpdir(), 'dsh-host-')));
+  t.after(() => rm(userData, { recursive: true, force: true }));
   const owner={isDestroyed:()=>false,removeBrowserView:()=>{}};
   const contents=Object.assign(new EventEmitter(),{getURL:()=>hostUrl,isDestroyed:()=>false,send:(...args)=>hostEvents.push(args)});
   class View {
-    constructor(){view=this;let closed=false;const wc=this.webContents=Object.assign(new EventEmitter(),{isDestroyed:()=>closed,close:()=>{closed=true;},getURL:()=> 'http://127.0.0.1:1234/',loadURL:async()=>{},send:(...args)=>events.push(args),setWindowOpenHandler:()=>{},debugger:{attach:()=>{},sendCommand:async()=>{}}});wc.mainFrame={url:'http://127.0.0.1:1234/'};}
+    constructor({ webPreferences }){view=this;let closed=false;const wc=this.webContents=Object.assign(new EventEmitter(),{session:webPreferences.session,isDestroyed:()=>closed,close:()=>{closed=true;},getURL:()=> 'http://127.0.0.1:1234/',loadURL:async()=>{},send:(...args)=>events.push(args),setWindowOpenHandler:()=>{},debugger:{attach:()=>{},sendCommand:async()=>{}}});wc.mainFrame={url:'http://127.0.0.1:1234/'};}
   }
-  const account={identity:'synthetic',lease:'one',csrf:'synthetic-csrf',metadata:{enabled:true,fingerprint:'one',memberId:'member_A'},valid:async()=>{if(!valid)throw Error('expired');},
+  const account={identity:'a'.repeat(64),lease:'one',csrf:'synthetic-csrf',metadata:{enabled:true,fingerprint:'one',memberId:'member_A'},valid:async()=>{if(!valid)throw Error('expired');},
     watch: callback => { accountChanged=callback;return () => {accountChanged=undefined;}; },
     request: (route, method) => {
       const request=Object.assign(new EventEmitter(),{
@@ -88,14 +92,14 @@ test('the DSH main frame exclusively reads and refreshes the current account fee
     },
   };
   const mod={exports:{}};
-  vm.runInNewContext(managed,{module:mod,exports:mod.exports,global:{pathConfig:{publicPath:client}},process,URL,AbortController,Buffer,setTimeout,clearTimeout,__dirname:path.join(client,'dist-electron/main'),fixtureAccount:account,fixtureMaterials:connect=>{materials=connect;},
+  vm.runInNewContext(managed,{module:mod,exports:mod.exports,global:{pathConfig:{publicPath:client}},process,URL,AbortController,AbortSignal,Buffer,setTimeout,clearTimeout,__dirname:path.join(client,'dist-electron/main'),fixtureAccount:account,fixtureMaterials:connect=>{materials=connect;},
     setInterval:()=>({unref(){}}),require:id=>id==='electron'?{
       nativeImage:{createFromPath:()=>({resize:()=>({toDataURL:()=>"data:image/png;base64,AA=="})})},
-      app:{isPackaged:false,getAppPath:()=>client,getPath:()=>client,on:()=>{}},BrowserView:View,BrowserWindow:{fromWebContents:()=>owner},
-      ipcMain:{handle:(k,v)=>handlers.set(k,v)},session:{fromPartition:()=>({setPermissionRequestHandler(){},setPermissionCheckHandler(){}})},
-      dialog:{showOpenDialog:async()=>{picks++;afterPick();return selection;}},shell:{},
+      app:{isPackaged:false,getAppPath:()=>client,getPath:()=>userData,on:()=>{}},BrowserView:View,BrowserWindow:{fromWebContents:()=>owner},
+      ipcMain:{handle:(k,v)=>handlers.set(k,v)},session:{fromPartition:()=>({setPermissionRequestHandler(){},setPermissionCheckHandler(){},fetch: (...args) => workspaceRequest(...args)})},
+      dialog:{showOpenDialog:async()=>{picks++;afterPick();return selection;}},shell:{ openPath: async (folder) => { opened.push(folder); return ''; } },
     }:id==='./localDshRuntime'?{
-      prepareAccountProfile:async()=>'',dshBrowserCompatibility:'',
+      prepareAccountProfile:async (...args) => { profileOverlays.push(args); return ''; },dshBrowserCompatibility:'',
       allowedWorkbenchPanel:runtime.exports.allowedWorkbenchPanel,
       assistantLiteratureRoutes:runtime.exports.assistantLiteratureRoutes,
       LiteratureRecommendationFeed:runtime.exports.LiteratureRecommendationFeed,
@@ -104,6 +108,8 @@ test('the DSH main frame exclusively reads and refreshes the current account fee
     }:require(id),
   });
   mod.exports.registerLocalDshBridge();const snapshot=await handlers.get('local-dsh-connect')({sender:contents});assert.equal(snapshot.error,undefined);
+  assert.equal(profileOverlays[0][0], path.join(userData, 'local-dsh', 'accounts', account.identity));
+  assert.equal(profileOverlays[0][3], path.join(userData, 'personal-files', account.identity));
   const pick=handlers.get('local-dsh-pick-directory'),event=()=>({sender:view.webContents,senderFrame:view.webContents.mainFrame});
   const report=handlers.get('dsh-workbench-panel-report');
   const state=()=>handlers.get('local-dsh-status')({sender:contents}).workbenchPanel;
@@ -125,6 +131,28 @@ test('the DSH main frame exclusively reads and refreshes the current account fee
   const authorized=await materials(event());
   assert.equal(authorized.account,account);
   assert.equal(authorized.hostEvent.sender,contents);
+  const reveal = handlers.get('local-dsh-open-default-workspace');
+  const revealFromHost = (memberId = 'member_A') => reveal({ sender: contents }, memberId);
+  await assert.rejects(revealFromHost('member_B'), /当前账号/);
+  await assert.rejects(reveal(event(), 'member_A'), /DSH 页面/);
+  const legacyFolder = path.join(userData, 'Registered default from an older install');
+  await mkdir(legacyFolder);
+  workspaceRequest = async (url, options) => {
+    assert.equal(url, 'http://127.0.0.1:1234/api/workspace/initializeDefault');
+    const body = JSON.parse(options.body);
+    assert.equal(body.method, 'workspace/initializeDefault');
+    assert.deepEqual(body.payload, { args: {} });
+    assert.equal(options.credentials, 'include');
+    return { ok: true, json: async () => ({ result: { ok: true, value: { workspace: { path: legacyFolder } } } }) };
+  };
+  await revealFromHost();
+  assert.deepEqual(opened, [legacyFolder]);
+  workspaceRequest = async () => ({ ok: true, json: async () => ({ result: { ok: true } }) });
+  await assert.rejects(revealFromHost(), /没有默认工作文件夹/);
+  let releaseWorkspaceRequest;
+  workspaceRequest = () => new Promise(resolve => { releaseWorkspaceRequest = resolve; });
+  const lateReveal = revealFromHost();
+  await new Promise(resolve => setImmediate(resolve));
   hostUrl='http://app/#/chat';contents.emit('did-navigate-in-page',{},hostUrl,true);await assert.rejects(authorized.valid(),/连接已变化/);
   await assert.rejects(report(event(),'research-slides'),/连接已变化/);
   hostUrl='http://app/#/dsh';contents.emit('did-navigate-in-page',{},hostUrl,true);
@@ -220,8 +248,13 @@ test('the DSH main frame exclusively reads and refreshes the current account fee
   assert.equal(oldWrite.request.aborted,true);
   await assert.rejects(authorized.valid(),/连接已变化/);
 
-  valid=true;account.lease='two';account.identity='second';account.metadata.memberId='member_B';
+  valid=true;account.lease='two';account.identity='b'.repeat(64);account.metadata.memberId='member_B';
   await handlers.get('local-dsh-connect')({sender:contents});
+  releaseWorkspaceRequest({ ok: true, json: async () => ({ result: { ok: true, value: { workspace: { path: legacyFolder } } } }) });
+  await assert.rejects(lateReveal, /连接已变化/);
+  assert.deepEqual(opened, [legacyFolder]);
+  await assert.rejects(revealFromHost(), /当前账号/);
+  assert.equal(profileOverlays[1][3], path.join(userData, 'personal-files', account.identity));
   assert.notEqual(view,previousView);
   assert.equal(state().panelId,undefined);
   await report(event(),'research-documents');
