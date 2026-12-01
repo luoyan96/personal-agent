@@ -3749,3 +3749,9 @@ HTTP 回归通过真实上传接口和正常附件回复，使用截图原话创
 基于 Windows 1.0.15 主线 `92202614`。私聊上传接受 UTF-8 的 `.html` 和 `.htm`。隔离解析进程只提取静态文字，沿用附件大小、字符数、超时和模型引用范围。聊天记录沿用旧版静态文本元数据，保留文件名和原件摘要。支持新协议的桌面工作台可领取任务中的 HTML 原件，在「任务文件」中以文本查看源码。旧客户端继续读取历史，旧工作台不领取它无法接收的 HTML。
 
 隔离 HTTP 和 SQLite 测试用合成的 `team-chat-v3.html` 验证正文进入模型上下文、脚本和样式未传入、外链无请求，以及空正文和无效编码提示。任务测试核对旧设备租约兼容、HTML 原件 BOM 和换行字节、SHA-256 和同一工作区。候选契约 0.64.0，沿用迁移 053。发布和成品证据在 `D:/deepseek-agent/.runtime/deepchat-release-1.0.16/`。
+
+## 2026-12-01 · DeepChat Windows 1.0.16 正式发布
+
+PR #318 以 `059e8581f6e7a3f3c685ba97b67df06ecbfa5dac` 合入 main。合并前两组 Linux Foundation、Windows Foundation 和 Windows 打包均通过，本机全量检查 1299 项通过、1 项跳过。GitHub Actions 安装器树与主线一致，稳定版差分文件和 Github 四项附件的大小及摘要均通过校验。
+
+生产 API 和 worker 切到契约 0.64.0。预演核对 146 张表，迁移 053 保持原样。线上核对健康、鉴权和工作台协议。Windows 安装包为 425288907 字节，SHA-256 为 `44fc18671dd8a9d9abae00ceba1669699cb3e0470f9f4ad8b613c42ae264136e`。从安装包重放 HTML 原件读取和任务交接，22 项通过。两处官网确认静态页面、Windows 安装包与 Android 预览版的下载头和取样字节。证据在 `D:/deepseek-agent/.runtime/deepchat-release-1.0.16/`。[正式 Release](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.16)
