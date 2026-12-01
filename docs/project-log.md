@@ -3759,3 +3759,11 @@ HTTP 回归通过真实上传接口和正常附件回复，使用截图原话创
 合成 HTTP/SQLite 回归覆盖当前 HTML 与旧 Markdown 的隔离、旧版未保留原件时的询问、同一原件重复派工、附件问答及明确长期委托。桌面任务视图 110 项、附件和通知 25 项及渲染器类型检查通过。真实任务组件用隔离传输验证，未操作生产账号、未调用真实模型。首轮界面测试桩跨 VM 的 `Error` 判定已修正。首轮全量并行运行中一项旧 `CHAT1` 用例超时，单项复查通过。日志在 `D:/deepseek-agent/.runtime/personal-task-attachment-flow-20261201/`。
 
 降低并发后，完整 `pnpm run ci` 通过。Vitest 1305 项通过、1 项跳过，OpenIM 生产配置检查、B0 进程烟测和生产前端检查通过。
+
+## 2026-12-01 · DeepChat 1.0.17 正式发布
+
+PR #320 合入 `4bde3887392c2abea057107845ff2db13f7bf795`。首轮托管检查发现桌面任务回执测试桩缺成员资料，以及旧注册数据库迁移用例超时。补齐规范测试数据、将迁移用例改为隔离数据库后，两个 Linux Foundation、Windows Foundation 和 Windows 打包均通过。
+
+Windows 安装包为 425287606 字节，SHA-256 为 `02df87c003b7789c3f88317002ef7da64d1943d7ca173da96b74821980880864`。实际发布包来自 Actions https://github.com/luoyan96/personal-agent/actions/runs/46663678899，其源码树与主线合并提交逐字一致。独立的合并主线 Windows 打包亦通过。真实安装包的隔离启动、差分更新清单和 22 项合成附件及工作台回放通过。GitHub 四项公开资产摘要和两处官网的静态文件、下载头与取样字节均已核对。
+
+广州 API 与 worker 已切换到上述主线。上线前核对备份，146 张表的行指纹和现有文件校验通过，迁移保持 053、契约保持 0.64.0。公开就绪与匿名权限通过 16 项检查。验证使用合成附件和模型。证据目录为 `D:/deepseek-agent/.runtime/deepchat-release-1.0.17/`。[正式 Release](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.17)
