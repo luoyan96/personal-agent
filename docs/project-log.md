@@ -3743,3 +3743,9 @@ HTTP 回归通过真实上传接口和正常附件回复，使用截图原话创
 以「我想在工作台做一个文档修改查看的任务，帮我创立一个」和一份合成 Markdown 测试桌面交接接口。核对同一会话、迟到原件的文件名和完整字节，以及交接时未发出模型请求。Windows 工作台检查 96 项通过，1 项缺少 Office 导出器跳过。前端和 Electron 类型检查通过。固定版 DSH `0.2.1-rc.3` 用 Edge 和合成模型验证 16 项，覆盖两种窗口尺寸、编辑后手动发送、迟到原件、重开和会话隔离。浏览器报告和截图在 `D:/deepseek-agent/.runtime/assistant-document-composer-20261201/`。桌面和全量日志在 `D:/deepseek-agent/.runtime/task-assistant-composer-handoff-20261201/`。首轮全量中的五个工作台集成用例因旧测试加载环境缺少新导出而失败，补齐后五项重跑通过。未使用生产账号或真实模型。
 
 全量 `pnpm run ci` 复跑通过，Vitest 1296 项通过、1 项跳过，生产配置与进程烟测通过。任务界面 107 项和桌面构建检查 10 项通过。
+
+## 2026-12-01 · DeepChat Windows 1.0.15 正式发布
+
+PR #315 合入 main `e608d983`。版本 PR #316 合入 `92202614174536839185f6ca35c23adab68f8481`，两组 Linux、Windows Foundation 与 Windows 打包均通过。构建提交 `7bf6d730e0e431f3166cba3a4581a280bfde71a8` 的源码树与发布标签一致。`latest.yml`、差分文件和四项 GitHub 附件核对通过。
+
+安装包 `DeepChat_1.0.15.exe` 为 425287902 字节，SHA-256 为 `b5a36c180809a364195626f678c24001b4d91c117fe3aa07412645960473054b`。固定版 DSH 以打包后的代码和合成模型重放 16 项检查，唯一模型请求由用户明确发送触发。两处官网核对页面、下载、文件字节范围和 Android 预览版。生产 API 和 worker 继续使用 `d0424867`，契约 0.63.0、迁移 053。证据位于 `D:/deepseek-agent/.runtime/deepchat-release-1.0.15/`。[正式 Release](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.15)
