@@ -1,10 +1,10 @@
 # 新 AI 接手：当前项目状态
 
-## 候选 · 个人助理读取 HTML 附件
+## DeepChat 1.0.16 正式版 · 个人助理读取 HTML 附件
 
-个人助理私聊可提取 UTF-8 `.html` 和 `.htm` 的静态正文。读取不运行网页脚本或加载外链。建立文档修改任务后，支持新协议的 Windows 工作台可取用同一份 HTML 原件，将源码带进任务工作区。旧版客户端仍能打开这条聊天记录。
+个人助理私聊可以读取 UTF-8 .html 和 .htm 的静态正文。解析不运行脚本或加载外链。建立文档修改任务后，Windows 工作台带入 HTML 原件，可以在「任务文件」里查看源码。
 
-候选接口契约为 0.64.0，沿用迁移 053。线上仍使用 Windows 1.0.15 和后端 0.63.0。
+Windows x64 与官网安装包已发布。PR #318 合入 `059e8581f6e7a3f3c685ba97b67df06ecbfa5dac`，广州生产 API 和 worker 已切到契约 0.64.0，数据库仍为迁移 053。Android 仍为 0.4.0 ARM64 预览版。[下载 Windows 版](https://deepchat.acceptcat.com/download/DeepChat_1.0.16.exe) · [发布说明](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.16)
 
 ## 候选 · 从个人助理私聊继续文档修改
 
