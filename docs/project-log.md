@@ -3769,3 +3769,13 @@ HTTP 回归通过真实上传接口和正常附件回复，使用截图原话创
 隔离 HTTP/SQLite 的 30 项定向检查覆盖两句原话、1.0.17 留下的对话、无模型回执、同一 HTML 字节和跨账号限制。桌面交接与回执 29 项通过。Electron 类型检查与工作台测试 100 项通过，缺少本机 Office 导出器的 1 项跳过。Electron 测试替换传输与模型，用真实桥接代码核验原件和预填。首轮桌面全量因 C 盘临时空间不足失败，使用 D 盘临时目录后通过。首轮根测试启动后分流代码仍在修改，出现单项不匹配，单独复查通过。根测试日志在 `D:/deepseek-agent/.runtime/assistant-natural-workbench-handoff-20261201/`，桌面日志在 `D:/deepseek-agent/.runtime/assistant-natural-workbench-handoff-desktop/`。未使用生产账号或真实模型。契约 0.64.0、迁移 053 保持，候选尚未部署。
 
 固定代码后以 D 盘临时目录复跑根 CI，构建、类型和契约核对通过。旧项目、OpenIM 和个人账号的数据库迁移用例在全量并行中超时，三个用例单独复跑均通过。OpenIM 生产配置、B0 进程和生产前端门禁另行运行通过。完整门禁交由 PR 远端复核。
+
+## 2026-12-02 · DeepChat 1.0.18 正式发布
+
+PR #322 合入主线 `eb36cd56dad896198b28722a79b37feb1d0f0cfa`。两个 Linux Foundation、Windows Foundation 和 Windows 打包均通过。生产候选镜像使用合成账号与附件完成 177 项定向测试，1 项真实模型测试按配置跳过。
+
+Windows 安装包为 425289874 字节，SHA-256 为 `652c4a53da1339337a9cd52c1038c14c2291170c3797c87d104ddb096bca47bc`。Windows 受测源码树与主线合并提交相同。安装包启动与差分更新清单核对通过。实际安装包内的工作台组件回放 27 项通过，覆盖两句口语指令、同一 HTML 原件、编辑要求预填、手动发送和会话隔离。GitHub 四项资产、两处官网的下载内容和本地安装目录校验一致。
+
+广州 API 与 worker 已发布到上述主线。备份恢复演练与 146 张表行指纹一致性检查通过，沿用契约 0.64.0、迁移 053。公开就绪与匿名边界检查 16 项通过。证据在 `D:/deepseek-agent/.runtime/deepchat-release-1.0.18/`。[正式 Release](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.18)
+
+官网首次本机核验遇到 Python TLS 提前断开。保留失败日志，改用系统 curl 保持 HTTPS 证书校验后，两处官网的静态文件、响应头和分段内容均通过。
