@@ -50,6 +50,7 @@ type TaskBrief = {
   filesSupported: boolean;
   version: number;
   status: string;
+  deliverySources?: readonly { locator: string }[];
   revision?: WorkbenchRevision & { reviewerId?: string };
 };
 
@@ -67,6 +68,7 @@ async function readTaskBrief(target: TaskTarget, signal?: AbortSignal): Promise<
       filesSupported: task.fileDeliverySupported,
       version: task.version,
       status: task.status,
+      deliverySources: task.result?.sources,
       revision: task.result?.changesRequested ? {
         reviewer: task.owner.displayName,
         comment: task.result.reviewComment || "",
@@ -92,6 +94,7 @@ async function readTaskBrief(target: TaskTarget, signal?: AbortSignal): Promise<
     filesSupported: true,
     version: task.version,
     status: task.status,
+    deliverySources: latest?.sources,
     revision: task.status === "changes_requested" && review?.decision === "changes_requested" ? {
       reviewerId: review.reviewerId,
       at: review.at,
@@ -671,7 +674,8 @@ export function LocalDshPage() {
     <section className="local-dsh-page" aria-label="工作台">
       {fileView && bridge && target && fileWorkspace && brief ? (
         <TaskRevisionWorkbench key={viewScope} bridge={bridge} target={target} title={brief.title}
-          revision={revision} workspace={fileWorkspace} version={brief.version} status={brief.status}
+          revision={revision} deliverySources={brief.deliverySources} workspace={fileWorkspace}
+          version={brief.version} status={brief.status}
           canSubmit={brief.canSubmit} filesSupported={brief.filesSupported}
           verified={verifyWorkspace} refresh={() => refreshWorkspace()} onResult={() => refreshWorkspace(true)}
           onTasks={() => setTasksOpen(true)}
