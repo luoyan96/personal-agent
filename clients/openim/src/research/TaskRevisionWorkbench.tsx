@@ -1,5 +1,6 @@
 import {
   CheckOutlined,
+  CodeOutlined,
   CloseOutlined,
   DownOutlined,
   EditOutlined,
@@ -17,7 +18,7 @@ import {
   UnorderedListOutlined,
 } from "@ant-design/icons";
 import { Alert, Button, Modal, Popconfirm, Spin } from "antd";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useBlocker } from "react-router-dom";
 import type {
   DshTaskState,
@@ -25,8 +26,9 @@ import type {
   TaskTarget,
 } from "../../../../integrations/deepseek-harness/desktop/task-workspace";
 import type { LocalDshBridge } from "@/types/localDsh";
-import { deliveryFilename } from "./task-delivery-command";
+import { deliveryFilename, deliveryReceiptLabel } from "./task-delivery-command";
 import { workbenchOutputs } from "./local-dsh-context";
+import { buildTaskHtmlPreview } from "./task-html-preview";
 import { taskStatusFailure } from "./task-status-read";
 import SafeMessageMarkdown from "./SafeMessageMarkdown";
 import "./task-revision-workbench.scss";
@@ -41,10 +43,12 @@ export type WorkbenchRevision = {
 
 const isText = /\.(md|markdown|txt|csv|tsv|json|html?)$/i;
 const isMarkdown = /\.(md|markdown)$/i;
+const isHtml = /\.html?$/i;
 const isNativeDocument =
   /\.(md|markdown|txt|csv|tsv|json|docx|xlsx|pptx|pdf|png|jpe?g|webp|gif)$/i;
-const isStaged = /^delivery-[a-f0-9]{64}[\\/]/i;
+const isStaged = /^delivery-([a-f0-9]{64})[\\/]/i;
 const summaryLimit = 8000;
+const taskLockedStatuses = new Set(["in_review", "awaiting_review", "completed"]);
 
 function DocumentIcon({ name }: { name: string }) {
   if (/\.(xlsx?|csv|tsv)$/i.test(name))
@@ -56,49 +60,19 @@ function DocumentIcon({ name }: { name: string }) {
   return <FileOutlined aria-hidden />;
 }
 
-function hasMarkdownTitle(text: string) {
-  let fence: string | undefined;
-  for (const line of text.split("\n")) {
-    if (fence) {
-      if (line.trim().startsWith(fence)) fence = undefined;
-      continue;
-    }
-    fence = /^\s{0,3}(```|~~~)([^\s]*)\s*$/.exec(line)?.[1];
-    if (!fence && /^\s{0,3}#[ \t]+\S/.test(line)) return true;
-  }
-  return false;
-}
-
-function fileCopyLabels(
-  paths: string[],
-  filename: (path: string) => string,
-  sourcePaths: Set<string>,
+function submittedSnapshots(
+  workspace: DshTaskState,
+  deliverySources: readonly { locator: string }[],
 ) {
-  const byFilename = new Map<string, string[]>();
-  for (const path of new Set(paths)) {
-    const name = filename(path);
-    const group = byFilename.get(name);
-    if (group) group.push(path);
-    else byFilename.set(name, [path]);
-  }
-  const copies = new Map<string, string>();
-  for (const group of byFilename.values()) {
-    if (group.length < 2) continue;
-    const locations = group.sort().map((path) => {
-      if (sourcePaths.has(path)) return "任务来源";
-      if (isStaged.test(path)) return "交付快照";
-      const folders = path.split(/[\\/]/).slice(0, -1);
-      if (/^revision-[\w-]+-v\d+$/.test(folders[0] || "")) return "取回副本";
-      if (/^work-[a-f0-9-]{36}$/i.test(folders[0] || "")) return "本机副本";
-      return folders.length ? `子目录 ${folders.at(-1)}` : "工作文件夹";
-    });
-    const sameLocation = new Set(locations).size < locations.length;
-    group.forEach((path, index) => {
-      const location = locations[index];
-      copies.set(path, sameLocation ? `${location} · 位置 ${index + 1}` : location);
-    });
-  }
-  return copies;
+  const archive = workspace.binding.archive;
+  if (archive?.status !== "archived" || archive.scope !== "task_scoped") return new Map();
+  const locators = new Set(deliverySources.map((source) => source.locator));
+  return new Map(archive.files
+    .filter((file) =>
+      isStaged.exec(file.name)?.[1] === file.sha256 &&
+      locators.has(`research-library:${file.id}:v${file.version}:${file.sha256}`),
+    )
+    .map((file) => [file.name.replace(/\\/g, "/"), file] as const));
 }
 
 function DocumentCaption({ filename, copy }: { filename: string; copy?: string }) {
@@ -115,6 +89,7 @@ export function TaskRevisionWorkbench({
   target,
   title,
   revision,
+  deliverySources = [],
   workspace,
   version,
   status,
@@ -131,6 +106,7 @@ export function TaskRevisionWorkbench({
   target: TaskTarget;
   title: string;
   revision?: WorkbenchRevision;
+  deliverySources?: readonly { locator: string }[];
   workspace: DshTaskState;
   version: number;
   status: string;
@@ -151,39 +127,28 @@ export function TaskRevisionWorkbench({
   ];
   const label = (name: string) =>
     inputs.find((file) => file.localName === name)?.filename || deliveryFilename(name);
+  const snapshots = submittedSnapshots(workspace, deliverySources);
+  const snapshot = (name: string) => snapshots.get(name.replace(/\\/g, "/"));
   const [tabs, setTabs] = useState<string[]>(() => {
     const initial =
+      (taskLockedStatuses.has(status)
+        ? files.find((file) => snapshot(file.name))?.name
+        : undefined) ||
       outputs.find((file) => isText.test(file.name) && !isStaged.test(file.name))
         ?.name ||
       outputs.find((file) => !isStaged.test(file.name))?.name ||
       files[0]?.name;
-    return initial
-      ? [
-          initial,
-          ...files
-            .filter((file) => file.name !== initial && !isStaged.test(file.name))
-            .slice(0, 2)
-            .map((file) => file.name),
-        ]
-      : [];
+    return initial ? [initial] : [];
   });
-  const copies = fileCopyLabels(
-    [...files.map((file) => file.name), ...tabs],
-    label,
-    new Set(inputs.map((file) => file.localName)),
-  );
-  const fileHint = (name: string) => {
-    const copy = copies.get(name);
-    return copy
-      ? `${label(name)} · ${copy}\n工作文件夹 / ${name.replace(/\\/g, "/")}`
-      : name;
-  };
   const [active, setActive] = useState<string>(() => tabs[0] || "");
   const [loaded, setLoaded] = useState<TaskDocument & { name: string }>();
   const [draft, setDraft] = useState("");
   const [editing, setEditing] = useState(false);
+  const [showSource, setShowSource] = useState(false);
+  const [contextOpen, setContextOpen] = useState(false);
+  const contextId = useId();
   const [reload, setReload] = useState(0);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(() => isText.test(active));
   const [message, setMessage] = useState("");
   const [fileError, setFileError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -194,6 +159,39 @@ export function TaskRevisionWorkbench({
   const readScope = useRef(verified);
   readScope.current = verified;
   const document = loaded?.name === active ? loaded : undefined;
+  const activeSnapshot = snapshot(active);
+  const snapshotChanged = Boolean(activeSnapshot && document && document.digest !== activeSnapshot.sha256);
+  const fileRole = (name: string) => {
+    if (inputs.some((file) => file.localName === name)) return "原件";
+    const submitted = snapshot(name);
+    if (submitted && !(name === active && snapshotChanged)) return `已提交 · 文件 v${submitted.version}`;
+    if (isStaged.test(name)) return "暂存副本";
+    return "工作稿";
+  };
+  const fileHint = (name: string) =>
+    `${label(name)} · ${fileRole(name)}\n工作文件夹 / ${name.replace(/\\/g, "/")}`;
+  const copies = new Map<string, string[]>();
+  for (const name of new Set([...files.map((file) => file.name), ...tabs])) {
+    const key = `${label(name)}\0${fileRole(name)}`;
+    const group = copies.get(key);
+    if (group) group.push(name);
+    else copies.set(key, [name]);
+  }
+  const copyCaption = (name: string) => {
+    const role = fileRole(name);
+    const group = copies.get(`${label(name)}\0${role}`);
+    return group && group.length > 1 ? `${role} · 副本 ${group.indexOf(name) + 1}` : role;
+  };
+  const html = isHtml.test(active);
+  const htmlPreview = Boolean(document && html && !showSource);
+  const preview = useMemo(() => {
+    if (!htmlPreview) return undefined;
+    try {
+      return buildTaskHtmlPreview(draft);
+    } catch {
+      return undefined;
+    }
+  }, [draft, htmlPreview]);
   const dirty = Boolean(document && draft !== document.text);
   const blocker = useBlocker(dirty);
   const pending =
@@ -201,7 +199,7 @@ export function TaskRevisionWorkbench({
       ? workspace.binding.delivery
       : undefined;
   const sent =
-    ["in_review", "awaiting_review"].includes(status) ||
+    taskLockedStatuses.has(status) ||
     (receipt !== undefined && version <= receipt);
   const canEdit = canSubmit && workspace.phase !== "running" && !pending && !sent;
   const selectedOutput = outputs.find((file) => file.name === active);
@@ -213,13 +211,8 @@ export function TaskRevisionWorkbench({
     Boolean(selectedOutput && (selectedOutput.size > 0 || (dirty && draft)));
   const body = document?.editable ? draft.trim() : "";
   const fullBody = body.length <= summaryLimit;
-  const fileTitle =
-    document &&
-    (!isMarkdown.test(active) || !hasMarkdownTitle(editing ? document.text : draft)) ? (
-      <h2 className="task-revision-document-title">
-        {label(active).replace(/\.[^.]+$/, "")}
-      </h2>
-    ) : undefined;
+  const hasContext = Boolean(revision || inputs.length);
+  const showContext = Boolean(revision || (hasContext && contextOpen));
 
   useEffect(() => {
     if (!dirty) return;
@@ -242,6 +235,7 @@ export function TaskRevisionWorkbench({
     setLoaded(undefined);
     setDraft("");
     setEditing(false);
+    setShowSource(false);
     setFileError("");
     setLoading(Boolean(active && isText.test(active)));
     if (!active || !isText.test(active)) return;
@@ -331,7 +325,7 @@ export function TaskRevisionWorkbench({
   const openNative = () =>
     void run(async () => {
       await save();
-      if (isNativeDocument.test(active)) await bridge.taskOpenDocument(target, active);
+      if (canOpenNative) await bridge.taskOpenDocument(target, active);
       else await bridge.taskReveal(target, active);
     });
   const submit = (retry = false) =>
@@ -453,14 +447,14 @@ export function TaskRevisionWorkbench({
               <DocumentIcon name={file.name} />
               <DocumentCaption
                 filename={label(file.name)}
-                copy={copies.get(file.name)}
+                copy={copyCaption(file.name)}
               />
             </button>
           ))}
           {!files.length && <p>暂无本机文件</p>}
         </div>
-        <div className="task-revision-sidebar-actions">
-          {onAssistant && (
+        {onAssistant && (
+          <div className="task-revision-sidebar-actions">
             <Button
               type="text"
               icon={<MessageOutlined />}
@@ -469,11 +463,8 @@ export function TaskRevisionWorkbench({
             >
               打开工作助手
             </Button>
-          )}
-          <Button type="text" disabled={busy} onClick={onTaskDetail}>
-            返回任务
-          </Button>
-        </div>
+          </div>
+        )}
       </aside>
       <div className="task-revision-main">
         <header className="task-revision-top">
@@ -492,78 +483,101 @@ export function TaskRevisionWorkbench({
                   onClick={() => open(name)}
                 >
                   <DocumentIcon name={name} />
-                  <DocumentCaption filename={label(name)} copy={copies.get(name)} />
+                  <DocumentCaption filename={label(name)} copy={copyCaption(name)} />
                 </button>
                 <Button
                   type="text"
                   size="small"
                   icon={<CloseOutlined />}
-                  aria-label={["关闭", label(name), copies.get(name)]
-                    .filter(Boolean)
-                    .join(" ")}
+                  aria-label={`关闭 ${label(name)} · ${copyCaption(name)}`}
                   disabled={busy}
                   onClick={() => close(name)}
                 />
               </div>
             ))}
-            {canEdit && (
-              <Button
-                type="text"
-                icon={<PlusOutlined />}
-                aria-label="添加本机工作副本"
-                disabled={busy}
-                onClick={pick}
-              />
-            )}
           </nav>
-          {pending?.versionConflict ? (
-            <Button disabled={busy} onClick={onTaskDetail}>
-              返回任务核对
-            </Button>
-          ) : pending ? (
-            <Button loading={busy} onClick={() => submit(true)}>
-              核对并重试
-            </Button>
-          ) : (
-            <Popconfirm
-              title={revision ? "提交修订稿供验收？" : "提交当前文件供验收？"}
-              description={
-                active && (
-                  <>
-                    <div>{label(active)}</div>
-                    {!fullBody && <div>验收页将显示前 8000 字，全文可从附件查看。</div>}
-                  </>
-                )
-              }
-              okText="确认提交"
-              cancelText="取消"
-              disabled={!canSend || busy}
-              onConfirm={() => submit()}
+          <div className="task-revision-task-actions">
+            {sent && (
+              <span className="task-revision-receipt" role="status">
+                <CheckOutlined aria-hidden />{" "}
+                {taskLockedStatuses.has(status) ? deliveryReceiptLabel(status) : "已提交，等待验收"}
+              </span>
+            )}
+            <Button
+              size="small"
+              disabled={busy}
+              onClick={onTaskDetail}
             >
-              <Button type="primary" disabled={!canSend || busy} loading={busy}>
-                {revision ? "提交修订稿" : "提交成果"}
+              {pending?.versionConflict ? "返回任务核对" : "返回任务"}
+            </Button>
+            {pending && !pending.versionConflict ? (
+              <Button size="small" loading={busy} onClick={() => submit(true)}>
+                核对并重试
               </Button>
-            </Popconfirm>
-          )}
+            ) : !pending && canSubmit && !sent && filesSupported && (
+              <Popconfirm
+                title={revision ? "提交修订稿供验收？" : "提交当前文件供验收？"}
+                description={
+                  active && (
+                    <>
+                      <div>{label(active)}</div>
+                      {!fullBody && <div>验收页将显示前 8000 字，全文可从附件查看。</div>}
+                    </>
+                  )
+                }
+                okText="确认提交"
+                cancelText="取消"
+                disabled={!canSend || busy}
+                onConfirm={() => submit()}
+              >
+                <Button size="small" type="primary" disabled={!canSend || busy} loading={busy}>
+                  {revision ? "提交修订稿" : "提交成果"}
+                </Button>
+              </Popconfirm>
+            )}
+          </div>
         </header>
-        {(message || sent || pending) && (
+        {(message || pending) && (
           <Alert
             showIcon
-            type={message ? "error" : pending ? "warning" : "success"}
+            type={message ? "error" : "warning"}
             message={
               message ||
               (pending?.versionConflict
                 ? "提交时任务已被更新，请返回任务核对版本。"
-                : pending
-                ? "上次提交回执待核对"
-                : "已提交，等待验收")
+                : "上次提交回执待核对")
             }
           />
         )}
-        <div className="task-revision-columns">
-          <article className="task-revision-editor" aria-label="文件编辑区">
+        <div className="task-revision-columns" data-context-open={showContext}>
+          <article className="task-revision-editor" aria-label="文件查看与编辑">
             <div className="task-revision-toolbar" aria-label="文件操作">
-              {document?.editable && canEdit && (
+              {document && html && (
+                <div className="task-revision-view" role="group" aria-label="HTML 查看方式">
+                  <Button
+                    type="text"
+                    icon={<EyeOutlined aria-hidden />}
+                    aria-pressed={!showSource}
+                    disabled={busy}
+                    onClick={() => {
+                      setShowSource(false);
+                      setEditing(false);
+                    }}
+                  >
+                    网页预览
+                  </Button>
+                  <Button
+                    type="text"
+                    icon={<CodeOutlined aria-hidden />}
+                    aria-pressed={showSource}
+                    disabled={busy}
+                    onClick={() => setShowSource(true)}
+                  >
+                    源码
+                  </Button>
+                </div>
+              )}
+              {document?.editable && canEdit && (!html || showSource) && (
                 <>
                   <Button
                     type="text"
@@ -577,7 +591,7 @@ export function TaskRevisionWorkbench({
                     disabled={busy}
                     onClick={() => setEditing(!editing)}
                   >
-                    {editing ? "预览" : "编辑"}
+                    {editing ? (html ? "查看源码" : "预览") : (html ? "编辑源码" : "编辑")}
                   </Button>
                   <Button
                     type="text"
@@ -658,14 +672,41 @@ export function TaskRevisionWorkbench({
                   </Button>
                 </Popconfirm>
               )}
+              {hasContext && !revision && (
+                <Button
+                  type="text"
+                  className="task-revision-context-toggle"
+                  aria-expanded={showContext}
+                  aria-controls={contextId}
+                  icon={<DownOutlined aria-hidden />}
+                  onClick={() => setContextOpen(!contextOpen)}
+                >
+                  任务来源
+                </Button>
+              )}
             </div>
-            <div className="task-revision-paper">
-              {fileTitle}
+            <div
+              className="task-revision-paper"
+              data-preview={htmlPreview}
+              data-plain={Boolean(document && !isMarkdown.test(active))}
+            >
               {loading ? (
                 <Spin />
+              ) : preview !== undefined ? (
+                <iframe
+                  className="task-revision-html-preview"
+                  title={`网页预览 · ${label(active)}`}
+                  sandbox=""
+                  referrerPolicy="no-referrer"
+                  srcDoc={preview}
+                />
+              ) : htmlPreview ? (
+                <div className="task-revision-native">
+                  <p>无法预览此网页，可查看源码。</p>
+                  <Button onClick={() => setShowSource(true)}>查看源码</Button>
+                </div>
               ) : document && editing && canEdit ? (
                 <textarea
-                  className={fileTitle ? "task-revision-draft-with-title" : undefined}
                   aria-label={`编辑 ${label(active)}`}
                   ref={editor}
                   value={draft}
@@ -688,7 +729,6 @@ export function TaskRevisionWorkbench({
               ) : active ? (
                 <div className="task-revision-native">
                   <DocumentIcon name={active} />
-                  <h3>{label(active)}</h3>
                   {fileError && <p>{fileError}</p>}
                   {fileError && (
                     <Button
@@ -718,18 +758,19 @@ export function TaskRevisionWorkbench({
               )}
             </div>
             <div className="task-revision-status" role="status">
-              {document &&
-                (dirty ? (
-                  "有未保存修改"
-                ) : (
-                  <>
-                    <CheckOutlined /> {document.editable && canEdit ? "已保存" : "只读"}
-                  </>
-                ))}
+              {snapshotChanged
+                ? "本机副本已变化，可返回任务查看已提交的原版本。"
+                : document && (dirty
+                  ? "有未保存修改"
+                  : htmlPreview
+                    ? preview === undefined ? "" : "离线预览 · 只读"
+                    : document.editable && canEdit ? "已保存" : "只读")}
             </div>
           </article>
           <aside
             className="task-revision-feedback"
+            id={contextId}
+            hidden={!showContext}
             aria-label={revision ? "本轮修改" : "任务来源"}
           >
             <h2>{revision ? "本轮修改" : "任务来源"}</h2>
@@ -795,7 +836,6 @@ export function TaskRevisionWorkbench({
                 ))}
               </div>
             )}
-            {!revision && !inputs.length && <p>暂无关联来源</p>}
           </aside>
         </div>
       </div>
