@@ -9,10 +9,10 @@
 
 <p align="center">
   <a href="https://deepchat.acceptcat.com/">产品官网</a>
-  · <a href="https://deepchat.acceptcat.com/download/DeepChat_1.0.10.exe">下载 Windows 版 · 1.0.10</a>
+  · <a href="https://deepchat.acceptcat.com/download/DeepChat_1.0.21.exe">下载 Windows 版 · 1.0.21</a>
   · <a href="https://deepchat.acceptcat.com/download/DeepChat-0.4.0-preview-arm64.apk">下载 Android ARM64 预览版 · 0.4.0</a>
   · <a href="#第一次使用">第一次使用</a>
-  · <a href="https://github.com/luoyan96/personal-agent/releases/tag/v1.0.10">发布说明</a>
+  · <a href="https://github.com/luoyan96/personal-agent/releases/tag/v1.0.21">发布说明</a>
 </p>
 
 ## 下周组会，汇报一下项目进展
