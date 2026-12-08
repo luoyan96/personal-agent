@@ -1,5 +1,9 @@
 # 新 AI 接手：当前项目状态
 
+## 2026-12-08 · Windows 1.0.24 正式版
+
+Windows 1.0.24 修复部分历史网页委托的「源文件」入口。原件仍在原执行电脑且授权有效时，可从对应委托消息下方预览。新的自动 HTML 委托只向模型传达一次原要求，同时附上生效规则、获准工具和验收条件。广州 API 与 worker 沿用 `0a1ab46c`，契约 0.65.0、迁移 053。成品及回放核验见[项目日志](project-log.md)。[官网下载](https://deepchat.acceptcat.com/download/DeepChat_1.0.24.exe) · [发布说明](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.24)
+
 ## 2026-12-08 · Windows 1.0.24 发布准备
 
 [PR #342](https://github.com/luoyan96/personal-agent/pull/342) 已合入主线 `bb5ad421`。本批修复工作台网页原件入口，精简自动 HTML 委托的模型输入。已隔离回放 Windows 1.0.23 曾缺少原件入口的同一条会话，并验证原件和修订稿分别可预览。候选为桌面更新，沿用线上契约 0.65.0 与迁移 053。公开版及安装包以 GitHub Releases 为准。
