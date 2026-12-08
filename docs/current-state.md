@@ -1,5 +1,9 @@
 # 新 AI 接手：当前项目状态
 
+## 2026-12-08 · Windows 1.0.22 正式发布
+
+[Windows 1.0.22](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.22) 已公开发布。私聊交付可直达本次工作台会话、预览网页修订稿；新委托按本机日期分组并生成当日记录。稳定更新清单、安装包与差分文件已核对。安装由用户自行执行。
+
 ## 2026-12-08 · Windows 1.0.22 发布准备
 
 私聊网页修订稿支持「去工作台查看」，直达原会话的对话、轨迹和交付预览。工作台把个人助理委托按本机日期分组，展开后可以打开具名会话或查看当日记录。[PR #334](https://github.com/luoyan96/personal-agent/pull/334) 和 [PR #335](https://github.com/luoyan96/personal-agent/pull/335) 已合入主线 `ab8a5e2b`。两项功能已在隔离桌面环境核对，公开版及安装包以 GitHub Releases 为准。线上沿用契约 0.65.0 与迁移 053。

@@ -3825,3 +3825,8 @@ HTTP 回归通过真实上传接口和正常附件回复，使用截图原话创
 ## 2026-12-08 · Windows 1.0.22 发布准备
 
 [PR #334](https://github.com/luoyan96/personal-agent/pull/334) 和 [PR #335](https://github.com/luoyan96/personal-agent/pull/335) 已依次合入主线 `571ff0b7` 和 `ab8a5e2b`。候选版本包含私聊交付直达原会话、网页预览与日期工作区。上两节记录本机隔离桌面、合成模型和共享检查的结果。发布分支同步客户端、官网和 README 版本。Windows 安装包与公开更新清单核对留待打包完成，线上 API 契约 0.65.0 与数据库迁移 053 沿用已部署版本。
+
+## 2026-12-08 · Windows 1.0.22 正式包
+
+标签 v1.0.22 对应 e5f7af5579a42c013ef9d8523af2ed37af1821b1，与 Windows 构建 47975049595 的源码树一致。GitHub Release 的四项资产逐项比对大小与 SHA-256，安装程序 425296402 字节，SHA-256 为 3159866c29c9fca5d033d2cd7bfe9c14e49bb170cac57381e4a1e81c8820ede9。已核对更新清单、差分文件与解包后隔离启动。用户自行安装，未在现有账号执行升级。发布记录位于 Git 外 D:/deepseek-agent/.runtime/deepchat-release-1.0.22/。
+官网已于北京时间 11:13 完成切换，两个公网入口的首页、下载大小与分段字节核验通过，广州服务器核对了整包 SHA-256。
