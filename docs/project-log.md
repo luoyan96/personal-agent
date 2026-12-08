@@ -3857,3 +3857,13 @@ HTTP 回归通过真实上传接口和正常附件回复，使用截图原话创
 ## 2026-12-08 · Windows 1.0.24 发布准备
 
 [PR #342](https://github.com/luoyan96/personal-agent/pull/342) 以 `bb5ad421` 合入主线。隔离回放验证了历史会话的原件入口，候选派发经实际 DSH 到合成模型时，原委托出现次数从两次降到一次。避免并行重建共享目录后，根 CI 全量复跑通过，Vitest 1,353 项通过、1 项跳过。发布分支同步客户端、官网和 README，安装包与更新清单待打包核对。线上 API 契约 0.65.0 和迁移 053 保持。
+
+## 2026-12-08 · Windows 1.0.24 正式发布
+
+版本 [PR #344](https://github.com/luoyan96/personal-agent/pull/344) 合入 `a01ad90b6b8b8daf26805b88ee2652ecf3895d33`，与稳定标签 `v1.0.24` 一致。GitHub 于北京时间 18:27:17 发布为 Latest。公开四份资产的大小及 SHA-256 与构建回执一致，匿名下载的 `latest.yml` 摘要相同。[正式发布](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.24)
+
+[Windows 构建 48037616548](https://github.com/luoyan96/personal-agent/actions/runs/48037616548) 的源码树与稳定标签一致。[Foundation](https://github.com/luoyan96/personal-agent/actions/runs/48037616465) 的三组检查均通过。核对成品 ASAR 中按原生消息请求标识定位原件的代码、精简后的 HTML 委托输入、稳定更新清单及重新生成的差分块。托管构建和从安装包静态解包后的隔离启动均通过。安装包为 425,297,848 字节，SHA-256 `35c67f5eab0e184d5d1cde78c9c573e5a4ec9e01ba37d974169c72b0b3c124f9`，未签署 Authenticode。已复制到 `C:/Users/luo/Downloads/DeepChat_1.0.24.exe`，安装由用户进行。证据位于 Git 外 `D:/deepseek-agent/.runtime/deepchat-release-1.0.24/`。
+
+本版为桌面更新，广州 API 与 worker 继续使用 `0a1ab46c`，契约 0.65.0、迁移 053。专项回放使用已核对的历史会话和隔离合成模型，真实账户的新版安装更新和厂商模型体验留待验收。
+
+北京时间 18:30:56 核对官网两个入口。首页字节与发布版本一致，安装包 HTTP 200、大小正确，每处入口抽检四段安装包字节，均与构建成品一致。1.0.23 和 Android ARM64 预览版下载入口仍返回 200。公网核对回执在上述目录的 `docs-verification/public-1.0.24-site.json`。[独立官网](https://deepchat.acceptcat.com/) · [共享入口](https://chat.acceptcat.com/deepchat/)
