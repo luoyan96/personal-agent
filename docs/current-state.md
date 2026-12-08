@@ -1,5 +1,9 @@
 # 新 AI 接手：当前项目状态
 
+## 2026-12-08 · Windows 1.0.23 与广州后端
+
+[Windows 1.0.23](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.23) 包含私聊交付的具体改动说明、工作台输入旁的原文件预览。广州 API 与 worker 已更新，数据库保持迁移 053。安装包与线上核验见项目日志。
+
 ## 2026-12-08 · Windows 1.0.23 发布准备
 
 个人助理交回网页修订稿时，在私聊说明实际核对过的改动。工作台「对话」支持从委托消息下方预览获准的网页原件，也可从「交付物」对照本次修订稿。[PR #338](https://github.com/luoyan96/personal-agent/pull/338) 和 [PR #339](https://github.com/luoyan96/personal-agent/pull/339) 已合入主线 `0a1ab46c`。两项功能已在隔离环境核对，配套 API 沿用契约 0.65.0 与迁移 053。公开版及安装包以 GitHub Releases 为准。
