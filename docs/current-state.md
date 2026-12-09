@@ -1,5 +1,9 @@
 # 新 AI 接手：当前项目状态
 
+## 2026-12-09 · Windows 1.0.25 正式版
+
+工作台原生「对话」支持定位源文件和交付物，并用系统默认应用打开获准的 Word 原件和当前交付。HTML 仍可在工作台预览。1.0.25 已在 GitHub 公开，截至北京时间 09:32 两个官网入口仍提供 1.0.24。广州 API 和 worker 沿用 `0a1ab46c`，契约 0.65.0、迁移 053。[下载 1.0.25 与发布说明](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.25) · [核验记录](project-log.md)
+
 ## 2026-12-09 · Windows 1.0.25 发布准备
 
 工作台原生「对话」支持从「源文件」或「交付物」旁定位校验通过的本机文件。已授权的 Word 原件和当前已提交的 Word 成果可用默认应用打开，HTML 可在工作台内预览。[PR #346](https://github.com/luoyan96/personal-agent/pull/346) 已合入主线 `f35264f1`。隔离验证覆盖文件操作、授权和版本核对。线上沿用契约 0.65.0 与迁移 053，公开版及安装包以 GitHub Releases 为准。
