@@ -1,5 +1,9 @@
 # 新 AI 接手：当前项目状态
 
+## 2026-12-09 · Windows 1.0.27 正式版
+
+个人助理交回 Word 文件时，优先沿用指定文件名，默认按实际文档标题命名。只提供标题和正文的委托保留这两项，需要的章节可在委托中说明。GitHub 和官网均已公开 1.0.27。广州 API 与 worker 沿用 `d12ae647`，契约 0.65.0、迁移 053。本机安装与真实账号体验留待验收。[官网下载](https://deepchat.acceptcat.com/download/DeepChat_1.0.27.exe) · [发布说明](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.27) · [核验记录](project-log.md)
+
 ## 2026-12-09 · Windows 1.0.27 发布准备
 
 个人助理交回 Word 文件时优先采用指定文件名，默认按文档标题命名。只提供标题和正文的委托保留两项，明确要求的章节照常生成。[Word 修复 #352](https://github.com/luoyan96/personal-agent/pull/352) 和 [GitHub 首页整合 #353](https://github.com/luoyan96/personal-agent/pull/353) 已合入主线 `f95f5563`。本版为桌面更新，线上 API 与 worker 对应 `d12ae647`、契约 0.65.0、迁移 053。公开安装包以 GitHub Releases 为准。

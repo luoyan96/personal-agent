@@ -3904,3 +3904,11 @@ HTTP 回归通过真实上传接口和正常附件回复，使用截图原话创
 ## 2026-12-09 · Windows 1.0.27 发布准备
 
 在已合入 [PR #352](https://github.com/luoyan96/personal-agent/pull/352) 和 [PR #353](https://github.com/luoyan96/personal-agent/pull/353) 的主线 `f95f5563` 上准备客户端和官网版本。README 的四模块、演示和署名保留，只更新 Windows 下载及发布说明。Word 修复已通过隔离私聊委托至 DOCX 下载的链路验证，实际标题命名和标题、正文两段见上文候选记录。正式安装包及更新清单待核对。线上沿用 `d12ae647`、契约 0.65.0、迁移 053。
+
+## 2026-12-09 · Windows 1.0.27 正式发布
+
+版本 PR #354 合入 `6561b7a48ee5a319bf2ddbf8b6714bc3ffbfe8df`，与标签 `v1.0.27` 一致。GitHub 于北京时间 11:51:05 公开为 Latest。四份公开资产的大小和 SHA-256 均与打包回执一致，匿名下载的更新清单与差分块摘要相同。Windows 构建的源码树与稳定标签相同。成品核对了 Word 默认按文档标题命名、标题与正文分开写入的代码，稳定更新清单、重算差分块和解包后的隔离启动通过。[版本 PR #354](https://github.com/luoyan96/personal-agent/pull/354) · [Windows 构建](https://github.com/luoyan96/personal-agent/actions/runs/48222566396) · [正式发布](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.27)
+
+安装包为 425,308,317 字节，SHA-256 `e17dcbca1e6bd6b80837ea7c0b1282512867a4f1de1588a99e33a7bf3eb858b3`，未签署 Authenticode。已复制到 `C:/Users/luo/Downloads/DeepChat_1.0.27.exe`，用户实机尚未安装。正式账号和真实厂商模型的 Word 交付留待验收。广州 API 与 worker 沿用 `d12ae647`，契约 0.65.0、迁移 053。构建和公网回执在 Git 外 `D:/deepseek-agent/.runtime/deepchat-release-1.0.27/`。
+
+北京时间 11:53:51 核对两个官网入口。首页摘要和安装包大小与正式版本一致，每个入口抽检四段安装包字节，均与构建成品一致。Windows 1.0.26 和 Android ARM64 预览下载均返回 200。[独立官网](https://deepchat.acceptcat.com/) · [共享入口](https://chat.acceptcat.com/deepchat/)
