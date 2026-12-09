@@ -1,5 +1,9 @@
 # 新 AI 接手：当前项目状态
 
+## 2026-12-09 · Windows 1.0.26 正式版
+
+个人助理在原私聊接下明确的文件委托，并交回可下载的文件和本次工作台会话入口。支持 Word、PPT、Excel、PDF、TeX 以及修改已有 HTML，也可引用上次交付的文件继续处理。广州 API 与 worker 已切换至由 `d12ae647` 构建的配套镜像，契约 0.65.0、迁移 053。GitHub 和官网均已公开 Windows 安装包，本机安装与真实账号体验留待验收。[官网下载](https://deepchat.acceptcat.com/download/DeepChat_1.0.26.exe) · [发布说明](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.26) · [核验记录](project-log.md)
+
 ## 2026-12-09 · Windows 1.0.26 发布准备
 
 个人助理从原私聊接下明确的文件委托，完成后在同一对话附上可下载的交付版本和工作台会话入口。支持 Word、PPT、Excel、PDF、TeX 及已有 HTML，也可引用上次交付的文件继续处理。[PR #349](https://github.com/luoyan96/personal-agent/pull/349) 已合入主线 `d12ae647`。本版需要配套 API 和 worker，沿用契约 0.65.0 与迁移 053。正式安装包以 GitHub Releases 为准。
