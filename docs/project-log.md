@@ -3870,3 +3870,11 @@ HTTP 回归通过真实上传接口和正常附件回复，使用截图原话创
 ## 2026-12-09 · Windows 1.0.25 发布准备
 
 [PR #346](https://github.com/luoyan96/personal-agent/pull/346) 已以 `f35264f1` 合入主线。本批增加工作台文件定位、右键入口和已有 Word 委托的默认应用打开操作。上节记录了隔离界面与真实桥接搭配系统 Shell 替身的验证。版本分支同步客户端、官网和 README，安装包及更新清单待打包核对。线上 API/worker 沿用 `0a1ab46c`，契约 0.65.0 与迁移 053 保持。
+
+## 2026-12-09 · Windows 1.0.25 正式发布
+
+版本 PR #347 合入 `bcf13566ce86fd42054b533f932d85f8deaf8958`，与标签 `v1.0.25` 一致。GitHub 于北京时间 09:31:23 将其设为 Latest。四份公开资产的大小和 SHA-256 与构建回执一致，匿名下载的 `latest.yml` 摘要核对通过。[版本 PR #347](https://github.com/luoyan96/personal-agent/pull/347) · [正式发布](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.25)
+
+Windows 托管构建的源码树与稳定标签一致。成品 ASAR 包含文件定位、右键菜单、默认应用打开与版本校验。稳定更新清单、重新生成的差分块和静态解包后的隔离启动均通过。安装包为 425,302,345 字节，SHA-256 `e6c834eab8d20d0d0c56361196ad7102b25d65048d21df1416a865ad54a0a181`，未签署 Authenticode。已复制到 `C:/Users/luo/Downloads/DeepChat_1.0.25.exe`，由用户安装。真实 Word/WPS 启动和安装升级留待验收，线上仍运行 `0a1ab46c`，契约 0.65.0、迁移 053。[Windows 构建](https://github.com/luoyan96/personal-agent/actions/runs/48203874552)
+
+官网部署会话已过期。北京时间 09:32:11 核对时，两个官网首页仍显示 1.0.24，两个 1.0.25 官网直链均返回 404。GitHub Latest 已可下载 1.0.25。公开发布和官网状态的核验回执留在 Git 外 `D:/deepseek-agent/.runtime/deepchat-release-1.0.25/`。[独立官网](https://deepchat.acceptcat.com/) · [共享入口](https://chat.acceptcat.com/deepchat/)
