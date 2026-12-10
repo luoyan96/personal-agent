@@ -268,6 +268,9 @@ export function TaskWorkPage({
   );
   const task = detail.data?.task,
     actions: string[] = task?.allowedActions || [];
+  const todoTask = kind === "personal" && task && "personalTodo" in task && task.personalTodo
+      ? task : undefined;
+  const personalTodo = !!todoTask;
   const workbenchJob = task && "workbenchJob" in task ? task.workbenchJob : undefined;
   const serviceStatus = task && "status" in task ? task.status : "";
   const personalResult =
@@ -333,7 +336,7 @@ export function TaskWorkPage({
     );
   };
   const refresh = async () => {
-    if (!bridge?.taskStatus) return;
+    if (personalTodo || !bridge?.taskStatus) return;
     const { isCurrent } = operation.capture();
     const current = () =>
       isCurrent() && taskStatusRouteMatches(window.location.hash, target);
@@ -357,6 +360,7 @@ export function TaskWorkPage({
     }
   };
   useEffect(() => {
+    if (personalTodo) return;
     const { isCurrent } = operation.capture();
     let cancelled = false,
       reading = false;
@@ -382,7 +386,7 @@ export function TaskWorkPage({
       cancelled = true;
       clearInterval(timer);
     };
-  }, [operation.scope, bridge]);
+  }, [operation.scope, bridge, personalTodo]);
   const rows = taskEventRows(state?.events || []);
   useEffect(() => {
     if (follow.current && transcript.current)
@@ -559,8 +563,9 @@ export function TaskWorkPage({
         setSection((value) => ({ ...value, plan: true, materials: false }));
       }
     }, true);
-  const sourceConversation = personalResult && task && "sourceConversationId" in task &&
-    task.sourceConversationId === task.conversationId ? task.sourceConversationId : undefined;
+  const sourceConversation = task && "sourceConversationId" in task &&
+    (personalTodo || (personalResult && task.sourceConversationId === task.conversationId))
+      ? task.sourceConversationId : undefined;
   const returnToAssistant = sourceConversation && (
     <Button disabled={busy} onClick={() => void command(async () => {
       await openConversation(sourceConversation, operation.capture().isCurrent, "personal");
@@ -568,6 +573,41 @@ export function TaskWorkPage({
       返回个人助理
     </Button>
   );
+  const completeTodo = () => command(async () => {
+    const { isCurrent } = operation.capture();
+    try {
+      await researchApi("completePersonalTodo", {
+        params: { id: taskId }, body: { expectedVersion: currentVersion() },
+      });
+    } catch (failure) {
+      if (isCurrent()) {
+        detail.invalidate();
+        await detail.refresh();
+        if (isCurrent()) await onChanged();
+      }
+      throw failure;
+    }
+    if (isCurrent()) detail.invalidate(true);
+  });
+  if (todoTask) {
+    return (
+      <section className="task-work-page" aria-label="个人待办">
+        <header className="task-work-heading">
+          <div className="task-work-title-row">
+            <h2>{todoTask.title}</h2>
+            <span className="workspace-status">{completed ? statusLabel : "待完成"}</span>
+            {actions.includes("complete") && (
+              <Button type="primary" size="small" loading={busy} onClick={() => void completeTodo()}>标为完成</Button>
+            )}
+            {cancelAction}
+            {returnToAssistant}
+          </div>
+        </header>
+        {commandError}
+        {todoTask.goal !== todoTask.title && <SafeMessageMarkdown text={todoTask.goal || ""} />}
+      </section>
+    );
+  }
   const currentResult = reviewDelivery || (reviewMessageId ? personalResult : undefined);
   const returnedDelivery = serviceStatus === "changes_requested" &&
     latestDelivery?.review?.decision === "changes_requested" ? latestDelivery : undefined;
