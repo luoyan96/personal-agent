@@ -45,7 +45,8 @@ import { arxivDirections, arxivTranslation, needsArxivTranslation } from './arxi
 import { recordLiteratureRecommendations, resolveLiteratureDirections } from './assistant-literature.js'
 import { assistantWorkbenchProjectSystem, permitsFileDelegationProposal, usesFileCollaborationPath, workbenchArtifactRequest } from './assistant-workbench-intent.js'
 import { assistantFileDelegationChat, FileDelegationProposal, fileDelegationSystem } from './assistant-file-delegation.js'
-import { isMessageRetracted } from './chat-message-actions.js'
+import { isMessageRetracted, linkMessageReply } from './chat-message-actions.js'
+import { applyTodoOutput, explicitTodoDestination, PersonalTodoOutput, personalTodoSystem, todoInventory } from './assistant-todos.js'
 import { fitScopedChatMemory, scopedMemoryMessageRefs, scopedMemoryReferencesCurrent } from './scoped-memory-context.js'
 
 // Local model protocol: validated JSON, no model-side tools or business authority.
@@ -171,7 +172,7 @@ export class ChatWorker {
       const s = service(this.db, String(row.owner_id), this.config,String(row.id)), { turn, input, group } = s.checkTurnInput(String(row.id))
       const consultation = input.consultationVersion !== undefined
       const workbenchText = input.assistantProjectEntry ? currentTurnText(s, turn.id) : ''
-      const workbenchRequest = workbenchText && (!input.personalFileDelegation || usesFileCollaborationPath(workbenchText))
+      const workbenchRequest = workbenchText && !explicitTodoDestination(workbenchText) && (!input.personalFileDelegation || usesFileCollaborationPath(workbenchText))
         ? workbenchArtifactRequest(workbenchText) : undefined
       if (group.kind === 'personal' && group.ownerMemberId === s.c.actor.id && input.assistantProjectEntry && input.dailyChat &&
           !input.workTaskId && !input.scheduledFollowupId && !input.fileSource && !input.context.length && !input.skill && !input.purpose &&
@@ -437,6 +438,28 @@ export class ChatWorker {
         saveDialogueSelection(s,turn.id,input,layers,omitted)
       }
       }
+      delete input.personalTodos
+      if(input.assistantProjectEntry && input.dailyChat){
+        const todos=todoInventory(s,group,turn,input,currentTurnText(s,turn.id))
+        if(todos){
+          const todoSystem=system+'\n'+personalTodoSystem
+          const currentMessageIds=input.continuous?.messageIds??[turn.inputMessageId]
+          const {tasks,sources,...references}=todos
+          const inventory: typeof todos & {currentMessageIds:string[]}={currentMessageIds,tasks:[],sources:[],...references}
+          const serialize=()=>JSON.stringify({...JSON.parse(prompt),personalTodos:inventory})
+          const reserve=chatReplyTokenReserve(system,prompt,input.budget.maxTokens)
+          const fits=()=>input.budget.maxTokens-chatInputTokenBound(todoSystem,serialize())>=reserve
+          if(fits()){
+            for(const task of tasks){inventory.tasks.push(task);if(!fits())inventory.tasks.pop()}
+            for(const source of sources){inventory.sources.push(source);if(!fits())inventory.sources.pop()}
+            if(!inventory.tasks.some(task=>task.id===inventory.recentTaskId))delete inventory.recentTaskId
+            if(!inventory.tasks.some(task=>task.id===inventory.quotedTaskId))delete inventory.quotedTaskId
+            prompt=serialize();system=todoSystem
+            input.personalTodos={quotedTaskId:inventory.quotedTaskId,recentTaskId:inventory.recentTaskId,
+              tasks:inventory.tasks.map(({id,version})=>({id,version})),sources:inventory.sources.map(source=>source.id)}
+          }
+        }
+      }
       if(projectSources)input.projectEntryInventory={specialistIds:[...new Set([...shownProjectSpecialistIds,...(projectSources.localSpecialists??[]).map(c=>c.id)])],humanIds:[...new Set([...shownProjectHumanIds,...(projectSources.humans??[]).map(c=>c.id)])],messageIds:projectSources.messages.map(m=>m.id),fileMessageIds:projectSources.fileMessageIds,taskIds:projectSources.existingTasks.map(t=>t.id),projects:projectSources.projects.map(p=>({id:p.id,commitmentIds:p.commitments.map(c=>c.id)})),...(expandedRoleProfile?{expandedRoleProfile:true}:{})}
       if(projectSources)input.dialogueSources=dialogueSources(s,[...new Set([...(input.dialogueSources??[]).map(source=>source.id),...projectSources.messages.map(message=>message.id)])])
       if(ownerDialogue){
@@ -561,6 +584,7 @@ export class ChatWorker {
         return
       }
       const s = service(this.db, job.ownerId, this.config,job.id), { turn, group } = s.checkTurnInput(job.id)
+      let handledTodo = false
       turn.usage = usage
       if (result.failure) { turn.status = 'failed'; turn.failure = result.failure==='OUTPUT_LIMIT'?'BUDGET_EXCEEDED':'MODEL_FAILED';diagnostic(result.failure==='OUTPUT_LIMIT'?'output_limit':'provider_error') }
       else if (result.inputTokens===null||result.outputTokens===null) { turn.status='failed';turn.failure='MODEL_FAILED';diagnostic('usage_missing') }
@@ -593,10 +617,22 @@ export class ChatWorker {
             try { projectOutput = JSON.parse(result.text) } catch { /* Ordinary replies can contain literal braces. */ }
           }
           const fileProposal = acceptsFileProposal && projectOutput?.kind === 'file_delegation'
-          const coordinated=!fileProposal&&(['project','project_decision','reply'].includes(projectOutput?.kind??'')||job.input.assistantMode==='coordinate')?PersonalAssistantOutput.parse(JSON.parse(result.text)):null
+          const todoProposal = projectOutput?.kind === 'personal_todo'
+          const coordinated=!fileProposal&&!todoProposal&&(['project','project_decision','reply'].includes(projectOutput?.kind??'')||job.input.assistantMode==='coordinate')?PersonalAssistantOutput.parse(JSON.parse(result.text)):null
           const artifact = coordinated?.kind === 'project' ? coordinated.project.workbench : undefined
           if (artifact && job.workbenchRequest?.format !== artifact.format) throw new Error('INVALID_MODEL_OUTPUT')
-          if (fileProposal) {
+          if (todoProposal && job.input.personalTodos) {
+            const output = PersonalTodoOutput.parse(projectOutput)
+            outputStage = 'persistence'
+            const receipt = applyTodoOutput(s, turn, job.input, output)
+            if (receipt.taskId) turn.assistantReceipt = { kind: 'work_task', taskId: receipt.taskId, conversationId: group.id, status: 'ready' }
+            const message = s.message(group.id, { senderContactId: turn.agentContactId, origin: 'service', text: receipt.text, mentions: [], resources: [], actionIds: [], turnId: turn.id })
+            if (receipt.replyTo && !isMessageRetracted(s, receipt.replyTo)) linkMessageReply(s, message.id, receipt.replyTo)
+            turn.status = 'succeeded'; turn.outputMessageId = message.id; turn.failure = null
+            handledTodo = true
+          } else if (todoProposal) {
+            throw new Error('INVALID_MODEL_OUTPUT')
+          } else if (fileProposal) {
             const proposal = FileDelegationProposal.safeParse(projectOutput)
             const original = s.projectedMessage(turn.inputMessageId), ownerText = original.text ?? ''
             const agent = s.joinedAgent(group, turn.agentContactId)
@@ -714,7 +750,7 @@ export class ChatWorker {
       }
       turn.version++; turn.updatedAt = instant(); s.saveTurn(turn)
       this.db.prepare('UPDATE chat_turns SET lease_owner=NULL,lease_until=NULL WHERE id=?').run(turn.id)
-      if (turn.status === 'succeeded' && !job.externalEndpoint && topicMemoryTurn(job.input) &&
+      if (turn.status === 'succeeded' && !handledTodo && !job.externalEndpoint && topicMemoryTurn(job.input) &&
           (!job.input.pageContext || job.input.relationshipLearningVersion !== undefined)) {
         try {
           const c = s.contact(turn.agentContactId)

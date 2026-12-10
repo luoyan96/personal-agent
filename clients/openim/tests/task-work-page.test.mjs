@@ -68,11 +68,11 @@ test("rules are summarised instead of asking for more input", async () => {
 
 // Execute the actual work page against returned service snapshots. Transport and
 // the React host are controlled; no account data or desktop IPC is touched.
-async function workPageHost({ kind = "research", status = "completed", deliveries = [], result, localState, allowedActions = [], bridge, materialsOpen = false, cancellation, conversationId, sourceConversationId, onOpenConversation } = {}) {
+async function workPageHost({ kind = "research", status = "completed", deliveries = [], result, localState, allowedActions = [], bridge, materialsOpen = false, cancellation, conversationId, sourceConversationId, onOpenConversation, todo = false } = {}) {
   const ts = (await import("typescript")).default;
   const vm = await import("node:vm");
   const source = await read("../src/research/TaskWorkPage.tsx");
-  const task = { id: "synthetic_task", title: "Synthetic report", goal: "Compare the evidence", acceptanceCriteria: "Show source limitations", version: 3, status, allowedActions, ...(kind === "personal" ? { result, conversationId, sourceConversationId } : {}) };
+  const task = { id: "synthetic_task", title: "Synthetic report", goal: "Compare the evidence", acceptanceCriteria: "Show source limitations", version: 3, status, allowedActions, ...(kind === "personal" ? { result, conversationId, sourceConversationId } : {}), ...(todo ? { personalTodo: true, fileDeliverySupported: false, sourceMessageId: "synthetic_source", conversationId: null } : {}) };
   const jsx = (type, props) => typeof type === "function" ? type(props) : { type, props };
   let hook = 0;
   const state = [];
@@ -90,7 +90,7 @@ async function workPageHost({ kind = "research", status = "completed", deliverie
     "./api": { researchApi: async (route, request) => {
       if (!cancellation?.write) throw Error("render must not write");
       await cancellation.write(route, request, task);
-      task.status = "cancelled";
+      task.status = route === "completePersonalTodo" ? "completed" : "cancelled";
       task.allowedActions = [];
     } },
     "./useResearchRead": { useResearchRead: (_read, key) => ({ data: key.startsWith("work-page:") ? { task, artifacts: [], deliverables: deliveries } : undefined, refresh: async () => cancellation?.refresh?.(), invalidate: () => cancellation?.invalidate?.() }) },
@@ -115,6 +115,27 @@ function renderText(node) {
   if (node && typeof node === "object") return [node.props?.text || "", renderText(node.props?.children)].join(" ");
   return typeof node === "string" || typeof node === "number" ? String(node) : "";
 }
+
+test("a personal to-do uses the task page completion action and bypasses delivery", async () => {
+  const requests = [];
+  const render = await workPageHost({
+    kind: "personal", status: "ready", todo: true, allowedActions: ["complete", "cancel"],
+    sourceConversationId: "synthetic_personal_chat",
+    cancellation: { write: async (route, request) => requests.push([route, JSON.parse(JSON.stringify(request))]) },
+  });
+  const before = render();
+  assert.equal(before.props["aria-label"], "个人待办");
+  assert.doesNotMatch(renderText(before), /交付成果|验收标准|在工作台继续/);
+  const complete = (tree) => nodes(tree).find(node => node.type === "Button" && node.props.children === "标为完成");
+  complete(before).props.onClick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(requests, [["completePersonalTodo", { params: { id: "synthetic_task" }, body: { expectedVersion: 3 } }]]);
+  const after = render();
+  assert.match(renderText(after), /已完成/);
+  assert.equal(complete(after), undefined);
+  const legacy = await renderWorkPage({ kind: "personal", status: "ready", todo: true, allowedActions: ["cancel"] });
+  assert.equal(complete(legacy), undefined);
+});
 
 test("personal work and result headers cancel only after confirmation and preserve results", async () => {
   for (const { status, actions, page, changesRequested } of [

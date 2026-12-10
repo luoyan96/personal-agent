@@ -38,7 +38,7 @@ const filenameOnly = new RegExp(`^[^/\\\\<>\\r\\n]{1,180}\\.${inputExtensions}$`
 const workspaceLibraryQualifier = /^(?:助理已获准访问的)?资料库(?:里|中)?的\s*/u
 const namedSource = new RegExp(`(?:^|[\\s/\\\\、，,;；:：]|以及|和|及|与)(?:["“‘'\x60]([^"”’'\x60/\\\\<>\\r\\n]{1,180}\\.${inputExtensions})["”’'\x60]|([\\p{L}\\p{N}_-][\\p{L}\\p{N}_.()-]{0,150}?\\.${inputExtensions}))(?=$|[^A-Za-z0-9_])`, 'giu')
 
-function unquotedOwnerText(text: string, keepFilenames = false) {
+export function unquotedOwnerText(text: string, keepFilenames = false) {
   return text.replace(/^\s*>[^\n]*$|```[\s\S]*?```|`[^`]*`|“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|"[^"\n]*"|(?<!\w)'[^'\n]*'(?!\w)/gmu,
     quoted => keepFilenames && !quoted.trimStart().startsWith('>') && filenameOnly.test(quoted.slice(1, -1)) ? quoted : '').trim()
 }

@@ -138,7 +138,7 @@ export function ChatProjectDelivery({
         >
           {canReview ? "查看并验收" : "查看任务"}
         </Button>
-        {showTaskActions && task && !task.summaryOnly && (
+        {showTaskActions && task && !task.summaryOnly && !task.personalTodo && (
           <NativeWorkbenchTaskButton target={{ taskId, kind: "personal" }}
             label={isWorkbenchResult ? "查看执行过程" : undefined} />
         )}

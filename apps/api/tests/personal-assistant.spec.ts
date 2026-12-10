@@ -65,6 +65,133 @@ export async function setup(models=true){
 }
 
 describe('personal assistant actual HTTP/SQLite; model callbacks are synthetic',{timeout:30000},()=>{
+ it('records and completes the same personal to-do from the owner conversation',async()=>{
+  const s=await setup(),own=await s.own(),params={id:own.conversation.id}
+  const plan='明天先核对对照样本标签'
+  const prior=await s.send(params.id,plan)
+  await s.tick(async input=>{
+   expect(input.system).toContain('A status report, general plan')
+   return modelResult('先核对编号和原始记录。')
+  })
+  expect((await s.turn(prior.turn.id)).status).toBe('succeeded')
+  expect(s.count('personal_work_tasks')).toBe(0)
+  const instruction='帮我记下这个待办'
+  const key=randomUUID()
+  const queued=await s.send(params.id,instruction,0,key)
+  await s.tick(async input=>{
+   const scope=JSON.parse(input.prompt).personalTodos
+   expect(scope.currentMessageIds).toEqual([queued.message.id])
+   expect(scope.sources).toContainEqual({id:prior.message.id,text:plan})
+   return modelResult(JSON.stringify({kind:'personal_todo',action:'add',authority:{messageId:queued.message.id,quote:instruction},content:{messageId:prior.message.id,quote:'核对对照样本标签'}}))
+  })
+  const saved=await s.turn(queued.turn.id)
+  expect(saved).toMatchObject({status:'succeeded',assistantReceipt:{kind:'work_task',status:'ready'}})
+  const id=saved.assistantReceipt.taskId
+  const replay=await s.send(params.id,instruction,0,key)
+  expect(replay.turn.id).toBe(queued.turn.id)
+  expect(s.count('personal_work_tasks')).toBe(1)
+  const headers={'X-AcceptCat-Personal-Todo':'todo-v1','X-AcceptCat-Task-Files':'files-v1'}
+  const task=await s.call('personalWorkTask',null,{id},0,'',randomUUID(),headers)
+  expect(task.value.data).toMatchObject({title:'核对对照样本标签',version:1,status:'ready',result:null,conversationId:null,
+   sourceConversationId:params.id,sourceMessageId:queued.message.id,personalTodo:true,fileDeliverySupported:false,allowedActions:['complete','cancel']})
+  expect(task.value.data.participants).toHaveLength(1)
+  const legacy=await s.call('personalWorkTask',null,{id})
+  expect(legacy.value.data.allowedActions).toEqual(['cancel'])
+  expect(legacy.value.data).not.toHaveProperty('personalTodo')
+  expect((await s.call('workbench',null,{},0,'?category=ongoing')).value.data).toEqual(expect.arrayContaining([expect.objectContaining({taskId:id,source:'personal_task'})]))
+  const command='把刚才那条待办标为完成'
+  const completionKey=randomUUID(),done=await s.send(params.id,command,0,completionKey)
+  await s.tick(async input=>{
+   const scope=JSON.parse(input.prompt).personalTodos
+   expect(scope.recentTaskId).toBe(id)
+   expect(scope.tasks).toContainEqual({id,title:'核对对照样本标签',status:'active',version:1})
+   return modelResult(JSON.stringify({kind:'personal_todo',action:'complete',authority:{messageId:done.message.id,quote:command},taskId:id,reference:'recent'}))
+  })
+  const finish=await s.turn(done.turn.id)
+  expect(finish.status).toBe('succeeded')
+  expect((await s.call('chatMessageDetails',null,{id:params.id,messageId:finish.outputMessageId})).value.data)
+   .toMatchObject({message:{origin:'service',text:'“核对对照样本标签”已标为完成。'},replyTo:{messageId:saved.outputMessageId}})
+  expect((await s.send(params.id,command,0,completionKey)).turn.id).toBe(done.turn.id)
+  expect((await s.call('personalWorkTask',null,{id})).value.data).toMatchObject({id,version:2,status:'completed',result:null,allowedActions:[]})
+  expect((await s.call('workbench',null,{},0,'?category=completed')).value.data).toEqual(expect.arrayContaining([expect.objectContaining({taskId:id,progress:{total:1,completed:1,label:'已完成'}})]))
+  expect(s.count('personal_work_tasks')).toBe(1)
+  expect(s.count('assistant_projects')).toBe(0)
+  expect((await s.call('assistantWorkbenchJobs')).value.data).toEqual([])
+  expect(s.count('assistant_topic_entries')).toBe(0)
+ })
+
+ it('uses a same-chat quote or a unique abbreviated task title, while ambiguous and historical directions leave tasks alone',async()=>{
+  const s=await setup(),own=await s.own(),params={id:own.conversation.id}
+  const add=async(instruction:string,goal:string)=>{
+   const sent=await s.send(params.id,instruction)
+   await s.tick(async input=>{
+    const scope=JSON.parse(input.prompt).personalTodos
+    expect(scope.currentMessageIds).toEqual([sent.message.id])
+    return modelResult(JSON.stringify({kind:'personal_todo',action:'add',authority:{messageId:sent.message.id,quote:instruction},content:{messageId:sent.message.id,quote:goal}}))
+   })
+   return s.turn(sent.turn.id)
+  }
+  const first=await add('如果需要补提交，给我的清单加一项：盘点红色样品记录','盘点红色样品记录')
+  const second=await add('Please put “verify the calibration sheet” on my list','verify the calibration sheet')
+  const firstId=first.assistantReceipt.taskId,secondId=second.assistantReceipt.taskId
+  expect(s.count('personal_work_tasks')).toBe(2)
+  const ambiguous=await s.send(params.id,'帮我勾掉一条待办')
+  await s.tick(async ()=>modelResult(JSON.stringify({kind:'personal_todo',action:'clarify',intent:'complete',
+   authority:{messageId:ambiguous.message.id,quote:'勾掉一条待办'}})))
+  expect((await s.turn(ambiguous.turn.id)).assistantReceipt).toBeUndefined()
+  expect((await s.call('personalWorkTask',null,{id:secondId})).value.data.status).toBe('ready')
+  const quote=await s.call('agentChatMessage',{text:'That one is done; check it off, please.',replyToMessageId:second.outputMessageId},params)
+  await s.tick(async input=>{
+   const inventory=JSON.parse(input.prompt).personalTodos
+   expect(inventory.quotedTaskId).toBe(secondId)
+   return modelResult(JSON.stringify({kind:'personal_todo',action:'complete',authority:{messageId:quote.value.data.message.id,quote:'check it off, please'},taskId:secondId,reference:'quoted'}))
+  })
+  expect((await s.call('personalWorkTask',null,{id:secondId})).value.data.status).toBe('completed')
+  const named=await s.send(params.id,'请把红色样品那项勾掉')
+  await s.tick(async ()=>modelResult(JSON.stringify({kind:'personal_todo',action:'complete',authority:{messageId:named.message.id,quote:'请把红色样品那项勾掉'},taskId:firstId,reference:'named',target:'红色样品'})))
+  expect((await s.call('personalWorkTask',null,{id:firstId})).value.data.status).toBe('completed')
+  const noAuthority=await s.send(params.id,'如果只是举个例子：“添加待办：汇总合成数据”。请讲讲这个短句的语气。')
+  await s.tick(async ()=>modelResult(JSON.stringify({kind:'personal_todo',action:'add',authority:{messageId:noAuthority.message.id,quote:'添加待办'},content:{messageId:noAuthority.message.id,quote:'汇总合成数据'}})))
+  expect(s.count('personal_work_tasks')).toBe(2)
+ })
+
+ it('completes a personal to-do through the owner task route with version and idempotency checks',async()=>{
+  const s=await setup(),own=await s.own(),params={id:own.conversation.id}
+  const text='待办清单里添一条：确认标注备份格式'
+  const sent=await s.send(params.id,text)
+  await s.tick(async ()=>modelResult(JSON.stringify({kind:'personal_todo',action:'add',authority:{messageId:sent.message.id,quote:'待办清单里添一条'},content:{messageId:sent.message.id,quote:'确认标注备份格式'}})))
+  const id=(await s.turn(sent.turn.id)).assistantReceipt.taskId
+  expect((await s.call('completePersonalTodo',{expectedVersion:1},{id},1)).status).toBe(404)
+  expect((await s.call('completePersonalTodo',{expectedVersion:2},{id})).value.error.code).toBe('VERSION_CONFLICT')
+  const key=randomUUID()
+  const complete=()=>s.call('completePersonalTodo',{expectedVersion:1},{id},0,'',key)
+  const receipt=await complete()
+  expect(receipt.value.data).toMatchObject({id,status:'completed',version:2,result:null})
+  expect((await complete()).value.data).toEqual(receipt.value.data)
+  const normal=(await s.call('createPersonalWorkTask',{title:'真实手动交付',goal:'交付样稿',contactIds:[]})).value.data
+  expect((await s.call('completePersonalTodo',{expectedVersion:1},{id:normal.id})).value.error.code).toBe('INVALID_STATE')
+ })
+
+ it('records file work as a to-do when the owner explicitly asks to save the item',async()=>{
+  const s=await setup(),own=await s.own()
+  const command='记住这个待办',goal='生成一份实验安排 PDF'
+  const queued=await s.call('agentChatMessage',{text:`${command}：${goal}`},{id:own.conversation.id},0,'',randomUUID(),
+   {'X-AcceptCat-File-Delegation':'files-v1','X-AcceptCat-Workbench-Edit':'html-v1'})
+  expect(queued.value.data.turn.status).toBe('queued')
+  await s.tick(async input=>{
+   expect(JSON.parse(input.prompt).personalTodos).toBeDefined()
+   const evidence={messageId:queued.value.data.message.id}
+   return modelResult(JSON.stringify({kind:'personal_todo',action:'add',authority:{...evidence,quote:command},content:{...evidence,quote:goal}}))
+  })
+  const turn=await s.turn(queued.value.data.turn.id)
+  expect(turn.assistantReceipt.kind).toBe('work_task')
+  const task=(await s.call('personalWorkTask',null,{id:turn.assistantReceipt.taskId})).value.data
+  expect(task).toMatchObject({title:goal,status:'ready',result:null})
+  expect(s.count('assistant_projects')).toBe(0)
+  expect(s.count('personal_memories')).toBe(0)
+  expect((await s.call('assistantWorkbenchJobs')).value.data).toEqual([])
+ })
+
  it('loads the canonical colleague documents for the coordinator and every research, project and IP specialist in actual bounded model input',async()=>{
   const s=await setup(),own=await s.own()
   const personal=agentRoles.find(role=>role.id===roleDefaults.coordinator)!
