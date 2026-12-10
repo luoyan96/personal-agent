@@ -44,7 +44,7 @@ import { socialGroupContacts } from './group-membership.js'
 import { handleFollowup,followup,followupCommand } from './personal-followups.js'
 import { personalWorkRequest,assistantDirectoryFingerprint,unsupportedCollaboration } from './personal-assistant.js'
 import { isAgentCreationCommand, legacyTurnDocument } from './agent-creation.js'
-import { explicitTodoDestination, type PersonalTodoInventory } from './assistant-todos.js'
+import { explicitTodoDestination, type PersonalTodoClarification, type PersonalTodoInventory } from './assistant-todos.js'
 import { startContinuous,extendContinuous,currentTurnText,supersedeTurn,turnProgress,abortChatCall } from './continuous-chat.js'
 import type { ContinuousInput } from './continuous-chat.js'
 import {dialogueSourcesCurrent,taskSourcesCurrent,type DialogueSelection} from './dialogue-context.js'
@@ -59,6 +59,7 @@ export type TurnInput = DialogueSelection & {
   pendingFileDelegation?: { sourceMessageId: string; selectedFile?: string; replyTo?: string; awaitingFilename?: true; proposal?: z.infer<typeof FileDelegationProposal> }
   personalFileDelegation?: true
   personalTodos?: PersonalTodoInventory
+  personalTodoClarification?: PersonalTodoClarification
   delegationSelection?: { messageId: string; pageNumbers?: number[] }
   pageContext?:AssistantPagePromptContext; consultationVersion?:number; projectExecution?:ProjectExecution; intakeOutputLimitRecovery?:{previousTurnId:string}; librarySnapshot?:ResearchContextSnapshot; libraryRead?:ResearchReadReceipt; skill?:SkillCall; workTaskId?:string; workTaskVersion?:number; scheduledFollowupId?:string; scheduledRunId?:string; continuous?:ContinuousInput; budget: { maxTokens: number; maxSeconds: number }; context: Resource[]; conversationVersion: number; inputSequence: number; agentContextFingerprint?: string; modelSelectionFingerprint?:string; dailyChat?:boolean; personalAssistant?:boolean; assistantMode?:'coordinate'; assistantProjectEntry?:boolean; projectEntryInventory?:{specialistIds:string[];humanIds:string[];messageIds:string[];fileMessageIds:string[];taskIds:string[];projects:{id:string;commitmentIds:string[]}[];expandedRoleProfile?:true}; delegatedByTurnId?:string; personalMemoryFingerprint?:string; assistantDirectoryFingerprint?:string; assistantReceipt?:AgentTurn['assistantReceipt'];memoryReceipt?:AgentTurn['memoryReceipt'];followupReceipt?:AgentTurn['followupReceipt']; externalConsent?:boolean; externalAgent?:boolean; externalConnectionVersion?:number; purpose?:'create_agent'; createdAgent?:AgentTurn['createdAgent']; creationFailure?:'AGENT_LIMIT_REACHED'; assistantFailure?:'AGENT_LIMIT_REACHED'; fileDocument?:FileDocument; fileSource?:AgentFileSelection; fileRead?:AgentTurn['fileRead']; modelInputDiagnostic?:{budgetMaxTokens:number;inputTokenBound:number;maxOutputTokens:number;admitted:boolean}; modelOutputDiagnostic?:{stage:string;returnedTextLength:number;trimEmpty:boolean;maxOutputTokens:number;reasoningEffort:string;finishReason?:string;failure?:string;errorCategory?:string}
 }

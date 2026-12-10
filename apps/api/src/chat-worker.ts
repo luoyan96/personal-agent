@@ -438,28 +438,6 @@ export class ChatWorker {
         saveDialogueSelection(s,turn.id,input,layers,omitted)
       }
       }
-      delete input.personalTodos
-      if(input.assistantProjectEntry && input.dailyChat){
-        const todos=todoInventory(s,group,turn,input,currentTurnText(s,turn.id))
-        if(todos){
-          const todoSystem=system+'\n'+personalTodoSystem
-          const currentMessageIds=input.continuous?.messageIds??[turn.inputMessageId]
-          const {tasks,sources,...references}=todos
-          const inventory: typeof todos & {currentMessageIds:string[]}={currentMessageIds,tasks:[],sources:[],...references}
-          const serialize=()=>JSON.stringify({...JSON.parse(prompt),personalTodos:inventory})
-          const reserve=chatReplyTokenReserve(system,prompt,input.budget.maxTokens)
-          const fits=()=>input.budget.maxTokens-chatInputTokenBound(todoSystem,serialize())>=reserve
-          if(fits()){
-            for(const task of tasks){inventory.tasks.push(task);if(!fits())inventory.tasks.pop()}
-            for(const source of sources){inventory.sources.push(source);if(!fits())inventory.sources.pop()}
-            if(!inventory.tasks.some(task=>task.id===inventory.recentTaskId))delete inventory.recentTaskId
-            if(!inventory.tasks.some(task=>task.id===inventory.quotedTaskId))delete inventory.quotedTaskId
-            prompt=serialize();system=todoSystem
-            input.personalTodos={quotedTaskId:inventory.quotedTaskId,recentTaskId:inventory.recentTaskId,
-              tasks:inventory.tasks.map(({id,version})=>({id,version})),sources:inventory.sources.map(source=>source.id)}
-          }
-        }
-      }
       if(projectSources)input.projectEntryInventory={specialistIds:[...new Set([...shownProjectSpecialistIds,...(projectSources.localSpecialists??[]).map(c=>c.id)])],humanIds:[...new Set([...shownProjectHumanIds,...(projectSources.humans??[]).map(c=>c.id)])],messageIds:projectSources.messages.map(m=>m.id),fileMessageIds:projectSources.fileMessageIds,taskIds:projectSources.existingTasks.map(t=>t.id),projects:projectSources.projects.map(p=>({id:p.id,commitmentIds:p.commitments.map(c=>c.id)})),...(expandedRoleProfile?{expandedRoleProfile:true}:{})}
       if(projectSources)input.dialogueSources=dialogueSources(s,[...new Set([...(input.dialogueSources??[]).map(source=>source.id),...projectSources.messages.map(message=>message.id)])])
       if(ownerDialogue){
@@ -491,6 +469,32 @@ export class ChatWorker {
         if(scoped){system=scoped.system;prompt=scoped.prompt}
         const references=[...new Map([...inherited,...(scoped?.refs??[])].map(ref=>[JSON.stringify(ref),ref])).values()]
         if(references.length)input.scopedMemoryRefs=references
+      }
+      delete input.personalTodos
+      if(input.assistantProjectEntry && input.dailyChat){
+        const todos=todoInventory(s,group,turn,input,currentTurnText(s,turn.id))
+        if(todos){
+          const todoSystem=system+'\n'+personalTodoSystem
+          const currentMessageIds=input.continuous?.messageIds??[turn.inputMessageId]
+          const {tasks,sources,...references}=todos
+          const inventory: typeof todos & {currentMessageIds:string[]}={currentMessageIds,tasks:[],sources:[],...references}
+          const serialize=()=>JSON.stringify({...JSON.parse(prompt),personalTodos:inventory})
+          const reserve=chatReplyTokenReserve(system,prompt,input.budget.maxTokens)
+          const fits=()=>input.budget.maxTokens-chatInputTokenBound(todoSystem,serialize())>=reserve
+          if(fits()){
+            for(const task of tasks){inventory.tasks.push(task);if(!fits())inventory.tasks.pop()}
+            for(const source of sources){inventory.sources.push(source);if(!fits())inventory.sources.pop()}
+            if(!inventory.tasks.some(task=>task.id===inventory.recentTaskId))delete inventory.recentTaskId
+            if(!inventory.tasks.some(task=>task.id===inventory.quotedTaskId))delete inventory.quotedTaskId
+            prompt=serialize();system=todoSystem
+            input.personalTodos={quotedTaskId:inventory.quotedTaskId,recentTaskId:inventory.recentTaskId,pending:inventory.pending,
+              tasks:inventory.tasks.map(({id,version})=>({id,version})),sources:inventory.sources.map(source=>source.id)}
+            if(inventory.sources.length){
+              const sourceIds=inventory.sources.map(source=>source.id)
+              input.dialogueSources=dialogueSources(s,[...new Set([...(input.dialogueSources??[]).map(source=>source.id),...sourceIds])])
+            }
+          }
+        }
       }
       // Use only spare budget after selecting context and allowing the full ordinary reply.
       if(assistantStickers){
@@ -626,6 +630,8 @@ export class ChatWorker {
             outputStage = 'persistence'
             const receipt = applyTodoOutput(s, turn, job.input, output)
             if (receipt.taskId) turn.assistantReceipt = { kind: 'work_task', taskId: receipt.taskId, conversationId: group.id, status: 'ready' }
+            if (receipt.clarification) this.db.prepare("UPDATE chat_turns SET request_json=json_set(request_json,'$.personalTodoClarification',json(?)) WHERE id=?")
+              .run(JSON.stringify(receipt.clarification), turn.id)
             const message = s.message(group.id, { senderContactId: turn.agentContactId, origin: 'service', text: receipt.text, mentions: [], resources: [], actionIds: [], turnId: turn.id })
             if (receipt.replyTo && !isMessageRetracted(s, receipt.replyTo)) linkMessageReply(s, message.id, receipt.replyTo)
             turn.status = 'succeeded'; turn.outputMessageId = message.id; turn.failure = null

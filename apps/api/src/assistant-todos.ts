@@ -6,6 +6,7 @@ import { unquotedOwnerText } from './assistant-workbench-intent.js'
 import { completePersonalTodo, createWork } from './workspace.js'
 import { ApiError } from './errors.js'
 import { currentTurnText } from './continuous-chat.js'
+import { readableDialogueMessage } from './dialogue-context.js'
 
 const evidence = z.strictObject({ messageId: Id, quote: z.string().trim().min(1).max(1000) })
 export const PersonalTodoOutput = z.discriminatedUnion('action', [
@@ -20,14 +21,17 @@ export const personalTodoSystem = [
   'Personal to-dos: only an explicit CURRENT owner instruction to put an item on their own to-do list or mark one done authorizes this tool. Interpret meaning across phrasings and languages. A task title may describe future file work without authorizing you to do that work. A status report, general plan, question about capabilities, quote, hypothetical, cancelled/negated instruction or suggested next step authorizes nothing. Keep ordinary chat, reminders and actual file commissions on their usual paths.',
   'Return only JSON for a to-do action. {kind:"personal_todo",action:"add",authority:{messageId,quote},content:{messageId,quote}}. Copy an exact current owner command fragment in authority. Copy exact task text in content, enough to understand the action, object and any stated time or conditions without the surrounding conversation. Use the current owner message or a single clear source in personalTodos.sources. Never use history or a quote as authorization.',
   'To mark existing work done use {kind:"personal_todo",action:"complete",authority:{messageId,quote},taskId,reference,target?}. Use quoted for personalTodos.quotedTaskId, recent for personalTodos.recentTaskId only when the owner clearly refers to the item just discussed/added, or named with a distinctive phrase from the task title or its ID, as written in the current message. Use only listed IDs. If the item or content is unclear, return {kind:"personal_todo",action:"clarify",intent:"add"|"complete",authority:{messageId,quote}}. Host persists and reports results.',
+  'When personalTodos.pending identifies the immediately preceding to-do clarification, the owner can answer it directly. Use the owner’s current answer as authority. For a pending completion use named and copy the selected task name in target. For a pending addition use the current answer as content. An unrelated message is not an answer to a clarification.',
 ].join('\n')
 
 type TodoRow = { id: string; title: string; version: number; status: 'active' | 'completed'; sourceMessageId: string; receiptMessageId: string | null; sourceSequence: number | null }
+export type PersonalTodoClarification = { intent: 'add' | 'complete'; authorizationMessageId: string }
 export type PersonalTodoInventory = {
   tasks: { id: string; version: number }[]
   sources: string[]
   quotedTaskId?: string
   recentTaskId?: string
+  pending?: PersonalTodoClarification
 }
 
 const normalized = (value: string) => value.normalize('NFKC').trim().toLowerCase().replace(/\s+/gu, ' ')
@@ -67,6 +71,22 @@ function quotedMessage(s: ChatService, turn: AgentTurn) {
   return typeof id === 'string' && !isMessageRetracted(s, id) ? id : undefined
 }
 
+function priorClarification(s: ChatService, turn: AgentTurn, sequence: number): PersonalTodoClarification | undefined {
+  const previous = s.db.prepare(`SELECT message.id, prior.document, prior.request_json FROM
+    (SELECT id, document FROM chat_messages WHERE conversation_id=? AND sequence<? ORDER BY sequence DESC LIMIT 1) message
+    JOIN chat_turns prior ON prior.id=json_extract(message.document,'$.turnId')
+    WHERE prior.owner_id=? AND prior.conversation_id=? AND prior.status='succeeded'`)
+    .get(turn.conversationId, sequence, s.c.actor.id, turn.conversationId)
+  if (!previous) return
+  const reply = JSON.parse(String(previous.document)) as AgentTurn
+  const pending = (JSON.parse(String(previous.request_json)) as TurnInput).personalTodoClarification
+  if (!pending || reply.agentContactId !== turn.agentContactId || !reply.outputMessageId || reply.outputMessageId !== previous.id ||
+    isMessageRetracted(s, reply.outputMessageId) || isMessageRetracted(s, pending.authorizationMessageId)) return
+  const ownerMessage = s.projectedMessage(pending.authorizationMessageId)
+  if (ownerMessage.origin === 'human' && ownerMessage.conversationId === turn.conversationId &&
+    ownerMessage.senderContactId === s.human().id) return pending
+}
+
 export function todoInventory(s: ChatService, group: Conversation, turn: AgentTurn, input: TurnInput, currentText: string) {
   if (group.kind !== 'personal' || group.ownerMemberId !== s.c.actor.id || !input.assistantProjectEntry ||
     input.pageContext || input.fileSource || input.workTaskId || input.scheduledFollowupId || input.projectExecution ||
@@ -77,6 +97,7 @@ export function todoInventory(s: ChatService, group: Conversation, turn: AgentTu
     agent.profile.role !== 'coordinator' || agent.agentRuntime) return
 
   const currentIds = input.continuous?.messageIds ?? [turn.inputMessageId]
+  const pending = priorClarification(s, turn, s.projectedMessage(currentIds[0]!).sequence)
   const quoted = quotedMessage(s, turn)
   const rows = todos(s, group.id)
   const quotedTask = rows.find(row => row.sourceSequence !== null &&
@@ -85,19 +106,23 @@ export function todoInventory(s: ChatService, group: Conversation, turn: AgentTu
   const command = normalized(currentText)
   const named = rows.filter(row => command.includes(normalized(row.title)) || command.includes(row.id))
   const tasks = [...new Set([...named, ...(quotedTask ? [quotedTask] : []), ...(recentTask ? [recentTask] : []), ...rows])].slice(0, 8)
-  const recent = s.db.prepare("SELECT id FROM chat_messages WHERE conversation_id=? AND sequence<? AND json_extract(document,'$.senderContactId')=? ORDER BY sequence DESC LIMIT 4")
-    .all(group.id, input.inputSequence, s.human().id).map(row => String(row.id))
+  const mayNeedContent = pending?.intent === 'add' || (todoObject.test(command) && addSignal.test(command))
+  const recent = mayNeedContent
+    ? s.db.prepare("SELECT id FROM chat_messages WHERE conversation_id=? AND sequence<? AND json_extract(document,'$.senderContactId')=? ORDER BY sequence DESC LIMIT 4")
+      .all(group.id, input.inputSequence, s.human().id).map(row => String(row.id))
+    : []
   const sources = [...new Set([...(quoted ? [quoted] : []), ...recent])]
     .filter(id => !currentIds.includes(id) && !isMessageRetracted(s, id))
     .flatMap(id => {
-      const message = s.projectedMessage(id)
-      return message.text && message.conversationId === group.id ? [{ id, text: message.text.slice(0, 1000) }] : []
+      const message = mayNeedContent ? readableDialogueMessage(s, id) : null
+      return message?.text ? [{ id, text: message.text.slice(0, 1000) }] : []
     })
   return {
     tasks: tasks.map(({ id, title, version, status }) => ({ id, title, version, status })),
     sources,
     ...(quotedTask && tasks.includes(quotedTask) ? { quotedTaskId: quotedTask.id } : {}),
     ...(recentTask && tasks.includes(recentTask) ? { recentTaskId: recentTask.id } : {}),
+    ...(pending ? { pending } : {}),
   }
 }
 
@@ -107,24 +132,37 @@ function todoMessage(s: ChatService, turn: AgentTurn, input: TurnInput, value: z
   if ((!current && !inventory?.sources.includes(value.messageId)) || isMessageRetracted(s, value.messageId)) return
   const message = s.projectedMessage(value.messageId)
   if (message.conversationId !== turn.conversationId || !message.text?.includes(value.quote)) return
-  if (!current || (message.origin === 'human' && message.senderContactId === s.human().id)) return message
+  if (current ? message.origin === 'human' && message.senderContactId === s.human().id : readableDialogueMessage(s, value.messageId)) return message
 }
 
-export function applyTodoOutput(s: ChatService, turn: AgentTurn, input: TurnInput, output: PersonalTodoOutput) {
+export function applyTodoOutput(s: ChatService, turn: AgentTurn, input: TurnInput, output: PersonalTodoOutput): {
+  text: string
+  taskId?: string
+  replyTo?: string
+  clarification?: PersonalTodoClarification
+} {
   const inventory = input.personalTodos
   const authority = inventory && todoMessage(s, turn, input, output.authority)
   const command = unquotedOwnerText(authority?.text ?? '')
   const quote = unquotedOwnerText(output.authority.quote)
-  const clarify = () => ({ text: (output.action === 'add' || output.action === 'clarify' && output.intent === 'add')
-    ? '要记哪件事？可以发“添加待办：事项内容”。'
-    : '你要完成哪条个人待办？可以发“完成 + 事项名称”，或回复原任务回执并说“标为完成”。' })
+  const intent = output.action === 'clarify' ? output.intent : output.action
+  const pending = inventory?.pending
+  const continuing = pending?.intent === intent && authority && priorClarification(s, turn,
+    s.projectedMessage(input.continuous?.messageIds[0] ?? turn.inputMessageId).sequence)?.authorizationMessageId === pending.authorizationMessageId
+  const explicit = intent === 'add' ? todoObject.test(command) && addSignal.test(command) : completeSignal.test(command)
+  const clarify = () => ({
+    text: intent === 'add' ? '要加到个人待办的是哪件事？' : '你要完成哪条个人待办？可以直接告诉我事项名称。',
+    ...((explicit || continuing) ? { clarification: { intent, authorizationMessageId: continuing ? pending.authorizationMessageId : output.authority.messageId } } : {}),
+  })
   if (!inventory || !quote || !command.includes(quote) || nonInstruction.test(command) ||
-    withdrew.test(unquotedOwnerText(currentTurnText(s, turn.id)))) {
+    withdrew.test(unquotedOwnerText(currentTurnText(s, turn.id))) ||
+    (continuing && /^(?:算了|不用了|别了|先不|往后再|取消|never mind|no thanks|cancel)/iu.test(command))) {
     return { text: '我还没有修改个人待办。你可以直接告诉我要添加或完成哪一项。' }
   }
   if (output.action === 'clarify') return clarify()
   if (output.action === 'add') {
-    if (!todoObject.test(command) || !addSignal.test(command) || !todoMessage(s, turn, input, output.content, inventory)) return clarify()
+    if ((!explicit && !(continuing && output.content.messageId === output.authority.messageId)) ||
+      !todoMessage(s, turn, input, output.content, inventory)) return clarify()
     const goal = output.content.quote
     const title = goal.replace(/\s+/gu, ' ').slice(0, 200)
     const task = createWork(s, { title, goal, contactIds: [], agentContactId: null }, {
@@ -136,7 +174,7 @@ export function applyTodoOutput(s: ChatService, turn: AgentTurn, input: TurnInpu
   const candidate = inventory.tasks.find(task => task.id === output.taskId)
   const rows = todos(s, turn.conversationId)
   const task = rows.find(row => row.id === output.taskId)
-  if (!candidate || !task || !completeSignal.test(command)) return clarify()
+  if (!candidate || !task || (!explicit && !(continuing && output.reference === 'named'))) return clarify()
   if (output.reference === 'quoted') {
     const quoted = quotedMessage(s, turn)
     if (task.id !== inventory.quotedTaskId || !quoted || (task.receiptMessageId !== quoted && task.sourceMessageId !== quoted)) return clarify()
@@ -150,6 +188,7 @@ export function applyTodoOutput(s: ChatService, turn: AgentTurn, input: TurnInpu
   if (output.reference === 'named') {
     const target = output.target && normalized(output.target)
     if (!target || !normalized(authority!.text!).includes(target)) return clarify()
+    if (!explicit && normalized(command).replace(/^(?:就(?:是)?|选|是)\s*/u, '').replace(/(?:那|这)(?:一)?(?:条|个|项)$|[。.!！]$/gu, '').trim() !== target) return clarify()
     const matches = rows.filter(row => normalized(row.title).includes(target) || normalized(row.id) === target)
     if (matches.length !== 1 || matches[0]!.id !== task.id) return clarify()
   }

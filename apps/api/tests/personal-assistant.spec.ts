@@ -140,6 +140,14 @@ describe('personal assistant actual HTTP/SQLite; model callbacks are synthetic',
    authority:{messageId:ambiguous.message.id,quote:'勾掉一条待办'}})))
   expect((await s.turn(ambiguous.turn.id)).assistantReceipt).toBeUndefined()
   expect((await s.call('personalWorkTask',null,{id:secondId})).value.data.status).toBe('ready')
+  const named=await s.send(params.id,'红色样品那条')
+  await s.tick(async input=>{
+   expect(JSON.parse(input.prompt).personalTodos.pending).toMatchObject({intent:'complete',authorizationMessageId:ambiguous.message.id})
+   return modelResult(JSON.stringify({kind:'personal_todo',action:'complete',authority:{messageId:named.message.id,quote:'红色样品那条'},
+    taskId:firstId,reference:'named',target:'红色样品'}))
+  })
+  expect((await s.call('personalWorkTask',null,{id:firstId})).value.data.status).toBe('completed')
+  expect((await s.call('personalWorkTask',null,{id:secondId})).value.data.status).toBe('ready')
   const quote=await s.call('agentChatMessage',{text:'That one is done; check it off, please.',replyToMessageId:second.outputMessageId},params)
   await s.tick(async input=>{
    const inventory=JSON.parse(input.prompt).personalTodos
@@ -147,9 +155,6 @@ describe('personal assistant actual HTTP/SQLite; model callbacks are synthetic',
    return modelResult(JSON.stringify({kind:'personal_todo',action:'complete',authority:{messageId:quote.value.data.message.id,quote:'check it off, please'},taskId:secondId,reference:'quoted'}))
   })
   expect((await s.call('personalWorkTask',null,{id:secondId})).value.data.status).toBe('completed')
-  const named=await s.send(params.id,'请把红色样品那项勾掉')
-  await s.tick(async ()=>modelResult(JSON.stringify({kind:'personal_todo',action:'complete',authority:{messageId:named.message.id,quote:'请把红色样品那项勾掉'},taskId:firstId,reference:'named',target:'红色样品'})))
-  expect((await s.call('personalWorkTask',null,{id:firstId})).value.data.status).toBe('completed')
   const noAuthority=await s.send(params.id,'如果只是举个例子：“添加待办：汇总合成数据”。请讲讲这个短句的语气。')
   await s.tick(async ()=>modelResult(JSON.stringify({kind:'personal_todo',action:'add',authority:{messageId:noAuthority.message.id,quote:'添加待办'},content:{messageId:noAuthority.message.id,quote:'汇总合成数据'}})))
   expect(s.count('personal_work_tasks')).toBe(2)
@@ -190,6 +195,37 @@ describe('personal assistant actual HTTP/SQLite; model callbacks are synthetic',
   expect(s.count('assistant_projects')).toBe(0)
   expect(s.count('personal_memories')).toBe(0)
   expect((await s.call('assistantWorkbenchJobs')).value.data).toEqual([])
+ })
+
+ it('honors a cancellation and invalidates clarification when the original request is withdrawn',async()=>{
+  const s=await setup(),own=await s.own(),params={id:own.conversation.id}
+  const sent=await s.send(params.id,'把核对实验夹标签加进我的待办')
+  await s.tick(async ()=>modelResult(JSON.stringify({kind:'personal_todo',action:'add',
+   authority:{messageId:sent.message.id,quote:'加进我的待办'},content:{messageId:sent.message.id,quote:'核对实验夹标签'}})))
+  const id=(await s.turn(sent.turn.id)).assistantReceipt.taskId
+  const ask=async()=>{
+   const clarify=await s.send(params.id,'帮我标一条待办为完成')
+   await s.tick(async ()=>modelResult(JSON.stringify({kind:'personal_todo',action:'clarify',intent:'complete',
+    authority:{messageId:clarify.message.id,quote:'标一条待办为完成'}})))
+   return clarify
+  }
+  await ask()
+  const deny=await s.send(params.id,'别完成核对实验夹标签')
+  await s.tick(async input=>{
+   expect(JSON.parse(input.prompt).personalTodos.pending?.intent).toBe('complete')
+   return modelResult(JSON.stringify({kind:'personal_todo',action:'complete',taskId:id,reference:'named',target:'核对实验夹标签',
+    authority:{messageId:deny.message.id,quote:'别完成核对实验夹标签'}}))
+  })
+  expect((await s.call('personalWorkTask',null,{id})).value.data).toMatchObject({status:'ready',version:1})
+  const clarify=await ask()
+  expect((await s.call('withdrawChatMessage',{expectedVersion:1},{...params,messageId:clarify.message.id})).status).toBe(200)
+  const answer=await s.send(params.id,'核对实验夹标签')
+  await s.tick(async input=>{
+   expect(JSON.parse(input.prompt).personalTodos.pending).toBeUndefined()
+   return modelResult(JSON.stringify({kind:'personal_todo',action:'complete',taskId:id,reference:'named',target:'核对实验夹标签',
+    authority:{messageId:answer.message.id,quote:'核对实验夹标签'}}))
+  })
+  expect((await s.call('personalWorkTask',null,{id})).value.data).toMatchObject({status:'ready',version:1})
  })
 
  it('loads the canonical colleague documents for the coordinator and every research, project and IP specialist in actual bounded model input',async()=>{

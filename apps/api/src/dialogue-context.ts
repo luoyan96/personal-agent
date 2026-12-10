@@ -25,7 +25,7 @@ export function relatedScore(text:string,query:string){
  const value=text.normalize('NFKC').toLocaleLowerCase(),terms=contextTerms(query)
  return terms.reduce((score,term)=>score+(value.includes(term)?term.length>2?3:1:0),0)
 }
-function message(s:ChatService,id:string,fileMessageId?:string):DialogueMessage|null{
+export function readableDialogueMessage(s:ChatService,id:string,fileMessageId?:string):DialogueMessage|null{
  try{
   const m=s.projectedMessage(id)
   if(relationshipSourceSuppressed(s,id))return null
@@ -73,7 +73,7 @@ export function recentDialogue(s:ChatService,conversationId:string,through:numbe
  const required=new Set(requiredIds)
  // Required current/scheduled messages are lossless even with >80 supplements.
  return [...new Set([...ids,...requiredIds])].flatMap(id=>{
-  if(!required.has(id)){const m=message(s,id,fileMessageId);return m?[m]:[]}
+  if(!required.has(id)){const m=readableDialogueMessage(s,id,fileMessageId);return m?[m]:[]}
   const m=s.projectedMessage(id)
   return m.conversationId===conversationId&&m.sequence<=through?[{id:m.id,sequence:m.sequence,origin:m.origin,text:m.text,senderContactId:m.senderContactId,mentions:m.mentions,resources:m.resources}]:[]
  }).sort((a,b)=>a.sequence-b.sequence)
@@ -97,11 +97,11 @@ export function olderDialogue(s:ChatService,conversationId:string,through:number
  const sqlTerms=terms.slice(0,24),checks=sqlTerms.map(()=>"instr(lower(json_extract(document,'$.text')),?)>0")
  const rank=sqlTerms.map(term=>`CASE WHEN instr(lower(json_extract(document,'$.text')),?)>0 THEN ${term.length>2?3:1} ELSE 0 END`).join('+')
  const rows=checks.length?s.db.prepare(`SELECT id,(${rank}) relevance FROM chat_messages WHERE conversation_id=? AND sequence<=? AND (${checks.join(' OR ')}) ORDER BY relevance DESC,sequence DESC LIMIT 256`).all(...sqlTerms,conversationId,through,...sqlTerms):[]
- const candidates=rows.flatMap(r=>{const m=message(s,String(r.id),fileMessageId);return m?[m]:[]})
+ const candidates=rows.flatMap(r=>{const m=readableDialogueMessage(s,String(r.id),fileMessageId);return m?[m]:[]})
  const recalled=candidates.map(m=>({m,score:relatedScore(m.text!,query)})).filter(v=>v.score>0).sort((a,b)=>b.score-a.score||b.m.sequence-a.m.sequence).slice(0,8).map(v=>quote(v.m,query))
  // The rolling digest covers a bounded older section. Quotes keep decisions,
  // open questions and requests attributable; they are not confirmed memories.
- const archive=s.db.prepare('SELECT id FROM chat_messages WHERE conversation_id=? AND sequence<? ORDER BY sequence DESC LIMIT 320').all(conversationId,before).flatMap(r=>{const m=message(s,String(r.id),fileMessageId);return m?[quote(m,'',240)]:[]})
+ const archive=s.db.prepare('SELECT id FROM chat_messages WHERE conversation_id=? AND sequence<? ORDER BY sequence DESC LIMIT 320').all(conversationId,before).flatMap(r=>{const m=readableDialogueMessage(s,String(r.id),fileMessageId);return m?[quote(m,'',240)]:[]})
  const recalledIds=new Set(recalled.map(q=>q.messageId))
  const categoryWeight={decision:4,open_question:3,request:2,discussion:1}
  const summary=archive.filter(q=>!recalledIds.has(q.messageId)).sort((a,b)=>categoryWeight[b.kind]-categoryWeight[a.kind]||b.sequence-a.sequence).slice(0,8).sort((a,b)=>a.sequence-b.sequence)
@@ -126,7 +126,7 @@ export function dialogueTaskState(s:ChatService,group:Conversation,query:string)
   s.db.prepare('SELECT id,version FROM personal_work_tasks WHERE owner_id=? AND (conversation_id=? OR json_extract(document,\'$.sourceConversationId\')=?) ORDER BY updated_at DESC LIMIT 40').all(s.c.actor.id,group.id,group.id):
   s.db.prepare('SELECT id,version FROM personal_work_tasks WHERE conversation_id=? ORDER BY updated_at DESC LIMIT 20').all(group.id)
  const tasks=rows.flatMap(row=>{
-  try{const t=personalWork(s,String(row.id));if(t.summaryOnly)return [];const result=t.result?.messageId?message(s,t.result.messageId):null;return [{source:{id:t.id,version:Number(row.version)},value:{id:t.id,title:t.title,goal:t.goal,status:t.status,participants:t.participants,nextStep:t.status==='proposed'?'owner_confirmation':t.status==='awaiting_review'?'owner_review':t.status==='running'?'await_current_reply':t.status==='blocked'?'resolve_failure':t.status==='completed'?'accepted':t.status==='cancelled'?'cancelled':'provide_input_or_start',...(t.result?{result:{messageId:t.result.messageId,accepted:t.result.accepted,...(result?.text?{excerpt:result.text.slice(0,600),partial:result.text.length>600}:{contentAvailable:false})}}:{})}}]}catch{return []}
+  try{const t=personalWork(s,String(row.id));if(t.summaryOnly)return [];const result=t.result?.messageId?readableDialogueMessage(s,t.result.messageId):null;return [{source:{id:t.id,version:Number(row.version)},value:{id:t.id,title:t.title,goal:t.goal,status:t.status,participants:t.participants,nextStep:t.status==='proposed'?'owner_confirmation':t.status==='awaiting_review'?'owner_review':t.status==='running'?'await_current_reply':t.status==='blocked'?'resolve_failure':t.status==='completed'?(t.personalTodo?'completed':'accepted'):t.status==='cancelled'?'cancelled':'provide_input_or_start',...(t.result?{result:{messageId:t.result.messageId,accepted:t.result.accepted,...(result?.text?{excerpt:result.text.slice(0,600),partial:result.text.length>600}:{contentAvailable:false})}}:{})}}]}catch{return []}
  }).sort((a,b)=>relatedScore(b.value.title+' '+b.value.goal,query)-relatedScore(a.value.title+' '+a.value.goal,query)).slice(0,5)
  return tasks
 }
