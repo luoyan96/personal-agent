@@ -132,6 +132,29 @@ it('hides another member topic and rejects unknown agents', { timeout: 30000 }, 
   expect((await s.call('createAssistantTopic', owner, { assistantId: 'missing_agent', title: '无效', summary: '无效' })).status).toBe(404)
 })
 
+it('does not inject another owner topic or a withdrawn topic source', { timeout: 30000 }, async () => {
+  const s = await fixture(), owner = await s.member('owner'), other = await s.member('other')
+  const created = await s.call('createAssistantTopic', owner, { assistantId: owner.agentId, title: '注入边界', summary: '只给本人' })
+  expect(created.status, created.text).toBe(201)
+  const topic = created.value.data
+  const direct = await s.call('createDirectConversation', owner, { contactId: owner.agentId })
+  expect(direct.status, direct.text).toBe(200)
+  const conversation = direct.value.data
+  const sent = await s.call('sendChatMessage', owner, { text: '合成来源消息' }, { id: conversation.id })
+  expect(sent.status, sent.text).toBe(201)
+  const source = s.db.prepare('SELECT id FROM chat_messages WHERE conversation_id=? ORDER BY sequence DESC LIMIT 1').get(conversation.id) as { id: string }
+
+  const ownerService = new ChatService(serviceFor(s.db, owner.id, s.config).c, s.config)
+  const otherService = new ChatService(serviceFor(s.db, other.id, s.config).c, s.config)
+  expect(topicReference(ownerService, owner.agentId, 'personal')?.topic).toMatchObject({ id: topic.id })
+  expect(topicReference(otherService, owner.agentId, 'personal')).toBeUndefined()
+
+  s.db.prepare('INSERT INTO assistant_topic_memory_sources VALUES (?,?)').run(topic.id, source.id)
+  expect(topicReference(ownerService, owner.agentId, 'personal')?.topic).toMatchObject({ id: topic.id })
+  s.db.prepare('INSERT INTO chat_message_retractions VALUES (?,?,?)').run(source.id, owner.id, new Date().toISOString())
+  expect(topicReference(ownerService, owner.agentId, 'personal')).toBeUndefined()
+})
+
 it('exposes the fresh active topic and only asks for an index when requested', { timeout: 30000 }, async () => {
   const s = await fixture(), owner = await s.member('owner')
   const created = await s.call('createAssistantTopic', owner, { assistantId: owner.agentId, title: '实验讨论', summary: '结晶条件', add: [{ section: 'next', text: '补充对照组' }, { section: 'open_question', text: '温度上限' }] })

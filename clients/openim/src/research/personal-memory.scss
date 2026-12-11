@@ -428,6 +428,17 @@
 .scoped-memory-editor { padding: 14px; border: 1px solid #e6edf1; border-radius: 8px; }
 .scoped-memory-panel > p { font-size: 12px; line-height: 1.6; }
 .scoped-memory-panel .memory-pagination { display: flex; align-items: center; justify-content: center; gap: 10px; font-size: 12px; margin: 14px 0; }
+.topic-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.topic-detail { margin-top: 10px; padding: 12px; border: 1px solid #e6edf1; border-radius: 8px; background: #fafcfd; }
+.topic-context { margin: 0 0 10px; color: #405765; font-size: 13px; line-height: 1.6; white-space: pre-wrap; }
+.topic-entry-section { margin-top: 10px; }
+.topic-entry-section h4 { margin: 0 0 4px; color: #284752; font-size: 12px; font-weight: 600; }
+.topic-entry-section ul { margin: 0; padding: 0; list-style: none; }
+.topic-entry-section li { display: flex; align-items: flex-start; gap: 8px; padding: 4px 0; font-size: 13px; line-height: 1.5; }
+.topic-entry-section li > span:first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.topic-entry-status { flex: 0 0 auto; padding: 1px 6px; border-radius: 999px; background: #e8f4f1; color: #255c58; font-size: 11px; }
+.topic-entry-status.resolved { background: #f1f3f5; color: #66737d; }
+.topic-entry-status.revoked { background: #fdecec; color: #a33a3a; }
 .memory-advanced .ant-btn { margin-top: 8px; }
 @media (max-width: 720px) {
   .personal-assistant-modal .ant-modal-content {

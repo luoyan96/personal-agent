@@ -1,6 +1,6 @@
 import { Alert, Button } from "antd";
 import { useLayoutEffect, useState, useSyncExternalStore } from "react";
-import type { AssistantTopicIndex } from "@research-agent-platform/contracts";
+import type { AssistantTopicEntry, AssistantTopicIndex } from "@research-agent-platform/contracts";
 import { researchApi } from "./api";
 import { subscribeServiceVersion, supportsClosedTopicResume } from "./service-version";
 import { useResearchRead } from "./useResearchRead";
@@ -9,6 +9,23 @@ import "./personal-memory.scss";
 
 const stateLabel = (state: AssistantTopicIndex["state"]) =>
   state === "active" ? "活动中" : state === "paused" ? "已暂停" : "已关闭";
+const sections = [
+  ["decision", "结论"],
+  ["open_question", "未决"],
+  ["next", "下一步"],
+  ["constraint", "约束"],
+] as const;
+const resolutionLabel: Record<NonNullable<AssistantTopicEntry["resolution"]>, string> = {
+  superseded: "已被替代",
+  done: "已完成",
+  obsolete: "已失效",
+};
+const entryStatus = (entry: AssistantTopicEntry) =>
+  entry.status === "active"
+    ? "生效"
+    : entry.resolution
+      ? resolutionLabel[entry.resolution]
+      : "已退役";
 
 export function TopicPanel({ assistantId }: { assistantId: string }) {
   const operation = usePersonalOperation(true, `assistant-topics:${assistantId}`);
@@ -18,9 +35,11 @@ export function TopicPanel({ assistantId }: { assistantId: string }) {
     supportsClosedTopicResume,
   );
   const [saving, setSaving] = useState<string>();
+  const [selected, setSelected] = useState<string>();
   const [notice, setNotice] = useState<{ text: string; error: boolean }>();
   useLayoutEffect(() => {
     setSaving(undefined);
+    setSelected(undefined);
     setNotice(undefined);
   }, [operation.scope]);
   const { data, error, refresh } = useResearchRead(
@@ -31,6 +50,20 @@ export function TopicPanel({ assistantId }: { assistantId: string }) {
       }),
     `assistant-topics:${assistantId}`,
   );
+  const detail = useResearchRead(
+    (signal) =>
+      selected
+        ? researchApi("assistantTopic", {
+            signal,
+            params: { id: selected },
+            query: { view: "entries" },
+          })
+        : Promise.resolve(undefined),
+    `assistant-topic-detail:${assistantId}:${selected ?? ""}`,
+    Boolean(selected),
+  );
+  const detailTopic =
+    detail.data?.data && "entries" in detail.data.data ? detail.data.data : undefined;
   const resume = async (topic: AssistantTopicIndex) => {
     const captured = operation.capture();
     if (!captured.isCurrent() || saving) return;
@@ -69,22 +102,63 @@ export function TopicPanel({ assistantId }: { assistantId: string }) {
           正在读取话题…
         </p>
       )}
-      {data?.data.map((topic) => (
-        <article key={topic.id} className="assistant-habit-row">
-          <strong>{topic.title}</strong>
-          <span className="text-xs text-slate-500"> · {stateLabel(topic.state)}</span>
-          <p className="whitespace-pre-wrap">{topic.summary}</p>
-          <p className="text-xs text-slate-500">
-            最近活动 {new Date(topic.lastActiveAt).toLocaleString("zh-CN")} · 版本{" "}
-            {topic.version}
-          </p>
-          {(topic.state === "paused" || (topic.state === "closed" && canResumeClosed)) && (
-            <Button size="small" disabled={Boolean(saving)} loading={saving === topic.id} onClick={() => void resume(topic)}>
-              继续这个话题
-            </Button>
-          )}
-        </article>
-      ))}
+      {data?.data.map((topic) => {
+        const open = selected === topic.id;
+        return (
+          <article key={topic.id} className="assistant-habit-row">
+            <strong>{topic.title}</strong>
+            <span className="text-xs text-slate-500"> · {stateLabel(topic.state)}</span>
+            <p className="whitespace-pre-wrap">{topic.summary}</p>
+            <p className="text-xs text-slate-500">
+              最近活动 {new Date(topic.lastActiveAt).toLocaleString("zh-CN")} · 版本{" "}
+              {topic.version}
+            </p>
+            <div className="topic-actions">
+              <Button size="small" onClick={() => setSelected(open ? undefined : topic.id)}>
+                {open ? "收起条目" : "查看条目"}
+              </Button>
+              {(topic.state === "paused" || (topic.state === "closed" && canResumeClosed)) && (
+                <Button size="small" disabled={Boolean(saving)} loading={saving === topic.id} onClick={() => void resume(topic)}>
+                  继续这个话题
+                </Button>
+              )}
+            </div>
+            {open && (
+              <div className="topic-detail">
+                {detail.loading && <p className="habit-row-meta">正在读取条目…</p>}
+                {detail.error && <Alert type="error" showIcon message={detail.error} />}
+                {detailTopic && detailTopic.id === topic.id && (
+                  <>
+                    {detailTopic.context && <p className="topic-context">{detailTopic.context}</p>}
+                    {sections.map(([section, label]) => {
+                      const entries = detailTopic.entries
+                        .filter((entry) => entry.section === section)
+                        .sort((left, right) => left.position - right.position);
+                      if (!entries.length) return null;
+                      return (
+                        <section key={section} className="topic-entry-section">
+                          <h4>{label}</h4>
+                          <ul>
+                            {entries.map((entry) => (
+                              <li key={entry.id}>
+                                <span>{entry.text}</span>
+                                <span className={`topic-entry-status ${entry.status}`}>{entryStatus(entry)}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </section>
+                      );
+                    })}
+                    {!detailTopic.context && !detailTopic.entries.length && (
+                      <p className="habit-row-meta">这个话题还没有条目。</p>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+          </article>
+        );
+      })}
       {data && !data.data.length && (
         <p className="text-slate-500">这位助理还没有话题。</p>
       )}

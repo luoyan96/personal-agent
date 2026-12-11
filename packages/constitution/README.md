@@ -30,4 +30,4 @@
 
 本包尚未接线。批次 2 起，规划与聊天才通过 adapter 读取现有表并调用 `compose()`；契约字段（`ContextEntry` 的 `{layer, kind}`）在批次 4 正式变更。
 
-设计与批次计划见仓库外文档 `框架修改规划.md`。
+设计与批次计划以 [框架总纲](../../docs/framework.md) 为准；当前实现状态见[当前状态](../../docs/current-state.md)。

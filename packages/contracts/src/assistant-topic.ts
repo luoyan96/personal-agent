@@ -135,6 +135,7 @@ const AssistantTopicEntryHistory = z.strictObject({
 })
 
 export type AssistantTopicState = z.infer<typeof AssistantTopicState>
+export type AssistantTopicEntry = z.infer<typeof AssistantTopicEntry>
 export type AssistantTopicBody = z.infer<typeof AssistantTopicBody>
 export type AssistantTopic = z.infer<typeof AssistantTopic>
 export type AssistantTopicIndex = z.infer<typeof AssistantTopicIndex>

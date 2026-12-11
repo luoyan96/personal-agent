@@ -356,7 +356,7 @@ describe('OpenIM bridge with explicit synthetic management adapter, not live ser
     expect(compose).toHaveBeenCalledTimes(1)
     const [input, , credential] = compose.mock.calls[0]!
     expect(input).toMatchObject({ provider: 'deepseek', model: 'deepseek-flash', maxTokens: 140 })
-    expect(JSON.parse(input.prompt)).toEqual({ dayOfWeek: '星期日', roleStyle: expect.stringContaining('高年级女研究生') })
+    expect(JSON.parse(input.prompt)).toEqual({ dayOfWeek: '星期日', roleStyle: expect.stringContaining('老大~') })
     expect(credential.apiKey).toBe(syntheticModel.apiKey)
     expect(received()).toHaveLength(2)
     const greeting=JSON.parse(String(received()[1]!.document))
@@ -520,7 +520,7 @@ describe('OpenIM bridge with explicit synthetic management adapter, not live ser
     const suggestion = subject + '之前因样本少撤下。你说「' + progress + '」这次要不要把两批分开画，看看该不该放回正文？'
     const compose = vi.fn<ModelCall>(async input => {
       expect(JSON.parse(input.prompt)).toMatchObject({
-        roleStyle: expect.stringContaining('高年级女研究生'),
+        roleStyle: expect.stringContaining('老大~'),
         researchDecision: { subject, quote },
         evidence: { quote: progress },
       })

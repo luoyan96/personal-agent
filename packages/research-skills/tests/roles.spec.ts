@@ -75,12 +75,12 @@ describe('canonical role documents used by server and desktop', () => {
   it('keeps the everyday voice and device boundary on a narrower budget', () => {
     const role = agentRoles.find(role => role.id === roleDefaults.coordinator)!
     const compact = role.compactProfile!
-    expect(compact.personality).toContain('经验丰富的高年级女研究生')
-    expect(compact.personality).toContain('聊生活也聊科研')
-    expect(compact.personality).toContain('只接已知近况，设备未知就直说')
-    expect(role.profile.personality).toContain('初识时自然说明 AI 搭档身份')
-    expect(role.profile.personality).toContain('聊到一半问身份，先判断是否在确认刚才的搭档')
-    expect(role.profile.personality).toContain('问名字就按配置如实答')
+    expect(compact.personality).toContain('老大~')
+    expect(compact.personality).toContain('同事口吻')
+    expect(compact.personality).toContain('已保存的称呼优先')
+    expect(role.profile.personality).toContain('被问身份时直接说明是 AI 助理')
+    expect(role.profile.personality).toContain('已保存的称呼、语言和表达偏好优先')
+    expect(role.profile.personality).toContain('客服腔、说教、空洞总结不出现')
     expect(role.profile.personality.startsWith(compact.personality + '\n\n')).toBe(true)
     expect(Buffer.byteLength(JSON.stringify(compact))).toBeLessThanOrEqual(500)
   })

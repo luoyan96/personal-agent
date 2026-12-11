@@ -29,6 +29,14 @@ for (const path of files) {
     }
     try { await access(target) } catch { errors.push(`${relative(root, path)}: missing ${link}`) }
   }
+  // Public Markdown must stand alone. Local-only planning notes are allowed only
+  // in the gitignored working note itself.
+  const relativePath = relative(root, path)
+  if (relativePath !== 'ISSUES-NOTES.md' && relativePath !== 'AGENTS.md') {
+    for (const name of ['ISSUES-NOTES.md', '框架修改规划.md', '个人助理记忆框架.md', '记忆框架新设计-定位.md', '记忆框架对账-0.61.md']) {
+      if (text.includes(name)) errors.push(`${relativePath}: references local-only document ${name}`)
+    }
+  }
 }
 const skillRoot = resolve(root, 'agents/skills')
 const skills = await readdir(skillRoot, { withFileTypes: true })

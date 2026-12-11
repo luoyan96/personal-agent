@@ -158,7 +158,7 @@ export function readPlannerHistory(raw: string | null): PlannerHistory | undefin
     // exists anywhere. Drop it on read, and never resume a pending write that was
     // reviewed against merged content. Safe to delete once caches written before
     // the two-state planner have been rewritten at least once (target: next minor
-    // release); see ISSUES-NOTES「清理：旧 taskShape 兼容」.
+    // release).
     const restored = threads.map((thread) => {
       const stored = thread as PlannerThread & {
         taskShape?: unknown;

@@ -1,0 +1,20 @@
+{
+  "id": "personal-assistant",
+  "version": 1,
+  "modes": ["owner"],
+  "layers": [
+    { "id": "platform", "source": "PLATFORM_WORK_RULE", "required": true, "maxBytes": 2000 },
+    { "id": "contract", "path": "prompts/personal-assistant/contract.md", "required": true, "maxBytes": 3000 },
+    { "id": "mode", "path": "prompts/personal-assistant/modes/owner.md", "required": true, "maxBytes": 600 },
+    { "id": "persona", "source": "profile.personality", "fallback": "agents/roles/personal-assistant/persona.md", "required": true, "maxBytes": 2000 },
+    { "id": "preferences", "source": "personalMemories", "required": false, "maxBytes": 1200 },
+    { "id": "topic", "source": "currentTopic", "required": false, "maxBytes": 2400 }
+  ],
+  "systemMaxBytes": 8000,
+  "rules": [
+    "Paths are repository-relative.",
+    "Keep the platform layer first and inject it once.",
+    "Compile Markdown to plain text before assembling.",
+    "Trim optional data layers before required layers."
+  ]
+}
