@@ -24,7 +24,7 @@ import {
   AgentProgressHistory,
   useStoppedReplyInTimeline,
 } from "./agent-progress";
-import { isPendingAgentReply } from "./agent-progress-state";
+import { isPendingAgentReply, recentUnseenReply } from "./agent-progress-state";
 import type { AgentTurn } from "@research-agent-platform/contracts";
 import styles from "@/pages/chat/queryChat/MessageItem/message-item.module.scss";
 import { CreatedAgentChatButton } from "./CreatedAgentChatButton";
@@ -222,7 +222,9 @@ export default function ResearchMessageRender({
         (read.data.fact.origin === "human" &&
           read.data.fact.id === history.latestOwnId &&
           currentTurn.outputMessageId &&
-          !history.messageIds.has(currentTurn.outputMessageId)))
+          (ownAssistantSide === "owner"
+            ? recentUnseenReply(currentTurn, history.messageIds)
+            : !history.messageIds.has(currentTurn.outputMessageId))))
     )
       registerAgentProgress(
         actorGeneration,
@@ -244,6 +246,7 @@ export default function ResearchMessageRender({
     currentTurn?.id,
     currentTurn?.status,
     currentTurn?.outputMessageId,
+    ownAssistantSide,
     history,
   ]);
   const source = read.data?.details?.replyTo;

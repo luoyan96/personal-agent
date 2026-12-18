@@ -375,7 +375,8 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         if(route.stage==='CHAT1'||route.stage==='IM1'){
           const automaticWorkbenchEdit=request.headers['x-acceptcat-workbench-edit']==='html-v1'
           const personalFileDelegation=request.headers['x-acceptcat-file-delegation']==='files-v1'
-          const result=new ChatService(collaboration,config,Date.now,{automaticWorkbenchEdit,personalFileDelegation}).run(name as ChatCommand,parsed.data as RequestFor<ChatCommand>)
+          const agentProgressActivity=request.headers['x-acceptcat-agent-progress']==='activity-v1'
+          const result=new ChatService(collaboration,config,Date.now,{automaticWorkbenchEdit,personalFileDelegation,agentProgressActivity}).run(name as ChatCommand,parsed.data as RequestFor<ChatCommand>)
           reconcileChat(connection,config)
           const personalTodos = request.headers['x-acceptcat-personal-todo'] === 'todo-v1'
           const todoEditing = personalTodos && request.headers['x-acceptcat-personal-todo-editing'] === 'todo-v2'

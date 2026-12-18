@@ -41,14 +41,15 @@ export function supersedeTurn(s:ChatService,id:string,replacement?:string){
   s.db.prepare('UPDATE chat_turns SET fence=fence+1,lease_owner=NULL,lease_until=NULL WHERE id=?').run(id)
   abortChatCall(id)
 }
-export function turnProgress(s:ChatService,id:string){
+export function turnProgress(s:ChatService,id:string,includeActivity=false){
   const turn=s.turn(id),row=s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(id)!,input=JSON.parse(String(row.request_json)) as TurnInput,c=input.continuous
   let phase:'queued'|'streaming'|'final'|'superseded'|'stopped'=turn.status==='succeeded'||turn.status==='waiting_input'&&turn.outputMessageId?'final':turn.status==='queued'?'queued':turn.status==='running'?'streaming':'stopped'
   if(c?.supersededBy)phase='superseded'
   let authorized=true
   try{s.checkTurnInput(id);currentTurnText(s,id)}catch{authorized=false;if(phase!=='superseded')phase='stopped'}
   const final=authorized&&phase==='final'&&turn.outputMessageId?s.projectedMessage(turn.outputMessageId):null
-  return AgentTurnProgress.parse({turnId:id,conversationId:turn.conversationId,inputMessageIds:c?.messageIds??[turn.inputMessageId],revision:(c?.revision??0)+turn.version,phase,text:authorized&&phase==='streaming'?c?.text??'':final?.text??'',finalMessageId:final?.id??null,supersededByTurnId:c?.supersededBy??null,updatedAt:c&&c.updatedAt>turn.updatedAt?c.updatedAt:turn.updatedAt})
+  const activity=authorized&&phase==='streaming'&&includeActivity?input.ownerReadProgress?.activity:undefined
+  return AgentTurnProgress.parse({turnId:id,conversationId:turn.conversationId,inputMessageIds:c?.messageIds??[turn.inputMessageId],revision:(c?.revision??0)+turn.version+(input.ownerReadProgress?.revision??0),phase,...(activity?{activity}:{}),text:authorized&&phase==='streaming'?c?.text??'':final?.text??'',finalMessageId:final?.id??null,supersededByTurnId:c?.supersededBy??null,updatedAt:[c?.updatedAt,input.ownerReadProgress?.updatedAt,turn.updatedAt].filter(Boolean).sort().at(-1)})
 }
 export function saveChatDelta(s:ChatService,id:string,fence:number,text:string){
   const row=s.db.prepare('SELECT * FROM chat_turns WHERE id=? AND owner_id=?').get(id,s.c.actor.id)

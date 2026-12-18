@@ -218,7 +218,7 @@ export function privateRelationshipMessage(s: ChatService, message: ChatMessage,
       if (input.memoryReceipt || input.followupReceipt || input.scheduledFollowupId || input.externalAgent || input.consultationVersion !== undefined ||
         input.fileSource || input.fileDocument || (message.origin === 'model' && input.librarySnapshot) || input.context?.length || input.skill || input.purpose ||
         input.delegatedByTurnId || input.projectExecution || input.intakeOutputLimitRecovery || input.workTaskId) return false
-      if (message.origin === 'model' && (input.scopedMemoryRefs?.length || !relationshipDerivedContextCurrent(s, input))) return false
+      if (message.origin === 'model' && (input.ownerReadReceipts?.length || input.scopedMemoryRefs?.length || !relationshipDerivedContextCurrent(s, input))) return false
     }
   }
   return true
@@ -444,6 +444,7 @@ export function relationshipSourcesCurrent(s: ChatService, sources: Relationship
 }
 
 export function relationshipDerivedContextCurrent(s: ChatService, input: TurnInput) {
+  if(input.ownerReadReceipts?.length)return false
   const suppressed = input.dialogueSources?.length && s.db.prepare(`SELECT 1 FROM json_each(?) source
     JOIN assistant_relationship_memories r ON r.message_id=source.value WHERE r.owner_id=? AND r.source_suppressed=1 LIMIT 1`)
     .get(JSON.stringify(input.dialogueSources.map(source => source.id)), s.c.actor.id)

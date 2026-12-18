@@ -10,7 +10,7 @@ export const curatorSystem = [
   'entries 只含当前有效的条目，每条含 id、section、text。',
   'id 形如 d1、q1、n1、c1，按段内顺序编号，只在 currentTopic.version 内有效。',
   'messages 最多 10 条，每条含 id、role、text。',
-  'currentUserMessageIds 列出本轮主人消息的 id。',
+  'currentUserMessageIds 列出本轮用户消息的 id。',
   'previousFailure 可能不出现；出现时说明上一次写入因超限被拒。',
   '',
   '输出为一个 JSON 对象，不含 Markdown 与解释。',

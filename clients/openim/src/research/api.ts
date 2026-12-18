@@ -111,6 +111,7 @@ async function requestResearchApi<K extends RouteName>(
   headers['X-AcceptCat-Workbench-Jobs'] = 'jobs-v1';
   headers['X-AcceptCat-Personal-Todo'] = 'todo-v1';
   headers['X-AcceptCat-Personal-Todo-Editing'] = 'todo-v2';
+  if (name === "chatTurnProgress") headers["X-AcceptCat-Agent-Progress"] = "activity-v1";
   if (typeof window !== 'undefined' && window.electronAPI?.localDsh?.runPendingAssistantWorkbenchJobs) {
     headers['X-AcceptCat-Workbench-Edit'] = 'html-v1';
     headers['X-AcceptCat-File-Delegation'] = 'files-v1';

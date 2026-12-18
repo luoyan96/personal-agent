@@ -23,7 +23,10 @@ import { Virtuoso, VirtuosoHandle } from "react-virtuoso";
 import { SystemMessageTypes } from "@/constants/im";
 import { useConversationStore, useUserStore } from "@/store";
 import { useResearchStore } from "@/research/store";
-import { AgentReplyProgress, AgentProgressHistory } from "@/research/agent-progress";
+import { AgentReplyProgress, AgentProgressHistory, AgentProgressFooter, AgentProgressFooterContext, useAgentReplyProgress } from "@/research/agent-progress";
+import { projectTurnTimeline } from "@/research/agent-turn-timeline";
+import { useAgentTurnHistory } from "@/research/useAgentTurnHistory";
+import { researchPointer } from "@/research/chat-timeline";
 import { OpenImResearchPointer } from "@research-agent-platform/contracts";
 import emitter from "@/utils/events";
 import { formatMessageTime } from "@/utils/imCommon";
@@ -52,6 +55,17 @@ const ChatContent = () => {
     historySource,
   } = useHistoryMessageList();
   const actorId = useResearchStore((s) => s.actor?.member.id || "");
+  const coordinator = useResearchStore(s =>
+    s.actor?.member.id && s.actor.member.id === s.sessionActorId &&
+      s.session?.status === "available" && s.session.user?.userID === selfUserID
+      ? s.session.coordinator : undefined,
+  );
+  const mapping = useResearchStore(s => s.mappings?.find(m => m.imConversationID === conversationID));
+  const anchoredConversation = coordinator?.kind === "personal" && coordinator.imConversationID === conversationID &&
+    (!mapping || (mapping.kind === "personal" && mapping.peerUserID === coordinator.peerUserID &&
+      mapping.researchConversationId === coordinator.researchConversationId))
+    ? coordinator.researchConversationId : undefined;
+  const connectionState = useUserStore(s => `${s.connectState}:${s.syncState}`);
   const viewScope = timelineScope(actorGeneration, conversationID || "");
   const savedKey = positionKey(actorId || selfUserID, conversationID || "");
   const hidden = useChatTimeline((s) => s.hidden);
@@ -96,7 +110,7 @@ const ChatContent = () => {
         const pointer = OpenImResearchPointer.safeParse(
           JSON.parse(message.customElem?.data || "null"),
         );
-        if (!pointer.success) continue;
+        if (!pointer.success || (anchoredConversation && pointer.data.conversationId !== anchoredConversation)) continue;
         messageIds.add(pointer.data.messageId);
         if (message.sendID === selfUserID && pointer.data.sequence > sequence) {
           sequence = pointer.data.sequence;
@@ -107,7 +121,23 @@ const ChatContent = () => {
       }
     }
     return { messageIds, latestOwnId };
-  }, [loadState.messageList, selfUserID]);
+  }, [loadState.messageList, selfUserID, anchoredConversation]);
+  const agentProgress = useAgentReplyProgress(pointerHistory, conversationID || "", !!anchoredConversation);
+  const agentHistory = useAgentTurnHistory(loadState.messageList, anchoredConversation,
+    conversationID || "", actorGeneration, selfUserID, coordinator?.peerUserID || undefined, connectionState);
+  const rows = anchoredConversation ? projectTurnTimeline(
+    messages,
+    message => {
+      const pointer = researchPointer(message);
+      return pointer?.conversationId === anchoredConversation ? pointer : undefined;
+    },
+    message => message.clientMsgID,
+    agentProgress.receipts,
+    item => item.receipt!.message,
+    [...agentHistory.placements, ...agentProgress.entries],
+    agentProgress.visible,
+    pointerHistory.messageIds,
+  ) : messages.map(message => ({ key: message.clientMsgID, message, receipt: undefined, progress: undefined }));
   const timestampMessages = useMemo(
     () =>
       new Set(
@@ -259,8 +289,8 @@ const ChatContent = () => {
     if (!scrollTarget || scrollTarget.scope !== scope || !restoreReady) return;
     // A history promise can resolve before React commits its prepended rows.
     // Retain the target until those rows exist in the rendered Virtuoso data.
-    const index = messages.findIndex(
-      (message) => message.clientMsgID === scrollTarget.clientMsgID,
+    const index = rows.findIndex(
+      (row) => row.message?.clientMsgID === scrollTarget.clientMsgID,
     );
     if (index < 0) return;
     const handle = requestAnimationFrame(() => {
@@ -275,7 +305,7 @@ const ChatContent = () => {
       setScrollTarget(undefined);
     });
     return () => cancelAnimationFrame(handle);
-  }, [scrollTarget, messages, scope, restoreReady, actorGeneration]);
+  }, [scrollTarget, rows, scope, restoreReady, actorGeneration]);
 
   useEffect(() => {
     const followOwnSend = (
@@ -329,7 +359,7 @@ const ChatContent = () => {
 
   const components = useMemo(
     () => ({
-      Footer: () => <AgentReplyProgress onResize={scrollToBottom} />,
+      Footer: AgentProgressFooter,
       Header: () =>
         loadState.hasMoreOld ? (
           <div
@@ -487,6 +517,10 @@ const ChatContent = () => {
         </div>
       ) : (
         <AgentProgressHistory.Provider value={pointerHistory}>
+          <AgentProgressFooterContext.Provider value={{
+            ...(anchoredConversation ? { visible: [], receipts: [] } : agentProgress),
+            onResize: scrollToBottom,
+          }}>
           <Virtuoso
             key={scope}
             id="chat-list"
@@ -503,7 +537,10 @@ const ChatContent = () => {
             rangeChanged={(range) => {
               if (restored.current !== scope || locating) return;
               const index = Math.max(0, range.startIndex - loadState.firstItemIndex);
-              visibleAnchor.current = messages[index]?.clientMsgID;
+              // A temporary row is never a saved history locator. Use its
+              // preceding canonical row while the SDK record is in transit.
+              visibleAnchor.current = rows.slice(0, index + 1).reverse()
+                .find(row => row.message)?.message?.clientMsgID;
               saveChatPosition(savedKey, {
                 anchor: visibleAnchor.current,
                 atBottom: !historyPaused.current,
@@ -514,7 +551,7 @@ const ChatContent = () => {
                 ? {
                     index: Math.max(
                       0,
-                      messages.findIndex((m) => m.clientMsgID === initialAnchor),
+                      rows.findIndex((row) => row.message?.clientMsgID === initialAnchor),
                     ),
                     align: "start",
                   }
@@ -522,10 +559,12 @@ const ChatContent = () => {
             }
             startReached={loadMoreMessage}
             ref={virtuoso}
-            data={messages}
+            data={rows}
             components={components}
-            computeItemKey={(_, item) => item.clientMsgID}
-            itemContent={(index, message) => {
+            computeItemKey={(_, item) => item.key}
+            itemContent={(index, row) => {
+              if (!row.message) return <AgentReplyProgress visible={row.progress ? [row.progress] : []} receipts={row.receipt ? [row.receipt] : []} />;
+              const message = row.message;
               if (SystemMessageTypes.includes(message.contentType)) {
                 return (
                   <NotificationMessage key={message.clientMsgID} message={message} />
@@ -545,7 +584,7 @@ const ChatContent = () => {
                     key={message.clientMsgID}
                     conversationID={conversationID}
                     message={message}
-                    previousMessage={messages[index - loadState.firstItemIndex - 1]}
+                    previousMessage={rows[index - loadState.firstItemIndex - 1]?.message}
                     messageUpdateFlag={`${message.senderNickname ?? ""}${
                       message.senderFaceUrl ?? ""
                     }`}
@@ -555,6 +594,7 @@ const ChatContent = () => {
               );
             }}
           />
+          </AgentProgressFooterContext.Provider>
         </AgentProgressHistory.Provider>
       )}
       {paused && (

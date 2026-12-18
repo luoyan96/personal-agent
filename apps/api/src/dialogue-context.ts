@@ -41,6 +41,9 @@ export function readableDialogueMessage(s:ChatService,id:string,fileMessageId?:s
    if(input.memoryReceipt)return null
    if(input.librarySnapshot&&!libraryHistoryCurrent(s,input))return null
    if(m.origin==='model'){
+    // Read-loop answers can summarize team-scoped records. Reacquire those records
+    // on demand; do not implicitly carry their contents into another model turn.
+    if(input.ownerReadReceipts?.length)return null
     if(!relationshipDerivedContextCurrent(s,input))return null
     if(input.scopedMemoryRefs?.length&&!scopedMemoryReferencesCurrent(s,input.scopedMemoryRefs))return null
     let effectivePersonal:ReturnType<typeof readPersonalPreferences>['effective']|undefined

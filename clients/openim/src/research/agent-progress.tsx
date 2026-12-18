@@ -8,19 +8,23 @@ import SafeMessageMarkdown from "./SafeMessageMarkdown";
 import OIMAvatar from "@/research/ResearchAvatar";
 import DesktopWorkCard from "./DesktopWorkCard";
 import { useGroupChatRoster, groupContactDescription } from "./GroupChatRoster";
-import { useChatOutbox, reconcileAcknowledgedMessages } from "./chat-outbox";
+import { useChatOutbox, reconcileAcknowledgedMessages, type ChatSubmission } from "./chat-outbox";
 import { isPendingAgentReply, progressNeedsRead } from "./agent-progress-state";
 import { useResearchRead } from "./useResearchRead";
 import { useChatRecordChanges } from "./useChatRecordChanges";
 import { ResearchTurnStatus } from "./ResearchTurnStatus";
 import { coordinatorChatText } from "./chat-reply";
 import ChatSticker, { getPersonalStickerId } from "./ChatSticker";
+import { progressActivityLabel } from "./agent-turn-timeline";
 
-type Entry = {
+export type Entry = {
   generation: number;
   imID: string;
   conversationId: string;
   turnId: string;
+  inputMessageId?: string;
+  turnVersion?: number;
+  finalMessageId?: string | null;
   agentContactId?: string;
   displayName?: string;
   inputText?: string;
@@ -32,11 +36,19 @@ type Entry = {
 };
 const useProgress = create<{ entries: Entry[] }>(() => ({ entries: [] }));
 const progressLimit = 8;
+function progressMapping(actor: ReturnType<typeof useResearchStore.getState>, imID: string) {
+  const mapping = actor.mappings.find(m => m.imConversationID === imID);
+  const coordinator = actor.session?.coordinator;
+  if (mapping) return mapping;
+  if (actor.actor?.member.id && actor.actor.member.id === actor.sessionActorId &&
+    actor.session?.status === "available" && coordinator?.kind === "personal" &&
+    coordinator.imConversationID === imID) return coordinator;
+}
 
 function recentProgress(entries: Entry[], generation: number, imID: string, conversationId?: string) {
   return entries.filter(entry => entry.generation === generation && entry.imID === imID &&
     entry.conversationId === conversationId && !entry.canonicalSeen &&
-    (entry.error || (entry.progress && entry.progress.phase !== "superseded"))).slice(-progressLimit);
+    (entry.error || (entry.progress && entry.progress.phase !== "superseded")));
 }
 
 export function useStoppedReplyInTimeline(generation: number, imID: string | undefined, turn: AgentTurn | undefined) {
@@ -49,16 +61,22 @@ export const AgentProgressHistory = createContext<{
   messageIds: Set<string>;
   latestOwnId?: string;
 }>({ messageIds: new Set() });
+export const AgentProgressFooterContext = createContext<{ visible: Entry[]; receipts: ChatSubmission[]; onResize?: () => void }>({
+  visible: [], receipts: [],
+});
+export function AgentProgressFooter() {
+  return <AgentReplyProgress workCard {...useContext(AgentProgressFooterContext)} />;
+}
 export function registerAgentProgress(
   generation: number,
   imID: string,
-  turn: Pick<AgentTurn, "id" | "conversationId"> & Partial<Pick<AgentTurn, "agentContactId">>,
+  turn: Pick<AgentTurn, "id" | "conversationId"> & Partial<Pick<AgentTurn, "agentContactId" | "inputMessageId" | "version" | "outputMessageId">>,
   presentation?: { displayName?: string; inputText?: string },
 ) {
   const actor = useResearchStore.getState();
   if (
     generation !== actor.generation ||
-    actor.mappings.find((m) => m.imConversationID === imID)?.researchConversationId !==
+    progressMapping(actor, imID)?.researchConversationId !==
       turn.conversationId
   )
     return;
@@ -67,11 +85,18 @@ export function registerAgentProgress(
     const agentContactId = turn.agentContactId || entry?.agentContactId;
     const displayName = presentation?.displayName || entry?.displayName;
     const inputText = presentation?.inputText?.slice(0, 180) || entry?.inputText;
+    const newerTurn = turn.version !== undefined && turn.version >= (entry?.turnVersion ?? 0);
+    const inputMessageId = newerTurn ? turn.inputMessageId || entry?.inputMessageId : entry?.inputMessageId;
+    const finalMessageId = newerTurn ? turn.outputMessageId : entry?.finalMessageId;
+    const turnVersion = newerTurn ? turn.version : entry?.turnVersion;
     if (entry) {
-      if (entry.agentContactId === agentContactId && entry.displayName === displayName && entry.inputText === inputText) return s;
-      return { entries: s.entries.map(e => e === entry ? { ...e, agentContactId, displayName, inputText } : e) };
+      if (entry.agentContactId === agentContactId && entry.displayName === displayName && entry.inputText === inputText &&
+        entry.inputMessageId === inputMessageId && entry.finalMessageId === finalMessageId && entry.turnVersion === turnVersion) return s;
+      const changedInput = entry.inputMessageId && inputMessageId !== entry.inputMessageId;
+      return { entries: s.entries.map(e => e === entry ? { ...e, agentContactId, displayName, inputText, inputMessageId,
+        turnVersion, finalMessageId, ...(changedInput ? { validation: undefined, progress: undefined, error: undefined } : {}) } : e) };
     }
-    return { entries: [...s.entries, { generation, imID, conversationId: turn.conversationId, turnId: turn.id, agentContactId, displayName, inputText }].slice(-100) };
+    return { entries: [...s.entries, { generation, imID, conversationId: turn.conversationId, turnId: turn.id, agentContactId, displayName, inputText, inputMessageId, turnVersion, finalMessageId }].slice(-100) };
   });
 }
 export function acknowledgeAgentReply(
@@ -118,21 +143,10 @@ function ReplyTurnControls({ entry, active = false, icons = false }: { entry: En
   }} />;
 }
 
-/** Present progress confirmed by the service until its canonical message arrives. */
-export function AgentReplyProgress({ onResize }: { onResize?: () => void }) {
-  const history = useContext(AgentProgressHistory);
-  const container = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!container.current || !onResize) return;
-    const observer = new ResizeObserver(onResize);
-    observer.observe(container.current);
-    return () => observer.disconnect();
-  }, [onResize]);
+/** Poll once per loaded conversation, independent of the virtualized rows. */
+export function useAgentReplyProgress(history: { messageIds: Set<string> }, imID: string, anchored = false) {
   const generation = useResearchStore((s) => s.generation);
-  const imID = useConversationStore((s) => s.currentConversation?.conversationID || "");
-  const conversation = useConversationStore((s) => s.currentConversation);
-  const actorId = useResearchStore((s) => s.actor?.member.id);
-  const mapping = useResearchStore((s) => s.mappings.find(m => m.imConversationID === imID));
+  const mapping = useResearchStore((s) => progressMapping(s, imID));
   const entries = useProgress((s) => s.entries);
   const submissions = useChatOutbox(s => s.items);
   const receipts = submissions.filter(item => item.generation === generation && item.conversationID === imID && item.state === "acknowledged" && item.receipt?.message.conversationId === mapping?.researchConversationId);
@@ -141,9 +155,18 @@ export function AgentReplyProgress({ onResize }: { onResize?: () => void }) {
       registerAgentProgress(generation, imID, turn, { inputText: item.receipt!.message.text || item.text });
     reconcileAcknowledgedMessages(generation, imID, history.messageIds);
   }, [generation, imID, mapping?.researchConversationId, submissions, history.messageIds]);
-  const contacts = useResearchStore(s => s.contacts);
-  const roster = useGroupChatRoster();
-  const scope = `${generation}:${imID}`;
+  useEffect(() => {
+    // An exact SDK pointer replaces provisional display even if its row has
+    // not mounted yet. Stop polling that completed turn on history reload.
+    for (const entry of entries) {
+      const output = entry.progress?.finalMessageId || entry.finalMessageId;
+      if (entry.generation === generation && entry.imID === imID &&
+        entry.conversationId === mapping?.researchConversationId &&
+        !entry.canonicalSeen && output && history.messageIds.has(output))
+        acknowledgeAgentReply(generation, imID, entry.turnId, output);
+    }
+  }, [entries, generation, imID, mapping?.researchConversationId, history.messageIds]);
+  const scope = `${generation}:${imID}:${mapping?.researchConversationId || ""}`;
   const validation = useRef({ scope, token: crypto.randomUUID() });
   if (validation.current.scope !== scope)
     validation.current = { scope, token: crypto.randomUUID() };
@@ -163,7 +186,8 @@ export function AgentReplyProgress({ onResize }: { onResize?: () => void }) {
               e.imID === imID &&
               progressNeedsRead(e, token),
           )
-          .slice(-progressLimit);
+          .sort((a, b) => (a.checkedAt || 0) - (b.checkedAt || 0))
+          .slice(0, progressLimit);
         await Promise.all(
           pending.map(async (entry) => {
             try {
@@ -185,23 +209,12 @@ export function AgentReplyProgress({ onResize }: { onResize?: () => void }) {
               )
                 throw new Error("回复进度与当前会话不一致。");
               useProgress.setState((s) => ({
-                entries: s.entries.map((e) =>
-                  e === entry ||
-                  (e.turnId === entry.turnId &&
-                    e.generation === generation &&
-                    e.imID === imID)
-                    ? {
-                        ...e,
-                        progress:
-                          !e.progress || data.revision >= e.progress.revision
-                            ? data
-                            : e.progress,
-                        error: undefined,
-                        checkedAt: Date.now(),
-                        validation: token,
-                      }
-                    : e,
-                ),
+                entries: s.entries.map((e) => {
+                  if (e.turnId !== entry.turnId || e.generation !== generation || e.imID !== imID ||
+                    e.canonicalSeen || (e.inputMessageId && !data.inputMessageIds.includes(e.inputMessageId)) ||
+                    (e.progress && data.revision < e.progress.revision)) return e;
+                  return { ...e, progress: data, error: undefined, checkedAt: Date.now(), validation: token };
+                }),
               }));
               if (data.phase === "superseded" && data.supersededByTurnId)
                 registerAgentProgress(generation, imID, {
@@ -214,9 +227,12 @@ export function AgentReplyProgress({ onResize }: { onResize?: () => void }) {
                   entries: s.entries.map((e) =>
                     e.turnId === entry.turnId &&
                     e.imID === imID &&
-                    e.generation === generation
+                    e.generation === generation &&
+                    e.turnVersion === entry.turnVersion &&
+                    !e.canonicalSeen
                       ? {
                           ...e,
+                          inputMessageId: e.progress?.inputMessageIds[e.progress.inputMessageIds.length - 1] || e.inputMessageId,
                           progress: undefined,
                           error:
                             error instanceof Error ? error.message : "进度暂无法读取",
@@ -256,13 +272,39 @@ export function AgentReplyProgress({ onResize }: { onResize?: () => void }) {
       document.removeEventListener("visibilitychange", resume);
     };
   }, [scope, generation, imID, token]);
-  const visible = recentProgress(entries, generation, imID, mapping?.researchConversationId).filter(
-    (entry) => !history.messageIds.has(entry.progress?.finalMessageId || "") &&
-      (entry.validation === token || entry.progress?.phase === "stopped"),
+  const scoped = entries.filter(entry => entry.generation === generation && entry.imID === imID &&
+    entry.conversationId === mapping?.researchConversationId);
+  const visible = recentProgress(scoped, generation, imID, mapping?.researchConversationId).filter(
+    (entry) => !history.messageIds.has(entry.progress?.finalMessageId || entry.finalMessageId || "") &&
+      entry.validation === token,
   );
+  return { entries: scoped, visible: anchored ? visible : visible.slice(-progressLimit), receipts: receipts.filter(item => !history.messageIds.has(item.receipt!.message.id)) };
+}
+
+/** Render ephemeral content only; history and copying use the actual SDK rows. */
+export function AgentReplyProgress({ visible, receipts, workCard = false, onResize }: {
+  visible: Entry[];
+  receipts: ChatSubmission[];
+  workCard?: boolean;
+  onResize?: () => void;
+}) {
+  const container = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!container.current || !onResize) return;
+    const observer = new ResizeObserver(onResize);
+    observer.observe(container.current);
+    return () => observer.disconnect();
+  }, [onResize]);
+  const generation = useResearchStore((s) => s.generation);
+  const imID = useConversationStore((s) => s.currentConversation?.conversationID || "");
+  const conversation = useConversationStore((s) => s.currentConversation);
+  const actorId = useResearchStore((s) => s.actor?.member.id);
+  const mapping = useResearchStore((s) => progressMapping(s, imID));
+  const contacts = useResearchStore(s => s.contacts);
+  const roster = useGroupChatRoster();
   return (
     <div ref={container} data-agent-progress className="desktop-agent-progress space-y-2 px-5 pb-4">
-      {receipts.filter(item => !history.messageIds.has(item.receipt!.message.id)).map(item => {
+      {receipts.filter(item => item.generation === generation && item.conversationID === imID).map(item => {
         const text = item.receipt!.message.text || item.text;
         const stickerId = mapping?.kind === "personal" ? getPersonalStickerId(text) : undefined;
         return <div key={item.id} className="chat-acknowledged-input" data-acknowledged-message={item.receipt!.message.id}>
@@ -270,7 +312,7 @@ export function AgentReplyProgress({ onResize }: { onResize?: () => void }) {
           <span role="status">请求已保存 · 等待聊天记录同步</span>
         </div>;
       })}
-      {visible.map(entry => {
+      {visible.filter(entry => entry.generation === generation && entry.imID === imID && entry.conversationId === mapping?.researchConversationId).map(entry => {
         const { turnId, progress: p, error, agentContactId, displayName, inputText } = entry;
         const contact = contacts.find(c => c.contact.id === agentContactId);
         const groupContact = roster.data?.data.find(c => c.id === agentContactId);
@@ -279,6 +321,7 @@ export function AgentReplyProgress({ onResize }: { onResize?: () => void }) {
         const text = p?.phase === "final" ? coordinatorChatText(p.text, agentContactId) : p?.text;
         const active = p?.phase === "queued" || p?.phase === "streaming";
         const typing = active && !text?.trim();
+        const activity = mapping?.kind === "personal" ? progressActivityLabel(p) : undefined;
         const status = p?.phase === "queued"
           ? `等待${name}回复`
           : p?.phase === "streaming"
@@ -329,8 +372,8 @@ export function AgentReplyProgress({ onResize }: { onResize?: () => void }) {
               {text && <SafeMessageMarkdown text={text} />}
               {p!.phase === "stopped" && <ReplyTurnControls entry={entry} />}
             </> : <div className={typing ? "desktop-reply-waiting" : undefined}>
-              {p!.phase !== "stopped" && <div role="status" className={typing ? "desktop-reply-typing" : !text ? "desktop-streaming-status" : "sr-only"}>
-                {typing ? <><span className="sr-only">{status}</span><span className="desktop-reply-dots" aria-hidden="true"><i /><i /><i /></span></> : status}
+              {p!.phase !== "stopped" && <div role="status" className={typing && activity ? "desktop-streaming-status" : typing ? "desktop-reply-typing" : !text ? "desktop-streaming-status" : "sr-only"}>
+                {typing ? <>{activity || <><span className="sr-only">{status}</span><span className="desktop-reply-dots" aria-hidden="true"><i /><i /><i /></span></>}</> : status}
               </div>}
               {text && <SafeMessageMarkdown className="desktop-streaming-prose" text={text} />}
               {(active || p!.phase === "stopped") && <ReplyTurnControls entry={entry} active={active} icons={active} />}
@@ -339,7 +382,7 @@ export function AgentReplyProgress({ onResize }: { onResize?: () => void }) {
           </div>
         </div>
       ); })}
-      {window.electronAPI && actorId && mapping && typeof window.electronAPI.listDesktopReports === "function" && <div className="desktop-work-in-chat"><DesktopWorkCard key={`${generation}:${mapping.researchConversationId}`} scope={{ actorId, conversationId: mapping.researchConversationId }} variant="chat" /></div>}
+      {workCard && window.electronAPI && actorId && mapping && typeof window.electronAPI.listDesktopReports === "function" && <div className="desktop-work-in-chat"><DesktopWorkCard key={`${generation}:${mapping.researchConversationId}`} scope={{ actorId, conversationId: mapping.researchConversationId }} variant="chat" /></div>}
     </div>
   );
 }
