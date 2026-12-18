@@ -108,3 +108,11 @@
 - #386（`cb9b5c54`）用契约状态分别约束团队任务、个人待办及设备阶段，拆出审阅判断、资料导航和编辑器。#387（`8f93ed19`，衔接 #384）将官网源码对齐已核验的 1.0.32 首页，将文档版本与下载入口检查纳入 `pnpm check:content`。#388（`2c887ea4`）清理七项未引用的直接依赖、旧错误边界与残留构建配置。
 - Node 24.19.0 下使用相同合成用例，3 个账号、12 条活跃请求和 6000 条历史记录，每次运行 8 轮。首次与其他测试并跑时耗时波动。改为基线与候选交替各两次，每轮 SQL prepare 调用从 4285 降至 3265，中位耗时分别为 494.52 → 438.30 ms、490.67 → 435.62 ms。设置 `DEEPCHAT_CHAT_RECONCILE_BENCH=1` 后运行 `pnpm exec vitest run apps/api/tests/chat.spec.ts -t "reconciles active turns across accounts" --silent=false --reporter=verbose` 可复测候选。未测生产吞吐量。
 - 联合树 `d394c1f5` 的 `pnpm run ci` 通过，1503 项通过、1 项真实模型测试跳过，桌面端 851 项通过。初次跨盘安装中止，切换同盘缓存后隔离冻结安装、两项类型检查、10 项构建测试和生产前端构建通过。文档检查 7 项通过。各批远端结果见对应 PR 的检查页。未在用户安装版或生产服务上操作。
+
+## 2026-12-18 · Windows 1.0.33 发布与广州切换
+
+- [#385](https://github.com/luoyan96/personal-agent/pull/385)、[#386](https://github.com/luoyan96/personal-agent/pull/386)、[#387](https://github.com/luoyan96/personal-agent/pull/387)和[#388](https://github.com/luoyan96/personal-agent/pull/388)依次合并为 `3e6a0795`、`6cfb080b`、`0afde682` 和 `4a26e3eb`。版本 PR [#389](https://github.com/luoyan96/personal-agent/pull/389) 合并为 `11c613f0`，打包提交 `e61b7dc8` 的 Git 树 `072250375a36dbdc383b3bd479f34eba0e2620ff` 与合并树一致。#389 四项检查全部通过。[跨平台检查](https://github.com/luoyan96/personal-agent/actions/runs/50214018834)和 [Windows 安装包检查](https://github.com/luoyan96/personal-agent/actions/runs/50214018868)。默认 Harness 检查覆盖固定适配器构建、类型和缺凭据边界。
+- 从固定源码独立安装锁定依赖，Windows x64 安装包解包、隔离启动和差分重算通过，更新器测试 7 项通过。启动时仍有 electron-log 重复初始化提示。首次上传差分文件返回同名冲突，核对已上传文件后单独补传安装包。未签名安装包共 425239049 字节，SHA-256 为 `7df07be6926cffa45e4a6bb665b8881ac002cb78da6e4ea74a3082d416dcc6dd`。
+- 广州 API 与 worker 使用对应 `4a26e3eb` 的镜像 `9c76f5451dfd`。15 套专项测试共 367 项通过，1 项真实模型测试跳过，迁移 055 与待办兼容演练通过。切换执行号 `t-gz076f4xh3228zk`，独立复核执行号 `t-gz076f52dikdji8`。原库、备份与恢复副本共 148 张表行数一致，外键与完整性检查通过。API 健康，worker 正常运行，重启次数为零。内外网就绪均为 200，契约为 0.70.0，两侧各 15 项匿名访问受保护接口均为 401。
+- 更新前核验两处官网 1.0.32 首页一致，1.0.32、1.0.31、1.0.30 与 Android 预览包的 HEAD 和 Range 请求通过，GitHub Latest 与公开更新清单匹配。GitHub Latest、版本标签、四份资产摘要、公开清单和差分文件验证通过。官网切换执行号 `t-gz076f5fkhdteyo`。两个官网入口的首页和安装包分段抽样均匹配，前三版 Windows 与 Android 预览下载可用。1.0.33 官网源码同步自发布候选首页，SHA-256 为 `d050eb0812b323cf785fd3817d8fbd2d7bc4415208bf9590f3d184d1650c41df`。
+- 核验记录保存在本地运行目录 `deepchat-release-1.0.33` 的 `windows`、`backend`、`site-stage` 批次。未在用户机器上实测覆盖安装和自动升级，未执行真实模型交流、实际账号多端任务协作及生产吞吐量测试。
