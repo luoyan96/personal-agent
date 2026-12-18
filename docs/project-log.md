@@ -132,3 +132,26 @@
 - #386（`cb9b5c54`）用契约状态分别约束团队任务、个人待办及设备阶段，拆出审阅判断、资料导航和编辑器。#387（`8f93ed19`，衔接 #384）将官网源码对齐已核验的 1.0.32 首页，将文档版本与下载入口检查纳入 `pnpm check:content`。#388（`2c887ea4`）清理七项未引用的直接依赖、旧错误边界与残留构建配置。
 - Node 24.19.0 下使用相同合成用例，3 个账号、12 条活跃请求和 6000 条历史记录，每次运行 8 轮。首次与其他测试并跑时耗时波动。改为基线与候选交替各两次，每轮 SQL prepare 调用从 4285 降至 3265，中位耗时分别为 494.52 → 438.30 ms、490.67 → 435.62 ms。设置 `DEEPCHAT_CHAT_RECONCILE_BENCH=1` 后运行 `pnpm exec vitest run apps/api/tests/chat.spec.ts -t "reconciles active turns across accounts" --silent=false --reporter=verbose` 可复测候选。未测生产吞吐量。
 - 联合树 `d394c1f5` 的 `pnpm run ci` 通过，1503 项通过、1 项真实模型测试跳过，桌面端 851 项通过。初次跨盘安装中止，切换同盘缓存后隔离冻结安装、两项类型检查、10 项构建测试和生产前端构建通过。文档检查 7 项通过。各批远端结果见对应 PR 的检查页。未在用户安装版或生产服务上操作。
+
+## 2026-12-18 · Windows 1.0.33 发布与广州切换
+
+- [#385](https://github.com/luoyan96/personal-agent/pull/385)、[#386](https://github.com/luoyan96/personal-agent/pull/386)、[#387](https://github.com/luoyan96/personal-agent/pull/387)和[#388](https://github.com/luoyan96/personal-agent/pull/388)依次合并为 `3e6a0795`、`6cfb080b`、`0afde682` 和 `4a26e3eb`。版本 PR [#389](https://github.com/luoyan96/personal-agent/pull/389) 合并为 `11c613f0`，打包提交 `e61b7dc8` 的 Git 树 `072250375a36dbdc383b3bd479f34eba0e2620ff` 与合并树一致。#389 四项检查全部通过。[跨平台检查](https://github.com/luoyan96/personal-agent/actions/runs/50214018834)和 [Windows 安装包检查](https://github.com/luoyan96/personal-agent/actions/runs/50214018868)。默认 Harness 检查覆盖固定适配器构建、类型和缺凭据边界。
+- 从固定源码独立安装锁定依赖，Windows x64 安装包解包、隔离启动和差分重算通过，更新器测试 7 项通过。启动时仍有 electron-log 重复初始化提示。首次上传差分文件返回同名冲突，核对已上传文件后单独补传安装包。未签名安装包共 425239049 字节，SHA-256 为 `7df07be6926cffa45e4a6bb665b8881ac002cb78da6e4ea74a3082d416dcc6dd`。
+- 广州 API 与 worker 使用对应 `4a26e3eb` 的镜像 `9c76f5451dfd`。15 套专项测试共 367 项通过，1 项真实模型测试跳过，迁移 055 与待办兼容演练通过。切换执行号 `t-gz076f4xh3228zk`，独立复核执行号 `t-gz076f52dikdji8`。原库、备份与恢复副本共 148 张表行数一致，外键与完整性检查通过。API 健康，worker 正常运行，重启次数为零。内外网就绪均为 200，契约为 0.70.0，两侧各 15 项匿名访问受保护接口均为 401。
+- 更新前核验两处官网 1.0.32 首页一致，1.0.32、1.0.31、1.0.30 与 Android 预览包的 HEAD 和 Range 请求通过，GitHub Latest 与公开更新清单匹配。GitHub Latest、版本标签、四份资产摘要、公开清单和差分文件验证通过。官网切换执行号 `t-gz076f5fkhdteyo`。两个官网入口的首页和安装包分段抽样均匹配，前三版 Windows 与 Android 预览下载可用。1.0.33 官网源码同步自发布候选首页，SHA-256 为 `d050eb0812b323cf785fd3817d8fbd2d7bc4415208bf9590f3d184d1650c41df`。
+- 核验记录保存在本地运行目录 `deepchat-release-1.0.33` 的 `windows`、`backend`、`site-stage` 批次。未在用户机器上实测覆盖安装和自动升级，未执行真实模型交流、实际账号多端任务协作及生产吞吐量测试。
+
+## 2026-12-18 · Windows 1.0.34 发布与广州切换
+
+- [#391](https://github.com/luoyan96/personal-agent/pull/391) 合并为 `dc2f74fe`，任务详情可按需查看分页执行记录，个人助理话题页保留任务链列表。版本 PR [#392](https://github.com/luoyan96/personal-agent/pull/392) 合并为 `b502b777`，打包提交 `08f72e0a` 的 Git 树 `e9f4006b4a28e1df14da9f45ef46d8884322ed8f` 与合并树一致。两组 Linux、Windows 基础检查及 Windows 安装包检查均通过。[跨平台检查](https://github.com/luoyan96/personal-agent/actions/runs/50253025005)和 [Windows 安装包检查](https://github.com/luoyan96/personal-agent/actions/runs/50253024958)。默认 Harness 检查覆盖固定适配器构建、类型及缺凭据边界。
+- Windows 本地冻结安装、解包、隔离启动及 7 项更新器测试通过。使用 1.0.33 和差分数据重建的安装包与正式文件摘要相同。未签名安装包共 425240426 字节，SHA-256 为 `ad057e9b068545c5ff7403388355aa1661ffe38f2c79d73a98784568cbe7bcf1`。
+- 广州 API 与 worker 使用对应 `dc2f74fe` 的镜像 `sha256:dc458f7491bdc6370f62b0145ed0b70f66f8abc6e144e18daf5ba06ae4404ee1`，契约 0.70.0。候选镜像专项检查 21 个套件，754 项通过，1 项跳过。隔离演练确认 055 可增量迁移到 056，旧镜像拒绝打开 056，且在新版接收写入前可回退。切换执行号 `t-gz076fvsfo2hjpc`，独立复核执行号 `t-gz076fvvcyfwtts`。停写后建立一致快照并在副本上演练，再原位迁移。147 张业务表及旧账本 55 条记录保全，两张新表初始为空。完整性和外键校验通过。内外网就绪各返回 200，各 17 项匿名访问返回 401，API 健康，worker 运行，两者均未重启。
+- 更新前核验两处官网 1.0.33 首页一致，1.0.33、1.0.32、1.0.31、1.0.30 与 Android 预览包的 HEAD 和 Range 请求通过，GitHub Latest 与公开更新清单匹配。此次 GitHub Latest、标签、四份资产摘要、公开更新清单、校验清单和差分文件核对通过。官网切换执行号 `t-gz076fwxtfnw4jk`。两个公网入口首页及新安装包各四处字节范围匹配，旧版 Windows 与 Android 预览下载可用。1.0.34 官网源码与发布首页一致，SHA-256 为 `59559d81baf679b5bf402cebc548e91bf8ade0dff8e775414c6f5553ff190d45`。
+- 启动日志仍有 Electron 日志器重复初始化警告。匿名 GitHub API 限流后改用已登录 CLI 核验，差分校验改用本机 Python 解释器完成。官网切换过程中有一次 404，随后源站与两个公网入口复测通过。核验记录保存在本地运行目录 `deepchat-release-1.0.34` 的 `windows`、`backend`、`site-stage` 批次。未在用户机器上实测覆盖安装和自动升级，真实模型交流、实际账号多端任务协作及生产吞吐量仍需验收。
+
+## 2026-12-18 · Windows 1.0.35 发布与广州切换
+
+- [#394](https://github.com/luoyan96/personal-agent/pull/394) 通过四项检查，合并为 `aabe4027`。初次打包检查拦下旧版本号。[#395](https://github.com/luoyan96/personal-agent/pull/395) 仅更新 Windows 版号，[跨平台检查](https://github.com/luoyan96/personal-agent/actions/runs/50265121329)和[打包检查](https://github.com/luoyan96/personal-agent/actions/runs/50265121355)通过。合并提交 `c1be552c` 对应 [v1.0.35](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.35)。
+- 广州两项服务使用 `aabe4027`，镜像摘要 `sha256:0fbda19e66be0a0af80214adc30e0fdb68080de5ebd38e475537fd72d2c0aaae`。云端候选测试 776 项通过、1 项跳过。切换前备份并核对 150 张表，保留迁移 056，未新增迁移。切换后 API 健康、worker 运行、零重启、本人私聊规则启用。内外网就绪 200，受保护接口匿名探测返回 401。
+- 本机插件归档下载迟滞，使用与本版固定摘要一致的缓存，通过工具校验。未签名安装包 425237295 字节，SHA-256 为 `d6f8b6a2ef7ef4eef9a5655e905590ad8fd24e582e5532491e280eab08f13193`。NSIS 解包、隔离启动、从 1.0.34 差分重建、GitHub Latest、四份资产及公开更新清单通过。官网切换期间云助手会话过期，未取得命令最终回执。两个公网入口的首页、安装包大小、分段抽查和旧版入口验证通过。主站单连接下载超时后，分段下载全量文件，逐字节和 SHA-256 均与本机一致。
+- 真实覆盖安装、自动升级、模型的同轮查询效果、跨设备和弱网下的回复定位仍待实测。
