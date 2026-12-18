@@ -50,6 +50,8 @@ import { isAgentCreationCommand, legacyTurnDocument } from './agent-creation.js'
 import { explicitTodoDestination, type PersonalTodoClarification, type PersonalTodoInventory } from './assistant-todos.js'
 import { startContinuous,extendContinuous,currentTurnText,supersedeTurn,turnProgress,abortChatCall } from './continuous-chat.js'
 import type { ContinuousInput } from './continuous-chat.js'
+import type { AgentTurnActivity } from '@research-agent-platform/contracts'
+import { revalidateOwnerRead, type OwnerReadReceipt } from './owner-chat-reads.js'
 import {dialogueSourcesCurrent,taskSourcesCurrent,type DialogueSelection} from './dialogue-context.js'
 import { scopedMemoryReferencesCurrent } from './scoped-memory-context.js'
 import { assistantContinuation, continuationMayUseUnavailableReply, currentResumedTopic, type AssistantContinuationState, type AssistantTopicResume } from './assistant-continuation.js'
@@ -61,6 +63,8 @@ export type TurnInput = DialogueSelection & {
   topicEntrySnapshot?: TopicEntrySnapshot
   topicReplyEntryIds?: string[]
   ordinaryOwnerPrompt?: true
+  ownerReadReceipts?: OwnerReadReceipt[]
+  ownerReadProgress?: {activity: AgentTurnActivity; revision: number; updatedAt: string}
   assistantContinuation?: AssistantContinuationState
   assistantTopicResume?: AssistantTopicResume
   workbenchReviewSource?: string
@@ -78,7 +82,7 @@ const decode = (value: unknown) => JSON.parse(String(value))
 const encode = JSON.stringify
 export class ChatService {
   constructor(readonly c: Collaboration, readonly config: Config,readonly clock:()=>number=Date.now,
-    readonly client: { automaticWorkbenchEdit?: boolean; personalFileDelegation?: boolean } = {}) {}
+    readonly client: { automaticWorkbenchEdit?: boolean; personalFileDelegation?: boolean; agentProgressActivity?: boolean } = {}) {}
   get db() { return this.c.db }
   get directory() { return new ContactDirectory(this) }
   get ai() { const r = labAiRuntime(this.db, this.c.actor.labId, this.config); return new AiService(this.c, r.enabled, r.model) }
@@ -292,6 +296,7 @@ export class ChatService {
     if(exact&&input.relationshipTopicIds?.some(id=>!topicPromptSourcesCurrent(this,id)))fail('VERSION_CONFLICT')
     if(exact&&input.topicEntrySnapshot&&!topicEntrySnapshotCurrent(this,turn.agentContactId,input.topicEntrySnapshot))fail('VERSION_CONFLICT')
     if(exact&&input.scopedMemoryRefs?.length&&!scopedMemoryReferencesCurrent(this,input.scopedMemoryRefs))fail('VERSION_CONFLICT')
+    if(exact&&input.ownerReadReceipts?.some(receipt=>!revalidateOwnerRead(this,turn,input,receipt)))fail('VERSION_CONFLICT')
     if(exact&&input.assistantTopicResume){
       if(!input.dailyChat||input.externalAgent||input.assistantMode||input.assistantProjectEntry||input.fileSource||input.context.length||input.skill||input.purpose||input.projectExecution||input.scheduledFollowupId)fail('FORBIDDEN')
       currentResumedTopic(this,turn,input.assistantTopicResume)
@@ -408,6 +413,9 @@ export class ChatService {
     if(isMessageRetracted(this,id))return {...m,text:'这条消息已撤回',mentions:[],resources:[],actionIds:[],turnId:null,files:undefined}
     if (m.origin === 'model' && m.turnId) {
       const {turn,input}=this.checkTurnInput(m.turnId,false)
+      if(input.ownerReadReceipts?.length && (!this.db.prepare('SELECT 1 FROM chat_turns WHERE id=? AND owner_id=?').get(m.turnId,this.c.actor.id) ||
+        input.ownerReadReceipts.some(receipt=>!revalidateOwnerRead(this,turn,input,receipt))))
+        return {...m,text:'这条回复所用的记录已变化，可重新查询。',resources:[],actionIds:[]}
       if(input.assistantTopicResume){
         try{currentResumedTopic(this,turn,input.assistantTopicResume)}
         catch(error){
@@ -965,7 +973,7 @@ export class ChatService {
       return { data: { message:this.projectedMessage(message.id), turn } }
     }
     if (name === 'chatTurn') return { data: this.turn(id) }
-    if(name==='chatTurnProgress')return {data:turnProgress(this,id)}
+    if(name==='chatTurnProgress')return {data:turnProgress(this,id,this.client.agentProgressActivity)}
     if (name === 'cancelChatTurn') {
       const turn = this.turn(id); this.c.checkVersion(turn.version, (b as RequestFor<'cancelChatTurn'>['body']).expectedVersion)
       if (!['queued', 'running', 'waiting_input'].includes(turn.status)) fail('INVALID_STATE')
@@ -985,7 +993,7 @@ export class ChatService {
       for (const ref of input.context) this.checkResource(ref, group.id, true)
       const projected=this.turn(id);if(!projected.allowedActions.includes('retry'))fail('INVALID_STATE')
       const message = this.projectedMessage(turn.inputMessageId)
-      const {scopedMemoryRefs,...previous}=input
+      const {scopedMemoryRefs,ownerReadReceipts,ownerReadProgress,...previous}=input
       const retried=this.newTurn(group,message,turn.agentContactId,{...previous,budget:body.budget,conversationVersion:group.version},String(row.root_id))
       message.turnId=retried.id;this.db.prepare('UPDATE chat_messages SET document=? WHERE id=?').run(encode(legacyChatMessage(message)),message.id)
       if(input.delegatedByTurnId)retryDelegatedAssistantRelay(this,input.delegatedByTurnId,turn,retried)

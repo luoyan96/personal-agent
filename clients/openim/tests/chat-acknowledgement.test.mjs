@@ -45,6 +45,61 @@ test("delayed pointer keeps exact acknowledgement and queue can send the next se
   assert.equal(outbox.useChatOutbox.getState().items.length, 1);
 });
 
+test("merged turn follows its latest input and late canonical output replaces progress even after history reload", async () => {
+  const { projectTurnTimeline } = await compiled("../src/research/agent-turn-timeline.ts", {});
+  const sdk = (id, sequence) => ({ clientMsgID: "sdk_" + id, pointer: { messageId: id, sequence } });
+  const a = sdk("a", 1), b = sdk("b", 2), c = sdk("c", 3), reply = sdk("reply", 4);
+  const progress = { turnId: "turn", inputMessageId: "a", progress: {
+    inputMessageIds: ["a", "b"], phase: "final", finalMessageId: "reply",
+  } };
+  const run = (messages, turns, visible, receipts = []) => projectTurnTimeline(messages,
+    m => m.pointer, m => m.clientMsgID, receipts, r => r.receipt.message,
+    turns, visible, new Set(messages.map(m => m.pointer.messageId)));
+  const keys = rows => Array.from(rows, row => row.key);
+  assert.deepEqual(keys(run([c, a, b], [progress], [progress])), [
+    "message:a", "message:b", "turn:turn", "message:c",
+  ]);
+  const canonical = run([a, b, c, reply, { ...reply, clientMsgID: "duplicate" }], [progress], [progress]);
+  assert.deepEqual(keys(canonical), ["message:a", "message:b", "turn:turn", "message:c"]);
+  assert.equal(canonical[2].message.clientMsgID, "sdk_reply");
+  assert.deepEqual(keys(run([a, b, c, reply], [{ turnId: "turn", inputMessageId: "b", finalMessageId: "reply" }], [])), keys(canonical));
+  // A late SDK input keeps the exact API-acknowledged row and progress key.
+  const receipt = { receipt: { message: { id: "b", sequence: 2 } } };
+  assert.deepEqual(keys(run([a, c, reply], [progress], [progress], [receipt])), keys(canonical));
+  // No guessing from an earlier member of an incomplete merged batch.
+  assert.deepEqual(keys(run([a, c], [progress], [progress])), ["message:a", "message:c"]);
+});
+
+test("out-of-order concurrent answers, superseded turns and absent historical anchors do not duplicate rows", async () => {
+  const { projectTurnTimeline, progressActivityLabel } = await compiled("../src/research/agent-turn-timeline.ts", {});
+  const sdk = (id, sequence) => ({ clientMsgID: "sdk_" + id, pointer: { messageId: id, sequence } });
+  const a = sdk("a", 1), b = sdk("b", 2), answerB = sdk("answerB", 3), answerA = sdk("answerA", 4);
+  const first = { turnId: "first", inputMessageId: "a", finalMessageId: "answerA" };
+  const second = { turnId: "second", inputMessageId: "b", finalMessageId: "answerB" };
+  const superseded = { turnId: "old", progress: { phase: "superseded", inputMessageIds: ["a"] } };
+  const run = (messages, turns, visible) => projectTurnTimeline(messages, m => m.pointer, m => m.clientMsgID,
+    [], () => { throw Error("no receipt"); }, turns, visible, new Set(messages.map(m => m.pointer.messageId)));
+  assert.deepEqual(Array.from(run([a, b, answerB, answerA], [first, second, superseded],
+    [first, second, superseded]), row => row.key),
+    ["message:a", "turn:first", "message:b", "turn:second"]);
+  assert.deepEqual(Array.from(run([b, answerB, answerA], [first, second], []), row => row.key),
+    ["message:b", "turn:second", "turn:first"]);
+  assert.equal(progressActivityLabel({ phase: "streaming", activity: "memory" }), "正在查找相关记忆");
+  assert.equal(progressActivityLabel({ phase: "streaming", activity: "history" }), "正在查找聊天记录");
+  assert.equal(progressActivityLabel({ phase: "streaming" }), undefined);
+  assert.equal(progressActivityLabel({ phase: "final", activity: "memory" }), undefined);
+});
+
+test("history recovery never revives old completed turns awaiting an absent pointer", async () => {
+  const { recentUnseenReply } = await compiled("../src/research/agent-progress-state.ts", {});
+  const now = Date.parse("2026-12-18T00:00:00Z");
+  const finished = { outputMessageId: "reply", updatedAt: "2026-12-17T23:59:00Z" };
+  assert.equal(recentUnseenReply(finished, new Set(), now), true);
+  assert.equal(recentUnseenReply(finished, new Set(["reply"]), now), false);
+  assert.equal(recentUnseenReply({ ...finished, updatedAt: "2026-12-17T00:00:00Z" }, new Set(), now), false);
+  assert.equal(recentUnseenReply({ ...finished, outputMessageId: null }, new Set(), now), false);
+});
+
 test("a failed sticker survives reload with its original SDK message ID", async () => {
   const f = await fixture();
   const sticker = {

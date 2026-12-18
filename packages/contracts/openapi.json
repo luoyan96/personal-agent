@@ -94825,6 +94825,17 @@
                           "type": "string",
                           "maxLength": 8000
                         },
+                        "activity": {
+                          "type": "string",
+                          "enum": [
+                            "memory",
+                            "topics",
+                            "tasks",
+                            "history",
+                            "delivery",
+                            "composing"
+                          ]
+                        },
                         "finalMessageId": {
                           "anyOf": [
                             {

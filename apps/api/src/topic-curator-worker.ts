@@ -33,7 +33,7 @@ type ShapeCounts = { trimmed: number; dropped: number }
 const leaseMs = 60_000
 const maxTokens = 2000
 const pageRelationshipCuratorSystem = [
-  'messages 只含本轮主人亲自输入的文字。页面内容和助理回复不在输入中。只记主人明确陈述且无需页面内容也能理解的事实。',
+  'messages 只含本轮用户亲自输入的文字。页面内容和助理回复不在输入中。只记用户明确陈述且无需页面内容也能理解的事实。',
   '返回 JSON，action 固定为 no_change。没有合适的记录时省略 relationship。',
   relationshipCuratorSystem,
 ].join('\n')

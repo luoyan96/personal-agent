@@ -53,6 +53,9 @@ import { applyTodoOutput, explicitTodoDestination, PersonalTodoOutput, personalT
 import { fitScopedChatMemory, scopedMemoryMessageRefs, scopedMemoryReferencesCurrent } from './scoped-memory-context.js'
 import { currentResumedTopic, resumedTopicSystem } from './assistant-continuation.js'
 import { chatServiceForTurn as service, reconcileChat } from './chat-reconciliation.js'
+import { ownerReadLoopFits, runOwnerReadLoop, wantsOwnerRead } from './owner-chat-loop.js'
+import { executeOwnerRead } from './owner-chat-reads.js'
+import type { AgentTurnActivity } from '@research-agent-platform/contracts'
 export { reconcileChat } from './chat-reconciliation.js'
 
 // Local model protocol: validated JSON, no model-side tools or business authority.
@@ -82,7 +85,7 @@ function mightCommissionWork(text: string) {
   })
 }
 
-const structuredReplyKinds = new Set(['project', 'project_decision', 'reply', 'team', 'collaborate', 'delegate', 'file_delegation', 'personal_todo', 'dafeiyu_sticker'])
+const structuredReplyKinds = new Set(['project', 'project_decision', 'reply', 'team', 'collaborate', 'delegate', 'file_delegation', 'personal_todo', 'dafeiyu_sticker', 'read', 'answer'])
 const projectClarification = '目前可以先把目标和要交付的结果理清。你希望我先帮你梳理思路，还是接手持续跟进一项明确的工作？'
 const socialReply = /^(?:你好|您好|早|早上好|早安|早啊|中午好|下午好|晚上好|晚安|嗨|哈喽|谢谢|多谢|hello|hey|hi|good\s+(?:morning|afternoon|evening|night)|thanks|thank you)[\s，。！!,.]*$/iu
 const libraryRequest = /(?:查找|查询|查一下|检索|搜索|阅读|查看|总结|概括|梳理|根据|基于|结合|引用|(?:从|用)\s*(?:已绑定的?)?)\s*(?:我(?:的|绑定的)|已绑定的?)?\s*(?:资料库|文献库|馆藏)|\b(?:find|search|look up|read|summarize|quote|using|from)\b[^.!?\n]{0,40}\b(?:my library|bound collection|research library)\b/iu
@@ -181,7 +184,7 @@ function ordinaryOwnerPrompt(s: ChatService, group: Conversation, turn: AgentTur
     return previous.assistantReceipt || previous.assistantMode || previous.pageContext || previous.fileSource ||
       previous.libraryRead || previous.skill || previous.purpose || previous.workTaskId || previous.scheduledFollowupId ||
       previous.projectExecution || previous.intakeOutputLimitRecovery || previous.pendingFileDelegation || previous.pendingHtmlEdit ||
-      row.origin === 'model' && (previous.dialogueTaskSources?.length || previous.relationshipMemorySources?.length || previous.scopedMemoryRefs?.length ||
+      row.origin === 'model' && (previous.ownerReadReceipts?.length || previous.dialogueTaskSources?.length || previous.relationshipMemorySources?.length || previous.scopedMemoryRefs?.length ||
         previous.memoryContextSources?.some(source => source.kind === 'agent' || source.kind === 'assistant')) ? [String(row.id)] : []
   }) : []
   const excluded = new Set(workMessages)
@@ -381,7 +384,7 @@ export class ChatWorker {
           const mayUseTodo = todos && prioritizeTodoInventory(current, todos)
           const mayUseFile = input.personalFileDelegation && permitsFileDelegationProposal(current, current, !!input.delegationSelection)
           const requestsSticker = /(?:发|来|给)(?:我|个|张|一张|一个|一枚)*[^。！？\n]{0,10}(?:表情包?|贴纸)|\b(?:send|show)\b[^.!?\n]{0,30}\bsticker\b/iu.test(current)
-          if (wantsLibrary || ownerLibrary?.excerpts.length || asksToRecall) ownerFallback = 'legacy_context'
+          if (wantsLibrary || ownerLibrary?.excerpts.length || asksToRecall && !wantsOwnerRead(current)) ownerFallback = 'legacy_context'
           else if (!input.continuous?.structuredSuppressed && (mayUseTodo || mayUseFile || requestsSticker ||
               input.assistantProjectEntry && mightCommissionWork(current))) ownerFallback = 'legacy_intake'
           else {
@@ -797,7 +800,8 @@ export class ChatWorker {
       this.db.prepare('INSERT INTO chat_attempts VALUES (?,?,?,NULL)').run(turn.id, row.root_id!, instant())
       // Bounded file/project text work needs visible output: provider-default
       // reasoning can otherwise consume the entire 4096-token output cap.
-      return { kind: 'model' as const, id: turn.id, conversationId: group.id, ownerId: String(row.owner_id), fence, input,assistantStickers,workbenchRequest,shownTeamAgentIds,todoOnly,promptMode:todoOnly?'owner_legacy' as const:promptMode,ownerFallback:todoOnly?'todo':ownerFallback,externalEndpoint:external?.endpoint, modelInput: { provider:selected.provider,...(selected.provider==='deepseek'&&input.dailyChat&&(input.fileSource||input.projectExecution||input.intakeOutputLimitRecovery||workbenchRequest||todoOnly)?{reasoningEffort:'off' as const}:{}),system, prompt, model:external?.model??selected.model, maxTokens: Math.min(4096,remainingOutput), timeoutMs: input.budget.maxSeconds * 1000 }, credential: { apiKey } }
+      const readEligible=input.ordinaryOwnerPrompt&&promptMode==='owner_v1'&&wantsOwnerRead(currentTurnText(s,turn.id))
+      return { kind: 'model' as const, id: turn.id, conversationId: group.id, ownerId: String(row.owner_id), fence, input,readEligible,assistantStickers,workbenchRequest,shownTeamAgentIds,todoOnly,promptMode:todoOnly?'owner_legacy' as const:promptMode,ownerFallback:todoOnly?'todo':ownerFallback,externalEndpoint:external?.endpoint, modelInput: { provider:selected.provider,...(selected.provider==='deepseek'&&input.dailyChat&&(input.fileSource||input.projectExecution||input.intakeOutputLimitRecovery||workbenchRequest||todoOnly)?{reasoningEffort:'off' as const}:{}),system, prompt, model:external?.model??selected.model, maxTokens: Math.min(4096,remainingOutput), timeoutMs: input.budget.maxSeconds * 1000 }, credential: { apiKey } }
     })
     const job = await waitForWorkerDatabase(() => {
       const claimed = claim()
@@ -808,6 +812,7 @@ export class ChatWorker {
     })
     if (!job) return false
     if (job.kind === 'literature') return this.completeLiteratureJob(job)
+    const ownerReadLoop=job.readEligible && !job.externalEndpoint && ownerReadLoopFits(job.modelInput,job.input.budget)
     const controller = new AbortController(), started = Date.now(),unregister=registerChatCall(job.id,controller)
     const lease = this.maintainLease(job, controller, !!job.input.continuous)
     let timeout: ReturnType<typeof setTimeout> | undefined
@@ -815,15 +820,39 @@ export class ChatWorker {
     let draft='',lastPublished=0
     // Plain local daily replies only. JSON workflows, tools and provider
     // reasoning never enter this provisional channel, even if malformed.
-    const onDelta=job.input.continuous&&job.input.dailyChat&&!job.input.purpose&&!job.input.assistantMode&&!job.input.externalAgent&&!job.input.delegatedByTurnId&&!job.workbenchRequest&&!job.todoOnly?(text:string)=>{
+    const onDelta=!ownerReadLoop&&job.input.continuous&&job.input.dailyChat&&!job.input.purpose&&!job.input.assistantMode&&!job.input.externalAgent&&!job.input.delegatedByTurnId&&!job.workbenchRequest&&!job.todoOnly?(text:string)=>{
       if(controller.signal.aborted||typeof text!=='string')return
       draft+=text
       if(draft.length>8000||/^[\s]*[\[{`]/.test(draft)||Date.now()-lastPublished<80)return
       try{transaction(this.db,()=>{if(!saveChatDelta(service(this.db,job.ownerId,this.config,job.id),job.id,job.fence,draft))controller.abort()});lastPublished=Date.now()}catch(error){if(!isDatabaseBusy(error))controller.abort()}
     }:undefined
     let result: ModelResult
+    const liveOwnerRead = () => {
+      controller.signal.throwIfAborted()
+      const row=this.db.prepare('SELECT * FROM chat_turns WHERE id=?').get(job.id)!
+      if(row.status!=='running'||row.fence!==job.fence||row.lease_owner!==this.owner)throw new ApiError('VERSION_CONFLICT')
+      const chat=service(this.db,job.ownerId,this.config,job.id)
+      return {chat,...chat.checkTurnInputRow(row)}
+    }
+    const activity = (input: TurnInput, activity:AgentTurnActivity) => {
+      input.ownerReadProgress={activity,revision:(input.ownerReadProgress?.revision??0)+1,updatedAt:instant()}
+    }
+    const multiRead = () => runOwnerReadLoop({initial:job.modelInput,budget:job.input.budget,credential:job.credential,call:this.call,signal:controller.signal,
+      authorize:()=>transaction(this.db,()=>{liveOwnerRead()}),
+      activity:value=>transaction(this.db,()=>{const {input}=liveOwnerRead();activity(input,value);this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input),job.id)}),
+      read:(request,value)=>transaction(this.db,()=>{
+        const {chat,turn,input}=liveOwnerRead()
+        const result=executeOwnerRead(chat,turn,input,request)
+        const {data,...receipt}=result
+        input.ownerReadReceipts=[...(input.ownerReadReceipts??[]),receipt]
+        activity(input,value)
+        job.input.ownerReadReceipts=input.ownerReadReceipts
+        this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input),job.id)
+        return result
+      }),
+    })
     if (job.promptMode) console.log(`CHAT_PROMPT mode=${job.promptMode} conversation=${job.conversationId} turn=${job.id}${job.ownerFallback ? ` reason=${job.ownerFallback}` : ''}`)
-    try { result = await Promise.race([job.externalEndpoint?this.externalCall({endpoint:job.externalEndpoint,model:job.modelInput.model,apiKey:job.credential.apiKey,text:job.modelInput.prompt,maxTokens:job.modelInput.maxTokens,timeoutMs:job.modelInput.timeoutMs},controller.signal):this.call(job.modelInput, controller.signal, job.credential,onDelta), expired]) } catch { result = { text: '', failure: 'MODEL_FAILED', inputTokens: null, outputTokens: null, elapsedMs: Date.now() - started } }
+    try { result = await Promise.race([job.externalEndpoint?this.externalCall({endpoint:job.externalEndpoint,model:job.modelInput.model,apiKey:job.credential.apiKey,text:job.modelInput.prompt,maxTokens:job.modelInput.maxTokens,timeoutMs:job.modelInput.timeoutMs},controller.signal):ownerReadLoop?multiRead():this.call(job.modelInput, controller.signal, job.credential,onDelta), expired]) } catch { result = { text: '', failure: 'MODEL_FAILED', inputTokens: null, outputTokens: null, elapsedMs: Date.now() - started } }
     finally { unregister(); if (timeout) clearTimeout(timeout) }
     try { await waitForWorkerDatabase(() => transaction(this.db, () => {
       const usage = ModelUsage.parse({ inputTokens: result.inputTokens, outputTokens: result.outputTokens, elapsedMs: result.elapsedMs, cost: null, currency: null })
@@ -857,7 +886,7 @@ export class ChatWorker {
       turn.usage = usage
       if (result.failure) { turn.status = 'failed'; turn.failure = result.failure==='OUTPUT_LIMIT'?'BUDGET_EXCEEDED':'MODEL_FAILED';diagnostic(result.failure==='OUTPUT_LIMIT'?'output_limit':'provider_error') }
       else if (result.inputTokens===null||result.outputTokens===null) { turn.status='failed';turn.failure='MODEL_FAILED';diagnostic('usage_missing') }
-      else if (result.inputTokens + result.outputTokens > job.input.budget.maxTokens || result.outputTokens>job.modelInput.maxTokens || result.elapsedMs > job.input.budget.maxSeconds * 1000) { turn.status = 'failed'; turn.failure = 'BUDGET_EXCEEDED';diagnostic('usage_limit') }
+      else if (result.inputTokens + result.outputTokens > job.input.budget.maxTokens || !ownerReadLoop&&result.outputTokens>job.modelInput.maxTokens || result.elapsedMs > job.input.budget.maxSeconds * 1000) { turn.status = 'failed'; turn.failure = 'BUDGET_EXCEEDED';diagnostic('usage_limit') }
       else {
         // Savepoint guarantees invalid output cannot leave partial plans/actions/messages.
         this.db.exec('SAVEPOINT chat_model_output')
@@ -1071,7 +1100,7 @@ export class ChatWorker {
       turn.version++; turn.updatedAt = instant(); s.saveTurn(turn)
       this.db.prepare('UPDATE chat_turns SET lease_owner=NULL,lease_until=NULL WHERE id=?').run(turn.id)
       if(job.input.delegatedByTurnId)settleDelegatedAssistantTurn(s,turn.id)
-      if (turn.status === 'succeeded' && !handledTodo && !intakeReply && !job.externalEndpoint && topicMemoryTurn(job.input) &&
+      if (turn.status === 'succeeded' && !job.input.ownerReadReceipts?.length && !handledTodo && !intakeReply && !job.externalEndpoint && topicMemoryTurn(job.input) &&
           (!job.input.pageContext || job.input.relationshipLearningVersion !== undefined)) {
         try {
           const c = s.contact(turn.agentContactId)

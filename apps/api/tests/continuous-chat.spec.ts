@@ -34,8 +34,8 @@ async function setup({ownerPrompt=false,desktopFiles=false}={}){
  mkdirSync(config.blobRoot);const db=openDatabase(config.databasePath,true);migrate(db);clean.push(()=>db.close())
  let app=createServer(config),url=await app.listen({host:'127.0.0.1',port:0});clean.push(()=>app.close())
  const actors:{cookie:string;csrf:string;id:string;username:string}[]=[]
- const call=async(name:RouteName,body:unknown=null,id?:string,actor=0,key:string=randomUUID(),query?:URLSearchParams,messageId?:string)=>{
-  const route=routes[name],response=await fetch(url+route.path.replace('{id}',id??'').replace('{messageId}',messageId??'')+(query?`?${query}`:''),{method:route.method,headers:{origin:config.origin,'content-type':'application/json','idempotency-key':key,...(desktopFiles?{'x-acceptcat-file-delegation':'files-v1'}:{}),...(actors[actor]?{cookie:actors[actor]!.cookie,'x-csrf-token':actors[actor]!.csrf}:{})},...(route.method==='GET'?{}:{body:JSON.stringify(body)})})
+ const call=async(name:RouteName,body:unknown=null,id?:string,actor=0,key:string=randomUUID(),query?:URLSearchParams,messageId?:string,activity=false)=>{
+  const route=routes[name],response=await fetch(url+route.path.replace('{id}',id??'').replace('{messageId}',messageId??'')+(query?`?${query}`:''),{method:route.method,headers:{origin:config.origin,'content-type':'application/json','idempotency-key':key,...(activity?{'x-acceptcat-agent-progress':'activity-v1'}:{}),...(desktopFiles?{'x-acceptcat-file-delegation':'files-v1'}:{}),...(actors[actor]?{cookie:actors[actor]!.cookie,'x-csrf-token':actors[actor]!.csrf}:{})},...(route.method==='GET'?{}:{body:JSON.stringify(body)})})
   return {status:response.status,value:await response.json() as any,cookie:response.headers.get('set-cookie')?.split(';')[0]??''}
  }
  const password='12345678'
@@ -174,6 +174,89 @@ describe('assistant paper recommendations',{timeout:20000},()=>{
 })
 
 describe('continuous local chat: actual HTTP/SQLite, synthetic ModelCall only',{timeout:20000},()=>{
+ it('reads the discovered topic within the same owner turn and publishes only one answer',async()=>{
+  const s=await setup({ownerPrompt:true,desktopFiles:true})
+  const created=await s.call('createAssistantTopic',{assistantId:s.own.agent.id,title:'合成查询记录',summary:'合成查询摘要',context:'先核对项目输入。',add:[{section:'decision',text:'READ_CANARY_2026'}]})
+  expect(created.status,JSON.stringify(created.value)).toBe(201)
+  const topicId=created.value.data.id
+  const sent=await s.send('请查一下合成查询话题的记录。')
+  const before=s.count('chat_messages')
+  let calls=0
+  expect(await s.tick(async (input,_signal,_credential,onDelta)=>{
+   calls++
+   expect(onDelta).toBeUndefined()
+   expect(input.system).toContain('Private chat read protocol')
+   if(calls===1)return result(JSON.stringify({kind:'read',request:{kind:'search_topics',query:'合成查询'}}))
+   const payload=JSON.parse(input.prompt)
+   const old=await s.progress(sent.turn.id)
+   expect(old).not.toHaveProperty('activity')
+   const progress=await s.call('chatTurnProgress',null,sent.turn.id,0,randomUUID(),undefined,undefined,true)
+   expect(progress.value.data).toMatchObject({phase:'streaming',activity:'topics',text:'',finalMessageId:null})
+   expect(s.count('chat_messages')).toBe(before)
+   if(calls===2){
+    expect(payload.readResults[0].data.records).toEqual(expect.arrayContaining([expect.objectContaining({id:topicId})]))
+    return result(JSON.stringify({kind:'read',request:{kind:'read_topic',id:topicId}}))
+   }
+   expect(payload.currentTopic).toBeUndefined()
+   expect(payload.readResults[0].data.records).toHaveLength(0)
+   expect(payload.readResults[1].data.record.entries).toEqual(expect.arrayContaining([expect.objectContaining({text:'READ_CANARY_2026'})]))
+   return result(JSON.stringify({kind:'answer',answer:'查到的决定是 READ_CANARY_2026。'}))
+  })).toBe(true)
+  expect(calls).toBe(3)
+  expect(await s.turn(sent.turn.id)).toMatchObject({status:'succeeded',usage:{inputTokens:300,outputTokens:300}})
+  expect(s.count('chat_messages')).toBe(before+1)
+  expect(s.count('assistant_topic_curator_jobs')).toBe(0)
+  const final=await s.call('chatTurnProgress',null,sent.turn.id,0,randomUUID(),undefined,undefined,true)
+  expect(final.value.data).toMatchObject({phase:'final',text:'查到的决定是 READ_CANARY_2026。'})
+  expect(final.value.data).not.toHaveProperty('activity')
+  const requests=JSON.parse(String(s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(sent.turn.id)!.request_json))
+  expect(requests.ownerReadReceipts).toHaveLength(2)
+  expect(JSON.stringify(requests.ownerReadReceipts)).not.toContain('READ_CANARY_2026')
+  const changed=await s.call('updateAssistantTopic',{expectedVersion:created.value.data.version,summary:'已变化的摘要'},topicId)
+  expect(changed.status).toBe(200)
+  const history=await s.call('chatMessages',null,s.own.conversation.id)
+  expect(history.status).toBe(200)
+  expect(JSON.stringify(history.value.data)).not.toContain('查到的决定是 READ_CANARY_2026。')
+  expect(JSON.stringify(history.value.data)).toContain('这条回复所用的记录已变化')
+  await s.send('今天午饭吃什么？')
+  expect(await s.tick(async input=>{
+   expect(input.prompt).not.toContain('查到的决定是 READ_CANARY_2026。')
+   return result('吃碗面吧。')
+  })).toBe(true)
+ })
+
+ it('stops repeated reads without emitting protocol text or extra messages',async()=>{
+  const s=await setup({ownerPrompt:true,desktopFiles:true}),sent=await s.send('我的计划到哪一步了？')
+  let calls=0
+  const before=s.count('chat_messages')
+  expect(await s.tick(async()=>{
+   calls++
+   return result(JSON.stringify({kind:'read',request:{kind:'search_tasks',query:'合成任务'}}))
+  })).toBe(true)
+  expect(calls).toBe(2)
+  expect(s.count('chat_messages')).toBe(before+1)
+  expect(await s.progress(sent.turn.id)).toMatchObject({phase:'final',text:'这次查询没有完成。请补充你想查的具体记录或范围。'})
+  expect(s.count('personal_work_tasks')).toBe(0)
+ })
+
+ it('fences read results when their recorded version changes during the model loop',async()=>{
+  const s=await setup({ownerPrompt:true,desktopFiles:true})
+  const created=await s.call('createAssistantTopic',{assistantId:s.own.agent.id,title:'合成旧话题',summary:'合成旧摘要',context:'OLD_QUERY_CANARY'})
+  expect(created.status).toBe(201)
+  const topic=created.value.data
+  const sent=await s.send('请查找合成旧话题的记录。')
+  let calls=0
+  expect(await s.tick(async()=>{
+   calls++
+   if(calls===1)return result(JSON.stringify({kind:'read',request:{kind:'read_topic',id:topic.id}}))
+   const changed=await s.call('updateAssistantTopic',{expectedVersion:topic.version,summary:'合成新摘要'},topic.id)
+   expect(changed.status).toBe(200)
+   return result('OLD_QUERY_CANARY')
+  })).toBe(true)
+  expect(calls).toBe(2)
+  expect(await s.turn(sent.turn.id)).toMatchObject({status:'cancelled',outputMessageId:null})
+  expect(await s.progress(sent.turn.id)).toMatchObject({phase:'stopped',text:''})
+ })
  it('uses the owner contract on a normal desktop send with the profile and memories as data', async () => {
   const s=await setup({ownerPrompt:true,desktopFiles:true})
   const log=captureChatLogs()

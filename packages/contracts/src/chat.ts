@@ -53,7 +53,9 @@ export type AgentFileSelection = z.infer<typeof AgentFileSelection>
 export const CreatedAgentReceipt = z.strictObject({ contactId: Id, conversationId: Id, displayName: Title, reused: z.boolean() })
 // A separately authorized provisional projection, never a canonical message or
 // an extension to legacy strict AgentTurn documents/responses.
-export const AgentTurnProgress = z.strictObject({turnId:Id,conversationId:Id,inputMessageIds:z.array(Id).min(1).max(100),revision:z.number().int().positive(),phase:z.enum(['queued','streaming','final','superseded','stopped']),text:z.string().max(8000),finalMessageId:Id.nullable(),supersededByTurnId:Id.nullable(),updatedAt:Instant})
+export const AgentTurnActivity = z.enum(['memory','topics','tasks','history','delivery','composing'])
+export type AgentTurnActivity = z.infer<typeof AgentTurnActivity>
+export const AgentTurnProgress = z.strictObject({turnId:Id,conversationId:Id,inputMessageIds:z.array(Id).min(1).max(100),revision:z.number().int().positive(),phase:z.enum(['queued','streaming','final','superseded','stopped']),text:z.string().max(8000),activity:AgentTurnActivity.optional(),finalMessageId:Id.nullable(),supersededByTurnId:Id.nullable(),updatedAt:Instant})
 export type AgentTurnProgress = z.infer<typeof AgentTurnProgress>
 // Absent fields mean reply/null. Do not inject defaults into ordinary API replies:
 // already-open 0.14 clients parse those responses using a strict legacy schema.

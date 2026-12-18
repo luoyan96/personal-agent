@@ -4,6 +4,13 @@ export function isPendingAgentReply(status: AgentTurn["status"] | undefined) {
   return status === "queued" || status === "running";
 }
 
+/** Only a recently finalized reply may still be in transit during reload. */
+export function recentUnseenReply(turn: AgentTurn, canonicalIds: Set<string>, now = Date.now()) {
+  const age = now - Date.parse(turn.updatedAt);
+  return Boolean(turn.outputMessageId && !canonicalIds.has(turn.outputMessageId) &&
+    age >= 0 && age < 10 * 60 * 1000);
+}
+
 export type ProgressReadState = {
   canonicalSeen?: string;
   progress?: AgentTurnProgress;
