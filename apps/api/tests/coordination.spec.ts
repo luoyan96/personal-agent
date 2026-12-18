@@ -298,7 +298,7 @@ describe('B2b A6–A9: transaction database and two actual HTTP processes',()=>{
       const tables=[...Object.keys(selectors),'member_availability'],before=tables.map(t=>JSON.stringify(legacy.prepare(`SELECT * FROM ${t} ORDER BY rowid`).all()))
       migrate(legacy);migrate(legacy)
       expect(tables.map(t=>JSON.stringify(legacy.prepare(`SELECT * FROM ${t} ORDER BY rowid`).all()))).toEqual(before)
-      expect(legacy.prepare('SELECT count(*) n FROM schema_migrations').get()!.n).toBe(55)
+      expect(legacy.prepare('SELECT count(*) n FROM schema_migrations').get()!.n).toBe(56)
       expect(legacy.prepare('SELECT document FROM task_versions WHERE task_id=?').get(id)!.document).toBe(legacy.prepare('SELECT document FROM tasks WHERE id=?').get(id)!.document)
       expect(legacy.prepare('SELECT count(*) n FROM assignment_versions').get()!.n).toBe(1)
       const original=databasePath;databasePath=legacyPath
@@ -323,6 +323,34 @@ describe('B2b A6–A9: transaction database and two actual HTTP processes',()=>{
     const actions=await request('actionItems',{client:clients.B,params:{id:'lab_synthetic'},query:{kind:'change_response'}})
     expect(actions.value.data.some(i=>i.task.title.includes('negotiation'))).toBe(true)
     expect((await request('actionItems',{client:clients.C,params:{id:'lab_synthetic'},query:{kind:'invitation_response'}})).value.data.some(i=>i.task.title.includes('transfer'))).toBe(true)
+  })
+
+  it('task chain records change proposals, withdrawal, revocation and cancellation',async()=>{
+    type Point={action:string;from_status:string|null;to_status:string|null;source_kind:string;source_id:string;source_version:number}
+    const points=(planId:string)=>db.prepare('SELECT action,from_status,to_status,source_kind,source_id,source_version FROM task_chain_points WHERE chain_id=(SELECT id FROM task_chains WHERE unit_id=?) ORDER BY seq').all(planId) as Point[]
+    const auto=await createConfirmed([item('self','auto_change')]);const autoId=auto.taskIds[0]!
+    const applied=await propose(autoId);expect(applied.status).toBe(201);expect(applied.value.data.status).toBe('accepted')
+    const autoPoints=points(auto.plan.id)
+    expect(autoPoints.map(point=>point.action)).toEqual(['confirmed','change_proposed','change_decided'])
+    expect(autoPoints[1]).toMatchObject({source_kind:'change_proposal',source_id:applied.value.data.id,source_version:1})
+    expect(autoPoints[2]).toMatchObject({source_kind:'change_proposal',source_id:applied.value.data.id,to_status:'ready'})
+
+    const negotiated=await createConfirmed([item('invitation','negotiated_change')]);const negotiatedId=negotiated.taskIds[0]!;await accept(negotiatedId)
+    const pending=await propose(negotiatedId);expect(pending.status).toBe(201)
+    expect((await decide(pending.value.data.id,pending.value.data.version,'declined')).status).toBe(200)
+    expect(points(negotiated.plan.id).map(point=>point.action)).toEqual(['confirmed','accepted','change_proposed','change_decided'])
+
+    const withdrawn=await createConfirmed([item('invitation','withdrawn_chain')]);const withdrawnId=withdrawn.taskIds[0]!;await accept(withdrawnId)
+    expect((await command('withdraw',withdrawnId,clients.B,{reason:'Synthetic availability changed',remainingScope:'Remaining synthetic checks',transferToMemberId:null})).status).toBe(200)
+    expect(points(withdrawn.plan.id).at(-1)).toMatchObject({action:'withdrawn',from_status:'ready',to_status:'unassigned',source_kind:'task_event'})
+
+    const revoked=await createConfirmed([item('invitation','revoked_chain')]);const revokedId=revoked.taskIds[0]!;await accept(revokedId)
+    expect((await command('revokeAccess',revokedId,clients.A,{memberId:'member_B',reason:'Synthetic revocation'})).status).toBe(200)
+    expect(points(revoked.plan.id).at(-1)).toMatchObject({action:'access_revoked',from_status:'ready',to_status:'unassigned',source_kind:'task_event'})
+
+    const cancelled=await createConfirmed([item('self','cancelled_chain')]);const cancelledId=cancelled.taskIds[0]!
+    expect((await command('cancelTask',cancelledId,clients.A,{reason:'Synthetic cancellation'})).status).toBe(200)
+    expect(points(cancelled.plan.id).at(-1)).toMatchObject({action:'cancelled',from_status:'ready',to_status:'cancelled',source_kind:'task_event'})
   })
 
 })

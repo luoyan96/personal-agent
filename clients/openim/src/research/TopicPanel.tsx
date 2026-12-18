@@ -9,6 +9,7 @@ import { ResearchApiError, researchApi } from "./api";
 import { subscribeServiceVersion, supportsClosedTopicResume } from "./service-version";
 import { useResearchRead } from "./useResearchRead";
 import { usePersonalOperation } from "./usePersonalOperation";
+import { TaskChainPanel } from "./TaskChainPanel";
 import "./personal-memory.scss";
 
 const stateLabel = (state: AssistantTopicIndex["state"]) =>
@@ -306,6 +307,7 @@ export function TopicPanel({
         <TopicInspection key={operation.scope} assistantId={assistantId} />
       ) : (
         <>
+          <TaskChainPanel />
           <p className="text-xs text-slate-600">
             助理会在聊天里接着当前话题。点击「继续这个话题」可以切换。
           </p>

@@ -46,6 +46,7 @@ import { labAiRuntime, labAiSettings, updateLabAiSettings } from './lab-ai-setti
 import { extractAgentFile } from './agent-files.js'
 import { assistantWorkspaceChatSourceContent } from './assistant-workspace-setup.js'
 import { ChatService } from './chat.js'
+import { listTaskChains, readTaskChain } from './task-chain-read.js'
 import { readAssistantTopicInspection } from './assistant-topics.js'
 import { beginConnectionProbe, finishConnectionProbe } from './agent-connections.js'
 import { callExternalAgent, type ExternalAgentCall } from './external-agent-client.js'
@@ -137,6 +138,7 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
       const query = { ...request.query as Record<string, unknown> }
       if ('limit' in query && typeof query.limit === 'string' && /^\d+$/.test(query.limit)) query.limit = Number(query.limit)
       if ('afterSequence' in query && typeof query.afterSequence === 'string' && /^\d+$/.test(query.afterSequence)) query.afterSequence = Number(query.afterSequence)
+      if ('beforeSeq' in query && typeof query.beforeSeq === 'string' && /^\d+$/.test(query.beforeSeq)) query.beforeSeq = Number(query.beforeSeq)
       if(name==='researchFileContent')for(const field of ['version','offset','length'])if(typeof query[field]==='string'&&/^\d+$/.test(query[field] as string))query[field]=Number(query[field])
       if(name==='researchFileExcerpt')for(const field of ['version','pageNumber','start','end'])if(typeof query[field]==='string'&&/^\d+$/.test(query[field] as string))query[field]=Number(query[field])
       if((name==='upload'||name==='agentFileMessage') && typeof (request.body as {contentBase64?:unknown})?.contentBase64==='string' && (request.body as {contentBase64:string}).contentBase64.length>13981016) fail(name==='agentFileMessage'?'FILE_TOO_LARGE':'PAYLOAD_TOO_LARGE')
@@ -297,6 +299,15 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         const actor = authenticate(connection, token)
         if (route.method !== 'GET') requireCsrf(actor, request.headers['x-csrf-token'])
         if (name === 'session') return routes.session.response.parse({ data: { member: new Collaboration(connection, actor).member(actor.id), csrfToken: csrfToken(connection, token), expiresAt: actor.expiresAt, isLabManager:isLabManager(connection,actor), spaceKind:connection.prepare('SELECT 1 FROM personal_spaces WHERE lab_id=?').get(teamLabId(actor))?'personal':'laboratory' } })
+        if (route.stage === 'TASKCHAIN1') {
+          const chat = new ChatService(new Collaboration(connection, actor, config.blobRoot), config)
+          if (name === 'taskChains') {
+            const { query } = parsed.data as RequestFor<'taskChains'>
+            return routes.taskChains.response.parse({ data: listTaskChains(chat, query) })
+          }
+          const { params, query } = parsed.data as RequestFor<'taskChain'>
+          return routes.taskChain.response.parse({ data: readTaskChain(chat, params.id, query) })
+        }
         if (route.stage === 'MEMORY1') {
           const chat = new ChatService(new Collaboration(connection, actor, config.blobRoot), config)
           switch (name) {

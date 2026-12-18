@@ -3,7 +3,7 @@ import {randomBytes,randomUUID,createHash} from 'node:crypto'
 import {mkdtempSync,mkdirSync,writeFileSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {afterEach,describe,it,expect} from 'vitest'
+import {afterEach,describe,it,expect,vi} from 'vitest'
 import {routes,type RouteName,AgentTurn,PersonalWorkTask,WorkResult,WorkbenchCard} from '@research-agent-platform/contracts'
 import {readConfig} from '../src/config.js'
 import {migrate,openDatabase} from '../src/database.js'
@@ -13,6 +13,7 @@ import {OpenImBridge} from '../src/openim-bridge.js'
 import {OpenImCallbacks} from '../src/openim-callback.js'
 import {serviceFor,type ModelCall,type ModelResult} from '../src/execution-worker.js'
 import {ChatService} from '../src/chat.js'
+import {listTaskChains} from '../src/task-chain-read.js'
 import { conversationDialoguePolicy, conversationDialogueStyle, researchConversationPolicy } from '../src/conversation-policy.js'
 const clean:(()=>unknown|Promise<unknown>)[]=[]
 afterEach(async()=>{for(const f of clean.splice(0).reverse())await f()})
@@ -221,9 +222,115 @@ describe('social workspace actual HTTP/SQLite; model and IM transport deliberate
   expect(task.result.messageId).not.toBe(oldMessage)
   expect((await s.call('reviewPersonalWorkResult',{expectedVersion:task.version,messageId:oldMessage,decision:'accept'},{id:task.id})).status).toBe(409)
  })
+ it('task chain records personal work actions and excludes personal to-dos',async()=>{
+  const s=await setup(),foreign=await s.human(1),third=await s.human(2);await s.accept(foreign.id);await s.accept(third.id,0,2)
+  const todo=await s.ok('createPersonalTodo',{title:'Synthetic manual todo'})
+  await s.ok('completePersonalTodo',{expectedVersion:todo.version},{id:todo.id})
+  expect(s.db.prepare('SELECT count(*) n FROM task_chains WHERE unit_id=?').get(todo.id)!.n).toBe(0)
+  const task=await s.ok('createPersonalWorkTask',{title:'Synthetic personal work',goal:'Shared synthetic goal',contactIds:[foreign.id],agentContactId:null})
+  expect(s.db.prepare('SELECT count(*) n FROM task_chains WHERE unit_id=?').get(task.id)!.n).toBe(0)
+  let current=await s.ok('activatePersonalWorkTask',{expectedVersion:task.version},{id:task.id})
+  const chain=s.db.prepare('SELECT id,scope,owner_id,lab_id,unit_id,source_version FROM task_chains WHERE unit_id=?').get(task.id) as {id:string;scope:string;owner_id:string;lab_id:string|null;unit_id:string;source_version:number}
+  expect(chain).toMatchObject({scope:'personal',owner_id:s.people[0]!.id,lab_id:null,unit_id:task.id,source_version:current.version})
+  const points=()=>s.db.prepare('SELECT action,node_ref,from_status,to_status,source_kind,source_id,source_version FROM task_chain_points WHERE chain_id=? ORDER BY seq').all(chain.id) as {action:string;node_ref:string;from_status:string|null;to_status:string|null;source_kind:string;source_id:string;source_version:number}[]
+  expect(points()).toMatchObject([{action:'activated',node_ref:task.id,from_status:'proposed',to_status:'ready',source_kind:'personal_task',source_id:task.id}])
+  current=await s.ok('invitePersonalWorkContact',{expectedVersion:current.version,contactId:third.id},{id:task.id})
+  current=await s.ok('decidePersonalWorkTask',{expectedVersion:current.version,decision:'accept'},{id:task.id},1)
+  current=await s.ok('submitPersonalWorkResult',{expectedVersion:current.version,text:'Synthetic personal result'},{id:task.id},1)
+  expect(current.result).not.toBeNull()
+  current=await s.ok('reviewPersonalWorkResult',{expectedVersion:current.version,messageId:current.result!.messageId!,decision:'accept',comment:'Synthetic acceptance'},{id:task.id})
+  expect(current.status).toBe('completed')
+  const recorded=points()
+  expect(recorded.map(point=>point.action)).toEqual(['activated','invited','accepted','submitted','reviewed'])
+  expect(recorded[1]).toMatchObject({from_status:'ready',to_status:'ready',source_kind:'personal_task'})
+  expect(recorded[2]).toMatchObject({from_status:'ready',to_status:'ready',source_kind:'personal_task'})
+  expect(recorded[3]).toMatchObject({from_status:'ready',to_status:'awaiting_review',source_kind:'personal_task'})
+  expect(recorded[4]).toMatchObject({from_status:'awaiting_review',to_status:'completed',source_kind:'personal_task'})
+  const view=await s.ok('taskChain',null,{id:chain.id})
+  expect(view.route.points.find((point:{action:string})=>point.action==='submitted').contentRefs).toMatchObject([{kind:'message',label:'个人任务结果'}])
+  expect(view.route.points.find((point:{action:string})=>point.action==='reviewed').contentRefs).toMatchObject([{kind:'message',label:'验收意见'}])
+ })
+ it('task chain reads hide personal goals and history from invited and unrelated accounts',async()=>{
+  const s=await setup(),foreign=await s.human(1);await s.accept(foreign.id)
+  const task=await s.ok('createPersonalWorkTask',{title:'Synthetic private goal title',goal:'Owner private chain goal',contactIds:[foreign.id],agentContactId:null})
+  const active=await s.ok('activatePersonalWorkTask',{expectedVersion:task.version},{id:task.id})
+  const chainId=String((s.db.prepare('SELECT id FROM task_chains WHERE unit_id=?').get(task.id) as {id:string}).id)
+  const owner=(await s.call('taskChain',null,{id:chainId},0)).value.data
+  expect(owner.header.goal).toBe('Owner private chain goal')
+  expect(owner.route.nodes).toEqual([expect.objectContaining({id:task.id,summaryOnly:false,displayStatus:'pending'})])
+  expect(owner.route.points.map((point:{action:string})=>point.action)).toEqual(['activated'])
+  const invited=(await s.call('taskChain',null,{id:chainId},1)).value.data
+  expect(invited.header).toMatchObject({title:'Synthetic private goal title',goal:null})
+  expect(invited.route.nodes).toEqual([expect.objectContaining({id:task.id,summaryOnly:true,displayStatus:'pending'})])
+  expect(invited.route.points).toEqual([])
+  expect((await s.ok('taskChains',null,{},1,'?scope=personal&limit=100')).some((chain:{id:string})=>chain.id===chainId)).toBe(true)
+  await s.ok('decidePersonalWorkTask',{expectedVersion:active.version,decision:'accept'},{id:task.id},1)
+  const full=(await s.call('taskChain',null,{id:chainId},1)).value.data
+  expect(full.header.goal).toBe('Owner private chain goal')
+  expect(full.route.nodes[0]).toMatchObject({summaryOnly:false})
+  expect(full.route.points.map((point:{action:string})=>point.action)).toEqual(['activated','accepted'])
+  expect((await s.call('taskChain',null,{id:chainId},2)).status).toBe(404)
+  expect((await s.ok('taskChains',null,{},2,'?scope=personal&limit=100')).some((chain:{id:string})=>chain.id===chainId)).toBe(false)
+ })
+ it('task chain keeps each submitted message and review comment across resubmission',async()=>{
+  const s=await setup(),foreign=await s.human(1);await s.accept(foreign.id)
+  let task=await s.ok('createPersonalWorkTask',{title:'Synthetic revision',goal:'Check both versions',contactIds:[foreign.id],agentContactId:null})
+  const id=task.id
+  task=await s.ok('activatePersonalWorkTask',{expectedVersion:task.version},{id})
+  const summaryBefore=await s.ok('taskChain',null,{id},1,'?taskScope=personal')
+  task=await s.ok('submitPersonalWorkResult',{expectedVersion:task.version,text:'Synthetic result one'},{id})
+  const firstId=task.result.messageId
+  const summaryAfter=await s.ok('taskChain',null,{id},1,'?taskScope=personal')
+  expect(summaryAfter.header.updatedAt).toBe(summaryBefore.header.updatedAt)
+  expect(summaryAfter.version).toBe(summaryBefore.version)
+  expect(summaryAfter.route.points).toEqual([])
+  task=await s.ok('reviewPersonalWorkResult',{expectedVersion:task.version,messageId:firstId,decision:'request_changes',comment:'Review of first result'},{id})
+  const firstReviewId=String(s.db.prepare("SELECT message_ref_id FROM task_chain_points WHERE action='reviewed'").get()!.message_ref_id)
+  task=await s.ok('submitPersonalWorkResult',{expectedVersion:task.version,text:'Synthetic result two'},{id})
+  const secondId=task.result.messageId
+  task=await s.ok('reviewPersonalWorkResult',{expectedVersion:task.version,messageId:secondId,decision:'accept'},{id})
+  const view=await s.ok('taskChain',null,{id},0,'?taskScope=personal')
+  expect(view.route.points.filter((point:{contentRefs?: unknown})=>point.contentRefs).map((point:{contentRefs:{id:string;label:string}[]})=>point.contentRefs[0])).toMatchObject([
+   {id:firstId,label:'个人任务结果'},{id:firstReviewId,label:'修改意见'},{id:secondId,label:'个人任务结果'},{id:secondId,label:'验收结果'},
+  ])
+  expect(s.db.prepare('SELECT document FROM chat_messages WHERE id=?').get(firstReviewId)!.document).toContain('Review of first result')
+  // A legacy point has no immutable source proof. Never substitute the latest result.
+  s.db.prepare('UPDATE task_chain_points SET message_ref_id=NULL,message_ref_label=NULL WHERE message_ref_id=?').run(firstId)
+  s.db.prepare('INSERT INTO chat_message_retractions VALUES (?,?,?)').run(firstReviewId,s.people[0]!.id,new Date().toISOString())
+  const updated=await s.ok('taskChain',null,{id},0,'?taskScope=personal')
+  expect(updated.route.points.filter((point:{action:string})=>point.action==='submitted')[0].contentRefs).toBeUndefined()
+  expect(updated.route.points.filter((point:{action:string})=>point.action==='reviewed')[0].contentRefs).toBeUndefined()
+ })
+ it('task chain list selects visible indexes without reading each point or unrelated chain',async()=>{
+  const s=await setup();await s.own()
+  const task=await s.ok('createPersonalWorkTask',{title:'Visible index',goal:'Synthetic goal',contactIds:[],agentContactId:null})
+  await s.ok('activatePersonalWorkTask',{expectedVersion:task.version},{id:task.id})
+  const chainId=String(s.db.prepare('SELECT id FROM task_chains WHERE unit_id=?').get(task.id)!.id)
+  const chat=s.chat()
+  const prepare=vi.spyOn(s.db,'prepare')
+  try {
+   const original=listTaskChains(chat,{scope:'personal',limit:30})
+   const queryCount=prepare.mock.calls.length
+   expect(original.map(chain=>chain.id)).toEqual([chainId])
+   const at='2099-01-01T00:00:00.000Z'
+   const doc=String(s.db.prepare('SELECT document FROM personal_work_tasks WHERE id=?').get(task.id)!.document)
+   for(let n=0;n<50;n++){
+    const id=`unrelated_work_${n}`
+    s.db.prepare('INSERT INTO personal_work_tasks VALUES (?,?,?,?,?,?,?,?,?)').run(id,s.people[2]!.id,'active',null,null,1,at,at,doc)
+    s.db.prepare('INSERT INTO task_chains VALUES (?,?,?,?,?,?,?,?,?)').run(`unrelated_chain_${n}`,'personal',s.people[2]!.id,null,id,1,1,at,at)
+   }
+   const insert=s.db.prepare(`INSERT INTO task_chain_points (id,chain_id,seq,occurred_at,action,node_ref,source_kind,detail) VALUES (?,?,?,?,?,?,?,?)`)
+   for(let n=2;n<=251;n++)insert.run(`synthetic_point_${n}`,chainId,n,at,'submitted',task.id,'personal_task','Synthetic result without proof')
+   prepare.mockClear()
+   const list=listTaskChains(chat,{scope:'personal',limit:30})
+   expect(list.map(chain=>chain.id)).toEqual([chainId])
+   expect(prepare.mock.calls.length).toBe(queryCount)
+   expect(prepare.mock.calls.filter(([sql])=>sql.includes('FROM task_chain_points')).map(([sql])=>sql)).toEqual([expect.stringContaining('count(*) AS count')])
+  } finally {prepare.mockRestore()}
+ })
  it('020 adds only new tables/indexes and preserves all019 rows/checksums on repeated migration',async()=>{
   const s=await setup();await s.own();s.db.exec(rewindCompanionMigrations+'DROP TABLE IF EXISTS agent_consultations; DELETE FROM schema_migrations WHERE version=43; DROP TABLE IF EXISTS assistant_greetings; DELETE FROM schema_migrations WHERE version=42; DROP TABLE IF EXISTS assistant_topic_curator_jobs; DROP TABLE IF EXISTS assistant_topic_revisions; DROP TABLE IF EXISTS assistant_topics; DELETE FROM schema_migrations WHERE version=41; DROP TABLE IF EXISTS assistant_project_events; DROP TABLE IF EXISTS assistant_project_commitments; DROP TABLE IF EXISTS assistant_projects; DELETE FROM schema_migrations WHERE version=40; DROP VIEW IF EXISTS assistant_memory_index; DROP TABLE IF EXISTS assistant_memory_compression_jobs; DROP TABLE IF EXISTS assistant_memory_revisions; DROP TABLE IF EXISTS assistant_memories; DELETE FROM schema_migrations WHERE version>=37; DROP TABLE IF EXISTS assistant_feedback; DROP TABLE IF EXISTS group_dialogue_preferences; DELETE FROM schema_migrations WHERE version=36; DROP TABLE IF EXISTS group_notices; DROP TABLE IF EXISTS group_governance_events; DROP TABLE IF EXISTS group_retired_agents; DELETE FROM schema_migrations WHERE version=35; DROP TABLE IF EXISTS personal_work_rule_revisions; DROP TABLE IF EXISTS personal_work_rules; DELETE FROM schema_migrations WHERE version=34; DROP TABLE IF EXISTS team_library_repositories; DELETE FROM schema_migrations WHERE version=33; DROP TABLE IF EXISTS library_index_entries; DELETE FROM schema_migrations WHERE version=32; DROP TABLE task_handoffs; DELETE FROM schema_migrations WHERE version=31; DROP TABLE team_work; DROP TABLE work_executions; DROP TABLE work_devices; DELETE FROM schema_migrations WHERE version=30; DROP TABLE work_context_revisions; DROP TABLE work_context_records; DELETE FROM schema_migrations WHERE version=29; DROP TABLE chat_message_retractions; DROP TABLE chat_message_relations; DELETE FROM schema_migrations WHERE version=28; DROP TABLE deleted_personal_agents; DROP TABLE peer_library_signals; DROP TABLE peer_library_requests; DROP TABLE peer_library_devices; DROP TABLE chat_turn_lab_contexts; DROP TABLE research_collection_labs; DROP TABLE lab_member_invitations; DROP TABLE member_lab_contexts; DROP VIEW effective_lab_memberships; DROP TABLE lab_memberships; DROP TABLE feishu_library_sources; DROP TABLE feishu_previews; DROP TABLE feishu_connections; DROP TABLE feishu_oauth_states; DROP TABLE research_agent_bindings; DROP TABLE research_file_pages; DROP TABLE research_file_versions; DROP TABLE research_files; DROP TABLE research_collections; DROP TABLE installed_skill_uses; DROP TABLE installed_skill_versions; DROP TABLE installed_skills; DROP TABLE social_groups; DROP TABLE personal_work_participants; DROP TABLE personal_work_tasks; DROP TABLE capability_publications; DELETE FROM schema_migrations WHERE version>=20')
   const tables=s.db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(r=>String(r.name)),hashes=()=>Object.fromEntries(tables.map(t=>[t,createHash('sha256').update(JSON.stringify(s.db.prepare(`SELECT * FROM ${t} ${t==='schema_migrations'?'WHERE version<=19':''} ORDER BY rowid`).all())).digest('hex')]))
-  const before=hashes();migrate(s.db);migrate(s.db);expect(hashes()).toEqual(before);expect(s.db.prepare('SELECT max(version) v FROM schema_migrations').get()!.v).toBe(55);expect(s.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+  const before=hashes();migrate(s.db);migrate(s.db);expect(hashes()).toEqual(before);expect(s.db.prepare('SELECT max(version) v FROM schema_migrations').get()!.v).toBe(56);expect(s.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
  })
 })

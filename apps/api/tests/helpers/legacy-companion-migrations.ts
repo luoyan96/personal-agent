@@ -1,5 +1,7 @@
 /** Use only when simulating a historical schema from a fully migrated fixture. */
 export const rewindCompanionMigrations = `
+  DROP TABLE task_chain_points;
+  DROP TABLE task_chains;
   DROP TABLE team_task_nodes;
   ALTER TABLE assistant_topics DROP COLUMN context;
   DROP TABLE assistant_topic_entries;

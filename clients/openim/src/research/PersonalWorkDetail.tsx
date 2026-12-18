@@ -7,6 +7,7 @@ import { useResearchStore } from "./store";
 import { usePersonalOperation } from "./usePersonalOperation";
 import { useWorkspaceConversation, workspaceApi } from "./workspace-api";
 import SafeMessageMarkdown from "./SafeMessageMarkdown";
+import { TaskExecutionRecords } from "./TaskExecutionRecords";
 
 import { workspaceStatusLabel, workspaceMemberLabel } from "./workspace-labels";
 export { workspaceStatusLabel, workspaceMemberLabel } from "./workspace-labels";
@@ -135,6 +136,7 @@ export function PersonalWorkDetail({
             <SafeMessageMarkdown text={task.goal || "尚未填写目标"} />
           </div>
         ))}
+      {!embedded && !task.personalTodo && <TaskExecutionRecords taskId={taskId} scope="personal" />}
       <h3>负责人和成员</h3>
       <div className="workspace-member-list">
         <p>

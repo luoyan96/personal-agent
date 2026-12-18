@@ -525,3 +525,42 @@
   p { white-space: pre-wrap; }
   .companion-learning { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 }
+
+.task-chain-card {
+  margin: 4px 0 12px;
+  padding: 14px 16px;
+  border: 1px solid #dbe5ec;
+  border-radius: 10px;
+  background: #f8fafc;
+  min-width: 0;
+}
+
+.task-chain-card-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  h4 { margin: 0; font-size: 14px; font-weight: 600; }
+  p { margin: 4px 0 0; }
+}
+
+.task-chain-browser { margin-top: 10px; }
+.task-chain-row .topic-actions { margin-top: 8px; }
+
+.task-chain-detail {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  margin-top: 10px;
+}
+
+.task-chain-goal { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.task-chain-node {
+  min-width: 0;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid #e6edf1;
+  > summary { cursor: pointer; overflow-wrap: anywhere; }
+}

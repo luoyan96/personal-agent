@@ -14,6 +14,7 @@ import {hasLabMembership,teamLabId} from './lab-access.js'
 import {planTasks, researchWorkspace} from './research-team.js'
 import { pendingHandoff } from './task-handoffs.js'
 import { TeamTaskTree, teamTaskTreeCommands, type TeamTaskTreeCommand } from './team-task-tree.js'
+import { recordTeamTaskChainPoint, type TeamTaskChainPointInput } from './task-chain.js'
 
 export const authorizedPlanSources=`NOT EXISTS(SELECT 1 FROM reuse_denials rd WHERE rd.target_kind='plan' AND rd.target_id=plans.id AND rd.member_id=plans.owner_id) AND NOT EXISTS (SELECT 1 FROM execution_jobs j,json_each(j.request_json,'$.inputs') ref
  LEFT JOIN artifacts f ON f.id=json_extract(ref.value,'$.id') LEFT JOIN tasks source ON source.id=f.task_id
@@ -183,9 +184,15 @@ export class Collaboration {
     this.db.prepare('UPDATE assignments SET status=?,version=?,document=? WHERE id=?').run(a.status, a.version, encode(a), a.id)
     this.db.prepare('INSERT INTO assignment_versions VALUES (?,?,?)').run(a.id,a.version,encode(a))
   }
-  event(task: TaskModel, kind: string, summary?: string) {
+  event(task: TaskModel, kind: string, summary?: string): string {
     const event = TaskEvent.parse({ id: id(), taskId: task.id, actor: { kind: 'member', memberId: this.actor.id }, kind, resourceVersion: task.version, timestamp: now(), summary: summary ?? `Task ${kind}` })
     this.db.prepare('INSERT INTO task_events(id,task_id,document) VALUES (?,?,?)').run(event.id, task.id, encode(event))
+    return event.id
+  }
+  recordTaskChain(task: TaskModel, change: Pick<TeamTaskChainPointInput, 'action' | 'fromStatus' | 'sourceKind' | 'sourceId' | 'sourceVersion' | 'detail'>): string {
+    return recordTeamTaskChainPoint(this.db, {
+      planId: task.planId, actorId: this.actor.id, taskId: task.id, toStatus: task.status, ...change,
+    })
   }
   outbox(task: TaskModel, kind: string, payload: Record<string,unknown> = {taskId:task.id}) {
     this.coordination.active(task)
@@ -444,6 +451,7 @@ export class Collaboration {
       if (!plan.proposedItems.length) fail('VALIDATION_ERROR')
       for(const item of plan.proposedItems) if(item.allocation.kind==='public_agent'){if(item.allocation.humanLeadId!==this.actor.id)fail('FORBIDDEN');if(!item.allocation.capability||!item.budget)fail('CAPABILITY_UNAVAILABLE');new AiService(this,this.execution?.enabled??false,this.execution?.model??'deepseek-v4-flash').available(item.allocation.capability)}
       const mapping = new Map(plan.proposedItems.map(item => [item.id, id()]))
+      const confirmedPoints: { task: TaskModel; eventId: string }[] = []
       for (const [index, item] of plan.proposedItems.entries()) {
         const own = item.allocation.kind === 'self' || item.allocation.kind === 'public_agent'
         // The plan-level outcome has no task field; the closing step carries it so the workspace still shows it.
@@ -458,10 +466,13 @@ export class Collaboration {
         new ReuseService(this).copy('plan',task.planId,'task',task.id)
         if (own) this.createAssignment(task, 'self', this.actor.id, item.deliverable, item.schedule)
         if (item.allocation.kind === 'invitation') { this.createAssignment(task, 'invitation', item.allocation.memberId, item.deliverable, item.schedule); this.outbox(task, 'invitation_created') }
-        this.event(task, 'confirmed')
+        confirmedPoints.push({ task, eventId: this.event(task, 'confirmed') })
       }
       for(const taskId of mapping.values()) this.coordination.edges(this.task(taskId))
       plan.status = 'confirmed'; plan.version++; this.savePlan(plan)
+      for (const { task, eventId } of confirmedPoints) this.recordTaskChain(task, {
+        action: 'confirmed', fromStatus: null, sourceKind: 'task_event', sourceId: eventId, sourceVersion: task.version, detail: '任务确认',
+      })
       for(const item of plan.proposedItems) if(item.allocation.kind==='public_agent' && item.allocation.capability && item.budget){
         const taskId=mapping.get(item.id)!
         const a=this.db.prepare('SELECT document FROM assignments WHERE task_id=?').get(taskId)!
@@ -486,16 +497,19 @@ export class Collaboration {
     invite: ({ params, body }) => {
       const task = this.task(params.id); this.checkVersion(task.version, body.expectedVersion)
       this.validateInvitation(task, body.memberId, body.schedule)
+      const beforeStatus = task.status
       const assignment = this.createAssignment(task, 'invitation', body.memberId, body.scope, body.schedule)
       task.status = 'awaiting_acceptance'; task.version++; task.updatedAt = now(); this.saveTask(task)
       // Switch off open claims while a specific invitation is pending.
       this.db.prepare('UPDATE tasks SET claimable=0 WHERE id=?').run(task.id)
-      this.event(task, 'invited'); this.outbox(task, 'invitation_created')
+      const eventId = this.event(task, 'invited'); this.outbox(task, 'invitation_created')
+      this.recordTaskChain(task, { action: 'invited', fromStatus: beforeStatus, sourceKind: 'task_event', sourceId: eventId, sourceVersion: task.version, detail: '邀请承接' })
       return { data: assignment }
     },
     cancelInvitation: ({ params, body }) => {
       const task = this.task(params.id); this.checkVersion(task.version, body.expectedVersion)
       if (task.status !== 'awaiting_acceptance') fail('INVALID_STATE')
+      const beforeStatus = task.status
       const pending = this.db.prepare("SELECT document FROM assignments WHERE task_id=? AND status='pending'").get(task.id)
       if (!pending) fail('INVALID_STATE')
       const offer = Assignment.parse(JSON.parse(String(pending.document))),handoff=pendingHandoff(this.db,task.id)
@@ -515,7 +529,8 @@ export class Collaboration {
       if(handoff)this.db.prepare("UPDATE task_handoffs SET status='cancelled' WHERE offer_id=?").run(offer.id)
       this.db.prepare("DELETE FROM task_access WHERE task_id=? AND member_id=? AND access='summary'").run(task.id,offer.memberId!)
       this.coordination.stopDispatch(task.id)
-      task.version++; task.updatedAt = now(); this.saveTask(task); this.event(task, 'invitation_cancelled')
+      task.version++; task.updatedAt = now(); this.saveTask(task); const eventId = this.event(task, 'invitation_cancelled')
+      this.recordTaskChain(task, { action: 'invitation_cancelled', fromStatus: beforeStatus, sourceKind: 'task_event', sourceId: eventId, sourceVersion: task.version, detail: '取消邀请' })
       return { data: this.actions(task) }
     },
     invitationDecision: ({ params, body }) => {
@@ -524,6 +539,7 @@ export class Collaboration {
       const row = this.taskRow(assignment.taskId); this.checkVersion(Number(row.version), body.expectedTaskVersion)
       if (assignment.status !== 'pending' || row.status !== 'awaiting_acceptance' || row.lead_id) fail('INVALID_STATE')
       const task = Task.parse(JSON.parse(String(this.db.prepare('SELECT document FROM tasks WHERE id=?').get(assignment.taskId)!.document)))
+      const beforeStatus = task.status
       const handoff=pendingHandoff(this.db,task.id)
       this.db.prepare('INSERT INTO invitation_decisions VALUES (?,?,?,?,?,?,?)').run(assignment.id, this.actor.id, assignment.version, task.version, body.decision, body.comment, now())
       assignment.status = body.decision; assignment.version++
@@ -542,7 +558,8 @@ export class Collaboration {
         if(![task.initiatorId,task.reviewerId,...task.participantIds].includes(String(handoff.from_member_id)))this.db.prepare("UPDATE task_access SET access='revoked' WHERE task_id=? AND member_id=?").run(task.id,handoff.from_member_id!)
         this.db.prepare('UPDATE task_handoffs SET status=? WHERE offer_id=?').run(body.decision,assignment.id)
       }
-      this.saveAssignment(assignment); task.version++; task.updatedAt = now(); this.saveTask(task); this.event(task, body.decision)
+      this.saveAssignment(assignment); task.version++; task.updatedAt = now(); this.saveTask(task); const eventId = this.event(task, body.decision)
+      this.recordTaskChain(task, { action: body.decision, fromStatus: beforeStatus, sourceKind: 'task_event', sourceId: eventId, sourceVersion: task.version, detail: body.decision === 'accepted' ? '接受邀请' : '拒绝邀请' })
       return { data: assignment }
     },
     claim: ({ params, body }) => {
@@ -551,25 +568,30 @@ export class Collaboration {
       this.checkVersion(Number(row.version), body.expectedVersion)
       if (row.status !== 'awaiting_acceptance' || this.db.prepare("SELECT id FROM assignments WHERE task_id=? AND status='pending'").get(params.id)) fail('INVALID_STATE')
       const task = Task.parse(JSON.parse(String(this.db.prepare('SELECT document FROM tasks WHERE id=?').get(params.id)!.document)))
+      const beforeStatus = task.status
       const summary = TaskSummary.parse(JSON.parse(String(this.db.prepare('SELECT summary_document FROM tasks WHERE id=?').get(task.id)!.summary_document)))
       const schedule={...summary.schedule,committed:body.committed??null};this.validateSchedule(schedule,true)
       const assignment = this.createAssignment(task, 'claim', this.actor.id, summary.deliverable, schedule)
       task.schedule=schedule
       task.leadId = this.actor.id
       this.coordination.acceptedState(task)
-      task.version++; task.updatedAt = now(); this.saveTask(task); this.event(task, 'claimed')
+      task.version++; task.updatedAt = now(); this.saveTask(task); const eventId = this.event(task, 'claimed')
+      this.recordTaskChain(task, { action: 'claimed', fromStatus: beforeStatus, sourceKind: 'task_event', sourceId: eventId, sourceVersion: task.version, detail: '承接任务' })
       return { data: assignment }
     },
     start: ({ params, body }) => {
       const task = this.task(params.id); this.checkVersion(task.version, body.expectedVersion)
       if (!['ready', 'changes_requested'].includes(task.status)) fail('INVALID_STATE')
+      const beforeStatus = task.status
       this.coordination.runnable(task,true)
-      task.status = 'in_progress'; task.version++; task.updatedAt = now(); this.saveTask(task); this.event(task, 'started')
+      task.status = 'in_progress'; task.version++; task.updatedAt = now(); this.saveTask(task); const eventId = this.event(task, 'started')
+      this.recordTaskChain(task, { action: 'started', fromStatus: beforeStatus, sourceKind: 'task_event', sourceId: eventId, sourceVersion: task.version, detail: '开始任务' })
       return { data: this.actions(task) }
     },
     submit: ({ params, body }) => {
       const task = this.task(params.id); this.checkVersion(task.version, body.expectedVersion)
       if (!['in_progress', 'changes_requested'].includes(task.status)) fail('INVALID_STATE')
+      const beforeStatus = task.status
       this.coordination.runnable(task,true)
       this.coordination.attachments(task.id,body.artifactRefs)
       for(const source of body.sources.filter(s=>s.kind==='artifact')) if(!body.artifactRefs.includes(source.locator)) fail('VALIDATION_ERROR')
@@ -579,6 +601,7 @@ export class Collaboration {
       this.db.prepare('INSERT INTO deliverables VALUES (?,?,?,?,?)').run(delivery.id, task.id, revision, 1, encode(delivery))
       for(const artifactId of delivery.artifactRefs) this.db.prepare('INSERT INTO deliverable_artifacts VALUES (?,?,?)').run(delivery.id,artifactId,this.coordination.artifact(artifactId).model.version)
       task.status = 'in_review'; task.version++; task.updatedAt = now(); this.saveTask(task); this.event(task, 'submitted')
+      this.recordTaskChain(task, { action: 'submitted', fromStatus: beforeStatus, sourceKind: 'deliverable', sourceId: delivery.id, sourceVersion: delivery.version, detail: '提交交付' })
       return { data: delivery }
     },
     review: ({ params, body }) => {
@@ -587,15 +610,16 @@ export class Collaboration {
       this.checkVersion(delivery.revision, body.revision)
       const latest = Number(this.db.prepare('SELECT MAX(revision) n FROM deliverables WHERE task_id=?').get(task.id)!.n)
       if (delivery.revision !== latest || task.status !== 'in_review' || delivery.review) fail('INVALID_STATE')
+      const beforeStatus = task.status
       this.coordination.runnable(task)
       delivery.review = { decision: body.decision, reviewerId: this.actor.id, revision: body.revision, comment: body.comment, at: now() }; delivery.version++
       this.db.prepare('INSERT INTO reviews VALUES (?,?,?,?)').run(delivery.id, delivery.revision, this.actor.id, encode(delivery.review))
       this.db.prepare('UPDATE deliverables SET version=?,document=? WHERE id=?').run(delivery.version, encode(delivery), delivery.id)
       task.status = body.decision === 'accepted' ? 'completed' : 'changes_requested'; task.version++; task.updatedAt = now(); this.saveTask(task); this.event(task, 'reviewed')
+      this.recordTaskChain(task, { action: 'reviewed', fromStatus: beforeStatus, sourceKind: 'deliverable', sourceId: delivery.id, sourceVersion: delivery.version, detail: body.decision === 'accepted' ? '评审通过' : '退回修改' })
       if (body.comment?.trim()) enqueueFeedback(this.db, this.actor.id, this.labId, '', 'review', delivery.id)
       if(body.decision==='changes_requested') this.coordination.impact(task,'review_returned')
       return { data: delivery }
     },
   }
 }
-

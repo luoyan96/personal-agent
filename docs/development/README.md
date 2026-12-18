@@ -35,6 +35,7 @@
 ## 现行模块说明
 
 - 记忆与话题：[框架总纲](../framework.md)、[未决问题](../open-questions.md)。
+- 任务链：[任务链 v1](../task-chain-v1.md) 的记录、读取、权限与当前边界。
 - 群助理、个人助理和工作台的装配与权限见[助理规则与实际调用](assistant-rules.md)。
 - 个人助理接续、权限和兼容数据见[权限核对](owner-permissions.md)与[个人偏好迁移](personal-preference-migration.md)。
 - 从任务使用资料或进入工作台，先看[使用指南](../first-use.md)中的入口和[系统架构](../architecture.md)中的边界。

@@ -65,8 +65,8 @@ export class Coordination {
       if (p.expectedTaskVersion !== task.version) { p.status='superseded'; p.version++; this.saveProposal(p) }
     }
   }
-  touch(task: TaskModel, kind: string, summary?: string) {
-    task.version++; task.updatedAt=now(); this.c.saveTask(task); this.c.event(task,kind,summary)
+  touch(task: TaskModel, kind: string, summary?: string): string {
+    task.version++; task.updatedAt=now(); this.c.saveTask(task); return this.c.event(task,kind,summary)
   }
   edges(task: TaskModel) {
     this.db.prepare('DELETE FROM task_dependencies WHERE task_id=?').run(task.id)
@@ -138,6 +138,7 @@ export class Coordination {
   readonly handlers: { [K in CoordinationCommand]: (r: RequestFor<K>)=>unknown } = {
     proposeChange: ({params,body}) => {
       const t=this.c.task(params.id);this.c.checkVersion(t.version,body.expectedVersion)
+      const beforeStatus=t.status
       if (!t.leadId || this.db.prepare("SELECT 1 FROM change_proposals WHERE task_id=? AND status='pending'").get(t.id)) fail('INVALID_STATE')
       if (body.proposedLeadId && body.proposedLeadId!==t.leadId) fail('NOT_IMPLEMENTED')
       if (Number(this.db.prepare('SELECT count(*) n FROM change_proposals WHERE task_id=?').get(t.id)!.n)>=100) fail('VALIDATION_ERROR')
@@ -148,7 +149,11 @@ export class Coordination {
       this.db.prepare('INSERT INTO change_proposals VALUES (?,?,?,?,?)').run(p.id,t.id,p.status,p.version,encode(p))
       this.db.prepare('INSERT INTO change_decisions VALUES (?,?,?)').run(p.id,this.c.actor.id,encode(p.decisions[0]))
       this.touch(t,'change_proposed');this.c.outbox(t,'change_proposed')
-      if (p.requiredMemberIds.length===1) this.apply(p,t)
+      this.c.recordTaskChain(t, {action:'change_proposed', fromStatus:beforeStatus, sourceKind:'change_proposal', sourceId:p.id, sourceVersion:p.version, detail:'提出任务变更'})
+      if (p.requiredMemberIds.length===1) {
+        this.apply(p,t)
+        this.c.recordTaskChain(t, {action:'change_decided', fromStatus:beforeStatus, sourceKind:'change_proposal', sourceId:p.id, sourceVersion:p.version, detail:'变更已通过'})
+      }
       return {data:p}
     },
     decideChange: ({params,body}) => {
@@ -156,16 +161,20 @@ export class Coordination {
       if (p.status==='superseded') fail('VERSION_CONFLICT')
       if (p.status!=='pending' || p.decisions.some(d=>d.memberId===this.c.actor.id)) fail('INVALID_STATE')
       this.c.checkVersion(t.version,p.expectedTaskVersion)
+      const beforeStatus=t.status
       const d={memberId:this.c.actor.id,decision:body.decision,at:now()};p.decisions.push(d);p.version++
       this.db.prepare('INSERT INTO change_decisions VALUES (?,?,?)').run(p.id,this.c.actor.id,encode(d))
-      if (body.decision==='declined') {p.status='declined';this.saveProposal(p);this.touch(t,'change_decided')}
-      else if (p.requiredMemberIds.every(id=>p.decisions.some(d=>d.memberId===id && d.decision==='accepted'))) this.apply(p,t)
+      let decided=false
+      if (body.decision==='declined') {p.status='declined';this.saveProposal(p);this.touch(t,'change_decided');decided=true}
+      else if (p.requiredMemberIds.every(id=>p.decisions.some(d=>d.memberId===id && d.decision==='accepted'))) {this.apply(p,t);decided=true}
       else this.saveProposal(p)
+      if (decided) this.c.recordTaskChain(t, {action:'change_decided', fromStatus:beforeStatus, sourceKind:'change_proposal', sourceId:p.id, sourceVersion:p.version, detail:body.decision==='declined'?'变更被拒绝':'变更已通过'})
       return {data:p}
     },
     withdraw: ({params,body}) => {
       const t=this.c.task(params.id);this.c.checkVersion(t.version,body.expectedVersion)
       if (t.status==='completed') fail('INVALID_STATE')
+      const beforeStatus=t.status
       if (body.transferToMemberId) {
         this.c.member(body.transferToMemberId)
         if (body.transferToMemberId===this.c.actor.id || this.db.prepare("SELECT 1 FROM task_access WHERE task_id=? AND member_id=? AND access='revoked'").get(t.id,body.transferToMemberId)) fail('FORBIDDEN')
@@ -182,25 +191,32 @@ export class Coordination {
         this.c.grant(t.id,this.c.actor.id,'full')
         this.db.prepare("UPDATE tasks SET summary_document=json_set(summary_document,'$.deliverable',?,'$.summary',?,'$.schedule',json(?)) WHERE id=?").run(body.remainingScope,body.remainingScope,encode(schedule),t.id)
       }
-      this.touch(t,'withdrawn',body.reason);this.c.event(t,'withdrawn',body.remainingScope);this.impact(t,'withdrawn')
+      const eventId=this.touch(t,'withdrawn',body.reason);this.c.event(t,'withdrawn',body.remainingScope);this.impact(t,'withdrawn')
+      this.c.recordTaskChain(t, {action:'withdrawn', fromStatus:beforeStatus, sourceKind:'task_event', sourceId:eventId, sourceVersion:t.version, detail:'退出任务'})
       if (body.transferToMemberId) this.c.outbox(t,'transfer_invitation_created',{taskId:t.id,requestedBy:this.c.actor.id})
       return {data:{taskId:t.id,taskVersion:t.version,status:'withdrawn'}}
     },
     revokeAccess: ({params,body}) => {
       const t=this.c.task(params.id);this.c.checkVersion(t.version,body.expectedVersion)
+      const beforeStatus=t.status
       if ([t.initiatorId,t.reviewerId].includes(body.memberId)) fail('FORBIDDEN')
       this.c.member(body.memberId)
       if (t.status==='cancelled') fail('INVALID_STATE')
-      this.endMember(t,body.memberId,'cancelled');this.touch(t,'access_revoked',body.reason);this.impact(t,'access_revoked');return {data:this.c.actions(t)}
+      this.endMember(t,body.memberId,'cancelled');const eventId=this.touch(t,'access_revoked',body.reason);this.impact(t,'access_revoked')
+      this.c.recordTaskChain(t, {action:'access_revoked', fromStatus:beforeStatus, sourceKind:'task_event', sourceId:eventId, sourceVersion:t.version, detail:'撤回成员权限'})
+      return {data:this.c.actions(t)}
     },
     cancelTask: ({params,body}) => {
       const t=this.c.task(params.id);this.c.checkVersion(t.version,body.expectedVersion);this.active(t)
       if(t.status==='completed') fail('INVALID_STATE')
+      const beforeStatus=t.status
       for (const row of this.db.prepare("SELECT document FROM assignments WHERE task_id=? AND status IN ('pending','accepted')").all(t.id)) {const a=Assignment.parse(JSON.parse(String(row.document)));a.status='cancelled';a.version++;this.c.saveAssignment(a)}
       this.db.prepare("UPDATE task_access SET access='revoked' WHERE task_id=? AND member_id!=?").run(t.id,t.initiatorId)
       this.db.prepare("UPDATE task_handoffs SET status='cancelled' WHERE task_id=? AND status='pending'").run(t.id)
       this.db.prepare('UPDATE tasks SET claimable=0 WHERE id=?').run(t.id)
-      t.status='cancelled';t.blocker=null;this.touch(t,'cancelled',body.reason);this.stopDispatch(t.id);this.impact(t,'cancelled');return {data:this.c.actions(t)}
+      t.status='cancelled';t.blocker=null;const eventId=this.touch(t,'cancelled',body.reason);this.stopDispatch(t.id);this.impact(t,'cancelled')
+      this.c.recordTaskChain(t, {action:'cancelled', fromStatus:beforeStatus, sourceKind:'task_event', sourceId:eventId, sourceVersion:t.version, detail:'取消任务'})
+      return {data:this.c.actions(t)}
     },
     upload: ({body}) => {
       const t=this.c.task(body.taskId);this.c.checkVersion(t.version,body.expectedVersion)

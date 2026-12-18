@@ -320,4 +320,137 @@ describe('B1 A1–A5: two real HTTP processes, file SQLite, real passwords', () 
     expect(denied.status).not.toBe(0)
     for (const account of accounts) expect(denied.stdout + denied.stderr).not.toContain(account.password)
   }, 20000)
+  it('task chain records plan confirmation, invitations, submission and review in one ordered log', async () => {
+    const { plan, taskIds } = await createConfirmed([item('invitation')])
+    const taskId = taskIds[0]!
+    type Point = { action: string; node_ref: string; from_status: string | null; to_status: string | null; source_kind: string; source_id: string; source_version: number }
+    const chainId = () => String((db.prepare('SELECT id FROM task_chains WHERE unit_id=?').get(plan.id) as { id: string }).id)
+    const points = () => db.prepare('SELECT action,node_ref,from_status,to_status,source_kind,source_id,source_version FROM task_chain_points WHERE chain_id=? ORDER BY seq').all(chainId()) as Point[]
+    expect(db.prepare('SELECT scope,owner_id,source_version FROM task_chains WHERE id=?').get(chainId())).toMatchObject({ scope: 'lab', owner_id: 'member_A', source_version: 2 })
+    expect(points()).toMatchObject([{ action: 'confirmed', node_ref: taskId, from_status: null, to_status: 'awaiting_acceptance', source_kind: 'task_event', source_version: 1 }])
+    const original = (await detail(taskId)).task
+    expect((await request('cancelInvitation', { client: clients.A, params: { id: taskId }, body: { expectedVersion: original.version } })).status).toBe(200)
+    const cancelled = (await detail(taskId)).task
+    expect((await request('invite', { client: clients.A, params: { id: taskId }, body: { memberId: 'member_B', scope: 'Public offered text checklist', schedule, expectedVersion: cancelled.version } })).status).toBe(201)
+    await accept(taskId)
+    let task = (await detail(taskId, clients.B)).task
+    expect((await request('start', { client: clients.B, params: { id: taskId }, body: { expectedVersion: task.version } })).status).toBe(200)
+    task = (await detail(taskId, clients.B)).task
+    const first = await request('submit', { client: clients.B, params: { id: taskId }, body: { expectedVersion: task.version, summary: 'Synthetic chain evidence v1', artifactRefs: [], sources: [] } })
+    expect(first.status).toBe(201)
+    task = (await detail(taskId)).task
+    expect((await request('review', { client: clients.A, params: { id: first.value.data.id }, body: { expectedVersion: 1, expectedTaskVersion: task.version, revision: 1, decision: 'changes_requested', comment: 'Add missing evidence' } })).status).toBe(200)
+    task = (await detail(taskId, clients.B)).task
+    const second = await request('submit', { client: clients.B, params: { id: taskId }, body: { expectedVersion: task.version, summary: 'Synthetic chain evidence v2', artifactRefs: [], sources: [] } })
+    expect(second.status).toBe(201)
+    task = (await detail(taskId)).task
+    expect((await request('review', { client: clients.A, params: { id: second.value.data.id }, body: { expectedVersion: 1, expectedTaskVersion: task.version, revision: 2, decision: 'accepted', comment: 'Meets synthetic criteria' } })).status).toBe(200)
+    const recorded = points()
+    expect(recorded.map(point => point.action)).toEqual(['confirmed', 'invitation_cancelled', 'invited', 'accepted', 'started', 'submitted', 'reviewed', 'submitted', 'reviewed'])
+    expect(recorded[1]).toMatchObject({ from_status: 'awaiting_acceptance', to_status: 'unassigned' })
+    expect(recorded[3]).toMatchObject({ from_status: 'awaiting_acceptance', to_status: 'ready' })
+    expect(recorded[5]).toMatchObject({ source_kind: 'deliverable', source_id: first.value.data.id, source_version: 1, to_status: 'in_review' })
+    expect(recorded[6]).toMatchObject({ source_kind: 'deliverable', source_id: first.value.data.id, source_version: 2, to_status: 'changes_requested' })
+    expect(recorded[8]).toMatchObject({ source_kind: 'deliverable', source_id: second.value.data.id, source_version: 2, to_status: 'completed' })
+    const view = await request('taskChain', { client: clients.A, params: { id: chainId() } })
+    expect(view.status).toBe(200)
+    const viewPoints = view.value.data.route.points
+    expect(viewPoints.find(point => point.action === 'submitted')!.contentRefs).toMatchObject([{ kind: 'deliverable', id: first.value.data.id, label: '交付 v1', version: 1 }])
+    expect(viewPoints.filter(point => point.action === 'reviewed').map(point => point.contentRefs)).toMatchObject([
+      [{ kind: 'review', id: first.value.data.id, label: '修改意见' }],
+      [{ kind: 'review', id: second.value.data.id, label: '验收意见' }],
+    ])
+  })
+  it('task chain records a member claim as the transition to ready', async () => {
+    const { plan, taskIds } = await createConfirmed([item('claim')])
+    const taskId = taskIds[0]!
+    expect((await request('claim', { client: clients.B, params: { id: taskId }, body: { expectedVersion: 1 } })).status).toBe(200)
+    const recorded = db.prepare('SELECT action,node_ref,from_status,to_status FROM task_chain_points WHERE chain_id=(SELECT id FROM task_chains WHERE unit_id=?) ORDER BY seq').all(plan.id)
+    expect(recorded).toMatchObject([
+      { action: 'confirmed', node_ref: taskId, from_status: null, to_status: 'awaiting_acceptance' },
+      { action: 'claimed', node_ref: taskId, from_status: 'awaiting_acceptance', to_status: 'ready' },
+    ])
+  })
+  it('a task chain write failure rolls back tasks and plan confirmation', async () => {
+    const draft = await request('createPlan', { client: clients.A, body: planInput() })
+    expect(draft.status).toBe(201)
+    const planId = draft.value.data.id
+    db.exec("CREATE TRIGGER synthetic_fail_task_chain BEFORE INSERT ON task_chain_points BEGIN SELECT RAISE(ABORT,'synthetic chain failure'); END")
+    try {
+      const failed = await request('confirmPlan', { client: clients.A, params: { id: planId }, body: { expectedVersion: 1 } })
+      expect(failed.status).toBe(500)
+      expect(db.prepare('SELECT count(*) n FROM tasks WHERE plan_id=?').get(planId)!.n).toBe(0)
+      expect(db.prepare('SELECT count(*) n FROM task_chains WHERE unit_id=?').get(planId)!.n).toBe(0)
+    } finally { db.exec('DROP TRIGGER synthetic_fail_task_chain') }
+    expect((await request('confirmPlan', { client: clients.A, params: { id: planId }, body: { expectedVersion: 1 } })).status).toBe(200)
+  })
+  it('task chain reads follow the plan owner and live task ACL without exposing the plan goal', async () => {
+    const invited = item('invitation', 'chain_invited')
+    const dependent = item('self', 'chain_dependent'); dependent.dependencies = ['chain_invited']
+    const { plan, taskIds } = await createConfirmed([invited, dependent])
+    const taskId = taskIds[0]!
+    const chainId = String((db.prepare('SELECT id FROM task_chains WHERE unit_id=?').get(plan.id) as { id: string }).id)
+    const owner = await request('taskChain', { client: clients.A, params: { id: chainId } })
+    expect(owner.status).toBe(200)
+    expect(owner.value.data.header.goal).toBe('Owner-only planning notes')
+    expect(owner.value.data.route.nodes).toHaveLength(2)
+    expect(owner.value.data.route.nodes.every(node => !node.summaryOnly)).toBe(true)
+    expect(owner.value.data.route.edges).toMatchObject([{ from: taskId, to: taskIds[1]!, kind: 'depends_on' }])
+    const listedForB = await request('taskChains', { client: clients.B, query: { scope: 'lab', limit: 100 } })
+    expect(listedForB.value.data.some(chain => chain.id === chainId)).toBe(true)
+    const summary = await request('taskChain', { client: clients.B, params: { id: chainId } })
+    expect(summary.status).toBe(200)
+    expect(summary.value.data.header).toMatchObject({ title: null, goal: null })
+    expect(summary.value.data.route.nodes).toHaveLength(1)
+    expect(summary.value.data.route.nodes[0]).toMatchObject({ id: taskId, summaryOnly: true, displayStatus: 'pending' })
+    expect(summary.value.data.route.points).toEqual([])
+    await accept(taskId)
+    const full = await request('taskChain', { client: clients.B, params: { id: chainId } })
+    expect(full.status).toBe(200)
+    expect(full.value.data.header.goal).toBeNull()
+    expect(full.value.data.route.nodes).toHaveLength(1)
+    expect(full.value.data.route.nodes[0]).toMatchObject({ id: taskId, summaryOnly: false })
+    expect(full.value.data.route.nodes[0]!.status).toBe('ready')
+    expect(full.value.data.route.edges).toEqual([])
+    expect(full.value.data.route.points.map(point => point.action)).toEqual(['confirmed', 'accepted'])
+    expect(full.value.data.route.points.every(point => point.nodeRef === taskId)).toBe(true)
+    expect((await request('taskChain', { client: clients.C, params: { id: chainId } })).status).toBe(404)
+    expect((await request('taskChains', { client: clients.C, query: { scope: 'lab', limit: 100 } })).value.data.some(chain => chain.id === chainId)).toBe(false)
+    const task = (await detail(taskId)).task
+    expect((await request('revokeAccess', { client: clients.A, params: { id: taskId }, body: { expectedVersion: task.version, reason: 'Synthetic removal', memberId: 'member_B' } })).status).toBe(200)
+    expect((await request('taskChain', { client: clients.B, params: { id: chainId } })).status).toBe(404)
+    expect((await request('taskChain', { client: clients.A, params: { id: chainId } })).status).toBe(200)
+  })
+  it('pages task history after applying live visibility and excludes hidden dependencies and activity', async () => {
+    const hidden = item('self', 'hidden_source')
+    const shared = item('invitation', 'shared_target'); shared.dependencies = [hidden.id]
+    const {plan, taskIds} = await createConfirmed([hidden, shared])
+    const [hiddenId, sharedId] = taskIds as [string, string]
+    await accept(sharedId)
+    const chainId = String(db.prepare('SELECT id FROM task_chains WHERE unit_id=?').get(plan.id)!.id)
+    const before = await request('taskChain', {client: clients.B, params: {id: chainId}})
+    expect(before.value.data.route.nodes[0]!.dependsOn).toEqual([])
+    const insert = db.prepare(`INSERT INTO task_chain_points (id,chain_id,seq,occurred_at,actor_id,action,node_ref,source_kind,detail) VALUES (?,?,?,?,?,?,?,?,?)`)
+    const start = Number(db.prepare('SELECT MAX(seq) seq FROM task_chain_points WHERE chain_id=?').get(chainId)!.seq)
+    for (let n = 1; n <= 205; n++) insert.run(`shared_${n}`,chainId,start+n,'2026-12-18T01:00:00.000Z','member_B','started',sharedId,'task_event','Synthetic shared action')
+    const sharedView = await request('taskChain', {client: clients.B, params: {id: chainId}})
+    for (let n = 1; n <= 205; n++) insert.run(`hidden_${n}`,chainId,start+205+n,'2099-01-01T00:00:00.000Z','member_A','started',hiddenId,'task_event','Synthetic private action')
+    db.prepare('UPDATE task_chains SET updated_at=?,version=version+205 WHERE id=?').run('2099-01-01T00:00:00.000Z',chainId)
+    const page = await request('taskChain', {client: clients.B, params: {id: chainId}})
+    expect(page.status).toBe(200)
+    expect(page.value.data).toEqual(sharedView.value.data)
+    expect(page.value.data.route.points).toHaveLength(200)
+    expect(page.value.data.route.points.every(point=>point.nodeRef===sharedId)).toBe(true)
+    const nextBeforeSeq = page.value.data.route.nextBeforeSeq
+    expect(nextBeforeSeq).toBe(page.value.data.route.points[0]!.seq)
+    const older = await request('taskChain', {client: clients.B, params: {id: sharedId},query:{taskScope:'lab',beforeSeq:nextBeforeSeq,limit:200}})
+    expect(older.status).toBe(200)
+    expect(older.value.data.route.nextBeforeSeq).toBeNull()
+    expect(older.value.data.route.points.length + page.value.data.route.points.length).toBe(207)
+    expect(older.value.data.route.points.every(point=>point.seq<nextBeforeSeq!)).toBe(true)
+    expect((await request('taskChain',{client:clients.B,params:{id:hiddenId},query:{taskScope:'lab'}})).status).toBe(404)
+    const task = (await detail(sharedId)).task
+    expect((await request('revokeAccess',{client:clients.A,params:{id:sharedId}, body:{expectedVersion:task.version,reason:'Synthetic removal',memberId:'member_B'}})).status).toBe(200)
+    expect((await request('taskChain',{client:clients.B,params:{id:sharedId},query:{taskScope:'lab',beforeSeq:nextBeforeSeq}})).status).toBe(404)
+  })
 })

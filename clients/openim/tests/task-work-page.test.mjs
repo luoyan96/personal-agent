@@ -145,6 +145,7 @@ test("a personal to-do uses the task page completion action and bypasses deliver
   });
   const before = render();
   assert.equal(before.props["aria-label"], "个人待办");
+  assert.equal(nodes(before).some(node => node.type === "TaskExecutionRecords"), false);
   assert.doesNotMatch(renderText(before), /交付成果|验收标准|在工作台继续/);
   const complete = (tree) => nodes(tree).find(node => node.type === "Button" && node.props.children === "标为完成");
   complete(before).props.onClick();
@@ -155,6 +156,16 @@ test("a personal to-do uses the task page completion action and bypasses deliver
   assert.equal(complete(after), undefined);
   const legacy = await renderWorkPage({ kind: "personal", status: "ready", todo: true, allowedActions: ["cancel"] });
   assert.equal(complete(legacy), undefined);
+});
+
+test("actual team and personal work task pages expose one task-scoped execution record section", async () => {
+  for (const [kind, scope] of [["research", "lab"], ["personal", "personal"]]) {
+    const tree = await renderWorkPage({ kind, status: "ready" });
+    const record = nodes(tree).filter(node => node.type === "TaskExecutionRecords");
+    assert.equal(record.length, 1);
+    assert.equal(record[0].props.scope, scope);
+    assert.equal(record[0].props.taskId, "synthetic_task");
+  }
 });
 
 test("to-do excerpts show only the current authorized, unwithdrawn message", async () => {

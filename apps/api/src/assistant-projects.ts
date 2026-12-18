@@ -7,7 +7,7 @@ import type { Config } from './config.js'
 import { transaction } from './database.js'
 import { serviceFor } from './execution-worker.js'
 import { ApiError, fail } from './errors.js'
-import { createWork, personalWork, socialContactAllowed } from './workspace.js'
+import { createWork, personalWork, recordPersonalTaskActivation, socialContactAllowed } from './workspace.js'
 import { currentTurnText, abortChatCall } from './continuous-chat.js'
 import { isMessageRetracted } from './chat-message-actions.js'
 import { localInstant, parts } from './personal-time.js'
@@ -339,6 +339,7 @@ export function createAssistantProject(s:ChatService,raw:unknown,source:{turnId:
  const workDoc=decode<Record<string,unknown>>(workRow.document)
  s.db.prepare("UPDATE personal_work_tasks SET status='active',conversation_id=?,document=?,version=version+1,updated_at=? WHERE id=?").run(group.id,JSON.stringify(workDoc),at,work.id)
  s.db.prepare("UPDATE personal_work_participants SET status='accepted' WHERE task_id=?").run(work.id)
+ recordPersonalTaskActivation(s,work.id)
  const id=randomUUID()
  s.db.prepare('INSERT INTO assistant_projects VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,s.c.actor.id,work.id,source.turnId,source.conversationId,source.messageId,'active',projectCheck,at,1,JSON.stringify({...document,...(mandate?{trackingMandate:mandate}:{})}),at,at)
  for(const c of input.commitments)insertCommitment(s,id,{...c,phase:'work',parentCommitmentId:null,round:0},at)

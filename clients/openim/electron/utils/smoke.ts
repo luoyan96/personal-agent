@@ -1,6 +1,27 @@
 import { writeFileSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import type { WebContents } from "electron";
+
+export async function waitForSmokeRenderer(
+  contents: WebContents,
+  timeoutMs: number,
+) {
+  const deadline = performance.now() + timeoutMs;
+  let status = { uiReady: false, bridgeReady: false };
+  while (performance.now() < deadline) {
+    status = await contents.executeJavaScript(`({
+      uiReady: Boolean(document.querySelector('input, #chat-container, .ant-alert')),
+      bridgeReady: Boolean(window.electronAPI && typeof window.electronAPI.getPlatform === 'function')
+    })`);
+    if (status.uiReady && status.bridgeReady) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(
+    `Renderer or native SDK bridge did not initialize (uiReady=${status.uiReady}, bridgeReady=${status.bridgeReady})`,
+  );
+}
+
 let failed = false;
 export function smokeProgress(stage: string) {
   if (process.env.OPENIM_SMOKE_TEST !== "1" || failed) return;

@@ -6,6 +6,8 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import vm from 'node:vm';
+import ts from 'typescript';
 import { verifyWorkspaceLinks, verifyWorkspaceOutputs, verifyBuilderToolchain, runtimeEntryFiles, verifyArchiveEntries, runPnpm } from '../scripts/workspace-build.mjs';
 
 test('DeepChat installer branding retains the shipped NSIS identity, package and updater cache', () => {
@@ -159,4 +161,46 @@ test('a fresh monorepo install skips standalone Husky without looking for Git in
   const script=f.put('clients/openim/scripts/prepare-hooks.mjs',readFileSync(path.join(client,'scripts/prepare-hooks.mjs'),'utf8'));
   const result=spawnSync(process.execPath,[script],{cwd:f.client,encoding:'utf8',env:{...process.env,CI:'',HUSKY:''}});
   assert.equal(result.status,0,result.stderr);assert.match(result.stdout,/Skip standalone Husky setup/);
+});
+
+function smokeFixture() {
+  let elapsed = 0;
+  const module = { exports: {} };
+  const source = readFileSync(new URL('../electron/utils/smoke.ts', import.meta.url), 'utf8');
+  vm.runInNewContext(ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText, {
+    module,
+    exports: module.exports,
+    require: createRequire(import.meta.url),
+    performance: { now: () => elapsed },
+    setTimeout: (callback, ms) => { elapsed += ms; callback(); },
+  });
+  const renderer = (uiReady, bridgeReady) => ({
+    executeJavaScript: async (script) => vm.runInNewContext(script, {
+      document: { querySelector: (selector) => {
+        assert.equal(selector, 'input, #chat-container, .ant-alert');
+        return uiReady(elapsed) ? {} : null;
+      } },
+      window: { electronAPI: bridgeReady(elapsed) ? { getPlatform() {} } : {} },
+    }),
+  });
+  return { poll: module.exports.waitForSmokeRenderer, renderer, elapsed: () => elapsed };
+}
+
+test('Windows smoke polling accepts a slow renderer only when both the UI and bridge are ready', async () => {
+  const f = smokeFixture();
+  await f.poll(f.renderer(ms => ms >= 5000, ms => ms >= 6200), 25_000);
+  assert.equal(f.elapsed(), 6200);
+});
+
+test('smoke polling times out when either UI or bridge is missing and reports both checks', async () => {
+  for (const [uiReady, bridgeReady] of [[true, false], [false, true]]) {
+    const f = smokeFixture();
+    await assert.rejects(
+      f.poll(f.renderer(() => uiReady, () => bridgeReady), 25_000),
+      new RegExp(`uiReady=${uiReady}, bridgeReady=${bridgeReady}`),
+    );
+    assert.equal(f.elapsed(), 25_000);
+  }
 });

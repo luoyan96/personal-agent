@@ -1,0 +1,85 @@
+import type { TaskChainContentRef, TaskChainPoint } from "@research-agent-platform/contracts";
+import { UserOutlined } from "@ant-design/icons";
+import OIMAvatar from "@/components/OIMAvatar";
+import { useContactStore, useConversationStore, useUserStore } from "@/store";
+import { useResearchStore } from "./store";
+import "./task-chain-records.scss";
+
+const rawStatusLabel: Record<string, string> = {
+  proposed: "待开始", unassigned: "待承接", awaiting_acceptance: "待承接",
+  ready: "待开始", in_progress: "进行中", running: "进行中", in_review: "待审阅",
+  awaiting_review: "待审阅", changes_requested: "待修改", completed: "已完成",
+  cancelled: "已取消", blocked: "阻塞",
+};
+
+const contentKindLabel: Record<TaskChainContentRef["kind"], string> = {
+  deliverable: "交付", artifact: "附件", review: "评审", task_event: "任务事件",
+  change_proposal: "变更", message: "结果",
+};
+
+export function TaskChainPoints({ points, memberNames }: {
+  points: TaskChainPoint[];
+  memberNames?: Map<string, string>;
+}) {
+  const actor = useResearchStore(state => state.actor);
+  const contacts = useResearchStore(state => state.contacts);
+  const selfUserId = useResearchStore(state => state.sessionActorId === state.actor?.member.id ? state.session?.user?.userID : undefined);
+  const friends = useContactStore(state => state.friendList);
+  const conversations = useConversationStore(state => state.conversationList);
+  const self = useUserStore(state => state.selfInfo);
+  const names = new Map(memberNames);
+  const avatars = new Map<string, string>();
+  const byUser = new Map<string, string>();
+  for (const { userID, faceURL } of conversations) {
+    if (userID && faceURL) byUser.set(userID, faceURL);
+  }
+  for (const { userID, faceURL } of friends) {
+    if (faceURL) byUser.set(userID, faceURL);
+  }
+  for (const { contact, userID } of contacts) {
+    if (contact.identity.kind !== "human") continue;
+    const id = contact.identity.memberId;
+    if (!names.has(id)) names.set(id, contact.displayName);
+    const src = byUser.get(userID);
+    if (src) avatars.set(id, src);
+  }
+  if (actor) {
+    names.set(actor.member.id, actor.member.displayName);
+    if (selfUserId && self.userID === selfUserId && self.faceURL) avatars.set(actor.member.id, self.faceURL);
+  }
+  if (!points.length) return <p className="task-chain-muted">暂无可查看的执行记录。</p>;
+  return (
+    <ol className="task-chain-points">
+      {points.map(point => {
+        const name = point.actorId ? names.get(point.actorId) : undefined;
+        const label = name || (point.actorId ? "成员姓名暂不可读" : "操作者未记录");
+        const transition = point.fromStatus !== point.toStatus && (point.fromStatus || point.toStatus)
+          ? [point.fromStatus, point.toStatus].filter(Boolean).map(status => rawStatusLabel[status!] ?? status).join(" → ")
+          : null;
+        return (
+          <li key={point.id}>
+            <div className="task-chain-point-actor">
+              <span aria-hidden="true">
+                <OIMAvatar shape="circle" size={28} src={point.actorId ? avatars.get(point.actorId) : undefined}
+                  text={name ? Array.from(name).slice(-2).join("") : undefined} icon={name ? undefined : <UserOutlined />} />
+              </span>
+              <strong>{label}</strong>
+              <time dateTime={point.occurredAt}>{new Date(point.occurredAt).toLocaleString("zh-CN")}</time>
+            </div>
+            <p>{point.detail}</p>
+            {transition && <p className="task-chain-muted">{transition}</p>}
+            {point.contentRefs?.length ? (
+              <ul className="task-chain-content-refs">
+                {point.contentRefs.map(ref => (
+                  <li key={`${ref.kind}:${ref.id}:${ref.version ?? ""}`}>
+                    {contentKindLabel[ref.kind]}{ref.label ? `：${ref.label}` : ""}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+          </li>
+        );
+      })}
+    </ol>
+  );
+}

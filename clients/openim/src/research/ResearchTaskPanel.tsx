@@ -14,6 +14,7 @@ import { TaskArtifactDownload } from "./TaskArtifactDownload";
 import { usePersonalOperation } from "./usePersonalOperation";
 import { useResearchRead } from "./useResearchRead";
 import { workbenchTaskPath } from "./workbench-links";
+import { TaskExecutionRecords } from "./TaskExecutionRecords";
 
 export function ResearchTaskPanel({
   taskId,
@@ -220,6 +221,7 @@ export function ResearchTaskPanel({
             </Button>
           )}
         </Space>
+        {!embedded && <TaskExecutionRecords taskId={taskId} scope="lab" memberNames={new Map(Object.entries(people))} />}
       </div>
     );
   const { task, assignments, executions, deliverables, artifacts } = value;
@@ -268,6 +270,7 @@ export function ResearchTaskPanel({
             <strong>下一步</strong>
             <p>{teamNextStep(task, actor?.member.id)}</p>
           </div>
+          <TaskExecutionRecords taskId={taskId} scope="lab" memberNames={new Map(Object.entries(people))} />
         </>
       )}
       <p>

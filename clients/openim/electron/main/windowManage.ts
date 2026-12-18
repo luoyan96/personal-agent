@@ -7,7 +7,7 @@ import { getIsForceQuit } from "./appManage";
 import { registerShortcuts, unregisterShortcuts } from "./shortcutManage";
 import { initIMSDK } from "../utils/imsdk";
 import OpenIMSDKMain from "@openim/electron-client-sdk";
-import { smokeResult, smokeProgress } from "../utils/smoke";
+import { smokeResult, smokeProgress, waitForSmokeRenderer } from "../utils/smoke";
 import { getStore } from "./storeManage";
 import { validateResearchServiceUrl } from "../utils/researchService";
 import { desktopSessionCookie, startDesktopServer } from "../utils/desktopServer";
@@ -73,15 +73,11 @@ export function createMainWindow() {
     mainWindow.webContents.once("did-finish-load", async () => {
       smokeProgress("renderer-loaded");
       try {
-        let ready = false;
-        for (let attempt = 0; attempt < 40 && !ready; attempt++) {
-          ready = await mainWindow!.webContents.executeJavaScript(
-            "Boolean((document.querySelector('input') || document.querySelector('#chat-container') || document.querySelector('.ant-alert')) && window.electronAPI && typeof window.electronAPI.getPlatform === 'function')",
-          );
-          if (!ready) await new Promise((resolve) => setTimeout(resolve, 100));
-        }
-        if (!ready || !sdkInstance)
-          throw new Error("Renderer or native SDK bridge did not initialize");
+        if (!sdkInstance) throw new Error("Native SDK did not initialize");
+        // did-finish-load can precede React's lazy route and IndexedDB startup.
+        // Allow slower Windows runners additional time within the script's
+        // existing 45-second (15 seconds elsewhere) overall startup deadline.
+        await waitForSmokeRenderer(mainWindow!.webContents, isWin ? 25_000 : 8_000);
         smokeResult("ready");
       } catch (error) {
         smokeResult("failed", String(error));

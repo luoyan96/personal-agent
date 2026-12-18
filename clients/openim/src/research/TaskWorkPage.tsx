@@ -32,6 +32,7 @@ import { nativeWorkbenchTaskPath } from "./workbench-links";
 import { NativeWorkbenchTaskButton } from "./NativeWorkbenchTaskButton";
 import { taskStatusFailure, taskStatusRouteMatches } from "./task-status-read";
 import { taskDate } from "./TaskWeekSchedule";
+import { TaskExecutionRecords } from "./TaskExecutionRecords";
 
 const phases = {
   ready: "可以开始",
@@ -162,6 +163,9 @@ export function TaskWorkPage({
   const todoTask = kind === "personal" && task && "personalTodo" in task && task.personalTodo
       ? task : undefined;
   const personalTodo = !!todoTask;
+  const executionRecords = task && !personalTodo && (
+    <TaskExecutionRecords taskId={taskId} scope={kind === "personal" ? "personal" : "lab"} memberNames={memberNames} />
+  );
   const nativeStatusReady = !personalTodo && (kind === "research" || Boolean(task));
   const todoSourceConversation = todoTask?.sourceConversationId;
   const todoSourceMessage = todoTask?.sourceMessageId;
@@ -619,6 +623,7 @@ export function TaskWorkPage({
               <button type="button" onClick={() => setShowTaskDetails(true)}>任务详情</button>
               {reviewContext && <span title={reviewContext}>/　{reviewContext}</span>}
             </div>
+            {executionRecords}
           </article>
         </div>
         <TaskResultReview
@@ -684,6 +689,7 @@ export function TaskWorkPage({
               <summary>上一版交付说明</summary>
               <SafeMessageMarkdown text={deliveryDisplaySummary(returnedResult.summary)} />
             </details>
+            {executionRecords}
           </article>
         </div>
       </section>
@@ -957,6 +963,7 @@ export function TaskWorkPage({
           acceptance={"acceptanceCriteria" in task ? task.acceptanceCriteria : ""}
         />
       )}
+      {executionRecords}
       <Section
         title="工作"
         hint={directoryHint}

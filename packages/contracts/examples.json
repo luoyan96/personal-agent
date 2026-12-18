@@ -5591,6 +5591,72 @@
         }
       }
     },
+    "taskChains": {
+      "contractVersion": "0.70.0",
+      "synthetic": true,
+      "method": "GET",
+      "path": "/api/v1/task-chains",
+      "stage": "TASKCHAIN1",
+      "status": 200,
+      "request": {
+        "params": {},
+        "query": {
+          "limit": 30
+        },
+        "headers": {},
+        "body": null
+      },
+      "response": {
+        "data": []
+      }
+    },
+    "taskChain": {
+      "contractVersion": "0.70.0",
+      "synthetic": true,
+      "method": "GET",
+      "path": "/api/v1/task-chains/{id}",
+      "stage": "TASKCHAIN1",
+      "status": 200,
+      "request": {
+        "params": {
+          "id": "synthetic"
+        },
+        "query": {
+          "limit": 200
+        },
+        "headers": {},
+        "body": null
+      },
+      "response": {
+        "data": {
+          "id": "synthetic",
+          "scope": "personal",
+          "unitId": "synthetic",
+          "version": 1,
+          "header": {
+            "title": null,
+            "goal": null,
+            "memberIds": [],
+            "statusCounts": {
+              "pending": 0,
+              "active": 0,
+              "blocked": 0,
+              "inReview": 0,
+              "changesRequested": 0,
+              "completed": 0,
+              "cancelled": 0
+            },
+            "updatedAt": "2026-09-21T08:00:00+08:00"
+          },
+          "route": {
+            "nodes": [],
+            "edges": [],
+            "points": [],
+            "nextBeforeSeq": null
+          }
+        }
+      }
+    },
     "importAgentProfile": {
       "contractVersion": "0.70.0",
       "synthetic": true,

@@ -91,6 +91,7 @@ function fixture() {
     "./usePersonalOperation": {
       usePersonalOperation: () => ({ scope, actorId: "owner" }),
     },
+    "./TaskChainPanel": { TaskChainPanel: () => null },
     "./service-version": {},
     "./personal-memory.scss": {},
     "./api": {

@@ -40,7 +40,7 @@
     "test:local-folder": "node --test tests/local-folder.test.mjs",
     "test:chat-history": "node --test tests/chat-history.test.mjs tests/history-notice.test.mjs tests/chat-transcript-cache.test.mjs tests/chat-history-navigation.test.mjs tests/chat-location-render.test.mjs tests/chat-invite-copy.test.mjs",
     "test:desktop-work": "node --test tests/desktop-work.test.mjs tests/desktop-flow.test.mjs",
-    "test:task-views": "node --test tests/native-workbench-handoff.test.mjs tests/task-inbox.test.mjs tests/team-progress.test.mjs tests/workbench-view.test.mjs tests/task-week-schedule.test.mjs tests/task-work-page.test.mjs tests/task-delivery-command.test.mjs tests/task-result-review.test.mjs tests/research-read.test.mjs tests/service-version.test.mjs tests/record-pages.test.mjs tests/lab-standards.test.mjs tests/ppt-template.test.mjs tests/assistant-task-paper.test.mjs",
+    "test:task-views": "node --test tests/native-workbench-handoff.test.mjs tests/task-inbox.test.mjs tests/team-progress.test.mjs tests/workbench-view.test.mjs tests/task-week-schedule.test.mjs tests/task-work-page.test.mjs tests/task-delivery-command.test.mjs tests/task-result-review.test.mjs tests/research-read.test.mjs tests/service-version.test.mjs tests/record-pages.test.mjs tests/lab-standards.test.mjs tests/ppt-template.test.mjs tests/assistant-task-paper.test.mjs tests/task-chain-panel.test.mjs",
     "test:updates": "node --test tests/desktop-updates.test.mjs",
     "test:planning": "node --test tests/task-planning.test.mjs",
     "test:planner-chat": "node --test tests/planner-chat.test.mjs",
