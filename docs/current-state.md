@@ -1,18 +1,18 @@
 # DeepChat 当前状态
 
-最近一次发布核验为 2026-12-17。下表记录已发布和已部署的版本。开发分支的变化和每次检查的结果见[项目日志](project-log.md)，试用入口见[版本说明](product-status.md)。
+最近一次发布核验为 2026-12-18。下表记录已发布和已部署的版本。开发分支的变化和每次检查的结果见[项目日志](project-log.md)，试用入口见[版本说明](product-status.md)。
 
 ## 线上基线
 
 | 端或服务 | 版本 | 发布证据 |
 | --- | --- | --- |
-| Windows x64 | [1.0.32](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.32) | #383 合并为 `1bee136c`。已核对 GitHub Latest、标签、四份发布文件摘要和[官网](https://deepchat.acceptcat.com/)下载入口。安装包未签名。 |
-| 广州 API 与 worker | 契约 `0.70.0` | 两项服务使用 #382 合并提交 `27dcab73` 构建的同一镜像，已开启本人私聊规则。原库保留在迁移 055，切换后内外网就绪检查通过。 |
+| Windows x64 | [1.0.33](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.33) | #389 合并为 `11c613f0`。已核对 GitHub Latest、标签、四份发布文件摘要和[官网](https://deepchat.acceptcat.com/)下载入口。安装包未签名。 |
+| 广州 API 与 worker | 契约 `0.70.0` | 两项服务使用 #388 合并提交 `4a26e3eb` 构建的同一镜像，已开启本人私聊规则。原库保留在迁移 055，切换后内外网就绪检查通过。 |
 | Android ARM64 | 0.4.0 预览版 | 这次核验了旧版下载入口。移动端功能和推送需单独验证。 |
 
 ## 任务和个人助理设置
 
-Windows 1.0.32 支持直接创建、编辑和重新打开个人待办，修复团队任务快速新建时切换详情后输入框持续只读的问题。团队任务以组会全景展示方向、项目和具体事项。自部署时先将 API 和 worker 更新至 #382 合并提交 `27dcab73`，再升级桌面端。契约仍为 `0.70.0`，旧客户端仍按既有协议读取任务。
+Windows 1.0.33 统一团队任务、个人待办和设备执行状态的显示规则，整理成果审阅和资料库导航逻辑。原有操作方式保留，团队任务以组会全景展示方向、项目和具体事项。自部署时先将 API 和 worker 更新至 #388 合并提交 `4a26e3eb`，再升级桌面端。契约仍为 `0.70.0`，数据库沿用迁移 055，旧客户端仍按既有协议读取任务。
 
 ## 接手时先区分这几件事
 
@@ -26,9 +26,9 @@ Windows 1.0.32 支持直接创建、编辑和重新打开个人待办，修复�
 2. 1.0.30 之前的规则对照记录有 12 项旧断言失败，见[历史记录](history/project-log-through-1.0.30.md)。当前开发分支的测试范围和结果见[项目日志](project-log.md)。
 3. 本轮合成验证覆盖资料首次使用、来源撤回、跨话题整理、工作台续改、待办意图及独立账号对话调度。上线后的真实模型效果与生产吞吐量仍需验收，详见[权限核对](development/owner-permissions.md)。旧数据没有保存的来源不能自动恢复。
 
-## 12 月 18 日待合并改动
+## 12 月 18 日发布改动
 
-[后台查询](https://github.com/luoyan96/personal-agent/pull/385)、[任务状态与资料页](https://github.com/luoyan96/personal-agent/pull/386)、[官网版本核对](https://github.com/luoyan96/personal-agent/pull/387)和[客户端依赖清理](https://github.com/luoyan96/personal-agent/pull/388)完成本地联合验证。状态类型与页面代码已拆分，仍保留历史交付和草稿读取。线上版本、数据库结构和契约未变。合成查询对照及复测范围见[项目日志](project-log.md)。
+[后台查询](https://github.com/luoyan96/personal-agent/pull/385)、[任务状态与资料页](https://github.com/luoyan96/personal-agent/pull/386)、[官网版本核对](https://github.com/luoyan96/personal-agent/pull/387)和[客户端依赖清理](https://github.com/luoyan96/personal-agent/pull/388)已纳入本次发布。后台复用同一事务内已读的数据，状态类型与页面代码已拆分，历史交付和草稿仍可读取。数据库结构和契约未变。合成查询对照及发布核验范围见[项目日志](project-log.md)。
 
 [PR #391](https://github.com/luoyan96/personal-agent/pull/391) 在 1.0.33 之后增加[任务链 v1](task-chain-v1.md)。任务详情可按需查看执行记录，个人助理话题页保留只读列表，手动待办不建链。该功能需要迁移 056 和相应 API，尚未部署。检查范围见[项目日志](project-log.md)。
 
@@ -38,7 +38,7 @@ Windows 1.0.32 支持直接创建、编辑和重新打开个人待办，修复�
 
 ## 怎么继续工作
 
-#373 至 #379 的文档和客户端清理已随 1.0.31 发布。#382 的资料接续、待办意图、团队快速建任务和后台调度修复已随本次服务与桌面发布。文件夹授权、历史草稿读取、任务依赖检查与确认流程仍保留。
+#373 至 #379 的文档和客户端清理已随 1.0.31 发布。#382 的资料接续、待办意图、团队快速建任务和后台调度修复已随 1.0.32 服务与桌面发布。文件夹授权、历史草稿读取、任务依赖检查与确认流程仍保留。
 
 - 目标看[框架总纲](framework.md)和[未决问题](open-questions.md)，计划看[路线图](roadmap.md)。实际调用入口见[助理规则](development/assistant-rules.md)。发布事实以本页及对应回执为准。
 - 从主仓库最新 `main` 开分支，遵循[协作流程](../CONTRIBUTING.md)和[仓库规则](../AGENTS.md)。维护已有服务先读[广州部署说明](deployment/openim-ecs.md)，不要把早期初始化步骤用于现网。
