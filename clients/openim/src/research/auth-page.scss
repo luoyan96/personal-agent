@@ -56,17 +56,11 @@
   .research-auth-caption {
     padding: clamp(24px, 2.8vw, 44px);
     h2 {
-      margin: 0 0 14px;
+      margin: 0;
       font-size: clamp(26px, 2.5vw, 40px);
       font-weight: 650;
       letter-spacing: -0.035em;
       line-height: 1.35;
-    }
-    p {
-      margin: 0;
-      color: var(--auth-muted);
-      font-size: clamp(14px, 1.12vw, 18px);
-      line-height: 1.8;
     }
   }
   .research-auth-panel {
