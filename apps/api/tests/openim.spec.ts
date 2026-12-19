@@ -456,6 +456,48 @@ describe('OpenIM bridge with explicit synthetic management adapter, not live ser
     expect(deliveries()).toEqual([{ member_id: 'member_A', text: greetingText }, { member_id: 'member_A', text: anotherGreeting }])
   })
 
+  it('honors a confirmed personal form of address in the private morning prompt and discards an outdated draft', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    cleanup.push(() => vi.useRealTimers())
+    vi.setSystemTime(new Date('2026-11-11T16:00:00Z'))
+    const s = await setup()
+    const utc = { 'x-acceptcat-time-zone': 'UTC' }
+    expect((await s.request('imSession', { platformID: 5 }, {}, 0, undefined, utc)).status).toBe(200)
+    expect((await s.request('createPersonalModel', syntheticModel)).status).toBe(201)
+    expect((await s.request('updateAssistantProactiveSettings', { mode: 'greeting', expectedVersion: 1 })).status).toBe(200)
+    const preference = { topic: '称呼', content: '请称呼我小白。', scope: 'general' }
+    const saved = await s.request('createPersonalMemory', preference)
+    expect(saved.status).toBe(201)
+    expect((await s.request('createPersonalMemory', { topic: '实验方向', content: 'UNRELATED_PRIVATE_RESEARCH', scope: 'general' })).status).toBe(201)
+    expect((await s.request('createPersonalMemory', { ...preference, content: 'FOREIGN_PRIVATE_ADDRESS' }, {}, 1)).status).toBe(201)
+
+    vi.setSystemTime(new Date('2026-11-12T09:00:00Z'))
+    await s.login(0)
+    const draft = deferred<ReturnType<typeof greetingResult>>()
+    const compose = vi.fn<ModelCall>(() => draft.promise)
+    const flight = new AssistantGreetingWorker(s.db, s.config, compose).tick()
+    expect(compose).toHaveBeenCalledOnce()
+    const [input] = compose.mock.calls[0]!
+    expect(input.system).toContain('称呼以 userAddressPreference')
+    expect(input.system).not.toContain('熟悉的同伴')
+    expect(JSON.parse(input.prompt)).toMatchObject({ userAddressPreference: preference.content, roleStyle: expect.any(String) })
+    expect(input.prompt).not.toContain('UNRELATED_PRIVATE_RESEARCH')
+    expect(input.prompt).not.toContain('FOREIGN_PRIVATE_ADDRESS')
+    const changed = await s.request('updatePersonalMemory', { ...preference, content: '请称呼我小罗。', expectedVersion: saved.value.data.version }, { id: saved.value.data.id })
+    expect(changed.status).toBe(200)
+    draft.resolve(greetingResult('小白，早呀，给第一口热茶留点时间。'))
+    expect(await flight).toBe(true)
+    expect(s.db.prepare('SELECT * FROM assistant_proactive_deliveries').all()).toEqual([])
+
+    vi.setSystemTime(new Date('2026-11-13T09:00:00Z'))
+    const worker = new AssistantGreetingWorker(s.db, s.config, async input => {
+      expect(JSON.parse(input.prompt).userAddressPreference).toBe('请称呼我小罗。')
+      return greetingResult('小罗，早呀，给第一口热茶留点时间。')
+    })
+    expect(await worker.tick()).toBe(true)
+    expect(s.db.prepare('SELECT * FROM assistant_proactive_deliveries').all()).toHaveLength(1)
+  })
+
   it('does not send an in-flight morning draft after policy changes or buy a second draft on the same day', async () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     cleanup.push(() => vi.useRealTimers())
@@ -518,9 +560,11 @@ describe('OpenIM bridge with explicit synthetic management adapter, not live ser
 
     const progress = subject + '有新数据：刚跑完独立验证，样本从 4 增到 24 例，两批趋势同向。'
     const suggestion = subject + '之前因样本少撤下。你说「' + progress + '」这次要不要把两批分开画，看看该不该放回正文？'
+    expect((await s.request('createPersonalMemory', { topic: '称呼', content: '请称呼我小白。', scope: 'general' })).status).toBe(201)
     const compose = vi.fn<ModelCall>(async input => {
       expect(JSON.parse(input.prompt)).toMatchObject({
         roleStyle: expect.stringContaining('老大~'),
+        userAddressPreference: '请称呼我小白。',
         researchDecision: { subject, quote },
         evidence: { quote: progress },
       })

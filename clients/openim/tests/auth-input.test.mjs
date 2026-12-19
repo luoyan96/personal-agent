@@ -24,6 +24,9 @@ test("field and service guidance is Chinese and does not expose internal codes o
   assert.match(serviceErrorMessage("SERVICE_UNAVAILABLE", 502), /连接中断.*系统代理/);
   assert.match(serviceErrorMessage("HTTP_ERROR", 504), /连接中断/);
   assert.equal(serviceErrorMessage("SERVICE_UNAVAILABLE", 503), "服务暂不可用，请稍后重试。");
+  assert.match(serviceErrorMessage("EXTERNAL_AUTH_FAILED", 401), /Agent 所属用户.*API Key/);
+  assert.match(serviceErrorMessage("EXTERNAL_RESPONSE_INVALID", 502), /Agent 所属用户.*文字接口与模型/);
+  assert.match(serviceErrorMessage("FEISHU_SHARED_SOURCE_UNAVAILABLE", 503), /资料库所属用户.*无需重新连接你自己的飞书/);
 });
 
 test("team code paste removes labels, wrapping and invisible formatting without changing token characters", () => {
