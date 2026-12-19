@@ -59,7 +59,6 @@ export const Login = () => {
             </div>
             <div className="research-auth-caption">
               <h2>让科研，每天向前一点。</h2>
-              <p>阅读文献、推进课题，与人和 Agent 一起协作。</p>
             </div>
           </aside>
           <section className="research-auth-panel" aria-label="账号登录与注册">
