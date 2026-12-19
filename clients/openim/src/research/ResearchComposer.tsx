@@ -218,10 +218,10 @@ export function useResearchComposer() {
                         lab_disabled: "课题组暂未启用，请联系负责人",
                         missing_credentials: "服务尚未配置，请联系管理员",
                         capability_unavailable: "服务暂不可用，请稍后重试",
-                        owner_authorization_required: "需要助手主人开放使用权限",
-                        not_connected: "助手尚未连接，请联系主人",
+                        owner_authorization_required: "需要助手所属用户开放使用权限",
+                        not_connected: "助手尚未连接，请联系所属用户",
                       }[contact.availability.reason]
-                    : "暂不可用，请联系助手主人",
+                    : "暂不可用，请联系助手所属用户",
                   ownerLabel: groupContactDescription(
                     contact,
                     groupRoster.data?.data || [],
@@ -270,11 +270,11 @@ export function useResearchComposer() {
       throw new Error(
         external.callerAllowed
           ? "请先明确授权将本条文字发送到外部服务。"
-          : "主人未授权当前账号调用该外部服务。",
+          : "Agent 所属用户未授权当前账号调用该外部服务。",
       );
     if (external && !externalReady)
       throw new Error(
-        "此 Agent 的外部连接当前不可用，请主人核对连接配置；不会改用个人模型。",
+        "此 Agent 的外部连接当前不可用，请所属用户核对连接配置；不会改用个人模型。",
       );
     if (external && advancedRequest)
       throw new Error("本站外部接入只转发本条文字，不转发本站的协作、记忆或附件。");
@@ -382,7 +382,7 @@ export function useResearchComposer() {
         error.code === "MODEL_UNAVAILABLE"
       )
         throw new Error(
-          "此 Agent 的外部连接当前不可用，请主人核对连接配置；不会改用个人模型。",
+          "此 Agent 的外部连接当前不可用，请所属用户核对连接配置；不会改用个人模型。",
         );
       throw error;
     }
@@ -453,7 +453,7 @@ export function useResearchComposer() {
         {external && (
           <div className="px-3 py-2 text-xs leading-5 text-slate-600">
             <p className="truncate" title={external.serviceOrigin}>
-              外部服务：{external.serviceOrigin} · 费用由主人连接的外部账号承担
+              外部服务：{external.serviceOrigin} · 费用由 Agent 所属用户连接的外部账号承担
             </p>
             {external.callerAllowed ? (
               externalReady ? (
@@ -466,12 +466,12 @@ export function useResearchComposer() {
               ) : (
                 <p className="text-amber-700">
                   {peer?.availability.status === "disabled"
-                    ? "外部连接已停用，请主人启用。"
-                    : "外部连接当前不可用，请主人核对连接配置。"}
+                    ? "外部连接已停用，请所属用户启用。"
+                    : "外部连接当前不可用，请所属用户核对连接配置。"}
                 </p>
               )
             ) : (
-              <p className="text-amber-700">主人尚未允许当前账号调用，请先联系主人。</p>
+              <p className="text-amber-700">Agent 所属用户尚未允许当前账号调用，请先联系所属用户。</p>
             )}
           </div>
         )}

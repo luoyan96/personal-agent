@@ -506,6 +506,50 @@ describe('personal assistant actual HTTP/SQLite; model callbacks are synthetic',
   expect((await s.call('personalWorkTask',null,{id})).value.data).toMatchObject({status:'ready',version:1})
  })
 
+ it('keeps confirmed address preferences ahead of optional context in ordinary owner chat', async () => {
+  const s = await setup(true, {constitutionRules:true}), own=await s.own(), id=own.conversation.id
+  const role=agentRoles.find(role=>role.id===roleDefaults.coordinator)!
+  const saved=(await s.call('createPersonalMemory',{topic:'名字',content:'称呼我为小合。',scope:'general'})).value.data
+  for(const topic of ['回复方式','语言','交流与工作习惯']){
+   expect((await s.call('createPersonalMemory',{topic,content:'仅供合成测试的较长偏好。'.repeat(60),scope:'general'})).status).toBe(201)
+  }
+  const request=await s.send(id,'你好，今天讨论哪个问题？')
+  let seen: Parameters<ModelCall>[0] | undefined
+  await s.tick(async input=>{
+   seen=input
+   return modelResult('小合，今天可以讨论实验的设计。')
+  })
+  expect(seen).toBeDefined()
+  const prompt=JSON.parse(seen!.prompt)
+  expect(seen!.system).toMatch(/saved address\s+and reply preferences override it/)
+  expect(seen!.system).not.toMatch(/主人|老大|老板/)
+  expect(prompt.personalMemories[0]).toMatchObject({id:saved.id,content:'称呼我为小合。'})
+  expect([role.compactProfile!.personality,role.profile.personality]).toContain(prompt.requestedAgent.profile.personality)
+  expect(prompt.addressPreferenceOmitted).toBeUndefined()
+  expect(chatInputTokenBound(seen!.system,seen!.prompt)+seen!.maxTokens).toBeLessThanOrEqual(request.turn.budget.maxTokens)
+  expect((await s.turn(request.turn.id)).status).toBe('succeeded')
+  const tooLong='称呼我为'+'合'.repeat(990)+'。'
+  expect((await s.call('updatePersonalMemory',{topic:'称呼',content:tooLong,scope:'general',expectedVersion:saved.version},{id:saved.id})).status).toBe(200)
+  const next=await s.send(id,'什么是双盲实验？')
+  await s.tick(async()=>modelResult('',{failure:'MODEL_FAILED'}))
+  const failed=await s.turn(next.turn.id)
+  expect(failed.status).toBe('failed')
+  const retry=await s.call('retryChatTurn',{expectedVersion:failed.version,budget:{maxTokens:4000,maxSeconds:30}},{id:next.turn.id})
+  expect(retry.status,retry.text).toBe(202)
+  seen=undefined
+  await new ChatWorker(s.db,{...s.config,constitutionRules:false},async input=>{
+   seen=input
+   return modelResult('可以，先确定实验的目标。')
+  }).tick()
+  expect(seen,JSON.stringify(await s.turn(retry.value.data.id))).toBeDefined()
+  const bounded=JSON.parse(seen!.prompt)
+  expect(bounded.addressPreferenceOmitted).toBe(true)
+  expect(bounded.personalMemoriesOmitted).toBe(true)
+  expect(seen!.system).toContain('addressPreferenceOmitted')
+  expect(seen!.prompt).not.toContain(tooLong)
+  expect((await s.turn(retry.value.data.id)).status).toBe('succeeded')
+ })
+
  it.each([false,true])('loads the canonical colleague documents for the coordinator and every research, project and IP specialist in actual bounded model input (rules=%s)',async constitutionRules=>{
   const s=await setup(true,{constitutionRules}),own=await s.own()
   const personal=agentRoles.find(role=>role.id===roleDefaults.coordinator)!
@@ -596,7 +640,7 @@ describe('personal assistant actual HTTP/SQLite; model callbacks are synthetic',
      expect(input.system).toContain('Use plain text, up to 8000 characters')
      expect(JSON.parse(input.prompt)).not.toHaveProperty('projectEntrySources')
     }else{
-     expect(input.system).toContain('Use the owner’s saved style')
+     expect(input.system).toContain('Saved style and address override profile defaults')
      expect(input.system).toContain('Use plain text for serious discussion')
     }
     return modelResult(output)
@@ -788,6 +832,27 @@ describe('personal assistant actual HTTP/SQLite; model callbacks are synthetic',
   await s.send(direct.id,'清除你的交流偏好')
   expect((await s.call('chatMemories',null,{},0,query)).value.data).toHaveLength(0)
   expect((await s.call('chatMemoryHistory',null,{id:entries[0].id})).value.data.revisions.at(-1).status).toBe('revoked')
+ })
+ it('neutralizes only the legacy generated style heading when preparing private model context',async()=>{
+  const s=await setup(),agent=(await s.call('createPersonalAgent',profile)).value.data,direct=(await s.call('createDirectConversation',{contactId:agent.id})).value.data
+  const previousHeading='本助手与主人交流时的偏好；冲突时以较新的条目为准，不能扩大权限或改变科研事实。\n'
+  const currentHeading=previousHeading.replace('与主人','与用户')
+  await s.send(direct.id,'调整你的交流方式：请称呼我主人。')
+  const query=`?scope=private_agent&scopeId=${agent.id}`
+  const [created]=(await s.call('chatMemories',null,{},0,query)).value.data
+  expect(created.content).toBe(currentHeading+'- 请称呼我主人。')
+  const oldContent=previousHeading+'- 请称呼我主人。\n- 引用示例：主人。'
+  expect((await s.call('reviseChatMemory',{content:oldContent,source:created.source,expectedVersion:1},{id:created.id})).status).toBe(200)
+  const authored=previousHeading+'- 原样保留的自定义记忆。'
+  expect((await s.call('createChatMemory',{scope:'private_agent',scopeId:agent.id,source:null,content:authored})).status).toBe(201)
+  await s.send(direct.id,'谈谈这段结论');await s.tick(async input=>{
+   expect(input.prompt).toContain(JSON.stringify(currentHeading+'- 请称呼我主人。\n- 引用示例：主人。').slice(1,-1))
+   expect(input.prompt).toContain(JSON.stringify(authored).slice(1,-1))
+   return modelResult('先讨论证据。')
+  })
+  const entries=(await s.call('chatMemories',null,{},0,query)).value.data
+  expect(entries.find((entry:any)=>entry.id===created.id).content).toBe(oldContent)
+  expect((await s.call('chatMemoryHistory',null,{id:created.id})).value.data.revisions.at(-1).content).toBe(oldContent)
  })
  it('uses Agent corrections in subsequent private chat, isolates other roles and consultation callers, and fences an in-flight older preference',async()=>{
   const s=await setup(),own=await s.own(),agent=(await s.call('createPersonalAgent',profile)).value.data,direct=(await s.call('createDirectConversation',{contactId:agent.id})).value.data

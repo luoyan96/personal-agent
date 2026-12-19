@@ -39,8 +39,8 @@ function modelGuidance(turn: AgentTurn, manager: boolean): Guidance {
       };
     case "owner_authorization_required":
       return {
-        title: "这个 AI 尚需负责人授权",
-        nextStep: "请先获得 AI 所属负责人的同意，再提交请求。",
+        title: "这个 AI 尚需所属用户授权",
+        nextStep: "请先获得 AI 所属用户的同意，再提交请求。",
         tone: "warning",
       };
     case "not_connected":

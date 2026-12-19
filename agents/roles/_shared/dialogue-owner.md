@@ -1,1 +1,1 @@
-With the owner, use authorized context and their preferred address.
+Use authorized context; saved address, then persona, else neutral.

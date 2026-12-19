@@ -57,7 +57,7 @@ function harness(onRequest?:(name:RouteName)=>void){
   routes[name].response.parse(response);
   return new Response(JSON.stringify(response),{status:routes[name].status,headers:{'Content-Type':'application/json','X-Contract-Version':contractVersion}});
  }));client.csrfToken='test-csrf';
- return {direct:()=>{directMode=true;},source:new ChatApiSource(client,'owner_test',[{id:'owner_test',displayName:'合成主人'}],security),calls,security,failSend:(value:boolean)=>{failSend=value;},failRead:(value:boolean)=>{failRead=value;},otherOwner:()=>{otherOwner=true;},failEnsure:()=>{failEnsure=true;},pendingTask:()=>{pendingTask=true;},fullTask:()=>{fullTaskMode=true;},stalePlan:()=>{planVersion=2;},turn:()=>{turnMode=true;}};
+ return {direct:()=>{directMode=true;},source:new ChatApiSource(client,'owner_test',[{id:'owner_test',displayName:'合成用户'}],security),calls,security,failSend:(value:boolean)=>{failSend=value;},failRead:(value:boolean)=>{failRead=value;},otherOwner:()=>{otherOwner=true;},failEnsure:()=>{failEnsure=true;},pendingTask:()=>{pendingTask=true;},fullTask:()=>{fullTaskMode=true;},stalePlan:()=>{planVersion=2;},turn:()=>{turnMode=true;}};
 }
 describe('frozen CHAT1 API wiring (synthetic transport)',()=>{
  it('exposes accepted owner authorizations for explicit revocation, without pending actions on processed records',async()=>{
@@ -67,10 +67,10 @@ describe('frozen CHAT1 API wiring (synthetic transport)',()=>{
   expect(snapshot.contactRequests?.find(r=>r.status==='revoked')).toMatchObject({canRevoke:false,canAccept:false,canDecline:false});
  });
  it('uses real permissions for profile, relationships, owned memory and self chat',()=>{
-  const specialist=Contact.parse({...own,profile:{role:'specialist',introduction:'介绍',capabilityDescription:'仅用户设定',personality:'简洁',version:7},relationship:{status:'own',requestId:null,version:0},allowedActions:['chat','edit_profile','manage_private_memory']});
-  expect(contactProjection(specialist,[human,specialist],[],'owner_test')).toMatchObject({canOpenDirect:true,canEdit:true,canManagePrivateMemory:true,profileVersion:7,mine:true,role:'专属 Agent',personality:'简洁'});
+  const specialist=Contact.parse({...own,profile:{role:'specialist',introduction:'介绍',capabilityDescription:'仅用户设定',personality:'称呼我为主人',version:7},relationship:{status:'own',requestId:null,version:0},allowedActions:['chat','edit_profile','manage_private_memory']});
+  expect(contactProjection(specialist,[human,specialist],[],'owner_test')).toMatchObject({canOpenDirect:true,canEdit:true,canManagePrivateMemory:true,profileVersion:7,mine:true,role:'专属 Agent',owner:'所属用户：合成成员',personality:'称呼我为主人'});
   const pending=Contact.parse({...other,relationship:{status:'pending_outbound',requestId:'request_test',version:2},allowedActions:[]});
-  expect(contactProjection(pending,[pending],[],'owner_test')).toMatchObject({canOpenDirect:false,canManagePrivateMemory:false,mine:false,relationship:'等待同意'});
+  expect(contactProjection(pending,[pending],[{id:'other_owner',displayName:'另一位用户'}],'owner_test')).toMatchObject({canOpenDirect:false,canManagePrivateMemory:false,mine:false,relationship:'等待同意',owner:'所属用户：另一位用户'});
   expect(contactProjection(Contact.parse({...human,allowedActions:['edit_profile']}),[human],[],'owner_test').canOpenDirect).toBe(false);
  });
  it('uses actual Agent identity in specialist direct and keeps the demand coordinator fixed',async()=>{
@@ -102,7 +102,7 @@ describe('frozen CHAT1 API wiring (synthetic transport)',()=>{
   const view=snapshot.conversations.find(c=>c.id===group.id)!;expect(view.messages).toHaveLength(1);
   expect(h.calls.some(c=>c.name==='chatTurn')).toBe(false);
   expect(view.sendTargets).toEqual([{id:own.id,label:own.displayName}]);expect(view.members.find(c=>c.id===other.id)?.canMention).toBe(false);
-  expect(snapshot.contacts.find(c=>c.id===other.id)?.availability).toContain('需主人授权');
+  expect(snapshot.contacts.find(c=>c.id===other.id)?.availability).toContain('需所属用户授权');
   expect(snapshot.invitations?.[0]?.detail).toContain('加入群不代表接受任务');
   await h.source.read(new AbortController().signal);expect(h.calls.filter(c=>c.name==='personalConversation')).toHaveLength(1);
  });

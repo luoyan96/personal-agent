@@ -41,7 +41,7 @@ try {
  await page.evaluate(async()=>{
   const {ChatView}=await import('/src/chat-view.ts');
   const root=document.querySelector('#chat-root');
-  const contact={id:'opaque-human-id',name:'同名联系人',identity:'真人',owner:'合成主人',availability:'待承接',icon:'user'};
+  const contact={id:'opaque-human-id',name:'同名联系人',identity:'真人',owner:'合成用户',availability:'待承接',icon:'user'};
   const second={...contact,id:'opaque-second-id',name:'另一位联系人'},ai={...contact,id:'opaque-ai-id',name:'群内助理',identity:'个人 AI',icon:'robot'};
   const data={notice:'注入测试源',contacts:[contact,second,ai],conversations:[{id:'opaque-chat-id',title:'ID 绑定测试群',subtitle:'合成测试',preview:'测试',pinned:false,group:true,members:[contact,second,ai],canSend:true,messages:[],sendTargets:[{id:ai.id,label:ai.name}],contextChoices:[{key:'task:opaque-task-id:3',label:'任务：合成任务 · v3'},{key:'artifact:opaque-artifact-id:1',label:'合成文本.txt · v1',requiresKey:'task:opaque-task-id:3'}],uploadTasks:[{id:'opaque-task-id',label:'合成任务',version:3}]}]};
   window.chatTest={calls:[],actions:[],reads:0,uploads:[]};
