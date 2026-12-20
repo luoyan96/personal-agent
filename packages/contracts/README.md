@@ -1,6 +1,6 @@
 # 共享契约
 
-当前 HTTP 契约为 `0.70.0`，服务端配套 SQLite 迁移 `055`。协议版本由 [models.ts](src/models.ts) 的 `contractVersion` 给出。路由和接口类型以 [routes.ts](src/routes.ts) 和各模块 Schema 为准，部署中的版本见[当前状态](../../docs/current-state.md)。
+当前 HTTP 契约为 `0.71.0`，服务端配套 SQLite 迁移 `057`。协议版本由 [models.ts](src/models.ts) 的 `contractVersion` 给出。路由和接口类型以 [routes.ts](src/routes.ts) 和各模块 Schema 为准，部署中的版本见[当前状态](../../docs/current-state.md)。
 
 - [HTTP 协议](protocol.md)记录会话、权限、版本、幂等和端点规则，含 0.69.0 的[本人话题整理只读检查](protocol.md#个人助理话题条目)及 0.68.0 的[课题组任务树](protocol.md#课题组任务树)。
 - [OpenAPI 3.1](openapi.json)和[请求、响应及合成样例](examples.json)由同一组定义导出。改契约后从根运行 `pnpm build` 和 `pnpm contracts:export`，用 `pnpm run ci` 检查导出与测试。

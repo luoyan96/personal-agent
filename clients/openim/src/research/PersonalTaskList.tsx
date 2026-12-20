@@ -1,22 +1,27 @@
 import {
   CalendarOutlined,
   CheckOutlined,
+  CloseOutlined,
   DownOutlined,
   FileTextOutlined,
   LockOutlined,
   PlusOutlined,
   RedoOutlined,
+  ReloadOutlined,
   SearchOutlined,
   StarOutlined,
   TeamOutlined,
 } from "@ant-design/icons";
-import { Alert, Button, Dropdown, Input, type InputRef } from "antd";
+import { Alert, Button, Dropdown, Input, Segmented, type InputRef } from "antd";
 import { useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import type { WorkbenchCard } from "@research-agent-platform/contracts";
 import { researchApi } from "./api";
 import { todoDateGroups, workbenchNextAction } from "./task-inbox";
 import { taskDate } from "./TaskWeekSchedule";
 import { usePersonalOperation } from "./usePersonalOperation";
+import { PersonalPriorityMatrix, type PriorityQuadrant } from "./PersonalPriorityMatrix";
+import { usePersonalPriorities } from "./usePersonalPriorities";
+import type { WorkbenchLayout } from "./workbench-view";
 import "./personal-task-list.scss";
 
 export const taskSortLabels = {
@@ -40,6 +45,10 @@ function TaskOrigin({ card, memberName }: { card: WorkbenchCard; memberName: str
 }
 
 export function PersonalTaskList({
+  layout,
+  priorityAvailable,
+  cards,
+  cardRevision,
   groups,
   deadline,
   activeCount,
@@ -58,12 +67,18 @@ export function PersonalTaskList({
   onSearch,
   onSort,
   onCategory,
+  onLayout,
   onOpenWeek,
+  onCloseDetail,
   onSelect,
   onRefresh,
   onCreated,
   onStateChanged,
 }: {
+  layout: "matrix" | "list";
+  priorityAvailable: boolean;
+  cards: WorkbenchCard[];
+  cardRevision: string;
   groups: ReturnType<typeof todoDateGroups>;
   deadline: (card: WorkbenchCard) => string | undefined;
   activeCount: number;
@@ -82,7 +97,9 @@ export function PersonalTaskList({
   onSearch: (value: string) => void;
   onSort: (value: TaskSort) => void;
   onCategory: (completed: boolean) => void;
+  onLayout: (layout: WorkbenchLayout) => void;
   onOpenWeek: () => void;
+  onCloseDetail: () => void;
   onSelect: (card: WorkbenchCard) => void;
   onRefresh: () => Promise<void>;
   onCreated: (id: string) => void;
@@ -98,6 +115,8 @@ export function PersonalTaskList({
   const attempt = useRef<{ title: string; key: string }>();
   const inFlight = useRef<symbol>();
   const operation = usePersonalOperation(true, "personal-todo-list");
+  const matrix = layout === "matrix";
+  const priorities = usePersonalPriorities(matrix && priorityAvailable, cardRevision);
   useLayoutEffect(() => {
     inFlight.current = undefined;
     setBusy("");
@@ -115,11 +134,13 @@ export function PersonalTaskList({
       const result = await action();
       if (!isCurrent()) return;
       await onRefresh();
+      if (isCurrent() && matrix && priorityAvailable) await priorities.reload();
       if (isCurrent()) done(result);
     } catch (error) {
       if (!isCurrent()) return;
       setFailure(error instanceof Error ? error.message : "待办操作未完成，请重试。");
       await onRefresh();
+      if (isCurrent() && matrix && priorityAvailable) await priorities.reload();
     } finally {
       if (inFlight.current === ticket) {
         inFlight.current = undefined;
@@ -127,22 +148,28 @@ export function PersonalTaskList({
       }
     }
   };
-  const create = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const trimmed = title.trim();
+  const createTodo = (trimmed: string, quadrant?: PriorityQuadrant, done?: () => void) => {
     if (!trimmed || inFlight.current || !writable) return;
-    if (attempt.current?.title !== trimmed)
-      attempt.current = { title: trimmed, key: crypto.randomUUID() };
+    const fingerprint = JSON.stringify([trimmed, quadrant]);
+    if (attempt.current?.title !== fingerprint)
+      attempt.current = { title: fingerprint, key: crypto.randomUUID() };
     const idempotencyKey = attempt.current.key;
     void write("create", () => researchApi("createPersonalTodo", {
-      body: { title: trimmed },
+      body: { title: trimmed, ...(quadrant ? { quadrant } : {}) },
       idempotencyKey,
     }), ({ data }) => {
-      setTitle("");
       attempt.current = undefined;
-      onCreated(data.id);
-      titleInput.current?.focus();
+      if (done) done();
+      else {
+        setTitle("");
+        if (!matrix) onCreated(data.id);
+        titleInput.current?.focus();
+      }
     });
+  };
+  const create = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    createTodo(title.trim());
   };
   const toggle = (card: WorkbenchCard) => {
     if (!card.personalTodo || !card.taskId) return;
@@ -162,11 +189,13 @@ export function PersonalTaskList({
         <div>
           <Input aria-label="查找我的任务" placeholder="搜索任务" prefix={<SearchOutlined aria-hidden />}
             allowClear value={search} onChange={(event) => onSearch(event.target.value)} />
+          <Segmented aria-label="待办展示方式" value={layout} options={[{ value: "matrix", label: "四象限" }, { value: "list", label: "列表" }]}
+            onChange={(value) => onLayout(value as WorkbenchLayout)} />
           <Button icon={<CalendarOutlined aria-hidden />} onClick={onOpenWeek}>周安排</Button>
         </div>
       </header>
-      <div className={`personal-task-split${children ? " has-detail" : ""}`}>
-        <aside aria-label="任务列表">
+      <div className={`personal-task-split${children ? " has-detail" : ""}${matrix ? " is-matrix" : ""}`}>
+        <aside aria-label={matrix ? "任务四象限" : "任务列表"}>
           <div className="personal-task-list-controls">
             <div className="personal-task-views" role="group" aria-label="完成状态">
               <button type="button" aria-pressed={!completed} onClick={() => onCategory(false)}>
@@ -183,16 +212,19 @@ export function PersonalTaskList({
                   { key: "refresh", label: "刷新" },
                 ],
                 onClick: ({ key }) => {
-                  if (key === "refresh") void onRefresh();
+                  if (key === "refresh") {
+                    void onRefresh();
+                    if (matrix && priorityAvailable) void priorities.reload();
+                  }
                   else onSort(key as TaskSort);
                 },
               }}>
                 <Button type="text" size="small" aria-label="任务排序" title="任务排序" loading={loading} icon={<DownOutlined />} />
               </Dropdown>
             </div>
-            {writable && (
+            {writable && (!matrix || !completed) && (
               <form className="personal-task-quick" onSubmit={create}>
-                <Input ref={titleInput} aria-label="新建个人待办" placeholder="输入待办标题" maxLength={200}
+                <Input ref={titleInput} aria-label="新建个人待办" placeholder={matrix && priorityAvailable ? "输入待办标题，由 AI 自动分类" : "输入待办标题"} maxLength={200}
                   prefix={<PlusOutlined aria-hidden />} value={title}
                   readOnly={busy === "create"}
                   onChange={(event) => setTitle(event.target.value)}
@@ -201,10 +233,27 @@ export function PersonalTaskList({
               </form>
             )}
           </div>
-          <div className="personal-task-groups">
+          <div className={`personal-task-groups${matrix ? " priority-matrix-scroll" : ""}`}>
             {notices}
             {failure && <Alert type="error" message={failure} />}
-            {groups.filter((group) => group.items.length > 0).map((group) => (
+            {matrix ? <>
+              {!priorityAvailable ? <Alert type="warning" showIcon message="四象限安排需要更新服务端，现有任务仍可查看。" /> :
+                <div className="priority-board-toolbar">
+                  <span role="status"><StarOutlined aria-hidden />{priorities.error ? `优先级读取失败 · ${priorities.error}` :
+                    priorities.status?.label || (!priorities.data ? "读取任务优先级…" : priorities.needsRefresh ? "等待 AI 分类" : "优先级随任务变化自动更新")}</span>
+                  <Button size="small" icon={<ReloadOutlined />} loading={priorities.status?.running} disabled={Boolean(busy) || !priorities.needsRefresh || !!priorities.error}
+                    onClick={() => { void priorities.classify(); }}>AI 整理待更新</Button>
+                </div>}
+              {priorities.data?.truncated && <Alert type="warning" message="当前仅显示已读取的优先级。" />}
+              <PersonalPriorityMatrix cards={cards} entries={priorities.data?.entries} loaded={loaded} writable={writable}
+                available={priorityAvailable} completed={completed} busy={busy} failure={failure} scope={operation.scope}
+                onDismissFailure={() => setFailure("")}
+                deadline={deadline} matches={matches} renderOrigin={(card) => <TaskOrigin card={card} memberName={memberName(card)} />}
+                onSelect={onSelect} onToggle={toggle} onCreate={(quadrant, value, done) => createTodo(value, quadrant, done)}
+                onUpdate={(priority, patch, done) => void write(priority.cardId, () => researchApi("updatePersonalPriority", {
+                  body: { cardId: priority.cardId, expectedVersion: priority.version, ...patch },
+                }), () => done?.())} />
+            </> : groups.filter((group) => group.items.length > 0).map((group) => (
               <section className="personal-task-group" key={group.label} aria-label={group.label}>
                 {!completed && <h3>{group.label}{!truncated && <span>{group.items.length}</span>}</h3>}
                 <ul>
@@ -246,7 +295,7 @@ export function PersonalTaskList({
                 </ul>
               </section>
             ))}
-            {loaded && !groups.some((group) => group.items.length > 0) && (
+            {loaded && !groups.some((group) => group.items.length > 0) && (!matrix || search.trim()) && (
               <div className="personal-task-empty" role="status">
                 <FileTextOutlined aria-hidden />
                 <p>{search.trim() ? "没有找到匹配的任务" : completed ? "暂无已完成任务" : "暂无待办"}</p>
@@ -255,7 +304,10 @@ export function PersonalTaskList({
             )}
           </div>
         </aside>
-        {children && <main className="workspace-detail-pane" aria-label="任务详情">{children}</main>}
+        {children && <main className="workspace-detail-pane" aria-label="任务详情">
+          {matrix && <div className="priority-detail-tools"><Button type="text" icon={<CloseOutlined />} aria-label="关闭任务详情" onClick={onCloseDetail} /></div>}
+          {children}
+        </main>}
       </div>
     </section>
   );

@@ -9,14 +9,14 @@ import {readConfig} from '../src/config.js'
 import {migrate,openDatabase} from '../src/database.js'
 import {passwordHash,authenticate,hash,signingKey} from '../src/auth.js'
 import {createServer} from '../src/server.js'
-import {serviceFor} from '../src/execution-worker.js'
+import {serviceFor,type ModelCall} from '../src/execution-worker.js'
 import {personalModelRuntime} from '../src/personal-models.js'
 import {encrypt} from '../src/lab-ai-settings.js'
 
 const cleanup:(()=>unknown|Promise<unknown>)[]=[]
 afterEach(async()=>{for(const fn of cleanup.splice(0).reverse())await fn()})
 const password=randomBytes(24).toString('hex'),encoded=passwordHash(password)
-async function setup(){
+async function setup(priorityModel?:ModelCall){
  const dir=mkdtempSync(join(tmpdir(),'lab-membership-'));cleanup.push(()=>rmSync(dir,{recursive:true,force:true}))
  const master=join(dir,'master.key');writeFileSync(master,randomBytes(32).toString('hex'),{mode:0o600})
  const config=readConfig({NODE_ENV:'test',DATABASE_PATH:join(dir,'db.sqlite'),BLOB_ROOT:join(dir,'blobs'),APP_ORIGIN:'http://127.0.0.1:4498',B3_AI_ENABLED:'1',LAB_CREDENTIAL_KEY_FILE:master})
@@ -27,7 +27,7 @@ async function setup(){
   db.prepare('INSERT INTO auth_accounts VALUES (?,?,?,0)').run(id,'synthetic_lab_'+id,await encoded)
   db.prepare('INSERT INTO personal_spaces VALUES (?,?)').run('home_'+id,id)
  }
- const app=createServer(config),url=await app.listen({host:'127.0.0.1',port:0});cleanup.push(()=>app.close())
+ const app=createServer(config,{priorityModel}),url=await app.listen({host:'127.0.0.1',port:0});cleanup.push(()=>app.close())
  const clients:Record<string,{cookie:string;csrf:string}>={}
  const call=async(name:RouteName,body:unknown=null,params:Record<string,string>={},actor='A',key=randomUUID(),extra:Record<string,string>={})=>{
   const route=routes[name],path=Object.entries(params).reduce((p,[k,v])=>p.replace('{'+k+'}',encodeURIComponent(v)),route.path)
@@ -44,6 +44,74 @@ async function setup(){
 }
 
 describe('research group membership: real HTTP and isolated SQLite, synthetic accounts',{timeout:20000},()=>{
+ it('stores independent priorities for assigned team work, preserves task rows across migration and fences revoked users and replays',async()=>{
+  const s=await setup(),lab=await s.create();await s.invite(lab.id)
+  const todo=await s.ok('createPersonalTodo',{title:'Existing private todo'})
+  const plan=await s.ok('createPlan',{labId:lab.id,goal:'Synthetic team priority',unresolvedQuestions:[],proposedItems:[{id:'step',title:'Shared assignment',goal:'Research question',deliverable:'Evidence',acceptanceCriteria:'Check evidence',allocation:{kind:'invitation',memberId:'B'},dependencies:[],schedule:{suggested:null,hardDeadline:null,committed:null,estimatedHumanHours:null,checkpoint:null},inputArtifactIds:[],budget:null}]})
+  const {taskIds}=await s.ok('confirmPlan',{expectedVersion:plan.version},{id:plan.id}),taskId=taskIds[0]
+  const tables=['tasks','assignments','personal_work_tasks','task_chains','task_chain_points']
+  const digest=()=>tables.map(table=>JSON.stringify(s.db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()))
+  const original=digest()
+  s.db.exec('DROP TABLE personal_priority_refreshes; DROP TABLE personal_task_priorities; DELETE FROM schema_migrations WHERE version=57')
+  migrate(s.db);migrate(s.db)
+  expect(digest()).toEqual(original)
+  expect(s.db.prepare('SELECT max(version) v FROM schema_migrations').get()!.v).toBe(57)
+  expect(s.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+  const priorities=async(actor='A')=>s.ok('personalPriorities',null,{},actor)
+  const A=(await priorities()).find((entry:{taskId:string})=>entry.taskId===taskId),B=(await priorities('B')).find((entry:{taskId:string})=>entry.taskId===taskId)
+  expect(A).toMatchObject({quadrant:null,version:0,stale:true})
+  expect(B).toMatchObject({cardId:A.cardId,quadrant:null,version:0,stale:true})
+  expect((await priorities()).some((entry:{taskId:string})=>entry.taskId===todo.id)).toBe(true)
+  expect(await priorities('C')).toEqual([])
+  const op={cardId:A.cardId,expectedVersion:0,quadrant:'urgent_important',estimatedMinutes:45,progressPercent:20},key=randomUUID()
+  expect(await s.ok('updatePersonalPriority',op,{},'A',key)).toMatchObject({quadrant:'urgent_important',estimatedMinutes:45,progressPercent:20,version:1,origin:'manual',stale:false})
+  expect((await s.call('updatePersonalPriority',op,{},'C')).status).toBe(404)
+  expect(await s.ok('updatePersonalPriority',{cardId:B.cardId,expectedVersion:0,quadrant:'neither',estimatedMinutes:90}, {},'B')).toMatchObject({quadrant:'neither',estimatedMinutes:90,version:1})
+  expect(await s.ok('updatePersonalPriority',op,{},'A',key)).toMatchObject({quadrant:'urgent_important',estimatedMinutes:45,version:1})
+  expect(await s.ok('updatePersonalPriority',{cardId:A.cardId,expectedVersion:1,quadrant:'important_not_urgent'})).toMatchObject({quadrant:'important_not_urgent',estimatedMinutes:45,progressPercent:20,version:2})
+  expect(await s.ok('updatePersonalPriority',{cardId:A.cardId,expectedVersion:2,estimatedMinutes:null,progressPercent:null})).toMatchObject({quadrant:'important_not_urgent',estimatedMinutes:null,progressPercent:null,version:3})
+  expect((await s.call('updatePersonalPriority',{cardId:A.cardId,expectedVersion:1,quadrant:null})).status).toBe(409)
+  expect(digest()).toEqual(original)
+  const member=(await s.ok('labMembership',null,{id:lab.id})).members.find((m:{id:string})=>m.id==='B')
+  await s.ok('removeLabMember',{expectedVersion:member.version},{id:lab.id,memberId:'B'})
+  expect(await priorities('B')).toEqual([])
+  expect((await s.call('updatePersonalPriority',{cardId:B.cardId,expectedVersion:1,quadrant:null},{},'B')).status).toBe(404)
+ })
+ it('refreshes pending suggestions with the owner model, learns manual examples and preserves edits during a slow response',async()=>{
+  let calls=0
+  let unblock:()=>void=()=>{}
+  let started:()=>void=()=>{}
+  const reached=new Promise<void>(resolve=>{started=resolve})
+  let inputPrompt:Record<string,unknown>|undefined
+  const s=await setup(async input=>{
+   calls++
+   inputPrompt=JSON.parse(input.prompt)
+   if(calls===2){started();await new Promise<void>(resolve=>{unblock=resolve})}
+   const items=(inputPrompt!.items as {index:number}[])
+   return {text:JSON.stringify(items.map(({index})=>({index,quadrant:'important_not_urgent',estimatedMinutes:30,importance:'goal',urgency:'flexible'}))),inputTokens:100,outputTokens:30,elapsedMs:1,failure:null}
+  })
+  const task=await s.ok('createPersonalTodo',{title:'Synthetic old todo'})
+  const refresh=()=>s.ok('refreshPersonalPriorities',{})
+  expect(await refresh()).toEqual({status:'unavailable',remaining:1});expect(calls).toBe(0)
+  await s.ok('createPersonalModel',{name:'Synthetic model',provider:'deepseek',model:'deepseek-flash',enabled:true,apiKey:'synthetic_private_model_key'})
+  s.db.prepare('UPDATE personal_priority_refreshes SET retry_at=0').run()
+  expect(await refresh()).toEqual({status:'updated',remaining:0})
+  const read=()=>s.ok('personalPriorities')
+  const first=(await read()).find((entry:{taskId:string})=>entry.taskId===task.id)
+  expect(first).toMatchObject({quadrant:'important_not_urgent',estimatedMinutes:30,origin:'ai',stale:false,version:1})
+  const manual=await s.ok('updatePersonalPriority',{cardId:first.cardId,expectedVersion:1,quadrant:'urgent_important',estimatedMinutes:60})
+  const next=await s.ok('createPersonalTodo',{title:'Synthetic new todo'})
+  s.db.prepare('UPDATE personal_priority_refreshes SET retry_at=0').run()
+  const running=refresh();await reached
+  expect(JSON.stringify(inputPrompt)).toContain('Synthetic old todo');expect(JSON.stringify(inputPrompt)).toContain('urgent_important')
+  const pending=(await read()).find((entry:{taskId:string})=>entry.taskId===next.id)
+  expect(pending).toMatchObject({quadrant:null,version:0,stale:true})
+  expect(await s.ok('updatePersonalPriority',{cardId:pending.cardId,expectedVersion:0,quadrant:'neither',estimatedMinutes:15})).toMatchObject({quadrant:'neither',estimatedMinutes:15})
+  unblock();expect(await running).toEqual({status:'busy',remaining:0})
+  expect((await read()).find((entry:{taskId:string})=>entry.taskId===next.id)).toMatchObject({quadrant:'neither',estimatedMinutes:15,origin:'manual'})
+  expect((await read()).find((entry:{taskId:string})=>entry.taskId===task.id)).toEqual(manual)
+  expect(calls).toBe(2)
+ })
  it('creates a managed group on the same account without moving home, private collections, contacts or chat',async()=>{
   const s=await setup(),before=await s.ok('personalConversation',{}),privateCollection=await s.ok('createResearchCollection',{name:'Private source',description:'',scope:'owner_private',taskIds:[]})
   await s.ok('createPersonalModel',{name:'Synthetic private model',provider:'deepseek',model:'deepseek-flash',enabled:true,apiKey:'synthetic_private_model_key'})
@@ -198,6 +266,6 @@ describe('research group membership: real HTTP and isolated SQLite, synthetic ac
   expect(s.db.prepare('SELECT * FROM effective_lab_memberships').all()).toContainEqual({member_id:'A',lab_id:'home_A'})
   expect(s.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
   expect(s.db.prepare('PRAGMA integrity_check').get()!.integrity_check).toBe('ok')
-  expect(s.db.prepare('SELECT max(version) v FROM schema_migrations').get()!.v).toBe(56)
+  expect(s.db.prepare('SELECT max(version) v FROM schema_migrations').get()!.v).toBe(57)
  })
 })

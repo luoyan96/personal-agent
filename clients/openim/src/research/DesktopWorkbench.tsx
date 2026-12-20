@@ -31,7 +31,7 @@ import { PlanningHistory } from "./PlanningHistory";
 import { emptySchedule } from "./task-planning";
 import { useOwnAssistantConversation } from "./useOwnAssistantConversation";
 import { workbenchTaskPath, workbenchTaskTarget } from "./workbench-links";
-import { workbenchView, personalTaskTitle, type WorkbenchTab } from "./workbench-view";
+import { workbenchView, personalTaskTitle, type WorkbenchTab, type WorkbenchLayout } from "./workbench-view";
 import { PersonalTaskList, type TaskSort } from "./PersonalTaskList";
 import { currentTimeZone } from "./personal-time";
 
@@ -309,10 +309,10 @@ export function DesktopWorkbench() {
       ...(value === "history" ? { returnTo: tab === "team" ? "team" : "tasks" } : {}),
     }));
   };
-  const setLayout = (layout: string) => {
+  const setLayout = (layout: WorkbenchLayout) => {
     setTaskSearch("");
     const next = new URLSearchParams(params);
-    if (layout === "week") next.set("layout", "week");
+    if (layout === "week" || layout === "list" && tab === "tasks") next.set("layout", layout);
     else next.delete("layout");
     next.delete("detail");
     setParams(next);
@@ -420,10 +420,10 @@ export function DesktopWorkbench() {
       const next = new URLSearchParams(
         workbenchTaskPath(taskId, creating === "research" ? "research" : "personal").split("?")[1],
       );
-      if (layout === "week") next.set("layout", "week");
+      if (layout === "week" || layout === "list" && creating !== "research") next.set("layout", layout);
       if (creating === "research") {
         next.set("view", "team");
-        if (layout === "list") next.set("detail", "1");
+        if (layout !== "week") next.set("detail", "1");
         setWorkbenchRevision((value) => value + 1);
       }
       read.invalidate();
@@ -486,7 +486,7 @@ export function DesktopWorkbench() {
         deliveryOpen={params.get("delivery") === "1"}
         materialsOpen={params.get("materials") === "1"}
         onChanged={refreshCards}
-        onTodoStateChanged={layout === "list" ? clearSelection : undefined}
+        onTodoStateChanged={layout !== "week" ? clearSelection : undefined}
       />
     ) : (
       <Alert type="warning" message="任务链接无效，请从列表重新选择。" />
@@ -521,8 +521,8 @@ export function DesktopWorkbench() {
           />}
           {(tab === "team" || tab === "tasks" && layout === "week") && (
             <Button icon={<CalendarOutlined aria-hidden />} aria-pressed={layout === "week"}
-              onClick={() => setLayout(layout === "week" ? "list" : "week")}>
-              {layout === "week" ? tab === "team" && teamTreeAvailable ? "任务树" : "返回列表" : "周安排"}
+              onClick={() => setLayout(layout === "week" ? tab === "tasks" ? "matrix" : "list" : "week")}>
+              {layout === "week" ? tab === "team" && teamTreeAvailable ? "任务树" : tab === "tasks" ? "返回四象限" : "返回列表" : "周安排"}
             </Button>
           )}
           {tab === "team" && (
@@ -567,7 +567,7 @@ export function DesktopWorkbench() {
               treeAvailable={teamTreeAvailable}
               rootCreationRequested={teamRootCreation}
               onRootCreationHandled={() => setTeamRootCreation(undefined)}
-              layout={layout}
+              layout={layout === "week" ? "week" : "list"}
               detailOpen={params.get("detail") === "1"}
               selectedTask={
                 requestedKind === "research" && requestedValid
@@ -603,9 +603,13 @@ export function DesktopWorkbench() {
               </div>
             </section>
           )
-        ) : layout === "list" ? (
+        ) : layout !== "week" ? (
           <PersonalTaskList
             key={generation}
+            layout={layout}
+            priorityAvailable={availability.supports(71)}
+            cards={cards}
+            cardRevision={allCards.map((card) => `${card.id}:${card.version}:${card.updatedAt}`).sort().join("|")}
             groups={groups}
             deadline={deadline}
             activeCount={allCards.filter((card) => card.category !== "completed" && card.status !== "cancelled").length}
@@ -629,15 +633,22 @@ export function DesktopWorkbench() {
             onCategory={(showCompleted) => {
               if (showCompleted === completed) return;
               setSelected(undefined);
-              setParams(showCompleted ? { view: "tasks", category: "completed" } : { view: "tasks" });
+              const next = new URLSearchParams({ view: "tasks" });
+              if (layout === "list") next.set("layout", "list");
+              if (showCompleted) next.set("category", "completed");
+              setParams(next);
             }}
+            onLayout={setLayout}
             onOpenWeek={() => setLayout("week")}
+            onCloseDetail={clearSelection}
             onSelect={select}
             onRefresh={refreshCards}
             onCreated={(id) => {
               setTaskSearch("");
               setSelected(undefined);
-              setParams(new URLSearchParams(workbenchTaskPath(id).split("?")[1]));
+              const next = new URLSearchParams(workbenchTaskPath(id).split("?")[1]);
+              if (layout === "list") next.set("layout", "list");
+              setParams(next);
             }}
             onStateChanged={(card) => { if (matches(card)) clearSelection(); }}
           >

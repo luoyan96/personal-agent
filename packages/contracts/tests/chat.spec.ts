@@ -35,7 +35,7 @@ describe('CHAT1 dispatch and sharing boundaries', () => {
   })
   it('marks all CHAT1 endpoints implemented with the service milestone', () => {
     const chat = Object.values(routes).filter(r => r.stage === 'CHAT1')
-    expect(chat).toHaveLength(123)
+    expect(chat).toHaveLength(126)
     for (const r of chat) expect(r.implemented).toBe(true)
     for (const [route, method, path] of [
       [routes.assistantRelationshipMemories, 'GET', '/me/assistant-relationship-memories'],

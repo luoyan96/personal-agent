@@ -14,6 +14,7 @@ import {assistantWorkbenchJob,assistantWorkbenchJobs,blockAssistantWorkbenchJob,
 import {assistantWorkspaceChatSource,assistantWorkspaceSetupLabel,canDeliverAssistantWorkspace,pendingAssistantWorkspaceSetups,recordAssistantWorkspaceResult,updateAssistantWorkspaceSetup,type AssistantWorkspaceSetup} from './assistant-workspace-setup.js'
 import {automaticEditJob,automaticEditJobs,recordAutomaticEditOutcome,recordAutomaticEditResult} from './assistant-automatic-edit.js'
 import {recordPersonalTaskChainPoint} from './task-chain.js'
+import {initializePersonalPriority,readPersonalPriorities,updatePersonalPriority,readPriorityCard} from './personal-priority.js'
 
 export type StoredWork={title:string;goal:string;contactIds:string[];agentContactId:string|null;sourceConversationId:string|null;sourceMessageId:string|null;messageId:string|null;turnId:string|null;resultMessageId:string|null;acceptedMessageId:string|null;personalTodo?:true;dueDate?:string|null;notes?:string;resultSources?:{messageId:string;sources:NonNullable<PersonalWorkTask['result']>['sources']};resultReview?:{messageId:string;comment:string;decision?:'accept'|'request_changes'};workspaceSetup?:AssistantWorkspaceSetup}
 type ResultSources=NonNullable<PersonalWorkTask['result']>['sources']
@@ -218,6 +219,7 @@ export function workspaceAuthorize(s:ChatService,name:string,req:ChatRequest){
 }
 export function workspaceReplay(s:ChatService,name:string,previous:{data:{id:string}},req:ChatRequest){
  if(!workspaceCommands.includes(name))return null
+ if(name==='updatePersonalPriority')return {data:readPriorityCard(s,(req.body as RequestFor<'updatePersonalPriority'>['body']).cardId)}
  if(name==='updateAssistantWorkbenchSetup')return {data:updateAssistantWorkspaceSetup(s,req.params.id!,req.body as RequestFor<'updateAssistantWorkbenchSetup'>['body'],req.query.originals,true,req.query.edit)}
  if(name==='blockAssistantWorkbenchJob'){
   const job=automaticEditJob(s,req.params.id!)??assistantWorkbenchJob(s,req.params.id!);if(!job)fail('NOT_FOUND');return {data:job}
@@ -226,6 +228,8 @@ export function workspaceReplay(s:ChatService,name:string,previous:{data:{id:str
 }
 export function workspaceHandle(s:ChatService,name:string,req:ChatRequest):unknown{
  const id=req.params.id!,body=req.body as Record<string,unknown>
+ if(name==='personalPriorities')return readPersonalPriorities(s,req.query)
+ if(name==='updatePersonalPriority')return {data:updatePersonalPriority(s,req.body as RequestFor<'updatePersonalPriority'>['body'])}
  if(name==='assistantWorkbenchJobs'){
   const jobs=assistantWorkbenchJobs(s)
   return {data:req.query.edit?[...automaticEditJobs(s,20,req.query.edit==='files-v1'),...jobs].slice(0,50):jobs}
@@ -267,8 +271,10 @@ export function workspaceHandle(s:ChatService,name:string,req:ChatRequest):unkno
   const row=s.db.prepare('SELECT * FROM capability_publications WHERE id=? AND owner_id=?').get(id,s.c.actor.id);if(!row)fail('NOT_FOUND');s.c.checkVersion(Number(row.version),Number(body.expectedVersion));s.db.prepare("UPDATE capability_publications SET status='withdrawn',version=version+1,updated_at=? WHERE id=?").run(instant(),id);return {data:publication(s,id)}
  }
  if(name==='createPersonalTodo'){
-  const {title}=req.body as RequestFor<'createPersonalTodo'>['body']
-  return {data:createWork(s,{title,goal:title,contactIds:[],agentContactId:null},{personalTodo:true})}
+  const {title,quadrant}=req.body as RequestFor<'createPersonalTodo'>['body']
+  const task=createWork(s,{title,goal:title,contactIds:[],agentContactId:null},{personalTodo:true})
+  if(quadrant)initializePersonalPriority(s,task.id,quadrant)
+  return {data:task}
  }
  if(name==='createPersonalWorkTask')return {data:createWork(s,req.body as RequestFor<'createPersonalWorkTask'>['body'])}
  if(name==='completePersonalTodo')return {data:completePersonalTodo(s,id,Number(body.expectedVersion))}
@@ -359,23 +365,33 @@ export function workspaceHandle(s:ChatService,name:string,req:ChatRequest):unkno
  if(chainEvent&&chainBefore!==null)recordPersonalTaskChain(s,id,chainEvent.action,chainBefore,finalWork.status,chainEvent.detail,chainEvent.messageRef)
  return {data:finalWork}
 }
-function card(s:ChatService,key:string):WorkbenchCard{
+export function workbenchCardId(key:string){return `workbench_${hash(key).slice(0,40)}`}
+export function priorityCards(s:ChatService,targetCardId?:string){
+ const own=s.c.visible('mine')
+ const keys=[...s.db.prepare(`SELECT t.id ${own.sql}`).all(...own.values).map(r=>'research:'+r.id),...s.db.prepare(`SELECT DISTINCT t.id FROM personal_work_tasks t LEFT JOIN personal_work_participants p ON p.task_id=t.id LEFT JOIN chat_contacts c ON c.id=p.contact_id WHERE t.owner_id=? OR (c.kind='human' AND c.owner_id=?)`).all(s.c.actor.id,s.c.actor.id).map(r=>'work:'+r.id),...s.db.prepare('SELECT id FROM personal_followups WHERE member_id=?').all(s.c.actor.id).map(r=>'schedule:'+r.id)]
+ return keys.flatMap(key=>{
+  if(targetCardId&&workbenchCardId(key)!==targetCardId)return []
+  try { const value=card(s,key,true);return value.status==='cancelled'||value.summaryOnly&&!value.allowedActions.length?[]:[{key,card:value}] }
+  catch { return [] }
+ }).sort((a,b)=>b.card.updatedAt.localeCompare(a.card.updatedAt)||a.key.localeCompare(b.key))
+}
+function card(s:ChatService,key:string,priorityOnly=false):WorkbenchCard{
  const [source,id]=key.split(':') as [string,string]
  if(source==='work'){
   const w=personalWork(s,id),awaiting=w.allowedActions.includes('accept')||w.allowedActions.includes('activate')||w.allowedActions.includes('review')
   const setupLabel=w.status==='ready'&&!w.result?assistantWorkspaceSetupLabel(s,workRow(s,id)):undefined
   const label=setupLabel??(!w.fileDeliverySupported?(w.status==='completed'?'已完成':'待完成'):w.workbenchJob?.status==='pending_device'?'等待桌面工作台':w.workbenchJob?.status==='running'?'桌面工作台已领取':w.workbenchJob?.failure==='missing_input'?'缺少已确认的原件':w.workbenchJob?.status==='blocked'?'文件交付受阻':w.result?.changesRequested?'待修改':w.status==='awaiting_review'?'结果待验收':w.status==='running'?'实际模型处理中':w.status==='completed'?'指定结果已验收':'尚未验收')
-  return WorkbenchCard.parse({id:`workbench_${hash(key).slice(0,40)}`,source:'personal_task',...(w.personalTodo?{personalTodo:true,todoSource:w.todoSource,dueDate:w.dueDate}:{}),taskId:id,title:w.title,goal:w.goal,category:w.status==='completed'?'completed':awaiting?'awaiting_me':'ongoing',status:w.status,owner:w.owner,participants:w.participants,summaryOnly:w.summaryOnly,progress:{completed:w.status==='completed'?1:0,total:1,label},result:w.result,conversationId:w.conversationId,version:w.version,updatedAt:w.updatedAt,allowedActions:w.allowedActions})
+  return WorkbenchCard.parse({id:workbenchCardId(key),source:'personal_task',...(w.personalTodo?{personalTodo:true,todoSource:w.todoSource,dueDate:w.dueDate}:{}),taskId:id,title:w.title,goal:w.goal,category:w.status==='completed'?'completed':awaiting?'awaiting_me':'ongoing',status:w.status,owner:w.owner,participants:w.participants,summaryOnly:w.summaryOnly,progress:{completed:w.status==='completed'?1:0,total:1,label},result:w.result,conversationId:w.conversationId,version:w.version,updatedAt:w.updatedAt,allowedActions:w.allowedActions})
  }
  if(source==='schedule'){
-  const f=followup(s,id),result=f.lastRun?.outputMessageId?(()=>{try{const m=s.projectedMessage(f.lastRun!.outputMessageId!);return m.text?{messageId:m.id,deliverableId:null,summary:m.text,accepted:false}:null}catch{return null}})():null
+  const f=followup(s,id),result=!priorityOnly&&f.lastRun?.outputMessageId?(()=>{try{const m=s.projectedMessage(f.lastRun!.outputMessageId!);return m.text?{messageId:m.id,deliverableId:null,summary:m.text,accepted:false}:null}catch{return null}})():null
   const row=s.db.prepare('SELECT conversation_id FROM personal_followups WHERE id=?').get(id)!
-  return WorkbenchCard.parse({id:`workbench_${hash(key).slice(0,40)}`,source:'followup',taskId:null,title:f.title,goal:f.body,category:f.status==='completed'?'completed':'scheduled',status:f.status,owner:person(s,s.human().id),participants:f.execution?[person(s,f.execution.contactId)]:[],summaryOnly:false,progress:{completed:f.lastRun?1:0,total:f.lastRun?1:0,label:f.delivery},result,conversationId:row.conversation_id,version:f.version,updatedAt:f.updatedAt,allowedActions:f.allowedActions})
+  return WorkbenchCard.parse({id:workbenchCardId(key),source:'followup',taskId:null,title:f.title,goal:f.body,category:f.status==='completed'?'completed':'scheduled',status:f.status,owner:person(s,s.human().id),participants:f.execution?[person(s,f.execution.contactId)]:[],summaryOnly:false,progress:{completed:f.lastRun?1:0,total:f.lastRun?1:0,label:f.delivery},result,conversationId:row.conversation_id,version:f.version,updatedAt:f.updatedAt,allowedActions:f.allowedActions})
  }
  const t=s.c.projection(id,false) as {projection?:string;id:string;title:string;summary?:string;goal?:string;status?:string;visibleStatus?:string;initiatorId:string;leadId?:string|null;reviewerId:string;participantIds?:string[];version:number;updatedAt?:string;allowedActions:string[]}
  const summaryOnly=t.projection==='claim_summary',status=t.status??t.visibleStatus??'awaiting_acceptance',pending=t.allowedActions.some(a=>['decide','claim','review'].includes(a))
  let result:WorkbenchCard['result']=null
- if(!summaryOnly){const d=s.db.prepare('SELECT id FROM deliverables WHERE task_id=? ORDER BY revision DESC LIMIT 1').get(id);if(d){const value=s.c.deliverable(String(d.id));result={messageId:null,deliverableId:value.id,summary:value.summary,accepted:value.review?.decision==='accepted',changesRequested:value.review?.decision==='changes_requested',sources:[],reviewComment:value.review?.comment??null}}}
- const conversation=s.db.prepare('SELECT id FROM chat_conversations WHERE EXISTS(SELECT 1 FROM json_each(document,\'$.taskIds\') WHERE value=?) ORDER BY rowid DESC').all(id).find(r=>{try{s.conversation(String(r.id),false);return true}catch{return false}})
- return WorkbenchCard.parse({id:`workbench_${hash(key).slice(0,40)}`,source:'research_task',taskId:id,title:t.title,goal:summaryOnly?t.summary??null:t.goal??null,category:status==='completed'?'completed':pending?'awaiting_me':'ongoing',status,owner:person(s,s.human(t.initiatorId).id),participants:[...new Set([t.leadId,...t.participantIds??[]].filter((v):v is string=>!!v))].map(member=>person(s,s.human(member).id)),summaryOnly,progress:{completed:status==='completed'?1:0,total:1,label:status},result,conversationId:conversation?.id??null,version:t.version,updatedAt:t.updatedAt??String(s.c.taskRow(id).created_at),allowedActions:t.allowedActions})
+ if(!priorityOnly&&!summaryOnly){const d=s.db.prepare('SELECT id FROM deliverables WHERE task_id=? ORDER BY revision DESC LIMIT 1').get(id);if(d){const value=s.c.deliverable(String(d.id));result={messageId:null,deliverableId:value.id,summary:value.summary,accepted:value.review?.decision==='accepted',changesRequested:value.review?.decision==='changes_requested',sources:[],reviewComment:value.review?.comment??null}}}
+ const conversation=priorityOnly?undefined:s.db.prepare('SELECT id FROM chat_conversations WHERE EXISTS(SELECT 1 FROM json_each(document,\'$.taskIds\') WHERE value=?) ORDER BY rowid DESC').all(id).find(r=>{try{s.conversation(String(r.id),false);return true}catch{return false}})
+ return WorkbenchCard.parse({id:workbenchCardId(key),source:'research_task',taskId:id,title:t.title,goal:summaryOnly?t.summary??null:t.goal??null,category:status==='completed'?'completed':pending?'awaiting_me':'ongoing',status,owner:person(s,s.human(t.initiatorId).id),participants:[...new Set([t.leadId,...t.participantIds??[]].filter((v):v is string=>!!v))].map(member=>person(s,s.human(member).id)),summaryOnly,progress:{completed:status==='completed'?1:0,total:1,label:status},result,conversationId:conversation?.id??null,version:t.version,updatedAt:t.updatedAt??String(s.c.taskRow(id).created_at),allowedActions:t.allowedActions})
 }

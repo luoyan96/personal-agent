@@ -59,15 +59,17 @@ import { readCommunityCatalog, readCommunityEntry } from './community-catalog.js
 import { assistantLiteratureCommands, runAssistantLiterature, type AssistantLiteratureCommand } from './assistant-literature.js'
 import type { ArxivSearch } from './arxiv-recommendations.js'
 import { refreshWorkbenchLiterature } from './workbench-literature-refresh.js'
+import { refreshPersonalPriorities } from './personal-priority.js'
 import { registerAndroidPushDevice, unregisterAndroidPushDevice } from './android-push-devices.js'
 import { readScopedMemory, writeScopedMemory } from './scoped-memory-context.js'
 
-export function createServer(config: Config, options:{imClient?:OpenImClient;externalCall?:ExternalAgentCall;feishuTransport?:FeishuTransport;dshTransport?:DshTransport;literatureSearch?:ArxivSearch;literatureModel?:ModelCall}={}) {
+export function createServer(config: Config, options:{imClient?:OpenImClient;externalCall?:ExternalAgentCall;feishuTransport?:FeishuTransport;dshTransport?:DshTransport;literatureSearch?:ArxivSearch;literatureModel?:ModelCall;priorityModel?:ModelCall}={}) {
   if(options.dshTransport&&config.mode!=='test')throw new Error('Injected DSH transport is test-only')
   if(options.imClient&&config.mode!=='test')throw new Error('Injected OpenIM clients are test-only')
   if(options.externalCall&&config.mode!=='test')throw new Error('Injected external Agent clients are test-only')
   if(options.feishuTransport&&config.mode!=='test')throw new Error('Injected Feishu transport is test-only')
   if((options.literatureSearch||options.literatureModel)&&config.mode!=='test')throw new Error('Injected literature providers are test-only')
+  if(options.priorityModel&&config.mode!=='test')throw new Error('Injected priority provider is test-only')
   const imClient=options.imClient??new OpenImClient(config)
   const app = Fastify({ logger: false, bodyLimit: 1048576, genReqId: () => randomUUID(), requestTimeout: 10000 })
   let db: ReturnType<typeof openDatabase> | undefined
@@ -269,6 +271,18 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         const result = await refreshWorkbenchLiterature(connection, config, input.headers['Idempotency-Key']!, authorized,
           controller.signal, { search: options.literatureSearch, model: options.literatureModel })
         return route.response.parse(result)
+      }
+      if (name === 'refreshPersonalPriorities') {
+        const input=parsed.data as RequestFor<'refreshPersonalPriorities'>
+        const authorized=()=>{
+          const actor=authenticate(connection,token)
+          requireCsrf(actor,request.headers['x-csrf-token'])
+          return new ChatService(new Collaboration(connection,actor,config.blobRoot),config)
+        }
+        const controller=new AbortController()
+        request.raw.once('aborted',()=>controller.abort())
+        reply.raw.once('close',()=>{if(!reply.raw.writableEnded)controller.abort()})
+        return route.response.parse(await refreshPersonalPriorities(connection,input.headers['Idempotency-Key']!,authorized,controller.signal,options.priorityModel))
       }
       if(route.stage==='IM1'&&!route.idempotent){
         const reauthorize=()=>authenticate(connection,token)
