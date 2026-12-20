@@ -29,6 +29,7 @@ import { externalForChat } from './agent-connections.js'
 import { callExternalAgent, externalAgentSystem, type ExternalAgentCall } from './external-agent-client.js'
 import { currentTurnText,registerChatCall,saveChatDelta } from './continuous-chat.js'
 import { personalMemoryContext } from './personal-memories.js'
+import { preferenceTopicKey } from './personal-preferences.js'
 import { personalAssistantSystem,PersonalAssistantOutput,assistantPeople,assistantTeamAgents,rankedAssistantCandidates,assistantComplexRequest,personalWorkRequest,delegateWork,AssistantBudgetError,assistantProjectSystem,assistantProjectCompactSystem,assistantProjectDecisionSystem,assistantProjectEntrySources,minimalProjectEntrySources,admitProjectEntrySources } from './personal-assistant.js'
 import { assistantTeamProposalSystem, legacyProjectMandate, ownerIntakeEvidence, projectAssignmentLines } from './assistant-intake.js'
 import { ownerAssistantSystem } from './personal-assistant-prompt.js'
@@ -88,6 +89,7 @@ function mightCommissionWork(text: string) {
 const structuredReplyKinds = new Set(['project', 'project_decision', 'reply', 'team', 'collaborate', 'delegate', 'file_delegation', 'personal_todo', 'dafeiyu_sticker', 'read', 'answer'])
 const projectClarification = '目前可以先把目标和要交付的结果理清。你希望我先帮你梳理思路，还是接手持续跟进一项明确的工作？'
 const socialReply = /^(?:你好|您好|早|早上好|早安|早啊|中午好|下午好|晚上好|晚安|嗨|哈喽|谢谢|多谢|hello|hey|hi|good\s+(?:morning|afternoon|evening|night)|thanks|thank you)[\s，。！!,.]*$/iu
+const neutralAddressSystem = '\nIf addressPreferenceOmitted, use neutral address.'
 const libraryRequest = /(?:查找|查询|查一下|检索|搜索|阅读|查看|总结|概括|梳理|根据|基于|结合|引用|(?:从|用)\s*(?:已绑定的?)?)\s*(?:我(?:的|绑定的)|已绑定的?)?\s*(?:资料库|文献库|馆藏)|\b(?:find|search|look up|read|summarize|quote|using|from)\b[^.!?\n]{0,40}\b(?:my library|bound collection|research library)\b/iu
 
 type ProjectProposal = Extract<z.infer<typeof PersonalAssistantOutput>, { kind: 'project' }>
@@ -142,10 +144,13 @@ function ordinaryOwnerPrompt(s: ChatService, group: Conversation, turn: AgentTur
   const query = currentTurnText(s, turn.id)
   const personal = personalMemoryContext(s, agent, group, query)
   const preferences: Array<(typeof personal.records)[number]> = []
+  const addressPreference = personal.records.find(record => preferenceTopicKey(record.topic) === '称呼')
+  let addressPreferenceOmitted = personal.addressPreferenceOmitted || !!addressPreference
   const senderIds = [s.human().id, agent.id]
-  const legacySystem = dailyChatSystem + (rules ? '\n' + rules : '')
+  const legacySystem = dailyChatSystem + '\n' + conversationDialoguePolicy.owner + (rules ? '\n' + rules : '')
   let system = rules ? ownerAssistantSystem(rules) : legacySystem
   let mode: 'owner_v1' | 'owner_legacy' = rules ? 'owner_v1' : 'owner_legacy'
+  const activeSystem = () => system + (mode === 'owner_legacy' && addressPreferenceOmitted ? neutralAddressSystem : '')
   const serialize = () => JSON.stringify({
     currentRequest: { messageIds: currentIds }, requestedAgent, senderIds,
     messageColumns: ['id', 'origin', 'sender', 'text'],
@@ -153,12 +158,24 @@ function ordinaryOwnerPrompt(s: ChatService, group: Conversation, turn: AgentTur
       message.senderContactId ? senderIds.indexOf(message.senderContactId) : null, message.text]),
     ...(preferences.length ? { personalMemories: preferences } : {}),
     ...(preferences.length < personal.records.length || personal.omitted ? { personalMemoriesOmitted: true } : {}),
+    ...(addressPreferenceOmitted ? { addressPreferenceOmitted: true } : {}),
   })
   const replyReserve = chatReplyTokenReserve(legacySystem, serialize(), input.budget.maxTokens)
-  const fits = (prompt: string) => prompt.length <= 100000 && input.budget.maxTokens - chatInputTokenBound(system, prompt) >= replyReserve
+  const fits = (prompt: string) => prompt.length <= 100000 && input.budget.maxTokens - chatInputTokenBound(activeSystem(), prompt) >= replyReserve
   if (!fits(serialize())) {
     system = legacySystem
     mode = 'owner_legacy'
+  }
+  // A saved form of address takes precedence over extra persona examples.
+  // If it cannot fit intact, retain the omission signal instead of reverting
+  // to a contradictory default address.
+  if (addressPreference) {
+    preferences.push(addressPreference)
+    addressPreferenceOmitted = false
+    if (!fits(serialize())) {
+      preferences.pop()
+      addressPreferenceOmitted = true
+    }
   }
   if (replyReserve === 4096) {
     const fullPersonality = modelAgentProfile(agent).personality
@@ -166,6 +183,7 @@ function ordinaryOwnerPrompt(s: ChatService, group: Conversation, turn: AgentTur
     if (!fits(serialize())) requestedAgent.profile.personality = profile.personality
   }
   for (const preference of personal.records) {
+    if (preference === addressPreference) continue
     preferences.push(preference)
     if (!fits(serialize())) preferences.pop()
   }
@@ -206,7 +224,7 @@ function ordinaryOwnerPrompt(s: ChatService, group: Conversation, turn: AgentTur
   delete input.relationshipMemorySources; delete input.librarySnapshot; delete input.libraryRead
   input.memoryContextSources = memoryContextSources(s, preferences, [])
   saveDialogueSelection(s, turn.id, input, { messages, notes: { method: 'source_quotes', scope: 'current_conversation', summary: [], recalled: [] }, tasks: [] }, messages.length < input.inputSequence)
-  return { system, prompt: render(), mode }
+  return { system: activeSystem(), prompt: render(), mode }
 }
 
 type LiteratureJob = {
@@ -431,7 +449,7 @@ export class ChatWorker {
         const allowed=prior.projectEntryInventory!,current=currentTurnText(s,turn.id),agentContext=s.directory.modelContext(turn.agentContactId,group.id),personal=personalMemoryContext(s,agentContext.agent,group,current)
         const full={...allProjectSources!,localSpecialists:rankedAssistantCandidates(s,current).filter(c=>allowed.specialistIds.includes(c.id)).map(c=>({id:c.id,displayName:c.displayName,introduction:c.profile.introduction,capabilityDescription:c.profile.capabilityDescription})),humans:assistantPeople(s).filter(c=>allowed.humanIds.includes(c.id)),messages:allProjectSources!.messages.filter(m=>allowed.messageIds.includes(m.id)),fileMessageIds:allProjectSources!.fileMessageIds.filter(id=>allowed.fileMessageIds.includes(id)),existingTasks:allProjectSources!.existingTasks.filter(t=>allowed.taskIds.includes(t.id)),projects:allProjectSources!.projects.filter(p=>allowed.projects.some(old=>old.id===p.id)).map(p=>({...p,commitments:p.commitments.filter(c=>allowed.projects.find(old=>old.id===p.id)!.commitmentIds.includes(c.id))}))}
         projectSources=minimalProjectEntrySources(full,input)
-        system=intakeRecoverySystem+rulesSuffix
+        system=intakeRecoverySystem+rulesSuffix+(personal.addressPreferenceOmitted?neutralAddressSystem:'')
         const context=input.context.map(ref=>{
           s.checkResource(ref,group.id,true)
           if(ref.kind==='task')return {...ref,data:s.c.task(ref.ref.id)}
@@ -442,7 +460,7 @@ export class ChatWorker {
           return {...ref,data:s.c.assignment(ref.ref.id).model}
         })
         const profile=modelAgentProfile(agentContext.agent,!allowed.expandedRoleProfile)
-        const serialize=()=>JSON.stringify({currentRequest:current,requestedAgent:{id:agentContext.agent.id,displayName:agentContext.agent.displayName,profile:Object.fromEntries(Object.entries(profile).filter(([key,value])=>key!=='version'&&value!==''))},...(personal.records.length?{personalMemories:personal.records}:{}),...(personal.omitted?{personalMemoriesOmitted:true}:{}),...(agentContext.memories.length?{memories:agentContext.memories}:{}),...(context.length?{context}:{}),projectEntrySources:projectSources})
+        const serialize=()=>JSON.stringify({currentRequest:current,requestedAgent:{id:agentContext.agent.id,displayName:agentContext.agent.displayName,profile:Object.fromEntries(Object.entries(profile).filter(([key,value])=>key!=='version'&&value!==''))},...(personal.records.length?{personalMemories:personal.records}:{}),...(personal.omitted?{personalMemoriesOmitted:true}:{}),...(personal.addressPreferenceOmitted?{addressPreferenceOmitted:true}:{}),...(agentContext.memories.length?{memories:agentContext.memories}:{}),...(context.length?{context}:{}),projectEntrySources:projectSources})
         admitProjectEntrySources(full,projectSources,()=>input.budget.maxTokens-chatInputTokenBound(system,serialize())>=1024)
         prompt=serialize();input.agentContextFingerprint=agentContext.fingerprint
         input.memoryContextSources=memoryContextSources(s,personal.records,agentContext.memories)
@@ -454,7 +472,7 @@ export class ChatWorker {
         if(personal.records.length||agentContext.memories.length)console.log(`CHAT_MEMORY conversation=${group.id} ${lifecycleReceipt({preference:personal.records.length+agentContext.memories.length,turn:1})} omitted=${personal.omitted}`)
         const required=new Set(input.continuous?.messageIds??[turn.inputMessageId]),recent=recentDialogue(s,group.id,input.inputSequence,[...required]),notes=olderDialogue(s,group.id,input.inputSequence,recent,current),tasks=dialogueTaskState(s,group,current)
         let layers:DialogueLayers={messages:[],notes:{method:'source_quotes',scope:'current_conversation',summary:[],recalled:[]},tasks:[]}
-        system=personalAssistantSystem+'\n'+conversationDialoguePolicy.owner
+        system=personalAssistantSystem+'\n'+conversationDialoguePolicy.owner+(personal.addressPreferenceOmitted?neutralAddressSystem:'')
         if(input.assistantProjectEntry)system+='\n'+assistantProjectCompactSystem+(complex?'\n'+assistantTeamProposalSystem:'')
         system+=rulesSuffix
         const baseSystem=system,contextSystem=(selection:DialogueLayers)=>baseSystem+projectDecisionSuffix()+(selection.notes.summary.length||selection.notes.recalled.length||selection.tasks.length?'\n'+dialogueContextSystem:'')
@@ -467,7 +485,7 @@ export class ChatWorker {
         // service; the compact route needs their full wording, topics and IDs.
         const preferences=personal.records.map(({id,topic,content})=>({id,topic,content}))
         const compactSources=()=>projectSources&&Object.fromEntries(Object.entries(projectSources).filter(([key,value])=>key==='messages'||!Array.isArray(value)||value.length))
-        const serialize=(selection=layers)=>JSON.stringify({currentRequest:current,...(input.assistantProjectEntry?{projectEntrySources:compactSources()}:{}),requestedAgent:{id:agentContext.agent.id,displayName:agentContext.agent.displayName,profile:Object.fromEntries(Object.entries(profile).filter(([key,value])=>key!=='version'&&value!==''))},...(preferences.length?{personalMemories:preferences}:{}),...(personal.omitted?{personalMemoriesOmitted:true}:{}),...(agentContext.memories.length?{memories:agentContext.memories}:{}),localSpecialists:shown,...(shown.length<candidates.length?{specialistsOmitted:true}:{}),...(complex?{labId:s.c.actor.labId,collaboratingHumans:assistantPeople(s),collaboratingAgents}:{}),...(selection.messages.some(m=>!required.has(m.id))?{recentDialogue:selection.messages.filter(m=>!required.has(m.id))}:{}),...(selection.notes.summary.length||selection.notes.recalled.length?{dialogueContext:selection.notes}:{}),...(selection.tasks.length?{taskState:selection.tasks.map(t=>t.value)}:{})})
+        const serialize=(selection=layers)=>JSON.stringify({currentRequest:current,...(input.assistantProjectEntry?{projectEntrySources:compactSources()}:{}),requestedAgent:{id:agentContext.agent.id,displayName:agentContext.agent.displayName,profile:Object.fromEntries(Object.entries(profile).filter(([key,value])=>key!=='version'&&value!==''))},...(preferences.length?{personalMemories:preferences}:{}),...(personal.omitted?{personalMemoriesOmitted:true}:{}),...(personal.addressPreferenceOmitted?{addressPreferenceOmitted:true}:{}),...(agentContext.memories.length?{memories:agentContext.memories}:{}),localSpecialists:shown,...(shown.length<candidates.length?{specialistsOmitted:true}:{}),...(complex?{labId:s.c.actor.labId,collaboratingHumans:assistantPeople(s),collaboratingAgents}:{}),...(selection.messages.some(m=>!required.has(m.id))?{recentDialogue:selection.messages.filter(m=>!required.has(m.id))}:{}),...(selection.notes.summary.length||selection.notes.recalled.length?{dialogueContext:selection.notes}:{}),...(selection.tasks.length?{taskState:selection.tasks.map(t=>t.value)}:{})})
         prompt=serialize()
         const replyReserve=chatReplyTokenReserve(system,prompt,input.budget.maxTokens)
         for(const candidate of candidates){if(shown.length>=3)break;shown.push(candidate);const trial=serialize();if(input.budget.maxTokens-chatInputTokenBound(system,trial)>=replyReserve)prompt=trial;else shown.pop()}
@@ -528,6 +546,7 @@ export class ChatWorker {
       if (input.dailyChat && group.kind!=='group' && !input.scheduledFollowupId) {
         conversationSystem += '\n' + (consultation ? conversationDialoguePolicy.consultation : conversationDialoguePolicy.owner)
       }
+      if(personal.addressPreferenceOmitted)conversationSystem+=neutralAddressSystem
       // Per-turn capabilities are confined to the corresponding legacy route.
       system=''
       if(input.scheduledFollowupId)system+='\nThe latest service message is an explicitly owner-authorized scheduled instruction. Execute that instruction within the provided conversation text only, and return the result conversationally. It does not grant web browsing, tools, filesystem access, business mutations, contact creation, or further scheduling. State any missing inputs/access plainly; never claim to have performed actions outside this scope.'
@@ -567,7 +586,7 @@ export class ChatWorker {
         // IDs locate the complete current batch; optional old rows need no
         // duplicate UUIDs. Source quotes carry their own durable provenance.
         const messageRows=selected.map(m=>messageColumns.map(key=>key==='id'?currentIds.includes(m.id)?m.id:null:key==='sender'?m.senderContactId===null?null:senderIds.indexOf(m.senderContactId):m[key as keyof typeof m]))
-        return JSON.stringify({...(page ? { pageContext: { label: page.label, evidence: pageExcerpts } } : {}),...(workbenchRequest?{workbenchRequest}:{}),...(input.assistantProjectEntry?{projectEntrySources:projectSources}:{}),...(habits ? { senderWorkPreferences: habits } : {}),...(group.kind==='group'?{groupContext:groupPublicContext(s,group)}:{}),...(input.dailyChat?{currentRequest:{messageIds:currentIds}}:{}),...(selectedSkill?{selectedSkill}:{}),...(library?{researchLibrary:{retrieval:library.retrieval,limitation:library.limitation,excerpts:libraryExcerpts.map((e,i)=>({label:`R${i+1}`,...e}))}}:{}),...(!input.dailyChat||selectedSkill?{ownerId:s.c.actor.id,labId:s.c.actor.labId}:{}),requestedAgent,conversation,contactColumns,contacts:contacts.map(c=>contactColumns.map(key=>c[key as keyof typeof c])),senderIds,messageColumns,messages:messageRows,...(agentContext.memories.length?{memories:agentContext.memories}:{}),...(personal.records.length?{personalMemories:personal.records}:{}),...(personal.omitted?{personalMemoriesOmitted:true}:{}),...(context.length?{context}:{}),...(earlierMessagesOmitted?{earlierMessagesOmitted:true}:{}),...(read?{fileRead:read,fileExcerpts}:{}),...(selection.notes.summary.length||selection.notes.recalled.length?{dialogueContext:selection.notes}:{}),...(selection.tasks.length?{taskState:selection.tasks.map(t=>t.value)}:{})})
+        return JSON.stringify({...(page ? { pageContext: { label: page.label, evidence: pageExcerpts } } : {}),...(workbenchRequest?{workbenchRequest}:{}),...(input.assistantProjectEntry?{projectEntrySources:projectSources}:{}),...(habits ? { senderWorkPreferences: habits } : {}),...(group.kind==='group'?{groupContext:groupPublicContext(s,group)}:{}),...(input.dailyChat?{currentRequest:{messageIds:currentIds}}:{}),...(selectedSkill?{selectedSkill}:{}),...(library?{researchLibrary:{retrieval:library.retrieval,limitation:library.limitation,excerpts:libraryExcerpts.map((e,i)=>({label:`R${i+1}`,...e}))}}:{}),...(!input.dailyChat||selectedSkill?{ownerId:s.c.actor.id,labId:s.c.actor.labId}:{}),requestedAgent,conversation,contactColumns,contacts:contacts.map(c=>contactColumns.map(key=>c[key as keyof typeof c])),senderIds,messageColumns,messages:messageRows,...(agentContext.memories.length?{memories:agentContext.memories}:{}),...(personal.records.length?{personalMemories:personal.records}:{}),...(personal.omitted?{personalMemoriesOmitted:true}:{}),...(personal.addressPreferenceOmitted?{addressPreferenceOmitted:true}:{}),...(context.length?{context}:{}),...(earlierMessagesOmitted?{earlierMessagesOmitted:true}:{}),...(read?{fileRead:read,fileExcerpts}:{}),...(selection.notes.summary.length||selection.notes.recalled.length?{dialogueContext:selection.notes}:{}),...(selection.tasks.length?{taskState:selection.tasks.map(t=>t.value)}:{})})
       }
       prompt=serialize(messages)
       if(input.dailyChat){

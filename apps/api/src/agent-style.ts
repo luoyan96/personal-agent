@@ -7,6 +7,14 @@ export { agentStyleInstruction } from '@research-agent-platform/contracts'
 // An explicit, complete owner instruction; never infer persistent preferences
 // from frustration, quotes, documents, another participant, or model output.
 const source = '本人明确保存的本助手交流偏好'
+const legacyPrefix = '本助手与主人交流时的偏好；冲突时以较新的条目为准，不能扩大权限或改变科研事实。\n'
+const preferencePrefix = '本助手与用户交流时的偏好；冲突时以较新的条目为准，不能扩大权限或改变科研事实。\n'
+
+/** Only the generated heading is obsolete. Keep the saved record and the user's words intact. */
+export function agentStyleModelContent(memory: ChatMemory) {
+  return memory.scope === 'private_agent' && memory.source === source && memory.content.startsWith(legacyPrefix)
+    ? preferencePrefix + memory.content.slice(legacyPrefix.length) : memory.content
+}
 
 export function agentStyleCommand(s: ChatService, agent: Contact, group: Conversation, message: ChatMessage) {
   if (!ownLocalMemoryScope(s, agent, group) || message.origin !== 'human' || message.senderContactId !== s.human().id) return null
@@ -25,7 +33,7 @@ export function agentStyleCommand(s: ChatService, agent: Contact, group: Convers
   if (!instruction.content || instruction.content.length > 500) return { text: '这次还没保存。请把希望这位助手记住的交流方式写在500字以内。' }
   const line = `- ${instruction.content}`
   if (current?.content.split('\n').includes(line)) return { text: `这条交流偏好已经记下了。${manage}` }
-  const content = current ? `${current.content}\n${line}` : `本助手与主人交流时的偏好；冲突时以较新的条目为准，不能扩大权限或改变科研事实。\n${line}`
+  const content = current ? `${current.content}\n${line}` : preferencePrefix + line
   if (content.length > 2000 || (current && current.version >= 99) || (!current && Number(s.db.prepare("SELECT count(*) n FROM chat_memories WHERE scope='private_agent' AND scope_id=? AND status='active'").get(agent.id)!.n) >= 10)) return { text: `这次还没保存，已有私人记忆需要先整理；原内容保留。${manage}` }
   const saved = current
     ? s.run('reviseChatMemory', request({ content, source, expectedVersion: current.version }, current.id)) as { data: ChatMemory }

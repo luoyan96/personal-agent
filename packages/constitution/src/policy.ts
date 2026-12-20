@@ -16,7 +16,7 @@ export type Decision = 'allow' | 'deny' | 'request'
  * 判断，因为 `Asset` 只有 layer 与 kind 两个维度，表达不了下列三种限制：
  * - 链路的批准人必须是该链路来源任务的发起人（`tasks.initiator_id`）；
  * - `assignee` 写交接只能写自己那一段；
- * - `assistant` 只能读主人的任务，不能读全组的任务。
+ * - `assistant` 只能读所属用户的任务，不能读全组的任务。
  * 这三条在 `apps/api/src/work-context.ts` 的 `approves()` 与各路由里实现。
  */
 export type Grant = {

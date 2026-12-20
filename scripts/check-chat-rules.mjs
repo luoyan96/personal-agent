@@ -114,7 +114,7 @@ if (flag('json')) {
 } else {
   for (const item of report) {
     console.log(`\n会话：${item.conversationId}（${item.kind}，课题组=${item.labId}）`)
-    console.log(`规则作用域：${item.ruleScope === 'lab' ? '群所属课题组 + 平台' : item.kind === 'group' ? '仅平台' : '平台 + 会话主人的个人规则'}`)
+    console.log(`规则作用域：${item.ruleScope === 'lab' ? '群所属课题组 + 平台' : item.kind === 'group' ? '仅平台' : '平台 + 会话所属用户的个人规则'}`)
     console.log(`装配条目：${item.ruleIds.join('、') || '（空）'}`)
     console.log(`层级分布：${item.layers}`)
     for (const rule of item.rules) console.log(`  ${rule.layer.padEnd(8)} v${rule.version}  ${rule.title}（${rule.id}）`)

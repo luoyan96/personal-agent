@@ -80,7 +80,7 @@ it('queries only the explicitly shared table through the owner connection withou
  const r=await s.query(id,'2026年CCF A',1);expect(r.status,r.text).toBe(200);expect(r.value.data.matched).toBe(2)
  expect(new Set(s.remote.tokens)).toEqual(new Set(['Bearer synthetic_user_token_0']))
  expect(r.text).not.toMatch(/synthetic_user_token|encrypted_source|encrypted_token|ownerId|appToken/)
- expect(r.value.data.limitations[0]).toContain('库主人明确共享')
+ expect(r.value.data.limitations[0]).toContain('资料库所有者明确共享')
  const bad=await s.query(id,'2026年CCF A',1,{url:'https://synthetic.feishu.cn/base/AnotherBase123'});expect(bad.status).toBe(400)
 })
 it('revoking sharing removes member discovery and blocks subsequent queries before any network read',async()=>{
