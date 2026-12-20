@@ -133,6 +133,29 @@
 - Node 24.19.0 下使用相同合成用例，3 个账号、12 条活跃请求和 6000 条历史记录，每次运行 8 轮。首次与其他测试并跑时耗时波动。改为基线与候选交替各两次，每轮 SQL prepare 调用从 4285 降至 3265，中位耗时分别为 494.52 → 438.30 ms、490.67 → 435.62 ms。设置 `DEEPCHAT_CHAT_RECONCILE_BENCH=1` 后运行 `pnpm exec vitest run apps/api/tests/chat.spec.ts -t "reconciles active turns across accounts" --silent=false --reporter=verbose` 可复测候选。未测生产吞吐量。
 - 联合树 `d394c1f5` 的 `pnpm run ci` 通过，1503 项通过、1 项真实模型测试跳过，桌面端 851 项通过。初次跨盘安装中止，切换同盘缓存后隔离冻结安装、两项类型检查、10 项构建测试和生产前端构建通过。文档检查 7 项通过。各批远端结果见对应 PR 的检查页。未在用户安装版或生产服务上操作。
 
+## 2026-12-18 · Windows 1.0.33 发布与广州切换
+
+- [#385](https://github.com/luoyan96/personal-agent/pull/385)、[#386](https://github.com/luoyan96/personal-agent/pull/386)、[#387](https://github.com/luoyan96/personal-agent/pull/387)和[#388](https://github.com/luoyan96/personal-agent/pull/388)依次合并为 `3e6a0795`、`6cfb080b`、`0afde682` 和 `4a26e3eb`。版本 PR [#389](https://github.com/luoyan96/personal-agent/pull/389) 合并为 `11c613f0`，打包提交 `e61b7dc8` 的 Git 树 `072250375a36dbdc383b3bd479f34eba0e2620ff` 与合并树一致。#389 四项检查全部通过。[跨平台检查](https://github.com/luoyan96/personal-agent/actions/runs/50214018834)和 [Windows 安装包检查](https://github.com/luoyan96/personal-agent/actions/runs/50214018868)。默认 Harness 检查覆盖固定适配器构建、类型和缺凭据边界。
+- 从固定源码独立安装锁定依赖，Windows x64 安装包解包、隔离启动和差分重算通过，更新器测试 7 项通过。启动时仍有 electron-log 重复初始化提示。首次上传差分文件返回同名冲突，核对已上传文件后单独补传安装包。未签名安装包共 425239049 字节，SHA-256 为 `7df07be6926cffa45e4a6bb665b8881ac002cb78da6e4ea74a3082d416dcc6dd`。
+- 广州 API 与 worker 使用对应 `4a26e3eb` 的镜像 `9c76f5451dfd`。15 套专项测试共 367 项通过，1 项真实模型测试跳过，迁移 055 与待办兼容演练通过。切换执行号 `t-gz076f4xh3228zk`，独立复核执行号 `t-gz076f52dikdji8`。原库、备份与恢复副本共 148 张表行数一致，外键与完整性检查通过。API 健康，worker 正常运行，重启次数为零。内外网就绪均为 200，契约为 0.70.0，两侧各 15 项匿名访问受保护接口均为 401。
+- 更新前核验两处官网 1.0.32 首页一致，1.0.32、1.0.31、1.0.30 与 Android 预览包的 HEAD 和 Range 请求通过，GitHub Latest 与公开更新清单匹配。GitHub Latest、版本标签、四份资产摘要、公开清单和差分文件验证通过。官网切换执行号 `t-gz076f5fkhdteyo`。两个官网入口的首页和安装包分段抽样均匹配，前三版 Windows 与 Android 预览下载可用。1.0.33 官网源码同步自发布候选首页，SHA-256 为 `d050eb0812b323cf785fd3817d8fbd2d7bc4415208bf9590f3d184d1650c41df`。
+- 核验记录保存在本地运行目录 `deepchat-release-1.0.33` 的 `windows`、`backend`、`site-stage` 批次。未在用户机器上实测覆盖安装和自动升级，未执行真实模型交流、实际账号多端任务协作及生产吞吐量测试。
+
+## 2026-12-18 · Windows 1.0.34 发布与广州切换
+
+- [#391](https://github.com/luoyan96/personal-agent/pull/391) 合并为 `dc2f74fe`，任务详情可按需查看分页执行记录，个人助理话题页保留任务链列表。版本 PR [#392](https://github.com/luoyan96/personal-agent/pull/392) 合并为 `b502b777`，打包提交 `08f72e0a` 的 Git 树 `e9f4006b4a28e1df14da9f45ef46d8884322ed8f` 与合并树一致。两组 Linux、Windows 基础检查及 Windows 安装包检查均通过。[跨平台检查](https://github.com/luoyan96/personal-agent/actions/runs/50253025005)和 [Windows 安装包检查](https://github.com/luoyan96/personal-agent/actions/runs/50253024958)。默认 Harness 检查覆盖固定适配器构建、类型及缺凭据边界。
+- Windows 本地冻结安装、解包、隔离启动及 7 项更新器测试通过。使用 1.0.33 和差分数据重建的安装包与正式文件摘要相同。未签名安装包共 425240426 字节，SHA-256 为 `ad057e9b068545c5ff7403388355aa1661ffe38f2c79d73a98784568cbe7bcf1`。
+- 广州 API 与 worker 使用对应 `dc2f74fe` 的镜像 `sha256:dc458f7491bdc6370f62b0145ed0b70f66f8abc6e144e18daf5ba06ae4404ee1`，契约 0.70.0。候选镜像专项检查 21 个套件，754 项通过，1 项跳过。隔离演练确认 055 可增量迁移到 056，旧镜像拒绝打开 056，且在新版接收写入前可回退。切换执行号 `t-gz076fvsfo2hjpc`，独立复核执行号 `t-gz076fvvcyfwtts`。停写后建立一致快照并在副本上演练，再原位迁移。147 张业务表及旧账本 55 条记录保全，两张新表初始为空。完整性和外键校验通过。内外网就绪各返回 200，各 17 项匿名访问返回 401，API 健康，worker 运行，两者均未重启。
+- 更新前核验两处官网 1.0.33 首页一致，1.0.33、1.0.32、1.0.31、1.0.30 与 Android 预览包的 HEAD 和 Range 请求通过，GitHub Latest 与公开更新清单匹配。此次 GitHub Latest、标签、四份资产摘要、公开更新清单、校验清单和差分文件核对通过。官网切换执行号 `t-gz076fwxtfnw4jk`。两个公网入口首页及新安装包各四处字节范围匹配，旧版 Windows 与 Android 预览下载可用。1.0.34 官网源码与发布首页一致，SHA-256 为 `59559d81baf679b5bf402cebc548e91bf8ade0dff8e775414c6f5553ff190d45`。
+- 启动日志仍有 Electron 日志器重复初始化警告。匿名 GitHub API 限流后改用已登录 CLI 核验，差分校验改用本机 Python 解释器完成。官网切换过程中有一次 404，随后源站与两个公网入口复测通过。核验记录保存在本地运行目录 `deepchat-release-1.0.34` 的 `windows`、`backend`、`site-stage` 批次。未在用户机器上实测覆盖安装和自动升级，真实模型交流、实际账号多端任务协作及生产吞吐量仍需验收。
+
+## 2026-12-18 · Windows 1.0.35 发布与广州切换
+
+- [#394](https://github.com/luoyan96/personal-agent/pull/394) 通过四项检查，合并为 `aabe4027`。初次打包检查拦下旧版本号。[#395](https://github.com/luoyan96/personal-agent/pull/395) 仅更新 Windows 版号，[跨平台检查](https://github.com/luoyan96/personal-agent/actions/runs/50265121329)和[打包检查](https://github.com/luoyan96/personal-agent/actions/runs/50265121355)通过。合并提交 `c1be552c` 对应 [v1.0.35](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.35)。
+- 广州两项服务使用 `aabe4027`，镜像摘要 `sha256:0fbda19e66be0a0af80214adc30e0fdb68080de5ebd38e475537fd72d2c0aaae`。云端候选测试 776 项通过、1 项跳过。切换前备份并核对 150 张表，保留迁移 056，未新增迁移。切换后 API 健康、worker 运行、零重启、本人私聊规则启用。内外网就绪 200，受保护接口匿名探测返回 401。
+- 本机插件归档下载迟滞，使用与本版固定摘要一致的缓存，通过工具校验。未签名安装包 425237295 字节，SHA-256 为 `d6f8b6a2ef7ef4eef9a5655e905590ad8fd24e582e5532491e280eab08f13193`。NSIS 解包、隔离启动、从 1.0.34 差分重建、GitHub Latest、四份资产及公开更新清单通过。官网切换期间云助手会话过期，未取得命令最终回执。两个公网入口的首页、安装包大小、分段抽查和旧版入口验证通过。主站单连接下载超时后，分段下载全量文件，逐字节和 SHA-256 均与本机一致。
+- 真实覆盖安装、自动升级、模型的同轮查询效果、跨设备和弱网下的回复定位仍待实测。
+
 ## 2026-12-19 · 桌面登录封面
 
 分支提交 5843c55f 移除封面副标题及专用样式。登录输入测试 6 项通过，Sass 编译、标题与插画保留检查通过。未在安装版实测，未部署或发布。
@@ -143,6 +166,20 @@
 - 初次专项发现共享提示词变长影响紧预算委派，恢复共享原文后 8 项通过。问候合成测试跨日登录过期后修复测试登录。首次全仓检查的普通问答 E7 失败，恢复原答复规则后，连续聊天、资料库和个人助理 234 项通过、1 项跳过。最终 `pnpm run ci` 115 个测试文件共 1546 项通过、1 项跳过。桌面端两个类型检查和 55 项专项、Web 21 项专项通过。
 - 回归证据见 `apps/api/tests/personal-assistant.spec.ts`、`apps/api/tests/openim.spec.ts` 及[人工核验场景](../evaluations/fixtures/unified-agent-colleagues.md)。未接入真实模型，未在正式客户端验证称呼。未发布或部署。
 
+## 2026-12-20 · 1.0.36 主线合并与广州切换
+
+- [#398](https://github.com/luoyan96/personal-agent/pull/398) 合并为 `8bce5006`，[#397](https://github.com/luoyan96/personal-agent/pull/397) 合并为 `9ce6c192`。两者的 Ubuntu Node 22/24、Windows Node 24 及 Windows 安装包四项检查均通过。#397 受检提交 `a3b1d80d` 的 Git 树 `c278973dc30e0665a44b6fcb1ece1bb1a5c4363b` 与合并树一致。[跨平台检查](https://github.com/luoyan96/personal-agent/actions/runs/50571378700)和[Windows 安装包检查](https://github.com/luoyan96/personal-agent/actions/runs/50571378697)。默认 Harness 检查覆盖固定适配器构建、类型和缺凭据边界。
+- 广州 API 与 worker 使用 `8bce5006` 对应的镜像 `sha256:7763a0844ab5fcfc33153118031629caec485ece9423641c557c559c0d1e9be6`。候选镜像专项 35 个测试文件、928 项通过、1 项跳过，候选提示词检查与迁移 056 兼容演练通过。既有 56 份迁移原始字节未变，隔离演练中拒绝变更了业务行或迁移记录的回退副本。
+- 云助手记录显示（北京时间）：10:58:28 候选暂存通过，11:01:49 切换通过，11:02:16 独立状态检查通过。备份与生产兼容核验覆盖 149 张业务表、共 150 张表的行数、完整性和外键，迁移仍为 056，未增加迁移。两项服务实际修订一致，API 健康、worker 运行、重启 0，规则启用；内外网就绪均返回 200，两侧各 18 项匿名受保护请求均返回 401，契约仍为 0.70.0。
+- 1.0.36 官网候选静态核验通过，旧版公开基线重新核验通过。1.0.35 GitHub Latest、标签和四份资产摘要、公开更新清单、差分文件及校验清单匹配，两个官网入口首页与安装包各四处字节范围一致，旧版 Windows 1.0.34 至 1.0.30 和 Android 预览下载可用。此时 Windows 正式版仍为 1.0.35。
+- 核验记录保存在本地运行批次 `deepchat-release-1.0.36` 的 `backend` 与 `site-stage`，发布前后核验分开记录。真实称呼遵循、覆盖安装与自动升级、用户登录与多端交流仍待实测。
+
+## 2026-12-20 · Windows 1.0.36 发布与官网核验
+
+- [v1.0.36](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.36) 发布提交为 `9ce6c192`，Windows 构建源码提交为 `9ce6c192`，Git 树与合并提交一致。NSIS 解包、关键资源与本地包比对、成品隔离启动、更新清单和差分文件重算均通过。从 1.0.35 差分数据重建安装包得到相同摘要。未签名安装包大小为 425237307 字节，SHA-256 为 `6b0ee3c41ab06cec7ba8d5f73dd193a3ca12aa52ae39d76c98258e8325bd0d72`。
+- GitHub Latest、标签、四份发布资产摘要、公开更新清单、差分文件和校验清单均核对通过。两个公网入口的首页和安装包各四处字节范围匹配，旧版 Windows 1.0.35 至 1.0.30 与 Android 预览下载可用。官网源码与本次公开首页一致，SHA-256 为 `66a518fae65b1d72cdb38d6b252aa7b7319fc38323d96468e0b70ce27472c964`。 主站分段下载全量文件，SHA-256 与本机一致。 切换期间一次请求返回 404，重试后服务端校验成功，退出码为 0。
+- Windows 成品、差分重建、官网候选与两处公网核验的回执保存在本地运行批次 `deepchat-release-1.0.36` 的 `windows` 和 `site-stage`。真实覆盖安装、自动升级、模型对称呼偏好的遵循以及实际账号跨设备交流仍待实测。
+
 ## 团队任务树助理整理（开发分支）
 
 - 分支 `codex/ai-team-tree`，基于 `9ce6c192`，未发布或部署，无新增迁移。团队任务页的「让助理整理」和本人私聊都消费[同一整理提示词及预览服务](development/assistant-rules.md)。新接口按当前成员、所选课题组和现有任务可见性提供有限标题，助理模型返回结构化建议，由服务端签发预览。确认时复核范围、签名及当前树版本，原子添加标题草稿并支持幂等确认；已有同名同层级节点复用。
@@ -150,3 +187,4 @@
 - 人工验收场景在已选择的空课题组输入「我们实验室主要做智能科研协作，下面分多智能体协同和科研知识管理两个方向。多智能体下面有国自然项目申报，先安排梳理关键科学问题和绘制技术路线图。」核对方向、项目和两个事项的归属，在确认前检查团队树未发生变化。确认后再于包含该申报项目的课题组输入「国自然项目申报下面加两件事，梳理关键科学问题、绘制技术路线图。先不分人。」核对项目复用、事项去重及成员字段为空。另在已有申报项目但尚无上述两项的课题组复测新增事项。验证普通咨询、个人待办和附件委托不进入整理流程，并复测切换课题组和旧预览回载。
 - 生产调用使用已有模型适配器；本地 API 检查用合成模型响应覆盖真实路由、聊天 worker 与 SQLite，客户端检查用合成数据验证交互。证据入口为 `apps/api/tests/team-task-tree.spec.ts`、`apps/api/tests/personal-assistant.spec.ts`、`clients/openim/tests/team-tree-preview.test.mjs` 和 `clients/openim/tests/team-progress.test.mjs`。尚未做凭据驱动的真实模型或 Windows 安装版联机验收，对输入意图的识别范围和超大团队树的上下文覆盖仍待真实数据复测。
 - 实现提交 `c4b1d545`。本地 `pnpm run ci` 通过，Vitest 115 个文件、1566 项通过、1 项跳过，包含 Harness 适配器与缺凭据边界。桌面端类型检查、任务视图 135 项和专项 37 项通过（套件有重叠）。合成浏览器用例首次取消按钮定位超时，修正测试定位后桌面及 360px 复测通过，确认原画布虚线预览、保存后刷新及私聊取消。独立 `check:harness-live` 返回 `MISSING_CREDENTIAL`，未产生真实模型结果。
+- PR #401 首轮 [跨平台检查](https://github.com/luoyan96/personal-agent/actions/runs/50642556698) 两组 Ubuntu 的 3 项测试失败，原因是合成模型主密钥文件没有指定 0600 权限，生产校验拒绝该文件。[Windows 打包检查](https://github.com/luoyan96/personal-agent/actions/runs/50642556700) 的既有任务回执测试缺少新组件的 VM 导入夹具。提交 `9b1e5872` 仅修正两处测试夹具，保留生产权限校验及测试断言。本机冻结安装、共享包构建通过，API 团队任务树 7 项及桌面消息回执、树预览与团队进度 40 项通过。合入已核验的 1.0.36 发布文档后重新运行远端检查。
