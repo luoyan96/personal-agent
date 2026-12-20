@@ -98,6 +98,7 @@
   color: #587083;
   font-size: 11px;
   > span { display: inline-flex; align-items: center; gap: 4px; }
+  small { color: #617992; font-size: 10px; }
   time { color: #486b8c; }
   time[data-overdue="true"] { color: #ac3e31; }
 }

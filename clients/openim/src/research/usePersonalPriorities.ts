@@ -24,7 +24,7 @@ export function usePersonalPriorities(enabled: boolean, cardRevision: string) {
     }
     return { entries, truncated: true };
   }, "personal-priorities", enabled, { keepDataOnError: transientReadFailure, poll: false });
-  const [status, setStatus] = useState<{ scope: string; label: string; running: boolean }>();
+  const [status, setStatus] = useState<{ scope: string; generation: number; label: string; running: boolean }>();
   const flight = useRef<{ scope: string; controller: AbortController }>();
   const lastAttempt = useRef({ generation: operation.generation, at: 0, staleKey: "", blocked: false });
   const lastRevision = useRef(cardRevision);
@@ -60,7 +60,7 @@ export function usePersonalPriorities(enabled: boolean, cardRevision: string) {
     flight.current = current;
     const attempt = { generation: operation.generation, at: Date.now(), staleKey, blocked: false };
     lastAttempt.current = attempt;
-    setStatus({ scope: operation.scope, label: "个人助理正在整理优先级", running: true });
+    setStatus({ scope: operation.scope, generation: operation.generation, label: "个人助理正在整理优先级", running: true });
     try {
       const { data } = await researchApi("refreshPersonalPriorities", { body: {}, signal: current.controller.signal });
       if (!isCurrent()) return;
@@ -69,11 +69,11 @@ export function usePersonalPriorities(enabled: boolean, cardRevision: string) {
         data.status === "busy" ? "个人助理正在整理，稍后自动重试" :
         data.remaining ? "尚有任务待分类，将继续整理" : "优先级已更新";
       await reload();
-      if (isCurrent()) setStatus({ scope: operation.scope, label, running: false });
+      if (isCurrent()) setStatus({ scope: operation.scope, generation: operation.generation, label, running: false });
     } catch (error) {
       if (isCurrent()) {
         attempt.blocked = true;
-        setStatus({ scope: operation.scope,
+        setStatus({ scope: operation.scope, generation: operation.generation,
           label: error instanceof Error ? `AI 分类暂未完成 · ${error.message}` : "AI 分类暂未完成，请重试", running: false });
       }
     } finally {
@@ -106,6 +106,6 @@ export function usePersonalPriorities(enabled: boolean, cardRevision: string) {
     reload,
     classify,
     needsRefresh,
-    status: status?.scope === operation.scope ? status : undefined,
+    status: status?.generation === operation.generation && (!status.running || status.scope === operation.scope) ? status : undefined,
   };
 }

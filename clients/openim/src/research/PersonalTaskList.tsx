@@ -240,9 +240,11 @@ export function PersonalTaskList({
               {!priorityAvailable ? <Alert type="warning" showIcon message="四象限安排需要更新服务端，现有任务仍可查看。" /> :
                 <div className="priority-board-toolbar">
                   <span role="status"><StarOutlined aria-hidden />{priorities.error ? `优先级读取失败 · ${priorities.error}` :
-                    priorities.status?.label || (!priorities.data ? "读取任务优先级…" : priorities.needsRefresh ? "等待 AI 分类" : "优先级随任务变化自动更新")}</span>
-                  <Button size="small" icon={<ReloadOutlined />} loading={priorities.status?.running} disabled={Boolean(busy) || !priorities.needsRefresh || !!priorities.error}
-                    onClick={() => { void priorities.classify(); }}>AI 整理待更新</Button>
+                    priorities.status?.running ? priorities.status.label : priorities.loading ? "正在读取任务优先级…" :
+                    !priorities.data ? "读取任务优先级…" : priorities.needsRefresh ? priorities.status?.label || "等待 AI 分类" : "优先级随任务变化自动更新"}</span>
+                  <Button size="small" icon={<ReloadOutlined />} loading={priorities.status?.running || priorities.loading} disabled={Boolean(busy) || (!priorities.error && !priorities.needsRefresh)}
+                    onClick={() => { if (priorities.error) void priorities.reload(); else void priorities.classify(); }}>
+                    {priorities.error ? "重新读取" : "AI 整理待更新"}</Button>
                 </div>}
               {priorities.data?.truncated && <Alert type="warning" message="当前仅显示已读取的优先级。" />}
               <PersonalPriorityMatrix cards={cards} entries={priorities.data?.entries} loaded={loaded} writable={writable}

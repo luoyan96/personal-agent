@@ -115,14 +115,18 @@ export function PersonalPriorityMatrix({
         </div>
         <div className="priority-card-info">
           {due && <time dateTime={due} data-overdue={!done && due < today}>{due === today ? "今天" : `${Number(due.slice(5, 7))}/${Number(due.slice(8))}`}</time>}
-          <span><ClockCircleOutlined aria-hidden />{priority?.estimatedMinutes != null ? durationLabel(priority.estimatedMinutes) : "未估时"}</span>
+          <span title={priority?.estimatedMinutesOrigin === "ai" ? "AI 预估用时" : priority?.estimatedMinutesOrigin === "manual" ? "手动预估用时" : undefined}>
+            <ClockCircleOutlined aria-hidden />{priority?.estimatedMinutes != null ? durationLabel(priority.estimatedMinutes) : "未估时"}
+            {priority?.estimatedMinutesOrigin === "ai" && <small>AI</small>}
+          </span>
           {progress != null && <span className="priority-progress" title={priority?.progressPercent != null && !done ? "个人记录进度" : "任务进度"}>
-            <progress max={100} value={progress} aria-label={`${card.title}进度`} />{progress}%
+            <progress max={100} value={progress} aria-label={`${card.title}进度`} />{progress}%{priority?.progressPercent != null && !done && <small>个人</small>}
           </span>}
+          {progress == null && <span>进度未填</span>}
         </div>
         {priority?.origin !== "unclassified" && priority?.quadrant && <div className="priority-card-reason">
           <span>{priority.origin === "manual" ? "手动安排" : <><StarOutlined aria-hidden /> AI 建议</>}</span>
-          {priority.origin === "ai" && priority.reason && <Tooltip title={priority.reason}><small>{priority.reason}</small></Tooltip>}
+          {priority.origin === "ai" && priority.reason && <Tooltip title={priority.reason} trigger={["hover", "focus"]}><small tabIndex={0}>{priority.reason}</small></Tooltip>}
         </div>}
       </article>
     );
