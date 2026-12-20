@@ -352,7 +352,7 @@ export default function ResearchLogin() {
                 </div>
                 {registering && (
                   <details className="research-auth-team">
-                    <summary>我有团队邀请码（可选）</summary>
+                    <summary>使用已有团队邀请码（可选）</summary>
                     <Form.Item
                       label="团队邀请码"
                       name="inviteCode"

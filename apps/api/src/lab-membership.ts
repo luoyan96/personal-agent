@@ -9,6 +9,9 @@ import {Collaboration} from './collaboration.js'
 export type LabMembershipCommand=keyof typeof labMembershipRoutes
 export const labMembershipCommands=Object.keys(labMembershipRoutes) as LabMembershipCommand[]
 const now=()=>new Date().toISOString()
+// Keep the existing required Instant on the wire. New direct invitations have
+// no deadline; stored finite dates still apply to invitations from older servers.
+const nonExpiringInvitation='9999-12-31T00:00:00.000Z'
 function manager(db:DatabaseSync,actor:Actor,labId:string){
  if(!hasLabMembership(db,actor.id,labId))fail('NOT_FOUND')
  if(!db.prepare('SELECT 1 FROM lab_managers WHERE lab_id=? AND member_id=?').get(labId,actor.id))fail('FORBIDDEN')
@@ -82,7 +85,7 @@ export function runLabMembership(db:DatabaseSync,actor:Actor,name:LabMembershipC
  let result:unknown
  if(name==='myLabs'){
   const groups=db.prepare('SELECT lab_id FROM effective_lab_memberships WHERE member_id=? ORDER BY lab_id LIMIT 50').all(actor.id).map(r=>group(db,actor,String(r.lab_id)))
-  const incoming=db.prepare("SELECT id FROM lab_member_invitations WHERE member_id=? AND status='pending' AND expires_at>? ORDER BY created_at DESC LIMIT 50").all(actor.id,now())
+  const incoming=db.prepare("SELECT id FROM lab_member_invitations WHERE member_id=? AND status='pending' AND (expires_at=? OR expires_at>?) ORDER BY created_at DESC LIMIT 50").all(actor.id,nonExpiringInvitation,now())
   const personal=db.prepare('SELECT lab_id FROM personal_spaces WHERE owner_id=?').get(actor.id)
   result={data:{groups,currentLabId:teamLabId(actor),personalLabId:personal?String(personal.lab_id):null,invitations:incoming.map(r=>invitation(db,String(r.id)))}}
  }else if(name==='createLab'){
@@ -97,25 +100,26 @@ export function runLabMembership(db:DatabaseSync,actor:Actor,name:LabMembershipC
  }else if(name==='labMembership'){
   const members=db.prepare(`SELECT m.id,m.display_name,a.username,COALESCE(g.version,m.version) version FROM effective_lab_memberships e JOIN members m ON m.id=e.member_id JOIN auth_accounts a ON a.member_id=m.id AND a.disabled=0 LEFT JOIN lab_memberships g ON g.member_id=m.id AND g.lab_id=e.lab_id WHERE e.lab_id=? ORDER BY m.id LIMIT 500`).all(id)
   const owner=db.prepare('SELECT member_id FROM lab_managers WHERE lab_id=?').get(id)
-  const invites=db.prepare("SELECT id FROM lab_member_invitations WHERE lab_id=? AND status='pending' AND expires_at>? ORDER BY created_at DESC LIMIT 50").all(id,now())
+  const invites=db.prepare("SELECT id FROM lab_member_invitations WHERE lab_id=? AND status='pending' AND (expires_at=? OR expires_at>?) ORDER BY created_at DESC LIMIT 50").all(id,nonExpiringInvitation,now())
   result={data:{group:group(db,actor,id),members:members.map(m=>({id:String(m.id),username:String(m.username),displayName:String(m.display_name),version:Number(m.version),role:owner?.member_id===m.id?'manager':'member'})),invitations:owner?.member_id===actor.id?invites.map(r=>invitation(db,String(r.id))):[]}}
  }else if(name==='inviteLabMember'){
   const target=db.prepare('SELECT member_id FROM auth_accounts WHERE username=? AND disabled=0').get(String(body.username))
   if(!target)fail('LAB_ACCOUNT_NOT_FOUND')
   const memberId=String(target.member_id)
   if(hasLabMembership(db,memberId,id))fail('LAB_ALREADY_JOINED')
-  db.prepare("UPDATE lab_member_invitations SET status='revoked',version=version+1,updated_at=? WHERE lab_id=? AND member_id=? AND status='pending' AND expires_at<=?").run(now(),id,memberId,now())
+  const at=now()
+  db.prepare("UPDATE lab_member_invitations SET status='revoked',version=version+1,updated_at=? WHERE lab_id=? AND member_id=? AND status='pending' AND expires_at<>? AND expires_at<=?").run(at,id,memberId,nonExpiringInvitation,at)
   const pending=db.prepare("SELECT id FROM lab_member_invitations WHERE lab_id=? AND member_id=? AND status='pending'").get(id,memberId)
   if(pending)result={data:invitation(db,String(pending.id))}
   else{
-   if(Number(db.prepare("SELECT count(*) n FROM lab_member_invitations WHERE lab_id=? AND status='pending' AND expires_at>?").get(id,now())!.n)>=50)fail('RATE_LIMITED')
-   const created=randomUUID(),at=now();db.prepare("INSERT INTO lab_member_invitations VALUES (?,?,?,?,'pending',1,?,?,?)").run(created,id,actor.id,memberId,at,new Date(Date.now()+7*86400000).toISOString(),at)
+   if(Number(db.prepare("SELECT count(*) n FROM lab_member_invitations WHERE lab_id=? AND status='pending' AND (expires_at=? OR expires_at>?)").get(id,nonExpiringInvitation,at)!.n)>=50)fail('RATE_LIMITED')
+   const created=randomUUID();db.prepare("INSERT INTO lab_member_invitations VALUES (?,?,?,?,'pending',1,?,?,?)").run(created,id,actor.id,memberId,at,nonExpiringInvitation,at)
    result={data:invitation(db,created)}
   }
  }else if(name==='decideLabInvitation'){
   const invite=invitation(db,id)
   if(invite.version!==body.expectedVersion)fail('VERSION_CONFLICT')
-  if(invite.status!=='pending'||invite.expiresAt<=now())fail('INVITE_UNAVAILABLE')
+  if(invite.status!=='pending'||(invite.expiresAt!==nonExpiringInvitation&&invite.expiresAt<=now()))fail('INVITE_UNAVAILABLE')
   const original=db.prepare('SELECT inviter_id FROM lab_member_invitations WHERE id=?').get(id)!
   if(!db.prepare('SELECT 1 FROM lab_managers WHERE lab_id=? AND member_id=?').get(invite.labId,original.inviter_id!))fail('INVITE_UNAVAILABLE')
   if(body.decision==='accepted'&&!hasLabMembership(db,actor.id,invite.labId))add(db,actor.id,invite.labId)
