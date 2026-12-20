@@ -8496,7 +8496,7 @@
       }
     },
     "previewTeamTaskTree": {
-      "contractVersion": "0.70.0",
+      "contractVersion": "0.71.0",
       "synthetic": true,
       "method": "POST",
       "path": "/api/v1/labs/{id}/team-task-tree/preview",
@@ -8531,7 +8531,7 @@
       }
     },
     "confirmTeamTaskTree": {
-      "contractVersion": "0.70.0",
+      "contractVersion": "0.71.0",
       "synthetic": true,
       "method": "POST",
       "path": "/api/v1/labs/{id}/team-task-tree/confirm",
