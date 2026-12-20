@@ -44,6 +44,7 @@ async function setup(){
 }
 
 describe('research group membership: real HTTP and isolated SQLite, synthetic accounts',{timeout:20000},()=>{
+ const indefinite='9999-12-31T00:00:00.000Z'
  it('creates a managed group on the same account without moving home, private collections, contacts or chat',async()=>{
   const s=await setup(),before=await s.ok('personalConversation',{}),privateCollection=await s.ok('createResearchCollection',{name:'Private source',description:'',scope:'owner_private',taskIds:[]})
   await s.ok('createPersonalModel',{name:'Synthetic private model',provider:'deepseek',model:'deepseek-flash',enabled:true,apiKey:'synthetic_private_model_key'})
@@ -80,6 +81,70 @@ describe('research group membership: real HTTP and isolated SQLite, synthetic ac
   const expired=await s.ok('inviteLabMember',body,{id:lab.id});s.db.prepare('UPDATE lab_member_invitations SET expires_at=? WHERE id=?').run('2020-01-01T00:00:00Z',expired.id)
   expect((await s.call('decideLabInvitation',{expectedVersion:expired.version,decision:'accepted'},{id:expired.id},'B')).value.error.code).toBe('INVITE_UNAVAILABLE')
   expect((await s.ok('myLabs',null,{},'B')).groups).toEqual([])
+ })
+ it('keeps newly issued direct invitations pending beyond seven days until the recipient decides',async()=>{
+  const s=await setup(),lab=await s.create(),body={username:'synthetic_lab_B'}
+  const [invite,retry]=await Promise.all([s.ok('inviteLabMember',body,{id:lab.id}),s.ok('inviteLabMember',body,{id:lab.id})])
+  expect(invite).toMatchObject({status:'pending',expiresAt:indefinite});expect(retry).toEqual(invite)
+  s.db.prepare('UPDATE lab_member_invitations SET created_at=? WHERE id=?').run(new Date(Date.now()-10*86400000).toISOString(),invite.id)
+  expect((await s.ok('myLabs',null,{},'B')).invitations).toEqual([invite])
+  expect((await s.ok('myLabs',null,{},'C')).invitations).toEqual([])
+  expect((await s.ok('labMembership',null,{id:lab.id})).invitations).toEqual([invite])
+  expect(await s.ok('inviteLabMember',body,{id:lab.id})).toEqual(invite)
+  const decisionKey=randomUUID(),decision={expectedVersion:invite.version,decision:'accepted'}
+  const accepted=await s.ok('decideLabInvitation',decision,{id:invite.id},'B',decisionKey)
+  expect(accepted).toMatchObject({id:invite.id,status:'accepted',expiresAt:indefinite,version:invite.version+1})
+  expect(await s.ok('decideLabInvitation',decision,{id:invite.id},'B',decisionKey)).toEqual(accepted)
+  expect((await s.ok('myLabs',null,{},'B')).invitations).toEqual([])
+  expect((await s.ok('labMembership',null,{id:lab.id})).invitations).toEqual([])
+  expect(s.db.prepare('SELECT count(*) n FROM effective_lab_memberships WHERE lab_id=? AND member_id=?').get(lab.id,'B')!.n).toBe(1)
+ })
+ it('preserves a legacy direct invitation deadline and replaces expired invitations only on an explicit new request',async()=>{
+  const s=await setup(),lab=await s.create(),body={username:'synthetic_lab_B'}
+  const legacy=await s.ok('inviteLabMember',body,{id:lab.id}),future=new Date(Date.now()+86400000).toISOString()
+  s.db.prepare('UPDATE lab_member_invitations SET expires_at=? WHERE id=?').run(future,legacy.id)
+  expect(await s.ok('inviteLabMember',body,{id:lab.id})).toEqual({...legacy,expiresAt:future})
+  expect((await s.ok('myLabs',null,{},'B')).invitations).toEqual([{...legacy,expiresAt:future}])
+  const past=new Date(Date.now()-86400000).toISOString()
+  s.db.prepare('UPDATE lab_member_invitations SET expires_at=? WHERE id=?').run(past,legacy.id)
+  expect((await s.ok('myLabs',null,{},'B')).invitations).toEqual([])
+  expect((await s.ok('labMembership',null,{id:lab.id})).invitations).toEqual([])
+  expect((await s.call('decideLabInvitation',{expectedVersion:legacy.version,decision:'accepted'},{id:legacy.id},'B')).value.error.code).toBe('INVITE_UNAVAILABLE')
+  const replacement=await s.ok('inviteLabMember',body,{id:lab.id})
+  expect(replacement).toMatchObject({status:'pending',expiresAt:indefinite});expect(replacement.id).not.toBe(legacy.id)
+  expect(s.db.prepare('SELECT status,version,expires_at FROM lab_member_invitations WHERE id=?').get(legacy.id)).toEqual({status:'revoked',version:legacy.version+1,expires_at:past})
+  expect((await s.call('decideLabInvitation',{expectedVersion:legacy.version+1,decision:'accepted'},{id:legacy.id},'B')).value.error.code).toBe('INVITE_UNAVAILABLE')
+ })
+ it('counts indefinite invitations toward the existing pending limit and frees a slot on revocation',async()=>{
+  const s=await setup(),lab=await s.create(),body={username:'synthetic_lab_B'},at=new Date().toISOString()
+  const invite=await s.ok('inviteLabMember',body,{id:lab.id})
+  for(let n=0;n<50;n++){
+   const id=`pending_${n}`
+   s.db.prepare('INSERT INTO members(id,lab_id,display_name) VALUES (?,?,?)').run(id,'home_B',`Synthetic pending ${n}`)
+   const expiresAt=n===49?'2020-01-01T00:00:00.000Z':indefinite
+   s.db.prepare("INSERT INTO lab_member_invitations VALUES (?,?,?,?,'pending',1,?,?,?)").run(randomUUID(),lab.id,'A',id,at,expiresAt,at)
+  }
+  expect((await s.ok('labMembership',null,{id:lab.id})).invitations).toHaveLength(50)
+  expect(await s.ok('inviteLabMember',body,{id:lab.id})).toEqual(invite)
+  expect((await s.call('inviteLabMember',{username:'synthetic_lab_C'},{id:lab.id})).value.error.code).toBe('RATE_LIMITED')
+  await s.ok('revokeLabInvitation',{expectedVersion:invite.version},{id:invite.id})
+  expect(await s.ok('inviteLabMember',{username:'synthetic_lab_C'},{id:lab.id})).toMatchObject({memberId:'C',status:'pending',expiresAt:indefinite})
+ })
+ it('revokes pending direct invitations when members who joined by code leave or are removed',async()=>{
+  const s=await setup(),lab=await s.create(),code=await s.codes(lab.id,2)
+  for(const actor of ['B','C']){
+   const pending=await s.ok('inviteLabMember',{username:'synthetic_lab_'+actor},{id:lab.id})
+   await s.ok('joinLab',{inviteCode:code.code},{},actor)
+   if(actor==='B')await s.ok('leaveLab',{}, {id:lab.id},actor)
+   else{
+    const member=(await s.ok('labMembership',null,{id:lab.id})).members.find((m:{id:string})=>m.id===actor)
+    await s.ok('removeLabMember',{expectedVersion:member.version},{id:lab.id,memberId:actor})
+   }
+   expect(s.db.prepare('SELECT status,version FROM lab_member_invitations WHERE id=?').get(pending.id)).toEqual({status:'revoked',version:pending.version+1})
+   expect((await s.ok('myLabs',null,{},actor)).invitations).toEqual([])
+   expect((await s.call('decideLabInvitation',{expectedVersion:pending.version+1,decision:'accepted'},{id:pending.id},actor)).value.error.code).toBe('INVITE_UNAVAILABLE')
+   expect((await s.ok('myLabs',null,{},actor)).groups).toEqual([])
+  }
  })
  it('shares a code between current-account joining and new-account registration, enforcing capacity atomically',async()=>{
   const s=await setup(),lab=await s.create(),issued=await s.codes(lab.id)

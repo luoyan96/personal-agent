@@ -55,6 +55,14 @@ test("ambiguous pasted invites and unrelated text stay invalid", () => {
 
 test("unavailable invite guidance distinguishes team codes from account creation", () => {
   for (const route of ["previewLabCode", "joinLab"])
-    assert.match(serviceErrorMessage("INVITE_UNAVAILABLE", 400, route), /复制邀请码.*有效期.*剩余名额.*DeepChat 号/);
-  assert.match(serviceErrorMessage("INVITE_UNAVAILABLE", 400, "register"), /已有账号可直接登录/);
+    assert.match(serviceErrorMessage("INVITE_UNAVAILABLE", 400, route), /已有邀请码.*有效期.*剩余名额.*DeepChat 号直接邀请/);
+  assert.match(serviceErrorMessage("INVITE_UNAVAILABLE", 400, "register"), /清空邀请码完成注册.*DeepChat 号直接邀请.*已有账号可直接登录/);
+  assert.match(serviceErrorMessage("LAB_ACCOUNT_NOT_FOUND", 404, "inviteLabMember"), /先注册.*提供 DeepChat 号/);
+  assert.match(serviceErrorMessage("INVITE_UNAVAILABLE", 400, "decideLabInvitation"), /核对当前的邀请状态/);
+  for (const message of [
+    validationMessage([{ path: ["inviteCode"] }]),
+    serviceErrorMessage("INVITE_UNAVAILABLE", 400, "joinLab"),
+    serviceErrorMessage("INVITE_UNAVAILABLE", 400, "register"),
+    serviceErrorMessage("LAB_ACCOUNT_NOT_FOUND", 404, "inviteLabMember"),
+  ]) assert.doesNotMatch(message, /生成邀请码|复制邀请码/);
 });
