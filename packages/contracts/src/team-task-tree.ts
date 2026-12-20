@@ -37,3 +37,25 @@ export const EditTeamTaskNode = z.strictObject({
   parentId: Id.nullable().optional(),
   draft: TeamTaskDraft.partial().optional(),
 })
+
+const TeamTreePlanNode = z.strictObject({
+  kind: TeamTaskNodeKind,
+  title: NodeTitle,
+  parent: z.number().int().nonnegative().nullable(),
+})
+
+const validTreeOrder = (nodes: z.infer<typeof TeamTreePlanNode>[]) => nodes.every((node, index) =>
+  node.parent === null || (node.parent < index && nodes[node.parent]?.kind !== 'task'))
+
+export const TeamTreePlan = z.strictObject({
+  nodes: z.array(TeamTreePlanNode).min(1).max(40).refine(validTreeOrder, 'Parents must precede their children and cannot be tasks'),
+})
+export type TeamTreePlan = z.infer<typeof TeamTreePlan>
+
+export const TeamTreePreview = z.strictObject({
+  labId: Id,
+  labName: z.string().min(1).max(200),
+  nodes: z.array(TeamTreePlanNode.extend({ existingId: Id.nullable() })).min(1).max(40).refine(validTreeOrder, 'Parents must precede their children and cannot be tasks'),
+  token: z.string().min(1).max(2048),
+})
+export type TeamTreePreview = z.infer<typeof TeamTreePreview>

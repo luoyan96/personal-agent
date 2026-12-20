@@ -88,6 +88,10 @@ export function serviceErrorMessage(
   status: number,
   route?: string,
 ): string {
+  if (route === "previewTeamTaskTree" && ["VALIDATION_ERROR", "INVALID_STATE"].includes(code))
+    return "请说明拟新增的方向、项目或任务，以及要挂在哪个已有层级下，再重新整理。本入口仅生成新增草稿方案。";
+  if (route === "confirmTeamTaskTree" && code === "VERSION_CONFLICT")
+    return "任务树或预览已发生变化，请重新整理并核对新的预览后确认。";
   if (
     (status === 502 || status === 504) &&
     ["SERVICE_UNAVAILABLE", "HTTP_ERROR"].includes(code)
@@ -96,7 +100,7 @@ export function serviceErrorMessage(
   if (
     status === 404 &&
     ["NOT_FOUND", "HTTP_ERROR", "NOT_IMPLEMENTED"].includes(code) &&
-    (route === "workbench" || route === "capabilityPublications")
+    (route === "workbench" || route === "capabilityPublications" || route === "previewTeamTaskTree")
   )
     return "服务器尚未启用此功能，请联系管理员完成服务更新。";
   if (code === "UNAUTHENTICATED" && route === "login")

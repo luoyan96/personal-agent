@@ -239,10 +239,10 @@ export function ResearchTeamWorkbench({
     </div>
   );
   const today = taskDate(new Date());
-  const toolbar = (quickCreate?: ReactNode) => (
+  const toolbar = (quickCreate?: ReactNode, previewing = false) => (
     <div className="blue-team-tools">
       {quickCreate && <h2>组会全景</h2>}
-      <Button type="text" icon={<FilterOutlined />} aria-expanded={filtersOpen}
+      <Button type="text" icon={<FilterOutlined />} disabled={previewing} aria-expanded={!previewing && filtersOpen}
         onClick={() => setFiltersOpen(!filtersOpen)}>筛选{scope === "mine" || stage !== "all" || direction || filter !== "all" || query ? "（已启用）" : ""}</Button>
       <Button type="text" icon={<ReloadOutlined />} loading={read.loading} onClick={() => void read.refresh()}>刷新</Button>
       {read.data && <Button type="text" icon={<TeamOutlined />} onClick={() => setMembersOpen(true)}>成员分工</Button>}
@@ -329,7 +329,7 @@ export function ResearchTeamWorkbench({
               setSearch("");
               setDirection(undefined);
             }}
-            renderToolbar={(quickCreate) => <>{toolbar(quickCreate)}{filters}{notices}</>}
+            renderToolbar={(quickCreate, previewing) => <>{toolbar(quickCreate, previewing)}{!previewing && filters}{notices}</>}
             rowsTruncated={Boolean(read.data?.truncated)}
           />
         </section>

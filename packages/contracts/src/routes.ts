@@ -23,7 +23,7 @@ import { assistantLiteratureRoutes } from './assistant-literature.js'
 import { workspaceRoutes } from './workspace.js'
 import { communityRoutes } from './community.js'
 import { researchTeamRoutes } from './research-team.js'
-import { CreateTeamTaskNode, EditTeamTaskNode, TeamTaskNode } from './team-task-tree.js'
+import { CreateTeamTaskNode, EditTeamTaskNode, TeamTaskNode, TeamTreePreview } from './team-task-tree.js'
 import { taskChainRoutes } from './task-chain.js'
 import { agentIntegrationRoutes } from './agent-connections.js'
 
@@ -69,6 +69,8 @@ const foundationRoutes = {
   me: route('GET', '/me', 'B1', empty, snapshotQuery, z.null(), m.data(m.Member).extend(snap), 200, 'Current authenticated member.'),
   members: route('GET', '/labs/{id}/members', 'B1', id, pagination, z.null(), m.page(m.Member).extend(snap), 200, 'Lab membership; only public profile and visible commitments.'),
   teamTaskTree: route('GET', '/labs/{id}/team-task-tree', 'B2a', id, pagination, z.null(), m.page(TeamTaskNode).extend({ snapshot: m.Snapshot }), 200, 'Active laboratory membership in the selected lab. Shared organization and drafts, and only linked tasks authorized by existing task visibility, before pagination.'),
+  previewTeamTaskTree: route('POST', '/labs/{id}/team-task-tree/preview', 'B2a', id, empty, z.strictObject({text:z.string().trim().min(1).max(4000)}), m.data(TeamTreePreview), 200, 'Current selected laboratory member. Use personal model and visible tree titles to prepare a signed, pending tree proposal. No creation or dispatch.'),
+  confirmTeamTaskTree: route('POST', '/labs/{id}/team-task-tree/confirm', 'B2a', id, empty, z.strictObject({preview:TeamTreePreview}), m.data(z.strictObject({created:z.number().int().nonnegative(),reused:z.number().int().nonnegative()})), 200, 'Current selected laboratory member; verify exact server-issued proposal and current visible hierarchy, then atomically create missing title-only nodes. Idempotent confirmation; never edit or dispatch.'),
   createTeamTaskNode: route('POST', '/labs/{id}/team-task-tree', 'B2a', id, empty, CreateTeamTaskNode, m.data(TeamTaskNode), 201, 'Current laboratory member. Parent, if supplied, must be a direction or project in the same lab. A title is sufficient; no task, assignment, or notification on creation.'),
   editTeamTaskNode: route('POST', '/labs/{id}/team-task-tree/{nodeId}', 'B2a', treeNodeId, empty, EditTeamTaskNode, m.data(TeamTaskNode), 200, 'Creator or current lab manager; a linked task may only be moved by its initiator with full access. Version check; no cycles, cross-lab parents, or children of task leaves.'),
   activateTeamTaskNode: route('POST', '/labs/{id}/team-task-tree/{nodeId}/activate', 'B2a', treeNodeId, empty, version.extend({ claimable: z.boolean().optional() }), m.data(TeamTaskNode), 200, 'Creator or lab manager. A draft with deliverable and acceptance criteria becomes one existing collaboration task using explicit self-allocation, invitation, or open claim. Atomic conversion; exact retry returns the same task.'),

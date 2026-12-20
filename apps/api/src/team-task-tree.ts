@@ -78,11 +78,15 @@ export class TeamTaskTree {
     if (this.row(labId, parentId).kind === 'task') fail('VALIDATION_ERROR')
   }
 
-  authorize(command: TeamTaskTreeCommand, request: TreeRequest) {
-    const { id: labId } = request.params
+  authorizeLab(labId: string) {
     this.collaboration.sameLab(labId)
     if (!hasLabMembership(this.db, this.actorId, labId) ||
         this.db.prepare('SELECT 1 FROM personal_spaces WHERE lab_id=?').get(labId)) fail('NOT_FOUND')
+  }
+
+  authorize(command: TeamTaskTreeCommand, request: TreeRequest) {
+    const { id: labId } = request.params
+    this.authorizeLab(labId)
     if ('nodeId' in request.params) {
       const row = this.row(labId, request.params.nodeId)
       if (row.task_id !== null) this.editableTask(String(row.task_id))
@@ -92,26 +96,37 @@ export class TeamTaskTree {
     if (request.body && 'parentId' in request.body) this.parent(labId, request.body.parentId)
   }
 
+  private visibleTree(labId: string, columns: string, suffix = '', values: SQLOutputValue[] = []) {
+    const visible = this.collaboration.visible()
+    // Read the same authorized summary title in both the UI tree and the AI inventory.
+    return this.db.prepare(`
+      WITH authorized_tasks AS (
+        SELECT t.id, t.initiator_id,
+               json_extract(CASE WHEN acl.access='full' THEN t.document ELSE t.summary_document END, '$.title') AS title
+        ${visible.sql}
+      )
+      SELECT ${columns}
+      FROM team_task_nodes n LEFT JOIN authorized_tasks t ON t.id=n.task_id
+      WHERE n.lab_id=? AND (n.task_id IS NULL OR t.id IS NOT NULL)
+      ${suffix}
+    `).all(...visible.values, labId, ...values)
+  }
+
+  visibleTitles(labId: string) {
+    this.authorizeLab(labId)
+    return this.visibleTree(labId, "n.id, n.parent_id, n.kind, COALESCE(t.title,n.title) AS title, n.version", 'ORDER BY n.created_at,n.id')
+      .map(row => ({id: String(row.id), parentId: row.parent_id === null ? null : String(row.parent_id),
+        kind: row.kind as TeamTaskNodeModel['kind'], title: String(row.title), version: Number(row.version)}))
+  }
+
   readonly handlers: { [K in TeamTaskTreeCommand]: (request: RequestFor<K>) => unknown } = {
     teamTaskTree: ({ params: { id: labId }, query }) => {
       const c = this.collaboration
       const base = { kind: 'teamTaskTree', labId, limit: query.limit ?? 30 }
       const cursor = c.cursor(base, query.cursor)
-      const visible = c.visible()
-      // Read the exact summary title for summary-only readers. A linked row does
-      // not keep a second copy of task text that could survive access revocation.
-      const rows = this.db.prepare(`
-        WITH authorized_tasks AS (
-          SELECT t.id, t.initiator_id,
-                 json_extract(CASE WHEN acl.access='full' THEN t.document ELSE t.summary_document END, '$.title') AS title
-          ${visible.sql}
-        )
-        SELECT n.*, t.title AS linked_title, t.initiator_id AS linked_initiator
-        FROM team_task_nodes n LEFT JOIN authorized_tasks t ON t.id=n.task_id
-        WHERE n.lab_id=? AND (n.task_id IS NULL OR t.id IS NOT NULL)
-          AND (? IS NULL OR n.created_at>? OR (n.created_at=? AND n.id>?))
-        ORDER BY n.created_at, n.id LIMIT ?
-      `).all(...visible.values, labId, cursor?.last ?? null, cursor?.created ?? '', cursor?.created ?? '', cursor?.last ?? '', base.limit + 1)
+      const rows = this.visibleTree(labId, 'n.*, t.title AS linked_title, t.initiator_id AS linked_initiator',
+        'AND (? IS NULL OR n.created_at>? OR (n.created_at=? AND n.id>?)) ORDER BY n.created_at,n.id LIMIT ?',
+        [cursor?.last ?? null, cursor?.created ?? '', cursor?.created ?? '', cursor?.last ?? '', base.limit + 1])
       const manager = this.manager(labId)
       const last = rows[base.limit - 1]
       return {

@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import {TeamTreePreview} from './team-task-tree.js'
 import { Id,Title,Text,Version,Instant,Timezone,ObjectRef,ErrorResponse,errorStatus,data,page,WorkbenchArtifactFormat } from './models.js'
 
 /** Read the legacy coordinator envelope only after identifying an assistant reply. */
@@ -55,6 +56,7 @@ export const PersonalAssistantReceipt=z.discriminatedUnion('kind',[
  z.strictObject({kind:z.literal('work_task'),taskId:Id,conversationId:Id.nullable(),status:z.enum(['proposed','ready'])}),
  z.strictObject({kind:z.literal('delegate'),contactId:Id,conversationId:Id,displayName:Title,reused:z.boolean(),messageId:Id,turnId:Id,status:z.enum(['queued','unavailable']),budget:z.strictObject({maxTokens:z.number().int().positive(),maxSeconds:z.number().int().positive()})}),
  z.strictObject({kind:z.literal('collaborate'),planId:Id,actionIds:z.array(Id).min(1).max(5)}),
+ z.strictObject({kind:z.literal('team_tree'),preview:TeamTreePreview}),
 ])
 export type PersonalMemory=z.infer<typeof PersonalMemory>
 export type PersonalFollowup=z.infer<typeof PersonalFollowup>
