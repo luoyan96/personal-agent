@@ -10,7 +10,7 @@ import type { AgentResearchContext, Conversation } from '@research-agent-platfor
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
-import { AgentTurn, ChatActionPayload, PlanInput, Title, Text, Id, SharedContext, ModelUsage } from '@research-agent-platform/contracts'
+import { AgentTurn, ChatActionPayload, PlanInput, Title, Text, Id, SharedContext, ModelUsage, TeamTreePlan } from '@research-agent-platform/contracts'
 import { ChatService, type TurnInput } from './chat.js'
 import { transaction } from './database.js'
 import { callHarness } from './execution-worker.js'
@@ -56,6 +56,8 @@ import { currentResumedTopic, resumedTopicSystem } from './assistant-continuatio
 import { chatServiceForTurn as service, reconcileChat } from './chat-reconciliation.js'
 import { ownerReadLoopFits, runOwnerReadLoop, wantsOwnerRead } from './owner-chat-loop.js'
 import { executeOwnerRead } from './owner-chat-reads.js'
+import { teamTreeRequest } from './assistant-team-tree-intent.js'
+import { teamTreeContext, teamTreeSystem, makeTeamTreePreview } from './team-tree-proposal.js'
 import type { AgentTurnActivity } from '@research-agent-platform/contracts'
 export { reconcileChat } from './chat-reconciliation.js'
 
@@ -86,7 +88,7 @@ function mightCommissionWork(text: string) {
   })
 }
 
-const structuredReplyKinds = new Set(['project', 'project_decision', 'reply', 'team', 'collaborate', 'delegate', 'file_delegation', 'personal_todo', 'dafeiyu_sticker', 'read', 'answer'])
+const structuredReplyKinds = new Set(['project', 'project_decision', 'reply', 'team', 'team_tree', 'collaborate', 'delegate', 'file_delegation', 'personal_todo', 'dafeiyu_sticker', 'read', 'answer'])
 const projectClarification = '目前可以先把目标和要交付的结果理清。你希望我先帮你梳理思路，还是接手持续跟进一项明确的工作？'
 const socialReply = /^(?:你好|您好|早|早上好|早安|早啊|中午好|下午好|晚上好|晚安|嗨|哈喽|谢谢|多谢|hello|hey|hi|good\s+(?:morning|afternoon|evening|night)|thanks|thank you)[\s，。！!,.]*$/iu
 const neutralAddressSystem = '\nIf addressPreferenceOmitted, use neutral address.'
@@ -355,6 +357,24 @@ export class ChatWorker {
       const workbenchText = input.assistantProjectEntry ? currentTurnText(s, turn.id) : ''
       const workbenchRequest = workbenchText && !explicitTodoDestination(workbenchText) && (!input.personalFileDelegation || usesFileCollaborationPath(workbenchText))
         ? workbenchArtifactRequest(workbenchText) : undefined
+      const treeAgent = input.assistantProjectEntry && teamTreeRequest(workbenchText) ? s.joinedAgent(group, turn.agentContactId) : undefined
+      const treeRequest = !!(treeAgent && group.kind === 'personal' && group.ownerMemberId === s.c.actor.id &&
+        treeAgent.identity.kind === 'personal_agent' && treeAgent.identity.ownerMemberId === s.c.actor.id &&
+        treeAgent.profile.role === 'coordinator' && !treeAgent.agentRuntime && input.dailyChat && !consultation &&
+        !input.externalAgent && !input.context.length && !input.fileSource && !input.fileDocument && !input.skill &&
+        !input.workTaskId && !input.purpose && !input.scheduledFollowupId && !input.projectExecution && !input.delegatedByTurnId &&
+        !input.intakeOutputLimitRecovery && !input.assistantTopicResume && !input.pageContext && !input.pendingFileDelegation &&
+        !input.pendingHtmlEdit && !input.delegationSelection && !input.continuous?.structuredSuppressed && !workbenchRequest)
+      let treeContext: ReturnType<typeof teamTreeContext> | undefined
+      if (treeRequest) {
+        try { treeContext = teamTreeContext(s.c, s.c.labId, workbenchText) }
+        catch (error) {
+          if (!(error instanceof ApiError) || !['NOT_FOUND', 'FORBIDDEN'].includes(error.code)) throw error
+          const message = s.message(group.id, { senderContactId: turn.agentContactId, origin: 'service', text: '请先选择要整理的课题组，再告诉我团队任务的安排。', mentions: [], resources: [], actionIds: [], turnId: turn.id })
+          turn.status = 'succeeded'; turn.failure = null; turn.outputMessageId = message.id; turn.version++; turn.updatedAt = instant(); s.saveTurn(turn)
+          return null
+        }
+      }
       if (group.kind === 'personal' && group.ownerMemberId === s.c.actor.id && input.assistantProjectEntry && input.dailyChat &&
           !input.workTaskId && !input.scheduledFollowupId && !input.fileSource && !input.context.length && !input.skill && !input.purpose &&
           !input.externalAgent && !input.assistantMode && !input.pageContext && !input.projectExecution && !input.intakeOutputLimitRecovery && !input.continuous?.structuredSuppressed && !workbenchRequest) {
@@ -382,7 +402,7 @@ export class ChatWorker {
       catch(error){if(!(error instanceof Error)||error.message!=='BUDGET_EXCEEDED')throw error;turn.status='failed';turn.failure='BUDGET_EXCEEDED';turn.version++;turn.updatedAt=instant();s.saveTurn(turn);return null}
       const rulesSuffix=conversationRules?.text?`\n${conversationRules.text}`:''
       if(conversationRules?.text)console.log(`CHAT_RULES conversation=${group.id} kind=${group.kind} scope=${conversationRules.ruleScope} bytes=${conversationRules.bytes} rules=${conversationRules.ruleIds.join(',')} layers=${layerCounts(conversationRules.rules)} omitted=${conversationRules.omitted.length}`)
-      const ownerDialogue = !input.delegatedByTurnId && !input.assistantTopicResume && relationshipTurn(s, group, turn.agentContactId, input)
+      const ownerDialogue = !treeContext && !input.delegatedByTurnId && !input.assistantTopicResume && relationshipTurn(s, group, turn.agentContactId, input)
       let ownerFallback: 'rules_disabled' | 'legacy_context' | 'legacy_intake' | 'budget' | undefined
       let ordinary: ReturnType<typeof ordinaryOwnerPrompt> | undefined
       let ownerLibrary: AgentResearchContext | undefined
@@ -411,7 +431,7 @@ export class ChatWorker {
           }
         }
       }
-      const allProjectSources=!ordinary&&input.assistantProjectEntry?assistantProjectEntrySources(s,turn,input):undefined
+      const allProjectSources=!treeContext&&!ordinary&&input.assistantProjectEntry?assistantProjectEntrySources(s,turn,input):undefined
       let shownProjectSpecialistIds:string[]=[],shownProjectHumanIds:string[]=[],shownTeamAgentIds:string[]=[]
       let projectSources=allProjectSources?minimalProjectEntrySources(allProjectSources,input):undefined
       const projectDecisionSuffix=()=> (input.assistantMode==='coordinate'||input.fileSource)&&projectSources?.projects.some(p=>p.commitments.some(c=>['blocked','waiting'].includes(c.status)))?'\n'+assistantProjectDecisionSystem:''
@@ -424,6 +444,15 @@ export class ChatWorker {
         if(!input.externalConsent||!input.dailyChat||input.fileSource||input.context.length||group.kind!=='direct')throw new ApiError('FORBIDDEN')
         const current=s.projectedMessage(turn.inputMessageId);if(current.origin!=='human'||current.senderContactId!==s.human().id)throw new ApiError('FORBIDDEN')
         system=externalAgentSystem;prompt=current.text!
+      } else if (treeContext) {
+        system = teamTreeSystem + rulesSuffix
+        prompt = JSON.stringify({ currentRequest: workbenchText, selectedTeam: { name: treeContext.labName, hierarchy: treeContext.hierarchy, truncated: treeContext.truncated } })
+        delete input.ordinaryOwnerPrompt; delete input.projectEntryInventory; delete input.librarySnapshot; delete input.libraryRead
+        delete input.memoryContextSources; delete input.scopedMemoryRefs; delete input.relationshipMemorySources; delete input.relationshipTopicIds
+        delete input.personalTodoClarification
+        const currentIds = input.continuous?.messageIds ?? [turn.inputMessageId]
+        const current = recentDialogue(s, group.id, input.inputSequence, currentIds).filter(message => currentIds.includes(message.id))
+        saveDialogueSelection(s, turn.id, input, { messages: current, notes: { method: 'source_quotes', scope: 'current_conversation', summary: [], recalled: [] }, tasks: [] }, true)
       }else if(turn.purpose==='create_agent') {
         // This new operation is authorized by exactly this owner's imperative,
         // not by any past message, profile, memory or proposed business action.
@@ -700,7 +729,7 @@ export class ChatWorker {
           else console.log(`CHAT_TOPIC mode=index-skip entries=${reference.index.entries.length} budget=${input.budget.maxTokens} conversation=${group.id}`)
         }
       }
-      if(!external && !ordinary){
+      if(!treeContext && !external && !ordinary){
         const inherited=(input.dialogueSources??[]).flatMap(source=>scopedMemoryMessageRefs(s,source.id))
         const scoped=useScopedMemory?fitScopedChatMemory(s,group,turn.agentContactId,input,currentTurnText(s,turn.id),system,prompt):undefined
         if(scoped){system=scoped.system;prompt=scoped.prompt}
@@ -708,7 +737,7 @@ export class ChatWorker {
         if(references.length)input.scopedMemoryRefs=references
       }
       delete input.personalTodos
-      if(!ordinary && input.assistantProjectEntry && input.dailyChat){
+      if(!treeContext && !ordinary && input.assistantProjectEntry && input.dailyChat){
         const currentText=currentTurnText(s,turn.id)
         const todos=todoInventory(s,group,turn,input,currentText)
         if(todos){
@@ -766,7 +795,7 @@ export class ChatWorker {
       }
       // Conversation guidance can use spare room after the current request,
       // its selected sources, the response protocol and ordinary reply reserve.
-      if(!todoOnly&&!ordinary&&!external&&input.dailyChat&&!input.scheduledFollowupId&&!input.projectExecution&&!input.intakeOutputLimitRecovery&&!input.delegatedByTurnId&&!turn.purpose){
+      if(!treeContext&&!todoOnly&&!ordinary&&!external&&input.dailyChat&&!input.scheduledFollowupId&&!input.projectExecution&&!input.intakeOutputLimitRecovery&&!input.delegatedByTurnId&&!turn.purpose){
         const styledSystem=system+'\n'+conversationDialogueStyle
         const replyReserve=chatReplyTokenReserve(system,prompt,input.budget.maxTokens)
         if(input.budget.maxTokens-chatInputTokenBound(styledSystem,prompt)>=replyReserve)system=styledSystem
@@ -820,7 +849,7 @@ export class ChatWorker {
       // Bounded file/project text work needs visible output: provider-default
       // reasoning can otherwise consume the entire 4096-token output cap.
       const readEligible=input.ordinaryOwnerPrompt&&promptMode==='owner_v1'&&wantsOwnerRead(currentTurnText(s,turn.id))
-      return { kind: 'model' as const, id: turn.id, conversationId: group.id, ownerId: String(row.owner_id), fence, input,readEligible,assistantStickers,workbenchRequest,shownTeamAgentIds,todoOnly,promptMode:todoOnly?'owner_legacy' as const:promptMode,ownerFallback:todoOnly?'todo':ownerFallback,externalEndpoint:external?.endpoint, modelInput: { provider:selected.provider,...(selected.provider==='deepseek'&&input.dailyChat&&(input.fileSource||input.projectExecution||input.intakeOutputLimitRecovery||workbenchRequest||todoOnly)?{reasoningEffort:'off' as const}:{}),system, prompt, model:external?.model??selected.model, maxTokens: Math.min(4096,remainingOutput), timeoutMs: input.budget.maxSeconds * 1000 }, credential: { apiKey } }
+      return { kind: 'model' as const, id: turn.id, conversationId: group.id, ownerId: String(row.owner_id), fence, input,readEligible,assistantStickers,workbenchRequest,shownTeamAgentIds,todoOnly,treeContext,promptMode:todoOnly?'owner_legacy' as const:promptMode,ownerFallback:todoOnly?'todo':ownerFallback,externalEndpoint:external?.endpoint, modelInput: { provider:selected.provider,...(selected.provider==='deepseek'&&input.dailyChat&&(input.fileSource||input.projectExecution||input.intakeOutputLimitRecovery||workbenchRequest||todoOnly||treeContext)?{reasoningEffort:'off' as const}:{}),system, prompt, model:external?.model??selected.model, maxTokens: Math.min(4096,remainingOutput), timeoutMs: input.budget.maxSeconds * 1000 }, credential: { apiKey } }
     })
     const job = await waitForWorkerDatabase(() => {
       const claimed = claim()
@@ -839,7 +868,7 @@ export class ChatWorker {
     let draft='',lastPublished=0
     // Plain local daily replies only. JSON workflows, tools and provider
     // reasoning never enter this provisional channel, even if malformed.
-    const onDelta=!ownerReadLoop&&job.input.continuous&&job.input.dailyChat&&!job.input.purpose&&!job.input.assistantMode&&!job.input.externalAgent&&!job.input.delegatedByTurnId&&!job.workbenchRequest&&!job.todoOnly?(text:string)=>{
+    const onDelta=!job.treeContext&&!ownerReadLoop&&job.input.continuous&&job.input.dailyChat&&!job.input.purpose&&!job.input.assistantMode&&!job.input.externalAgent&&!job.input.delegatedByTurnId&&!job.workbenchRequest&&!job.todoOnly?(text:string)=>{
       if(controller.signal.aborted||typeof text!=='string')return
       draft+=text
       if(draft.length>8000||/^[\s]*[\[{`]/.test(draft)||Date.now()-lastPublished<80)return
@@ -921,6 +950,22 @@ export class ChatWorker {
             }
             const message=s.message(group.id,{senderContactId:turn.agentContactId,origin:'service',text,mentions:[],resources:[],actionIds:[],turnId:turn.id})
             turn.outputMessageId=message.id;turn.failure=null;s.saveTurn(turn)
+          } else if (job.treeContext) {
+            const parsed = JSON.parse(result.text)
+            if (z.strictObject({ kind: z.literal('clarify'), question: z.string().trim().min(1).max(1000) }).safeParse(parsed).success) {
+              saveIntakeReply('请明确要添加的团队任务、所属方向或项目，并核对当前选择的课题组。')
+            } else {
+              const plan = TeamTreePlan.parse(parsed)
+              try {
+                const preview = makeTeamTreePreview(s.c, job.treeContext.labId, plan, job.treeContext.fingerprint)
+                turn.assistantReceipt = { kind: 'team_tree', preview }
+                const added = preview.nodes.filter(node => node.existingId === null).length
+                saveIntakeReply(`已整理团队任务树草稿，待添加 ${added} 项。请核对层级和标题并确认保存，当前尚未创建或分工。`)
+              } catch (error) {
+                if (!(error instanceof ApiError) || error.code !== 'VERSION_CONFLICT') throw error
+                saveIntakeReply('团队任务树在整理期间已有变化，请重新提出这次安排，生成新的草稿。')
+              }
+            }
           } else if(job.input.assistantTopicResume){
             const {answer}=z.strictObject({answer:Text}).parse(JSON.parse(result.text))
             if(!answer.trim())throw new Error('INVALID_MODEL_OUTPUT')
@@ -1129,7 +1174,7 @@ export class ChatWorker {
           }
         } catch {}
       }
-      if(result.failure==='OUTPUT_LIMIT'&&!job.input.ordinaryOwnerPrompt&&!job.input.pageContext&&!job.workbenchRequest)queueIntakeOutputRecovery(s,turn.id)
+      if(result.failure==='OUTPUT_LIMIT'&&!job.treeContext&&!job.input.ordinaryOwnerPrompt&&!job.input.pageContext&&!job.workbenchRequest)queueIntakeOutputRecovery(s,turn.id)
     })) } finally { clearInterval(lease) }
     return true
   }

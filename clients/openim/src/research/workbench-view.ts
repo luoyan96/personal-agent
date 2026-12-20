@@ -1,9 +1,10 @@
 export type WorkbenchTab = "tasks" | "team" | "history";
 export type WorkbenchFilter = "all" | "completed";
+export type WorkbenchLayout = "matrix" | "list" | "week";
 
 export type WorkbenchView = {
   tab: WorkbenchTab;
-  layout: "list" | "week";
+  layout: WorkbenchLayout;
   planId?: string;
   requestId?: string;
   filter: WorkbenchFilter;
@@ -24,7 +25,8 @@ export function workbenchView(params: URLSearchParams): WorkbenchView {
     requested === "team" ? "team" : history ? "history" : "tasks";
   return {
     tab,
-    layout: params.get("layout") === "week" ? "week" : "list",
+    layout: params.get("layout") === "week" ? "week" :
+      tab === "tasks" && params.get("layout") !== "list" ? "matrix" : "list",
     planId,
     requestId,
     filter: params.get("category") === "completed" ? "completed" : "all",

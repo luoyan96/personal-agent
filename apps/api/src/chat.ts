@@ -48,6 +48,8 @@ import { handleFollowup,followup,followupCommand } from './personal-followups.js
 import { personalWorkRequest,assistantDirectoryFingerprint,unsupportedCollaboration } from './personal-assistant.js'
 import { isAgentCreationCommand, legacyTurnDocument } from './agent-creation.js'
 import { explicitTodoDestination, type PersonalTodoClarification, type PersonalTodoInventory } from './assistant-todos.js'
+import { teamTreeRequest } from './assistant-team-tree-intent.js'
+import { teamTreePreviewVisible } from './team-tree-proposal.js'
 import { startContinuous,extendContinuous,currentTurnText,supersedeTurn,turnProgress,abortChatCall } from './continuous-chat.js'
 import type { ContinuousInput } from './continuous-chat.js'
 import type { AgentTurnActivity } from '@research-agent-platform/contracts'
@@ -360,6 +362,12 @@ export class ChatService {
       }catch{delete turn.assistantReceipt}
     }
     if(turn.assistantReceipt?.kind==='work_task'){try{const work=personalWork(this,turn.assistantReceipt.taskId);turn.assistantReceipt.conversationId=work.conversationId;turn.assistantReceipt.status=work.status==='proposed'?'proposed':'ready'}catch{delete turn.assistantReceipt}}
+    if (turn.assistantReceipt?.kind === 'team_tree') {
+      const input = decode(row.request_json) as TurnInput
+      const sourceIds = input.continuous?.messageIds ?? [turn.inputMessageId]
+      if (turn.status !== 'succeeded' || sourceIds.some(source => isMessageRetracted(this, source)) ||
+          !teamTreePreviewVisible(this.c, turn.assistantReceipt.preview)) delete turn.assistantReceipt
+    }
     const attempts=this.db.prepare('SELECT turn_id,usage_json FROM chat_attempts WHERE root_id=?').all(row.root_id!)
     turn.budget=root.budget;turn.remainingBudget=null;turn.allowedActions=[]
     const unknown=attempts.some(r=>!r.usage_json||decode(r.usage_json).inputTokens===null||decode(r.usage_json).outputTokens===null)
@@ -807,14 +815,17 @@ export class ChatService {
         agent.identity.ownerMemberId === this.c.actor.id && agent.profile.role === 'coordinator' && !agent.agentRuntime
       const todoDestination = ownsAssistant && name === 'agentChatMessage' && !input.context.length &&
         !(b as {fileSelection?:AgentFileSelection}).fileSelection && explicitTodoDestination(input.text)
-      const workspaceRequest = ownsAssistant && !todoDestination ? assistantWorkspaceRequest(input.text) : undefined
+      const treeArrangement = ownsAssistant && name === 'agentChatMessage' && !input.context.length &&
+        !(b as {fileSelection?:AgentFileSelection;peerFileRequest?:unknown}).fileSelection &&
+        !(b as {peerFileRequest?:unknown}).peerFileRequest && teamTreeRequest(input.text)
+      const workspaceRequest = ownsAssistant && !todoDestination && !treeArrangement ? assistantWorkspaceRequest(input.text) : undefined
       const canContinue = ownsAssistant && name === 'agentChatMessage' && input.intent === 'ask_agent' &&
-        !todoDestination && !workspaceRequest && !input.context.length && !connectionRow(this,agent.id)?.configured &&
+        !todoDestination && !treeArrangement && !workspaceRequest && !input.context.length && !connectionRow(this,agent.id)?.configured &&
         !(b as {fileSelection?:AgentFileSelection;peerFileRequest?:unknown}).fileSelection &&
         !(b as {peerFileRequest?:unknown}).peerFileRequest
-      const fileDelegationCapable = ownsAssistant && !todoDestination && this.client.personalFileDelegation && !input.context.length && !usesFileCollaborationPath(input.text)
+      const fileDelegationCapable = ownsAssistant && !todoDestination && !treeArrangement && this.client.personalFileDelegation && !input.context.length && !usesFileCollaborationPath(input.text)
       const identifiedFileDelegation = fileDelegationCapable && personalFileDelegationRequest(input.text)
-      const privateEditCapable = ownsAssistant && !todoDestination && this.client.automaticWorkbenchEdit && !fileDelegationCapable
+      const privateEditCapable = ownsAssistant && !todoDestination && !treeArrangement && this.client.automaticWorkbenchEdit && !fileDelegationCapable
       const privateEdit = privateEditCapable && !workspaceRequest ? assistantPrivateHtmlEditRequest(input.text) : undefined
       let replyTo = (b as {replyToMessageId?:string}).replyToMessageId, replyUnavailable = false, continuationReplyUnavailable = false
       try { linkMessageReply(this, message.id, replyTo) }
@@ -896,7 +907,7 @@ export class ChatService {
       let turn:AgentTurn|null=null
       let merge=pending
       let workspace: ReturnType<typeof assistantWorkspaceChat> | ReturnType<typeof assistantFileDelegationChat>
-      if (ownsAssistant && !todoDestination && input.intent === 'ask_agent' && !purpose && !input.context.length) {
+      if (ownsAssistant && !todoDestination && !treeArrangement && input.intent === 'ask_agent' && !purpose && !input.context.length) {
         const startTurn = (isAutomaticEdit = false) => {
           if(pending)supersedeTurn(this,String(pending.id))
           return this.newTurn(group,message,agent.id,{

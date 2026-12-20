@@ -237,6 +237,7 @@
     stroke-width: 1.4;
     stroke-linejoin: round;
   }
+  path[data-preview="new"] { stroke: #2787cf; stroke-dasharray: 6 4; }
 }
 
 .team-canvas-node {
@@ -286,6 +287,33 @@
     .team-canvas-node-title { grid-column: 1 / -1; margin-top: 5px; }
     .team-canvas-byline { grid-column: 1 / -1; align-self: end; }
   }
+  &[data-preview="new"] {
+    border: 2px dashed #2787cf;
+    background: #f4faff;
+    box-shadow: 0 1px 7px #0e74b017;
+  }
+}
+
+.team-canvas-preview-marker {
+  color: #42627c;
+  background: #f4f8fc;
+  border-radius: 4px;
+  padding: 2px 6px;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+[data-preview="new"] > .team-canvas-tools .team-canvas-preview-marker,
+[data-preview="new"] .team-canvas-task-row-main .team-canvas-preview-marker {
+  color: #0968b4;
+  background: #e4f3ff;
+}
+.team-canvas-task-row[data-preview="new"] {
+  border: 1px dashed #2787cf;
+  border-radius: 7px;
+  background: #f4faff;
+  margin-block: 3px;
 }
 
 .team-canvas-node-icon {

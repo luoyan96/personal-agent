@@ -291,6 +291,7 @@ test('actual task receipt opens its exact personal task without pretending model
   './api':{},'./useResearchRead':{useResearchRead:()=>({data:{data:task}})},
   './usePersonalOperation':{},'./PersonalAssistantPanel':{},'./personal-time':{},'./CreatedAgentChatButton':{},'./AssistantWorkTaskButton':{},
   './workbench-job-status':workbenchJobStatus,
+  './TeamTreePreviewCard':{TeamTreePreviewCard:'TeamTreePreviewCard'},
   './workbench-links':{workbenchTaskPath:id=>'/workbench/personal/'+id},'./NativeWorkbenchTaskButton':{NativeWorkbenchTaskButton:'NativeWorkbenchTaskButton'}};
  const {WorkTaskReceipt}=await load('../src/research/PersonalReceiptCard.tsx',imports),all=nodes(WorkTaskReceipt({taskId:'exact-work'}));
  all.find(node=>node.type==='Button').props.onClick();

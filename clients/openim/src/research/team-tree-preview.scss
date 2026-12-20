@@ -1,0 +1,98 @@
+.team-tree-assist-panel,
+.team-tree-preview-card {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 13px 16px;
+  color: #253849;
+  background: #fcfdff;
+  border: 1px solid #b5d3eb;
+  border-radius: 10px;
+  overflow-wrap: anywhere;
+
+  h3, p { margin: 0; }
+  h3 { font-size: 17px; font-weight: 700; color: #102d48; }
+  label { color: #102d48; font-weight: 600; }
+}
+
+.team-tree-assist-panel .team-tree-preview-card {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.team-tree-preview-heading,
+.team-tree-preview-foot,
+.team-tree-preview-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.team-tree-preview-heading,
+.team-tree-preview-foot { justify-content: space-between; }
+.team-tree-preview-heading strong { color: #102d48; }
+.team-tree-preview-actions { justify-content: flex-end; margin-inline-start: auto; }
+.team-tree-preview-note { font-size: 12px; color: #536477; }
+
+.team-tree-preview-branches {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 250px;
+  overflow: auto;
+  padding: 4px;
+  margin: 0;
+
+  li { list-style: none; }
+  ul {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-inline-start: 17px;
+    margin: 6px 0 0 12px;
+    border-inline-start: 1px solid #9cb3c8;
+
+    > li { position: relative; }
+    > li::before {
+      position: absolute;
+      inset-inline-start: -17px;
+      top: 18px;
+      width: 17px;
+      border-top: 1px solid #9cb3c8;
+      content: "";
+    }
+  }
+}
+
+.team-tree-preview-node {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 5px 9px;
+  border: 1px solid #bdd5ee;
+  border-radius: 7px;
+  background: #e8f2ff;
+  padding: 7px 9px;
+  min-width: 0;
+  color: #102d48;
+
+  strong { flex: 1 1 80px; min-width: 0; }
+  &[data-new="true"] {
+    background: #f4faff;
+    border: 1px dashed #2787cf;
+    .team-tree-preview-marker { color: #0968b4; background: #e4f3ff; }
+  }
+}
+
+.team-tree-preview-kind,
+.team-tree-preview-marker { flex: none; font-size: 12px; color: #42627c; }
+.team-tree-preview-marker { padding: 1px 5px; border-radius: 4px; background: #f4f8fc; }
+
+@media (max-width: 600px) {
+  .team-tree-assist-panel, .team-tree-preview-card { padding: 9px; }
+  .team-tree-preview-branches ul { margin-inline-start: 4px; padding-inline-start: 10px; }
+  .team-tree-preview-branches ul > li::before { inset-inline-start: -10px; width: 10px; }
+}

@@ -500,11 +500,12 @@ export default function ResearchMessageRender({
           inputText={read.data.fact.text || ""}
         />
       )}
-      {ownReceipt && !hasTaskReceipt && (
+      {ownReceipt && !hasTaskReceipt && (ownReceipt.assistantReceipt?.kind !== "team_tree" ||
+        (!turn.error && !read.error && !read.data?.details?.withdrawn)) && (
         <div className="mt-2">
           <PersonalReceiptCard
             turn={ownReceipt}
-            compact={!!ownReceipt.memoryReceipt || !!ownReceipt.followupReceipt}
+            compact={ownReceipt.assistantReceipt?.kind !== "team_tree" && (!!ownReceipt.memoryReceipt || !!ownReceipt.followupReceipt)}
           />
         </div>
       )}

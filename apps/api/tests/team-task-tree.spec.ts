@@ -1,5 +1,5 @@
-import { randomUUID } from 'node:crypto'
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
+import { randomBytes, randomUUID } from 'node:crypto'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
@@ -8,6 +8,7 @@ import { provisionTestAccounts } from '../src/auth.js'
 import { readConfig } from '../src/config.js'
 import { migrate, openDatabase, seed } from '../src/database.js'
 import { createServer } from '../src/server.js'
+import type { ModelCall } from '../src/execution-worker.js'
 
 const lab = { id: 'lab_synthetic' }
 const actors = ['A', 'B', 'C'] as const
@@ -29,12 +30,15 @@ type CallOptions = {
   key?: string
 }
 
-async function setup() {
+async function setup(teamTreeModel?: ModelCall) {
   const directory = mkdtempSync(join(tmpdir(), 'team-task-tree-'))
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }))
+  const master = join(directory, 'synthetic.key')
+  writeFileSync(master, randomBytes(32).toString('hex'), { mode: 0o600 })
   const config = readConfig({
     NODE_ENV: 'test', DATABASE_PATH: join(directory, 'db.sqlite'),
     BLOB_ROOT: join(directory, 'blobs'), APP_ORIGIN: 'http://127.0.0.1:4498',
+    ...(teamTreeModel && { B3_AI_ENABLED: '1', LAB_CREDENTIAL_KEY_FILE: master }),
   })
   mkdirSync(config.blobRoot)
   const db = openDatabase(config.databasePath, true)
@@ -43,11 +47,11 @@ async function setup() {
   seed(db, 'test')
   await provisionTestAccounts(db, 'test', credentials)
   const clients = new Map<Actor, { cookie: string; csrf: string }>()
-  let app = createServer(config)
+  let app = createServer(config, {teamTreeModel})
   cleanups.push(() => app.close())
   const restart = async () => {
     await app.close()
-    app = createServer(config)
+    app = createServer(config, {teamTreeModel})
   }
   async function call<K extends RouteName>(name: K, options: CallOptions = {}) {
     const route = routes[name]
@@ -239,4 +243,95 @@ it('opens the existing claim pool only when requested and supports self allocati
   })).data
   expect((await s.ok('task', { params: { id: ownTask.taskId! } })).data)
     .toMatchObject({ task: { leadId: 'member_A', status: 'ready', allowedActions: expect.arrayContaining(['start']) } })
+})
+
+it('previews with the configured personal model, reuses existing ancestors, and confirms title-only nodes atomically', async () => {
+  let calls = 0
+  const nodes = [
+    { kind: 'direction', title: 'Existing branch', parent: null },
+    { kind: 'project', title: 'Synthetic project', parent: 0 },
+    { kind: 'task', title: 'Synthetic draft', parent: 1 },
+  ]
+  const s = await setup(async (input, _signal, credential) => {
+    calls++
+    expect(credential.apiKey).toBe('synthetic-owner-key')
+    expect(input.model).toBe('deepseek-flash')
+    expect(input.prompt).toContain('Existing branch')
+    expect(input.prompt).not.toContain('synthetic-owner-key')
+    expect(input.timeoutMs).toBe(45_000)
+    return { text: JSON.stringify({ nodes }), failure: null, inputTokens: 100, outputTokens: 100, elapsedMs: 5 }
+  })
+  const existing = await s.create('direction', 'Existing branch', null)
+  const body = { text: 'Organize this synthetic project into the existing branch' }
+  expect((await s.call('previewTeamTaskTree', { params: lab, body })).value.error?.code).toBe('MODEL_UNAVAILABLE')
+  expect(calls).toBe(0)
+  await s.ok('createPersonalModel', { body: { name: 'Synthetic model', provider: 'deepseek', model: 'deepseek-flash', enabled: true, apiKey: 'synthetic-owner-key' } })
+  const key = randomUUID()
+  const preview = (await s.ok('previewTeamTaskTree', { params: lab, body, key })).data
+  expect(preview.nodes.map(n => n.existingId)).toEqual([existing.id, null, null])
+  expect((await s.tree()).data).toHaveLength(1)
+  expect((await s.ok('previewTeamTaskTree', { params: lab, body, key })).data).toEqual(preview)
+  expect((await s.call('previewTeamTaskTree', { params: lab, body: { text: 'Different request' }, key })).value.error?.code).toBe('IDEMPOTENCY_CONFLICT')
+  expect(calls).toBe(1)
+  const independent = (await s.ok('previewTeamTaskTree', { params: lab, body })).data
+  expect(independent.token).not.toBe(preview.token)
+  const confirm = { preview }
+  expect((await s.call('confirmTeamTaskTree', { actor: 'B', params: lab, body: confirm })).value.error?.code).toBe('FORBIDDEN')
+  const changed = { ...preview, nodes: preview.nodes.map((node, index) => index === 2 ? { ...node, title: 'Tampered title' } : node) }
+  expect((await s.call('confirmTeamTaskTree', { params: lab, body: { preview: changed } })).value.error?.code).toBe('FORBIDDEN')
+  const confirmKey = randomUUID()
+  expect((await s.ok('confirmTeamTaskTree', { params: lab, body: confirm, key: confirmKey })).data).toEqual({ created: 2, reused: 1 })
+  await s.restart()
+  expect((await s.ok('confirmTeamTaskTree', { params: lab, body: confirm, key: confirmKey })).data).toEqual({ created: 2, reused: 1 })
+  expect((await s.ok('confirmTeamTaskTree', { params: lab, body: confirm })).data).toEqual({ created: 2, reused: 1 })
+  expect((await s.call('confirmTeamTaskTree', { params: lab, body: { preview: independent } })).value.error?.code).toBe('VERSION_CONFLICT')
+  const tree = (await s.tree()).data
+  expect(tree).toHaveLength(3)
+  const project = tree.find(node => node.title === 'Synthetic project')!
+  expect(project.parentId).toBe(existing.id)
+  expect(tree.find(node => node.title === 'Synthetic draft')).toMatchObject({ parentId: project.id, taskId: null, draft: { goal: null, deliverable: null, acceptanceCriteria: null, memberId: null, deadline: null } })
+  expect(s.db.prepare('SELECT count(*) AS n FROM tasks').get()?.n).toBe(0)
+  expect(s.db.prepare('SELECT count(*) AS n FROM assignments').get()?.n).toBe(0)
+  expect(s.db.prepare('SELECT count(*) AS n FROM plans').get()?.n).toBe(0)
+  expect(s.db.prepare('SELECT count(*) AS n FROM outbox').get()?.n).toBe(0)
+})
+
+it('rejects malformed model output and stale proposals without partial writes', async () => {
+  let answer: unknown = { nodes: [{ kind: 'task', title: 'Invalid parent', parent: 0 }] }
+  const s = await setup(async () => ({ text: JSON.stringify(answer), failure: null, inputTokens: 1, outputTokens: 1, elapsedMs: 1 }))
+  await s.ok('createPersonalModel', { body: { name: 'Synthetic model', provider: 'deepseek', model: 'deepseek-flash', enabled: true, apiKey: 'synthetic-owner-key' } })
+  const request = { params: lab, body: { text: 'Create a title-only task' } }
+  const failedKey = randomUUID()
+  expect((await s.call('previewTeamTaskTree', { ...request, key: failedKey })).status).toBe(400)
+  expect((await s.call('previewTeamTaskTree', { ...request, key: failedKey })).status).toBe(400)
+  expect((await s.tree()).data).toHaveLength(0)
+  answer = { kind: 'clarify', question: 'Which project?' }
+  expect((await s.call('previewTeamTaskTree', request)).value.error?.code).toBe('INVALID_STATE')
+  answer = { nodes: [{ kind: 'project', title: 'New project', parent: null }, { kind: 'task', title: 'New task', parent: 0 }] }
+  const preview = (await s.ok('previewTeamTaskTree', request)).data
+  await s.create('project', 'New project', null, 'B')
+  expect((await s.call('confirmTeamTaskTree', { params: lab, body: { preview } })).value.error?.code).toBe('VERSION_CONFLICT')
+  expect((await s.tree()).data.map(node => node.title)).toEqual(['New project'])
+})
+
+it('excludes invisible linked tasks and rechecks selected lab authority after model I/O', async () => {
+  let beforeReturn: (() => Promise<unknown>) | undefined
+  const s = await setup(async (input) => {
+    expect(input.prompt).toContain('Shared project')
+    expect(input.prompt).not.toContain('Secret linked task')
+    await beforeReturn?.()
+    return { text: '{"nodes":[{"kind":"task","title":"Scoped draft","parent":null}]}', failure: null, inputTokens: 1, outputTokens: 1, elapsedMs: 1 }
+  })
+  const root = await s.create('project', 'Shared project', null)
+  const task = await s.create('task', 'Secret linked task', root.id)
+  const draft = await s.edit(task.id, { expectedVersion: 1, draft: { deliverable: 'Synthetic output', acceptanceCriteria: 'Review output', memberId: 'member_A' } })
+  await s.ok('activateTeamTaskNode', { params: { ...lab, nodeId: task.id }, body: { expectedVersion: draft.version } })
+  await s.ok('createPersonalModel', { actor: 'B', body: { name: 'Synthetic B model', provider: 'deepseek', model: 'deepseek-flash', enabled: true, apiKey: 'synthetic-owner-B-key' } })
+  const request = { actor: 'B' as const, params: lab, body: { text: 'Create a scoped draft' } }
+  const preview = (await s.ok('previewTeamTaskTree', request)).data
+  beforeReturn = () => s.ok('createLab', { actor: 'B', body: { name: 'Other laboratory' } })
+  const result = await s.call('previewTeamTaskTree', request)
+  expect(result.value.error?.code).toBe('NOT_FOUND')
+  expect((await s.call('confirmTeamTaskTree', { actor: 'B', params: lab, body: { preview } })).value.error?.code).toBe('NOT_FOUND')
+  expect((await s.tree()).data.map(node => node.title)).not.toContain('Scoped draft')
 })

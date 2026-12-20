@@ -1,6 +1,6 @@
 # 科研协作 API
 
-`apps/api` 负责账号、会话、权限、任务、资料、记忆及科研协作记录。HTTP API 和 worker 是独立进程，分别使用 `api:start` 与 `worker:start`。当前接口为 `0.70.0`，最新 SQLite 迁移为 `055`。可执行定义和导出见[共享契约](../../packages/contracts/README.md)，线上运行版本见[当前状态](../../docs/current-state.md)。
+`apps/api` 负责账号、会话、权限、任务、资料、记忆及科研协作记录。HTTP API 和 worker 是独立进程，分别使用 `api:start` 与 `worker:start`。当前接口为 `0.71.0`，最新 SQLite 迁移为 `057`。可执行定义和导出见[共享契约](../../packages/contracts/README.md)，线上运行版本见[当前状态](../../docs/current-state.md)。
 
 ## 本地启动与检查
 

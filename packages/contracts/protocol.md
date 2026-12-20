@@ -12,6 +12,8 @@
 
 契约 0.70.0 新增本人待办的快速创建、编辑与重新打开。在原有 `X-AcceptCat-Personal-Todo: todo-v1` 上追加 `X-AcceptCat-Personal-Todo-Editing: todo-v2`，列表与详情才提供来源、截止日和编辑或重开动作。备注只随本人详情返回。旧客户端沿用原投影。手动创建只需标题，不派发工作台作业，也不触发提醒。日期是日历日期，编辑与重开都检查当前所有者、状态和版本。原有助理创建的待办保留对话来源。
 
+契约 0.71.0 增加个人优先级矩阵。`GET /api/v1/me/priorities` 以现有工作台卡片 ID 分页返回当前账号的优先级、预计剩余分钟、个人进度、来源、过期状态及独立版本。团队任务沿用 `scope=mine` 的当前权限。已有任务尚无优先级记录时版本为 0。`POST /api/v1/me/priorities` 按卡片 ID 和独立版本更新字段，省略保留现有手动值，`null` 清除该手动覆盖。手动创建待办可以同时提供 `quadrant`。`POST /api/v1/me/priorities/refresh` 每次有界刷新一批待分类或过期事项，返回实际状态与剩余数量。只使用当前账号获授权的模型和任务信息，模型缺失时返回 `unavailable`。人工调整作为后续建议的个人例子。迁移 057 存储独立覆盖和建议缓存，原任务状态、分工、验收及版本不随优先级修改。
+
 契约 0.67.0 支持在个人助理私聊创建个人待办并标记完成。待办沿用 `/api/v1/work/tasks/{id}` 和「我的待办」列表。客户端在读取任务时发送 `X-AcceptCat-Personal-Todo: todo-v1`，可取到 `personalTodo: true` 和实际允许的 `complete` 动作。
 
 拥有 `complete` 权限的本人可调用 `POST /api/v1/work/tasks/{id}/complete`，提交 `expectedVersion`。请求沿用会话、同源校验、CSRF 与 `Idempotency-Key`。服务端更新同一项任务的状态和版本，保留原私聊来源。完成待办不产生交付物或验收。

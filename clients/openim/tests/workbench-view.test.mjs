@@ -38,7 +38,9 @@ test("the workbench defaults to tasks and supports the full history page", () =>
   assert.equal(initial.planId, undefined);
   assert.equal(initial.requestId, undefined);
   assert.equal(initial.filter, "all");
-  assert.equal(initial.layout, "list");
+  assert.equal(initial.layout, "matrix");
+  assert.equal(workbenchView(new URLSearchParams("view=tasks&layout=list")).layout, "list");
+  assert.equal(workbenchView(new URLSearchParams("view=team")).layout, "list");
   assert.equal(workbenchView(new URLSearchParams("view=team&layout=week")).layout, "week");
   assert.equal(workbenchView(new URLSearchParams("view=team")).tab, "team");
   const history = workbenchView(new URLSearchParams("view=history&plan=plan_demo"));

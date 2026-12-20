@@ -2,6 +2,7 @@ import type {
   ResearchWorkspaceRow,
   ResponseFor,
   TeamTaskNodeModel,
+  TeamTreePreview,
 } from "@research-agent-platform/contracts";
 import { isFullTask } from "./research-team";
 
@@ -151,6 +152,27 @@ export function teamTaskForest(nodes: TeamTaskNodeModel[]) {
     else if (!branch.node.parentId) roots.push(branch);
   }
   return roots;
+}
+
+/** Overlay the signed proposal on the visible tree for review only. These objects
+ * never enter the editing or creation paths or the task read cache. */
+export function overlayTeamTreePreview(nodes: TeamTaskNodeModel[], preview: TeamTreePreview, actorId: string) {
+  const merged = new Map(nodes.map(node => [node.id, node]));
+  const ids = preview.nodes.map((node, index) => node.existingId ?? `\u0000preview:${index}`);
+  const markers = new Map<string, "new" | "existing">();
+  preview.nodes.forEach((node, index) => {
+    const id = ids[index];
+    const existing = merged.get(id);
+    markers.set(id, node.existingId === null ? "new" : "existing");
+    merged.set(id, {
+      version: 1, createdBy: actorId, taskId: null, draft: null,
+      ...existing,
+      id, kind: node.kind, title: node.title,
+      parentId: node.parent === null ? null : ids[node.parent],
+      canEdit: false,
+    });
+  });
+  return { nodes: [...merged.values()], markers };
 }
 
 export function teamTaskSearchText(row: ResearchWorkspaceRow) {

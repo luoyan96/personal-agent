@@ -105,6 +105,7 @@ export const endpointExamples = Object.fromEntries(Object.entries(routes).map(([
   const request = sample(z.toJSONSchema(route.request, { unrepresentable: 'any' }) as JsonShape)
   if(name==='saveTeamRepository') (request as {body:{url:string}}).body.url='https://github.com/synthetic/team-library'
   if (name === 'updateAssistantProactiveSettings') (request as { body: unknown }).body = { mode: 'contextual', learnFromChat: true, expectedVersion: 1 }
+  if (name === 'updatePersonalPriority') (request as { body: unknown }).body = { cardId: 'workbench_synthetic', expectedVersion: 0, quadrant: 'important_not_urgent', estimatedMinutes: 45 }
   if (name === 'updateMyResearchDirections' || name === 'updateLabResearchDirections') (request as { body: unknown }).body = { directions: ['Synthetic imaging'], expectedVersion: 1 }
   if (name === 'bindAndroidPushDevice') (request as { body: { provider?: string } }).body.provider = 'fcm'
   const memoryEntry = { title: '核对合成实验条件', text: '先集中核对合成样本，再确定对照组。', kind: 'decision', status: 'active' }
@@ -120,6 +121,12 @@ export const endpointExamples = Object.fromEntries(Object.entries(routes).map(([
     todoResponse.data = task
   }
   if (name === 'assistantWorkbenchChatSource') (response as { data: { filename: string } }).data.filename = 'synthetic.md'
+  if (name === 'personalPriorities' || name === 'updatePersonalPriority') {
+    const priority = { cardId: 'workbench_synthetic', taskId: 'todo_synthetic', source: 'personal_task', quadrant:'important_not_urgent', estimatedMinutes:45, progressPercent:null, origin:'manual', estimatedMinutesOrigin:'manual', reason:null, stale:false, version:1 }
+    const priorityResponse = response as {data:unknown}
+    priorityResponse.data = name === 'personalPriorities' ? [priority] : priority
+  }
+  if (name === 'refreshPersonalPriorities') (response as {data:unknown}).data = {status:'current', remaining:0}
   if (name.endsWith('ScopedMemory')) (response as { data: unknown }).data = {
     current: `# 当前记忆\n\n## ${memoryEntry.title}\n\n${memoryEntry.text}\n`,
     log: `# 记忆记录\n\n- ${at} 新增：${memoryEntry.title}\n`,
