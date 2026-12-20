@@ -19,6 +19,7 @@ import { PersonalFollowupWorker,outsideQuiet } from '../src/personal-followups.j
 import { reminderRequest } from '../src/personal-time.js'
 import { nextRecurring,scheduledRequest } from '../src/recurring-time.js'
 import { personalWorkRequest } from '../src/personal-assistant.js'
+import { teamTreeRequest } from '../src/assistant-team-tree-intent.js'
 import { assistantWorkspaceRequest, workbenchArtifactRequest, workbenchRequestedMaterials } from '../src/assistant-workbench-intent.js'
 import { readAssistantStickerReply } from '../src/assistant-sticker.js'
 import { agentCreationBoundary } from '../src/agent-creation.js'
@@ -65,6 +66,157 @@ export async function setup(models=true,{constitutionRules=false}={}){
 }
 
 describe('personal assistant actual HTTP/SQLite; model callbacks are synthetic',{timeout:30000},()=>{
+ it('routes structural additions to a private, server-issued team tree preview and confirms only on explicit action', async () => {
+  const s = await setup(true, { constitutionRules: true }), own = await s.own(), id = own.conversation.id
+  const lab = (await s.call('createLab', { name: '合成智能科研组' })).value.data
+  const other = (await s.call('createLab', { name: '其他课题组' }, {}, 1)).value.data
+  expect((await s.call('selectLab', { labId: other.id }, {}, 1)).status).toBe(200)
+  expect((await s.call('createTeamTaskNode', { kind: 'direction', title: '另一组的保密方向', parentId: null }, { id: other.id }, 1)).status).toBe(201)
+  expect((await s.call('selectLab', { labId: lab.id })).status).toBe(200)
+  const headers = { 'x-acceptcat-team-tree': 'preview-v1', 'x-acceptcat-file-delegation': 'files-v1', 'x-acceptcat-workbench-edit': 'html-v1', 'x-acceptcat-personal-todo': 'todo-v1' }
+  const send = async (text: string) => {
+   const sent = await s.call('agentChatMessage', { text }, { id }, 0, '', randomUUID(), headers)
+   expect(sent.status, sent.text).toBe(201)
+   expect(sent.value.data.turn.status).toBe('queued')
+   return sent.value.data.turn.id as string
+  }
+  const read = async (turnId: string) => (await s.call('chatTurn', null, { id: turnId }, 0, '', randomUUID(), headers)).value.data
+  const noWork = () => {
+   for (const table of ['tasks', 'personal_work_tasks', 'assistant_projects', 'task_chains', 'execution_jobs']) expect(s.count(table)).toBe(0)
+  }
+  const request = '我们实验室主要做智能科研协作，下面分多智能体协同和科研知识管理两个方向。多智能体下面有国自然项目申报，先安排梳理关键科学问题和绘制技术路线图。'
+  const first = await send(request)
+  const root = { kind: 'direction', title: '智能科研协作', parent: null }
+  const multi = { kind: 'direction', title: '多智能体协同', parent: 0 }
+  const knowledge = { kind: 'direction', title: '科研知识管理', parent: 0 }
+  const national = { kind: 'project', title: '国自然项目申报', parent: 1 }
+  const firstPlan = { nodes: [root, multi, knowledge, national, { kind: 'task', title: '梳理关键科学问题', parent: 3 }, { kind: 'task', title: '绘制技术路线图', parent: 3 }] }
+  await s.tick(async input => {
+   expect(JSON.parse(input.prompt)).toMatchObject({ currentRequest: request, selectedTeam: { name: lab.name, hierarchy: [] } })
+   expect(input.prompt).not.toContain('另一组的保密方向')
+   expect(input.prompt).not.toContain('projectEntrySources')
+   expect(input.prompt).not.toContain('personalTodos')
+   return modelResult(JSON.stringify(firstPlan))
+  })
+  const draft = await read(first)
+  expect(draft.status).toBe('succeeded')
+  expect(draft.assistantReceipt).toMatchObject({ kind: 'team_tree', preview: { labId: lab.id, nodes: firstPlan.nodes.map(node => ({ ...node, existingId: null })) } })
+  expect(s.count('team_task_nodes')).toBe(1)
+  noWork()
+  expect((await s.call('chatTurn', null, { id: first }, 0)).value.data).not.toHaveProperty('assistantReceipt')
+  expect((await s.call('chatTurn', null, { id: first }, 1, '', randomUUID(), headers)).status).toBe(404)
+  const detail = (await s.call('chatMessageDetails', null, { id, messageId: draft.outputMessageId })).value.data
+  expect(detail.message.text).toContain('待添加 6 项')
+  expect(detail.message.text).toContain('尚未创建或分工')
+  await s.restart()
+  expect((await read(first)).assistantReceipt).toEqual(draft.assistantReceipt)
+  expect((await s.call('confirmTeamTaskTree', { preview: draft.assistantReceipt.preview }, { id: lab.id })).status).toBe(200)
+  expect(s.count('team_task_nodes')).toBe(7)
+  noWork()
+
+  const appendRequest = '国自然项目申报下面加两件事，梳理关键科学问题、绘制技术路线图。先不分人。'
+  const append = await send(appendRequest)
+  await s.tick(async input => {
+   const prompt = JSON.parse(input.prompt)
+   expect(prompt.currentRequest).toBe(appendRequest)
+   expect(prompt.selectedTeam.hierarchy.map((node: { title: string }) => node.title)).toContain(national.title)
+   expect(input.prompt).not.toContain('另一组的保密方向')
+   return modelResult(JSON.stringify({ nodes: [root, multi, national, { kind: 'task', title: '梳理关键科学问题', parent: 2 }, { kind: 'task', title: '绘制技术路线图', parent: 2 }] }))
+  })
+  const appended = await read(append)
+  expect(appended.assistantReceipt.preview.nodes.every((node: { existingId: string | null }) => node.existingId !== null)).toBe(true)
+  expect(s.count('team_task_nodes')).toBe(7)
+  noWork()
+
+  const ordinary = await send('国自然项目申报下面应该怎么安排任务？')
+  await s.tick(async input => {
+   expect(JSON.parse(input.prompt)).not.toHaveProperty('selectedTeam')
+   expect(input.system).toContain('Personal assistant contract')
+   return modelResult('可以按科学问题、研究方法和论证材料拆分。')
+  })
+  expect(await read(ordinary)).not.toHaveProperty('assistantReceipt')
+  noWork()
+  const ambiguous = await send('帮我在任务树里加一项任务')
+  await s.tick(async () => modelResult(JSON.stringify({ kind: 'clarify', question: '请问要添加什么任务？' })))
+  const clarified = await read(ambiguous)
+  expect(clarified.status).toBe('succeeded')
+  expect(clarified).not.toHaveProperty('assistantReceipt')
+  noWork()
+ })
+
+ it('handles a missing selected team and stale context, then adds two draft children to an existing project', async () => {
+  const s = await setup(), own = await s.own(), id = own.conversation.id
+  const headers = { 'x-acceptcat-team-tree': 'preview-v1' }
+  const request = '国自然项目申报下面加两件事，梳理关键科学问题、绘制技术路线图。先不分人。'
+  const submit = async () => (await s.call('agentChatMessage', { text: request }, { id }, 0, '', randomUUID(), headers)).value.data.turn.id as string
+  const read = async (turnId: string) => (await s.call('chatTurn', null, { id: turnId }, 0, '', randomUUID(), headers)).value.data
+  const noTeam = await submit()
+  await s.tick(async () => { throw new Error('The model should not receive unscoped team requests') })
+  const unavailable = await read(noTeam)
+  expect(unavailable).toMatchObject({ status: 'succeeded' })
+  expect(unavailable).not.toHaveProperty('assistantReceipt')
+  expect((await s.call('chatMessageDetails', null, { id, messageId: unavailable.outputMessageId })).value.data.message.text).toContain('请先选择')
+
+  const labId = (await s.call('createLab', { name: '合成申报实验室' })).value.data.id
+  expect((await s.call('selectLab', { labId })).status).toBe(200)
+  const root = (await s.call('createTeamTaskNode', { kind: 'direction', title: '多智能体协同', parentId: null }, { id: labId })).value.data
+  const project = (await s.call('createTeamTaskNode', { kind: 'project', title: '国自然项目申报', parentId: root.id }, { id: labId })).value.data
+  const plan = { nodes: [{ kind: 'direction', title: root.title, parent: null }, { kind: 'project', title: project.title, parent: 0 }, { kind: 'task', title: '梳理关键科学问题', parent: 1 }, { kind: 'task', title: '绘制技术路线图', parent: 1 }] }
+  const stale = await submit()
+  await s.tick(async input => {
+   expect(JSON.parse(input.prompt).selectedTeam.hierarchy).toEqual(plan.nodes.slice(0, 2))
+   expect((await s.call('createTeamTaskNode', { kind: 'direction', title: '并发加入的方向', parentId: null }, { id: labId })).status).toBe(201)
+   return modelResult(JSON.stringify(plan))
+  })
+  const staleTurn = await read(stale)
+  expect(staleTurn).toMatchObject({ status: 'succeeded' })
+  expect(staleTurn).not.toHaveProperty('assistantReceipt')
+  expect((await s.call('chatMessageDetails', null, { id, messageId: staleTurn.outputMessageId })).value.data.message.text).toContain('已有变化')
+  expect(s.count('team_task_nodes')).toBe(3)
+
+  const fresh = await submit()
+  await s.tick(async () => modelResult(JSON.stringify(plan)))
+  const ready = await read(fresh), preview = ready.assistantReceipt.preview
+  expect(preview.nodes.map((node: { existingId: string | null }) => node.existingId)).toEqual([root.id, project.id, null, null])
+  expect(s.count('team_task_nodes')).toBe(3)
+  const home = s.db.prepare('SELECT lab_id FROM members WHERE id=?').get(s.clients[0]!.id)!.lab_id
+  expect((await s.call('selectLab', { labId: home })).status).toBe(200)
+  expect(await read(fresh)).toMatchObject({ status: 'succeeded' })
+  expect(await read(fresh)).not.toHaveProperty('assistantReceipt')
+  expect((await s.call('selectLab', { labId })).status).toBe(200)
+  expect((await read(fresh)).assistantReceipt.preview).toEqual(preview)
+  expect((await s.call('confirmTeamTaskTree', { preview }, { id: labId })).value.data).toMatchObject({ created: 2, reused: 2 })
+  const tree = (await s.call('teamTaskTree', null, { id: labId }, 0, '?limit=100')).value.data
+  expect(tree.filter((node: { parentId: string }) => node.parentId === project.id)).toMatchObject([
+   { kind: 'task', title: expect.any(String), taskId: null, draft: { memberId: null } },
+   { kind: 'task', title: expect.any(String), taskId: null, draft: { memberId: null } },
+  ])
+  expect(s.count('personal_work_tasks')).toBe(0)
+  expect(s.count('task_chains')).toBe(0)
+  expect(s.count('tasks')).toBe(0)
+  expect((await s.call('editTeamTaskNode', { expectedVersion: project.version, title: '改名后的申报' }, { id: labId, nodeId: project.id })).status).toBe(200)
+  expect(await read(fresh)).toMatchObject({ status: 'succeeded' })
+  expect(await read(fresh)).not.toHaveProperty('assistantReceipt')
+ })
+
+ it.each([
+  ['帮我建个任务树，方向是智能科研协作', true],
+  ['请把组会纪要拆成团队任务树，先列标题', true],
+  ['给国自然项目加两项任务，梳理关键科学问题和绘制技术路线图', true],
+  ['把技术路线图放到国自然项目申报下面', true],
+  ['能不能帮我在任务树里加一项资料整理？', true],
+  ['请不要创建任务树，只讨论', false],
+  ['国自然项目申报下面应该怎么安排任务？', false],
+  ['帮我记下这个待办，给国自然项目加两项任务', false],
+  ['请把团队任务树整理成 Word 文件', false],
+  ['帮我安排团队任务的分工，把材料核对交给小王', false],
+  ['把图片放到标题下面', false],
+  ['例如：国自然项目申报下面加两件事', false],
+  ['“国自然项目申报下面加两件事”是一句示例。', false],
+ ])('uses the narrow team tree intake boundary for %s', (request, expected) => {
+  expect(teamTreeRequest(request)).toBe(expected)
+ })
+
  it.each([false,true])('records and completes the same personal to-do from the owner desktop conversation (constitution rules: %s)',async constitutionRules=>{
   const s=await setup(true,{constitutionRules}),own=await s.own(),params={id:own.conversation.id}
   const send=async(text:string,key=randomUUID())=>{

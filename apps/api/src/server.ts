@@ -61,13 +61,17 @@ import type { ArxivSearch } from './arxiv-recommendations.js'
 import { refreshWorkbenchLiterature } from './workbench-literature-refresh.js'
 import { registerAndroidPushDevice, unregisterAndroidPushDevice } from './android-push-devices.js'
 import { readScopedMemory, writeScopedMemory } from './scoped-memory-context.js'
+import { previewTeamTree } from './team-tree-model.js'
+import { confirmTeamTree } from './team-tree-proposal.js'
+import { teamTreeReceiptProjection } from './team-tree-compat.js'
 
-export function createServer(config: Config, options:{imClient?:OpenImClient;externalCall?:ExternalAgentCall;feishuTransport?:FeishuTransport;dshTransport?:DshTransport;literatureSearch?:ArxivSearch;literatureModel?:ModelCall}={}) {
+export function createServer(config: Config, options:{imClient?:OpenImClient;externalCall?:ExternalAgentCall;feishuTransport?:FeishuTransport;dshTransport?:DshTransport;literatureSearch?:ArxivSearch;literatureModel?:ModelCall;teamTreeModel?:ModelCall}={}) {
   if(options.dshTransport&&config.mode!=='test')throw new Error('Injected DSH transport is test-only')
   if(options.imClient&&config.mode!=='test')throw new Error('Injected OpenIM clients are test-only')
   if(options.externalCall&&config.mode!=='test')throw new Error('Injected external Agent clients are test-only')
   if(options.feishuTransport&&config.mode!=='test')throw new Error('Injected Feishu transport is test-only')
   if((options.literatureSearch||options.literatureModel)&&config.mode!=='test')throw new Error('Injected literature providers are test-only')
+  if(options.teamTreeModel&&config.mode!=='test')throw new Error('Injected team tree model is test-only')
   const imClient=options.imClient??new OpenImClient(config)
   const app = Fastify({ logger: false, bodyLimit: 1048576, genReqId: () => randomUUID(), requestTimeout: 10000 })
   let db: ReturnType<typeof openDatabase> | undefined
@@ -229,13 +233,26 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         const personalFileDelegation=request.headers['x-acceptcat-file-delegation']==='files-v1'
         const authorized=()=>{const actor=authenticate(connection,token);requireCsrf(actor,request.headers['x-csrf-token']);const runtime=labAiRuntime(connection,actor.labId,config);return new ChatService(new Collaboration(connection,actor,config.blobRoot,runtime),config,Date.now,{automaticWorkbenchEdit,personalFileDelegation})}
         const initial=transaction(connection,()=>{const chat=authorized();return {cached:chat.run('agentFileMessage',input,undefined,true)}})
-        if(initial.cached)return routes.agentFileMessage.response.parse(initial.cached)
+        const treePreview=request.headers['x-acceptcat-team-tree']==='preview-v1'
+        if(initial.cached)return teamTreeReceiptProjection(name,routes.agentFileMessage.response.parse(initial.cached),treePreview)
         const controller=new AbortController();request.raw.once('aborted',()=>controller.abort());reply.raw.once('close',()=>{if(!reply.raw.writableEnded)controller.abort()})
         const extraction=await extractAgentFile(input.body,controller.signal)
         if(controller.signal.aborted)fail('INVALID_STATE')
         let chat: ChatService | undefined
-        try { return transaction(connection,()=>{chat=authorized();const result=chat.run('agentFileMessage',input,extraction);reconcileChat(connection,config);return result}) }
+        try { return transaction(connection,()=>{chat=authorized();const result=chat.run('agentFileMessage',input,extraction);reconcileChat(connection,config);return teamTreeReceiptProjection(name,result,treePreview)}) }
         catch(error) { if (chat) cleanBlobs(chat.c.createdBlobs); throw error }
+      }
+      if (name === 'previewTeamTaskTree') {
+        const input = parsed.data as RequestFor<'previewTeamTaskTree'>
+        const authorized = () => {
+          const actor = authenticate(connection, token)
+          requireCsrf(actor, request.headers['x-csrf-token'])
+          return new Collaboration(connection, actor, config.blobRoot)
+        }
+        const controller = new AbortController()
+        request.raw.once('aborted', () => controller.abort())
+        reply.raw.once('close', () => { if (!reply.raw.writableEnded) controller.abort() })
+        return previewTeamTree(connection, config, input, authorized, controller.signal, options.teamTreeModel)
       }
       if (name === 'assistantWorkbenchChatSourceContent') {
         const input = parsed.data as RequestFor<'assistantWorkbenchChatSourceContent'>
@@ -298,6 +315,7 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
       try { return transaction(connection, () => {
         const actor = authenticate(connection, token)
         if (route.method !== 'GET') requireCsrf(actor, request.headers['x-csrf-token'])
+        if (name === 'confirmTeamTaskTree') return confirmTeamTree(new Collaboration(connection, actor, config.blobRoot), parsed.data as RequestFor<'confirmTeamTaskTree'>)
         if (name === 'session') return routes.session.response.parse({ data: { member: new Collaboration(connection, actor).member(actor.id), csrfToken: csrfToken(connection, token), expiresAt: actor.expiresAt, isLabManager:isLabManager(connection,actor), spaceKind:connection.prepare('SELECT 1 FROM personal_spaces WHERE lab_id=?').get(teamLabId(actor))?'personal':'laboratory' } })
         if (route.stage === 'TASKCHAIN1') {
           const chat = new ChatService(new Collaboration(connection, actor, config.blobRoot), config)
@@ -380,7 +398,7 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
           reconcileChat(connection,config)
           const personalTodos = request.headers['x-acceptcat-personal-todo'] === 'todo-v1'
           const todoEditing = personalTodos && request.headers['x-acceptcat-personal-todo-editing'] === 'todo-v2'
-          return personalWorkProjection(name,result,request.headers['x-acceptcat-task-files']==='files-v1',request.headers['x-acceptcat-workbench-jobs']==='jobs-v1',automaticWorkbenchEdit,personalFileDelegation,personalTodos,todoEditing)
+          return teamTreeReceiptProjection(name,personalWorkProjection(name,result,request.headers['x-acceptcat-task-files']==='files-v1',request.headers['x-acceptcat-workbench-jobs']==='jobs-v1',automaticWorkbenchEdit,personalFileDelegation,personalTodos,todoEditing),request.headers['x-acceptcat-team-tree']==='preview-v1')
         }
         if((reuseCommands as readonly string[]).includes(name)){const result=new ReuseService(collaboration).run(name as ReuseCommand,parsed.data as RequestFor<ReuseCommand>);reconcile(connection,config);return result}
         if((aiCommands as readonly string[]).includes(name))return new AiService(collaboration,labAi.enabled,labAi.model,name==='planRequest'?planningModelRuntime(connection,actor,config):undefined,planningColleagueReader(new ChatService(collaboration,config))).run(name as AiCommand,parsed.data as RequestFor<AiCommand>)

@@ -10,6 +10,7 @@ import {
   NodeIndexOutlined,
   PlusOutlined,
   RightOutlined,
+  StarOutlined,
   UserOutlined,
 } from "@ant-design/icons";
 import { Alert, Button, Dropdown, Input } from "antd";
@@ -35,6 +36,7 @@ import { taskDate, taskDeadline } from "./TaskWeekSchedule";
 import {
   filterTeamTaskForest,
   layoutTeamTaskForest,
+  overlayTeamTreePreview,
   splitTeamTaskRoots,
   teamNodeLabel,
   teamTaskForest,
@@ -48,6 +50,8 @@ import {
 } from "./TeamTaskNodeEditor";
 import { usePersonalOperation } from "./usePersonalOperation";
 import { teamTaskLabel } from "./workspace-labels";
+import { TeamTreeAssistPanel } from "./TeamTreeAssistPanel";
+import { teamTreeSavedLabel, type TeamTreePreview, type TeamTreeSaveResult } from "./TeamTreePreviewCard";
 
 const kindIcons = {
   direction: NodeIndexOutlined,
@@ -175,7 +179,7 @@ type TeamTaskTreeProps = {
   onOpenTask: (id: string, detail: true) => void;
   onRefresh: () => void;
   onClearFilters: () => void;
-  renderToolbar: (quickCreate: ReactNode) => ReactNode;
+  renderToolbar: (quickCreate: ReactNode, previewing?: boolean) => ReactNode;
   rowsTruncated: boolean;
 };
 
@@ -225,6 +229,11 @@ export function TeamTaskTree({
   const [quickTitle, setQuickTitle] = useState("");
   const [quickBusy, setQuickBusy] = useState(false);
   const [quickError, setQuickError] = useState("");
+  const [assistOpen, setAssistOpen] = useState(false);
+  const [assistPreview, setAssistPreview] = useState<TeamTreePreview>();
+  const [assistResult, setAssistResult] = useState<TeamTreeSaveResult>();
+  const overlay = useMemo(() => assistPreview && overlayTeamTreePreview(nodes, assistPreview, actorId),
+    [nodes, assistPreview, actorId]);
   const quickFlight = useRef<symbol>();
   const quickAttempt = useRef<{ title: string; key: string }>();
   const quickOperation = usePersonalOperation(true, `team-quick-create:${labId}`);
@@ -241,19 +250,19 @@ export function TeamTaskTree({
     }
   }, [rootCreationRequested]);
 
-  const { hierarchy, unclassified: rootTasks } = splitTeamTaskRoots(
-    filterTeamTaskForest(forest, { rows: matchingRows, search, parentId, draftMatches, filterTasks }),
-  );
+  const { hierarchy, unclassified: rootTasks } = splitTeamTaskRoots(overlay
+    ? teamTaskForest(overlay.nodes)
+    : filterTeamTaskForest(forest, { rows: matchingRows, search, parentId, draftMatches, filterTasks }));
   const unclassified: UnclassifiedTask[] = rootTasks.map((node) => ({
     id: node.id,
     title: node.title,
     node,
     row: node.taskId ? byTaskId.get(node.taskId) : undefined,
   }));
-  if (data && !data.truncated && !parentId) {
+  if (data && !data.truncated && (!parentId || overlay)) {
     for (const row of rows) {
-      if (!placedIds.has(row.task.id) && matchingRows.has(row.task.id) &&
-          (!search || teamTaskSearchText(row).includes(search))) {
+      if (!placedIds.has(row.task.id) && (overlay || (matchingRows.has(row.task.id) &&
+          (!search || teamTaskSearchText(row).includes(search))))) {
         unclassified.push({ id: row.task.id, title: row.task.title, row });
       }
     }
@@ -293,7 +302,7 @@ export function TeamTaskTree({
   const quickCreate = async () => {
     const title = quickTitle.trim();
     const { isCurrent } = quickOperation.capture();
-    if (!title || quickFlight.current || !isCurrent()) return;
+    if (!title || overlay || quickFlight.current || !isCurrent()) return;
     if (quickAttempt.current?.title !== title)
       quickAttempt.current = { title, key: crypto.randomUUID() };
     const ticket = Symbol();
@@ -320,7 +329,7 @@ export function TeamTaskTree({
     }
   };
 
-  const quickInput = (
+  const quickInput = (<>
     <form className="team-canvas-quick" onSubmit={(event) => {
       event.preventDefault();
       void quickCreate();
@@ -335,13 +344,23 @@ export function TeamTaskTree({
         ) : null}
         onChange={(event) => setQuickTitle(event.target.value)}
         maxLength={200}
-        disabled={!data}
+        disabled={!data || !!overlay}
         readOnly={quickBusy}
       />
     </form>
-  );
+    <Button icon={<StarOutlined />} aria-expanded={assistOpen} disabled={!data || assistOpen}
+      onClick={() => { setAssistResult(undefined); setAssistOpen(true); }}>让助理整理</Button>
+  </>);
   const renderUnclassified = ({ id, title, node, row }: UnclassifiedTask) => {
     const meta = taskMetadata({ row, draft: node?.draft, people, avatars });
+    const marker = overlay?.markers.get(id);
+    if (overlay) return <div className="team-canvas-task-row" key={id} data-preview={marker}>
+      <div className="team-canvas-task-row-main">
+        <span className="team-canvas-row-title"><FileTextOutlined aria-hidden /><strong>{title}</strong></span>
+        {marker && <span className="team-canvas-preview-marker">{marker === "new" ? "＋ 新增" : "已有"}</span>}
+        {marker === "new" ? <span className="team-tree-preview-note">待保存 · 未分工</span> : meta.status}
+      </div>
+    </div>;
     const canPlace = !node && row && isFullTask(row.task) && row.task.initiatorId === actorId;
     const canMove = node?.taskId && node.canEdit;
     return (
@@ -374,38 +393,54 @@ export function TeamTaskTree({
     );
   };
   const filtered = Boolean(parentId || search || filterTasks);
+  const displayUnclassified = showUnclassified || Boolean(overlay && rootTasks.some(node => overlay.markers.has(node.id)));
   const showEmpty = data && !hierarchy.length && !unclassified.length && !data.truncated && !rowsTruncated;
 
   return (
     <>
-      {renderToolbar(quickInput)}
+      {renderToolbar(quickInput, !!overlay)}
+      {assistOpen && <TeamTreeAssistPanel labId={labId}
+        preview={assistPreview} onPreview={setAssistPreview}
+        onClose={() => { setAssistPreview(undefined); setAssistOpen(false); }}
+        onSaved={result => {
+          setAssistPreview(undefined);
+          setAssistOpen(false);
+          setAssistResult(result);
+          setCollapse(undefined);
+          onClearFilters();
+          onRefresh();
+        }} />}
+      {assistResult && <Alert type="success" showIcon closable message={teamTreeSavedLabel(assistResult)}
+        onClose={() => setAssistResult(undefined)} />}
       {quickError && <Alert type="error" message={quickError} />}
       {data?.truncated && <Alert type="warning" message="当前只显示已读取的任务树节点。" />}
-      {data && !parentId && (!data.truncated && !rowsTruncated || unclassified.length > 0) && (
+      {data && (!parentId || overlay) && (!data.truncated && !rowsTruncated || unclassified.length > 0) && (
         <section className="team-canvas-unclassified" aria-label="未归类任务">
           <div className="team-canvas-unclassified-head">
             <button
               type="button"
               className="team-canvas-unclassified-label"
-              aria-expanded={showUnclassified}
-              aria-controls={showUnclassified ? unclassifiedId : undefined}
+              aria-expanded={displayUnclassified}
+              aria-controls={displayUnclassified ? unclassifiedId : undefined}
+              disabled={!!overlay}
               onClick={() => setShowUnclassified(!showUnclassified)}
             >
               未归类 <span>{unclassified.length}</span>
             </button>
-            {!showUnclassified && unclassified.length > 0 && renderUnclassified(unclassified[0])}
+            {!displayUnclassified && unclassified.length > 0 && renderUnclassified(unclassified[0])}
             <button
               type="button"
               className="team-canvas-icon team-canvas-unclassified-toggle"
-              aria-label={showUnclassified ? "收起未归类任务" : "展开未归类任务"}
-              aria-expanded={showUnclassified}
-              aria-controls={showUnclassified ? unclassifiedId : undefined}
+              aria-label={displayUnclassified ? "收起未归类任务" : "展开未归类任务"}
+              aria-expanded={displayUnclassified}
+              aria-controls={displayUnclassified ? unclassifiedId : undefined}
+              disabled={!!overlay}
               onClick={() => setShowUnclassified(!showUnclassified)}
             >
-              {showUnclassified ? <DownOutlined aria-hidden /> : <RightOutlined aria-hidden />}
+              {displayUnclassified ? <DownOutlined aria-hidden /> : <RightOutlined aria-hidden />}
             </button>
           </div>
-          {showUnclassified && (
+          {displayUnclassified && (
             <div className="team-canvas-unclassified-list" id={unclassifiedId}>
               {unclassified.length ? unclassified.map(renderUnclassified) : <p>暂无未归类任务</p>}
             </div>
@@ -414,7 +449,8 @@ export function TeamTaskTree({
       )}
       {hierarchy.length > 0 && (
         <TreeCanvas
-          layout={layoutTeamTaskForest(hierarchy, closed)}
+          layout={layoutTeamTaskForest(hierarchy, overlay ? noClosedNodes : closed)}
+          previewMarkers={overlay?.markers}
           renderNode={({ node, left, top, width, height, root, hasChildren }) => {
             const task = node.kind === "task";
             const Icon = kindIcons[node.kind];
@@ -425,22 +461,24 @@ export function TeamTaskTree({
               avatars,
             }) : undefined;
             const open = !closed.has(node.id);
+            const marker = overlay?.markers.get(node.id);
             return (
               <article
                 key={node.id}
                 className="team-canvas-node"
                 data-kind={root ? "root" : node.kind}
+                data-preview={marker}
                 aria-current={Boolean(node.taskId && node.taskId === selectedTask) || undefined}
                 style={{ left, top, width, height }}
               >
                 <Icon className="team-canvas-node-icon" aria-hidden />
                 {!root && <span className="team-canvas-kind">{teamNodeLabel[node.kind]}</span>}
-                <button type="button" className="team-canvas-node-title" title={node.title} onClick={() => openNode(node)}>
-                  {node.title}
-                </button>
+                {overlay ? <strong className="team-canvas-node-title" title={node.title}>{node.title}</strong> :
+                  <button type="button" className="team-canvas-node-title" title={node.title} onClick={() => openNode(node)}>{node.title}</button>}
                 <div className="team-canvas-tools">
-                  {meta?.status}
-                  {hasChildren && (
+                  {marker && <span className="team-canvas-preview-marker">{marker === "new" ? "＋ 新增" : "已有"}</span>}
+                  {marker !== "new" && meta?.status}
+                  {!overlay && hasChildren && (
                     <button
                       type="button"
                       className="team-canvas-icon"
@@ -451,7 +489,7 @@ export function TeamTaskTree({
                       {open ? <DownOutlined aria-hidden /> : <RightOutlined aria-hidden />}
                     </button>
                   )}
-                  {!task && (
+                  {!overlay && !task && (
                     <Dropdown trigger={["click"]} menu={{
                       items: nodeKinds,
                       onClick: ({ key }) => setCreation({ kind: key as TeamTaskNodeModel["kind"], parentId: node.id }),
@@ -461,7 +499,7 @@ export function TeamTaskTree({
                       </button>
                     </Dropdown>
                   )}
-                  {task && node.taskId && node.canEdit && (
+                  {!overlay && task && node.taskId && node.canEdit && (
                     <button
                       type="button"
                       className="team-canvas-icon"
@@ -473,7 +511,7 @@ export function TeamTaskTree({
                     </button>
                   )}
                 </div>
-                {meta?.byline}
+                {marker === "new" && task ? <span className="team-canvas-byline team-tree-preview-note">待保存 · 未分工</span> : meta?.byline}
               </article>
             );
           }}
@@ -513,9 +551,11 @@ type CanvasLayout = ReturnType<typeof layoutTeamTaskForest>;
 function TreeCanvas({
   layout,
   renderNode,
+  previewMarkers,
 }: {
   layout: CanvasLayout;
   renderNode: (node: CanvasLayout["nodes"][number]) => ReactNode;
+  previewMarkers?: ReadonlyMap<string, "new" | "existing">;
 }) {
   const viewport = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
@@ -582,7 +622,7 @@ function TreeCanvas({
                   <g key={from.node.id}>
                     <path d={`M ${x} ${startY} V ${middle}`} />
                     {to.map((child) => (
-                      <path key={child.node.id} d={`M ${x} ${middle} H ${child.left + child.width / 2} V ${endY}`} />
+                      <path key={child.node.id} data-preview={previewMarkers?.get(child.node.id)} d={`M ${x} ${middle} H ${child.left + child.width / 2} V ${endY}`} />
                     ))}
                   </g>
                 );

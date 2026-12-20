@@ -24,7 +24,7 @@ async function loadTeamModule(name) {
 const teamProgress = await loadTeamModule("team-progress");
 const { collectTeamWorkspace, teamDirections } = teamProgress;
 const tree = await loadTeamModule("team-task-tree");
-const { collectTeamTaskTree, teamTaskForest, filterTeamTaskForest, layoutTeamTaskForest, splitTeamTaskRoots, teamParentOptions } = tree;
+const { collectTeamTaskTree, teamTaskForest, filterTeamTaskForest, layoutTeamTaskForest, splitTeamTaskRoots, teamParentOptions, overlayTeamTreePreview } = tree;
 const row = (id, planId, status = "unassigned", extra = {}) => ({
   task: planId
     ? { id, planId, title: id, status, dependencies: [] }
@@ -341,7 +341,9 @@ async function quickCreationFixture(deferred = false) {
       useConversationStore: select({ conversationList: [] }),
       useUserStore: select({ selfInfo: {} }),
     },
-    antd: { Input: "Input" },
+    antd: { Input: "Input", Button: "Button", Alert: "Alert" },
+    "./TeamTreeAssistPanel": { TeamTreeAssistPanel: "TeamTreeAssistPanel" },
+    "./TeamTreePreviewCard": { teamTreeSavedLabel: () => "确认已保存" },
     "./api": { researchApi: async (...args) => {
       calls.push(args);
       if (deferred) return new Promise(resolve => pending.push(resolve));
@@ -402,6 +404,63 @@ test("quick creation sends only a root task title and reveals the saved draft in
   assert.equal(treeView.find(({ props }) => props?.className === "team-canvas-unclassified-label").props["aria-expanded"], true);
   assert.deepEqual(treeView.filter(({ type }) => type === "strong").map(({ props }) => props.children), ["核对结果", "已有任务"]);
   assert.equal(treeView.some(({ type }) => type?.name === "TreeCanvas"), false);
+});
+
+test("the panorama opens its inline assistant panel and refreshes only after a confirmed save", async () => {
+  const { calls, render } = await quickCreationFixture();
+  render().find(node => node.type === "Button" && node.props.children === "让助理整理").props.onClick();
+  const panel = render().find(node => node.type === "TeamTreeAssistPanel");
+  assert.equal(panel.props.labId, "lab-1");
+  assert.deepEqual(calls, []);
+  panel.props.onClose();
+  assert.equal(render().some(node => node.type === "TeamTreeAssistPanel"), false);
+  assert.deepEqual(calls, []);
+  render().find(node => node.type === "Button" && node.props.children === "让助理整理").props.onClick();
+  render().find(node => node.type === "TeamTreeAssistPanel").props.onSaved({ created: 2, reused: 3 });
+  assert.deepEqual(calls, ["reset", "refresh"]);
+  assert.equal(render().some(node => node.type === "Alert" && node.props.type === "success"), true);
+});
+
+test("the canvas overlays signed preview nodes beside real siblings without changing the live tree", async () => {
+  const { props, calls, render } = await quickCreationFixture();
+  props.data = { truncated: false, nodes: [
+    treeNode("direction", null, "direction", "现有方向"),
+    treeNode("project", "direction", "project", "现有项目"),
+    treeNode("existing-task", "project", "task", "旧任务"),
+  ] };
+  const preview = { labId: "lab-1", labName: "测试组", token: "preview", nodes: [
+    { existingId: "direction", parent: null, kind: "direction", title: "现有方向" },
+    { existingId: "project", parent: 0, kind: "project", title: "现有项目" },
+    { existingId: null, parent: 1, kind: "task", title: "新任务" },
+  ] };
+  const merged = overlayTeamTreePreview(props.data.nodes, preview, "member-1");
+  const newNode = merged.nodes.find(node => merged.markers.get(node.id) === "new");
+  assert.equal(newNode.parentId, "project");
+  assert.equal(newNode.canEdit, false);
+  assert.equal(props.data.nodes.length, 3);
+  props.search = "旧任务";
+  const before = render().find(node => node.type?.name === "TreeCanvas");
+  const project = before.props.layout.nodes.find(({ node }) => node.id === "project");
+  const projectCard = before.props.renderNode(project);
+  const collapse = projectCard.props.children[3].props.children.find(node => node?.props?.["aria-label"] === "收起 现有项目");
+  collapse.props.onClick();
+  assert.equal(render().find(node => node.type?.name === "TreeCanvas").props.layout.nodes.some(({ node }) => node.id === "existing-task"), false);
+  render().find(node => node.type === "Button" && node.props.children === "让助理整理").props.onClick();
+  render().find(node => node.type === "TeamTreeAssistPanel").props.onPreview(preview);
+  const canvas = render().find(node => node.type?.name === "TreeCanvas");
+  assert.ok(canvas.props.layout.nodes.some(({ node }) => node.title === "旧任务"));
+  const positioned = canvas.props.layout.nodes.find(({ node }) => node.title === "新任务");
+  assert.ok(positioned);
+  assert.equal(canvas.props.previewMarkers.get(positioned.node.id), "new");
+  const article = canvas.props.renderNode(positioned);
+  assert.equal(article.props["data-preview"], "new");
+  assert.equal(article.props.children[2].type, "strong");
+  render().find(node => node.type === "TeamTreeAssistPanel").props.onClose();
+  const restored = render().find(node => node.type?.name === "TreeCanvas");
+  assert.equal(restored.props.previewMarkers, undefined);
+  assert.equal(restored.props.layout.nodes.some(({ node }) => node.id === "existing-task"), false);
+  assert.equal(props.search, "旧任务");
+  assert.deepEqual(calls, []);
 });
 
 test("quick creation unlocks after a task-route change and isolates old receipts from the new submission", async () => {

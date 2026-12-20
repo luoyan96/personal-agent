@@ -100,6 +100,7 @@ test("handoff capability follows the backend version and is cleared with the acc
   let version = "0.38.0";
   isolated(t, async (_, options) => {
     assert.equal(options.headers["X-AcceptCat-Task-Workflow"], "handoff-v1");
+    assert.equal(options.headers["X-AcceptCat-Team-Tree"], "preview-v1");
     return new Response(JSON.stringify(session), {
       status: 200,
       headers: { "Content-Type": "application/json", "X-Contract-Version": version },

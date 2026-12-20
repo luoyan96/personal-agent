@@ -8403,6 +8403,79 @@
         }
       }
     },
+    "previewTeamTaskTree": {
+      "contractVersion": "0.70.0",
+      "synthetic": true,
+      "method": "POST",
+      "path": "/api/v1/labs/{id}/team-task-tree/preview",
+      "stage": "B2a",
+      "status": 200,
+      "request": {
+        "params": {
+          "id": "synthetic"
+        },
+        "query": {},
+        "headers": {
+          "Idempotency-Key": "synthetic_command_0001"
+        },
+        "body": {
+          "text": "synthetic"
+        }
+      },
+      "response": {
+        "data": {
+          "labId": "synthetic",
+          "labName": "synthetic",
+          "nodes": [
+            {
+              "kind": "direction",
+              "title": "synthetic",
+              "parent": null,
+              "existingId": null
+            }
+          ],
+          "token": "synthetic"
+        }
+      }
+    },
+    "confirmTeamTaskTree": {
+      "contractVersion": "0.70.0",
+      "synthetic": true,
+      "method": "POST",
+      "path": "/api/v1/labs/{id}/team-task-tree/confirm",
+      "stage": "B2a",
+      "status": 200,
+      "request": {
+        "params": {
+          "id": "synthetic"
+        },
+        "query": {},
+        "headers": {
+          "Idempotency-Key": "synthetic_command_0001"
+        },
+        "body": {
+          "preview": {
+            "labId": "synthetic",
+            "labName": "synthetic",
+            "nodes": [
+              {
+                "kind": "direction",
+                "title": "synthetic",
+                "parent": null,
+                "existingId": null
+              }
+            ],
+            "token": "synthetic"
+          }
+        }
+      },
+      "response": {
+        "data": {
+          "created": 0,
+          "reused": 0
+        }
+      }
+    },
     "createTeamTaskNode": {
       "contractVersion": "0.70.0",
       "synthetic": true,
