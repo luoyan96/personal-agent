@@ -34,7 +34,7 @@ async function setup(teamTreeModel?: ModelCall) {
   const directory = mkdtempSync(join(tmpdir(), 'team-task-tree-'))
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }))
   const master = join(directory, 'synthetic.key')
-  writeFileSync(master, randomBytes(32).toString('hex'))
+  writeFileSync(master, randomBytes(32).toString('hex'), { mode: 0o600 })
   const config = readConfig({
     NODE_ENV: 'test', DATABASE_PATH: join(directory, 'db.sqlite'),
     BLOB_ROOT: join(directory, 'blobs'), APP_ORIGIN: 'http://127.0.0.1:4498',
