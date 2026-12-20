@@ -34,7 +34,7 @@ const messages: Record<string, string> = {
     "未找到这个 DeepChat 号，请核对账号；对方尚未注册时，可生成邀请码。",
   LAB_ALREADY_JOINED: "这个账号已经是课题组成员。",
   FEISHU_SHARED_SOURCE_UNAVAILABLE:
-    "共享资料库暂不可读，请联系库主人检查飞书连接、原表权限或字段设置；无需重新连接你自己的飞书。",
+    "共享资料库暂不可读，请联系资料库所属用户检查飞书连接、原表权限或字段设置；无需重新连接你自己的飞书。",
   FEISHU_LIBRARY_SCHEMA:
     "资料库字段不再匹配。请在飞书提供题目、年份、CCF等级等字段，再把链接发给资料 Agent 重新绑定。",
   FEISHU_LIBRARY_LIMIT:
@@ -54,9 +54,9 @@ const messages: Record<string, string> = {
   EXTERNAL_SCOPE_UNSUPPORTED:
     "外部 Agent 仅支持当前文字聊天，不支持历史、记忆或协作任务。",
   EXTERNAL_ENDPOINT_UNSAFE: "外部接口地址不符合安全连接要求，请核对 HTTPS 地址。",
-  EXTERNAL_AUTH_FAILED: "外部服务拒绝了凭据，请让主人核对该服务的 API Key。",
+  EXTERNAL_AUTH_FAILED: "外部服务拒绝了凭据，请让 Agent 所属用户核对该服务的 API Key。",
   EXTERNAL_SERVICE_FAILED: "外部服务暂不可用，不会自动改用其他模型。",
-  EXTERNAL_RESPONSE_INVALID: "外部服务返回内容无法读取，请让主人核对文字接口与模型。",
+  EXTERNAL_RESPONSE_INVALID: "外部服务返回内容无法读取，请让 Agent 所属用户核对文字接口与模型。",
   EXTERNAL_TIMEOUT: "外部服务响应超时；请核对服务记录后再决定是否重新发送。",
   EXTERNAL_OUTCOME_UNCERTAIN:
     "外部请求结果尚未确认，不会自动重复请求，请核对服务记录。",

@@ -25,7 +25,7 @@ export function capabilityInput(contact: Pick<Contact, "profile">) {
 export function capabilityStatus(contact: Pick<Contact, "identity" | "availability" | "agentRuntime" | "allowedActions" | "relationship">) {
   if (contact.identity.kind === "human") return "本人能力名片";
   if (contact.availability.status !== "available") {
-    const reasons: Record<string, string> = { missing_credentials: "模型未配置", owner_authorization_required: "需要主人授权", not_connected: "尚未连接", platform_disabled: "平台已停用", lab_disabled: "课题组已停用", capability_unavailable: "当前能力不可用" };
+    const reasons: Record<string, string> = { missing_credentials: "模型未配置", owner_authorization_required: "需要所属用户授权", not_connected: "尚未连接", platform_disabled: "平台已停用", lab_disabled: "课题组已停用", capability_unavailable: "当前能力不可用" };
     return reasons[contact.availability.reason || ""] || "当前不可用";
   }
   if (contact.agentRuntime) return contact.agentRuntime.callerAllowed ? "外部文字服务 · 每次授权" : "外部服务 · 未获准调用";

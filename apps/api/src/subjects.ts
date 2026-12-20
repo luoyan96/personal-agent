@@ -4,7 +4,7 @@ import { ApiError } from './errors.js'
 /**
  * 判定某个行为者在某个上下文里能对某类资产做什么。
  * 身份由事实解析，不在本函数里查库；读与写的继承规则不同，由调用方传对应的事实：
- * 读可以带上主人身份，写只取行为者自身，否则助理替主人写共享资产会绕过申请。
+ * 读可以带上所属用户身份，写只取行为者自身，否则助理替所属用户写共享资产会绕过申请。
  */
 export function decisionFor(layer: Layer, kind: Kind, facts: ActorFacts, action: Action): Decision {
   return canAny(asset(layer, kind), resolveSubjects(facts), action)

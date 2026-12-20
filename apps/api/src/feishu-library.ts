@@ -90,7 +90,7 @@ export class FeishuLibraryService {
     const fresh={...source,fields},library=FeishuLibrary.strip().parse(fresh),plan=planPaperQuery(body.question,source.mapping,new Date(),body.previousQuestion,source.name)
     this.recheck(actor,connection.version,reauthorize,identity)
     if(this.source(actor,body.collectionId).version!==source.version)fail('VERSION_CONFLICT')
-    const base={library,readAt:new Date().toISOString(),question:body.question,contextQuestion:plan.clarification?body.question:paperQueryContext(plan),conditions:plan.conditions,limitations:[source.scope==='lab_shared'?'按库主人明确共享给课题组的原表范围只读查询，受库主人当前飞书权限限制；不转授飞书账号或其他资料。':'仅查询本次飞书用户身份可读记录；高级权限可能限制返回范围。','会议等级与发表信息来自库中标注，未独立核验；未读取附件 PDF 全文。','分页读取不是锁定快照；读取期间飞书表若有改动，需重新查询核对。']}
+    const base={library,readAt:new Date().toISOString(),question:body.question,contextQuestion:plan.clarification?body.question:paperQueryContext(plan),conditions:plan.conditions,limitations:[source.scope==='lab_shared'?'按资料库所有者明确共享给课题组的原表范围只读查询，受资料库所有者当前飞书权限限制；不转授飞书账号或其他资料。':'仅查询本次飞书用户身份可读记录；高级权限可能限制返回范围。','会议等级与发表信息来自库中标注，未独立核验；未读取附件 PDF 全文。','分页读取不是锁定快照；读取期间飞书表若有改动，需重新查询核对。']}
     if(plan.clarification){this.recheck(actor,connection.version,reauthorize,identity);return {data:FeishuLibraryResult.parse({...base,state:'clarification',clarification:plan.clarification,scanned:0,matched:0,complete:false,records:[]})}}
     const scan=await this.read(identity,connection.version,()=>this.client.records(fresh,connection.token,signal))
     if(signal?.aborted)fail('INVALID_STATE')

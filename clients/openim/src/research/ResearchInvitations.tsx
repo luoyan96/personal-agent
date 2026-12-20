@@ -130,7 +130,7 @@ export function ResearchInvitations() {
                           ? "同意这个身份加入群？"
                           : "拒绝入群邀请？",
                       content:
-                        "群内科研材料和任务详情仍按任务权限可见，不分享主人私人历史。",
+                        "群内科研材料和任务详情仍按任务权限可见，不分享受邀身份所属用户的私人历史。",
                       onOk: async () => {
                         if (!isCurrent()) return;
                         try {
