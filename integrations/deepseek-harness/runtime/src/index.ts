@@ -1,11 +1,11 @@
 import { Context } from '@deepseek-ai/cordis'
-import Llm from '@deepseek-ai/dsh-llm'
+import Llm, { type ToolCallBlock, type ToolSchema } from '@deepseek-ai/dsh-llm'
 import * as DeepSeek from '@deepseek-ai/dsh-llm-deepseek-api-key'
 import { normalizeUsage } from './usage.js'
 import { CompatibleChatAdapter } from './compatible-provider.js'
 
 export const harnessVersion = '0.2.1-rc.2'
-export interface ModelInput { system: string; prompt: string; model: string; maxTokens: number; timeoutMs: number; provider?: 'deepseek' | 'qwen' | 'doubao'; reasoningEffort?: 'off' }
+export interface ModelInput { system: string; prompt: string; model: string; maxTokens: number; timeoutMs: number; provider?: 'deepseek' | 'qwen' | 'doubao'; reasoningEffort?: 'off'; ownerReadSchema?: Record<string, unknown> }
 export interface ModelResult { text: string; failure: string | null; inputTokens: number | null; outputTokens: number | null; elapsedMs: number; finishReason?:string }
 
 // A bounded official Harness composition. No shell, filesystem, discovery,
@@ -20,12 +20,36 @@ export async function generate(input: ModelInput, signal?: AbortSignal, onTextDe
     if (provider === 'deepseek') await ctx.plugin(DeepSeek, { apiKeyEnv: 'DEEPSEEK_API_KEY', ...(input.reasoningEffort==='off'?{reasoningEffort:'off' as const}:{}), ...(process.env.DEEPSEEK_BASE_URL ? { baseURL: process.env.DEEPSEEK_BASE_URL } : {}) })
     else if (provider === 'qwen' || provider === 'doubao') ctx.llm.registerAdapter([provider], new CompatibleChatAdapter(provider, process.env.MODEL_API_KEY ?? ''))
     else throw Object.assign(new Error('Unsupported provider'), {code: 'PROVIDER_UNAVAILABLE'})
-    for await (const chunk of ctx.llm.stream({ provider: provider === 'deepseek' ? 'deepseek-official' : provider, model: input.model, system: input.system, messages: [{role:'user',content:[{type:'text',text:input.prompt}]}], tools: [], maxTokens: input.maxTokens, signal: signal ? AbortSignal.any([signal,AbortSignal.timeout(input.timeoutMs)]) : AbortSignal.timeout(input.timeoutMs) })) {
-      if (chunk.type === 'text-delta') {result.text += chunk.text;if(result.text.length<=100000)onTextDelta?.(chunk.text)}
+    const tools: ToolSchema[] = provider === 'deepseek' && input.ownerReadSchema ? [{
+      name: 'owner_read', description: 'Request one read-only lookup of authorized owner records.', parameters: input.ownerReadSchema,
+    }] : []
+    let toolCalls = 0, toolCall: ToolCallBlock | undefined, toolCharacters = 0
+    for await (const chunk of ctx.llm.stream({ provider: provider === 'deepseek' ? 'deepseek-official' : provider, model: input.model, system: input.system, messages: [{role:'user',content:[{type:'text',text:input.prompt}]}], tools, maxTokens: input.maxTokens, signal: signal ? AbortSignal.any([signal,AbortSignal.timeout(input.timeoutMs)]) : AbortSignal.timeout(input.timeoutMs) })) {
+      if (chunk.type === 'text-delta') {result.text += chunk.text;if(!tools.length&&result.text.length<=100000)onTextDelta?.(chunk.text)}
+      if (tools.length && chunk.type === 'tool-call-delta') toolCharacters += chunk.argumentsDelta.length
+      if (tools.length && chunk.type === 'block-end' && chunk.block.type === 'tool-call') {
+        toolCalls++
+        toolCall = chunk.block
+      }
       if (chunk.type === 'usage') { Object.assign(result,normalizeUsage(chunk.usage)); if(result.inputTokens===null||result.outputTokens===null)result.failure='USAGE_UNCERTAIN' }
       if(chunk.type==='finish'){result.finishReason=chunk.reason.kind;if(chunk.reason.kind==='max-tokens')result.failure='OUTPUT_LIMIT'}
       if (chunk.type === 'finish' && (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted')) result.failure = chunk.reason.failure.code
-      if (result.text.length > 100000) { result.failure = 'OUTPUT_LIMIT'; break }
+      if (result.text.length + toolCharacters > 100000) { result.failure = 'OUTPUT_LIMIT'; break }
+    }
+    // No tool is executed here. The server validates the request's schema and
+    // authority using the same read envelope as text-only providers. Discard
+    // ancillary text and treat multiple or unexpected invocations as invalid.
+    if (tools.length && !result.failure && (toolCalls || result.finishReason === 'tool-calls')) {
+      result.text = '{"kind":"invalid"}'
+      if (toolCalls === 1 && result.finishReason === 'tool-calls' && toolCall?.name === 'owner_read') {
+        try {
+          const request: unknown = JSON.parse(toolCall.arguments)
+          if (request && typeof request === 'object' && !Array.isArray(request)) {
+            const envelope = JSON.stringify({kind:'read',request})
+            if (envelope.length <= 100000) result.text = envelope
+          }
+        } catch { /* Invalid model arguments are never forwarded as an answer. */ }
+      }
     }
   } catch (error) {
     const code = (error as { code?: unknown }).code

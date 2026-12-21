@@ -54,6 +54,7 @@ import { startContinuous,extendContinuous,currentTurnText,supersedeTurn,turnProg
 import type { ContinuousInput } from './continuous-chat.js'
 import type { AgentTurnActivity } from '@research-agent-platform/contracts'
 import { revalidateOwnerRead, type OwnerReadReceipt } from './owner-chat-reads.js'
+import type { ModelResult } from './execution-worker.js'
 import {dialogueSourcesCurrent,taskSourcesCurrent,type DialogueSelection} from './dialogue-context.js'
 import { scopedMemoryReferencesCurrent } from './scoped-memory-context.js'
 import { assistantContinuation, continuationMayUseUnavailableReply, currentResumedTopic, type AssistantContinuationState, type AssistantTopicResume } from './assistant-continuation.js'
@@ -62,6 +63,8 @@ import {workspaceCommands,workspaceAuthorize,workspaceHandle,workspaceReplay,isS
 export type ChatCommand = keyof typeof chatRoutes | keyof typeof agentIntegrationRoutes | keyof typeof personalAssistantRoutes | keyof typeof assistantMemoryRoutes | keyof typeof assistantRelationshipMemoryRoutes | keyof typeof assistantTopicRoutes | keyof typeof workspaceRoutes | 'imCreateGroup' | 'imInviteContact'
 type Resource = z.infer<typeof ChatResource>
 export type TurnInput = DialogueSelection & {
+  ownerSemanticRouteSources?: import('./owner-semantic-route.js').OwnerSemanticRouteSources
+  ownerSemanticRouteDiagnostic?: import('./owner-semantic-route.js').OwnerSemanticRouteDiagnostic
   topicEntrySnapshot?: TopicEntrySnapshot
   topicReplyEntryIds?: string[]
   ordinaryOwnerPrompt?: true
@@ -71,12 +74,12 @@ export type TurnInput = DialogueSelection & {
   assistantTopicResume?: AssistantTopicResume
   workbenchReviewSource?: string
   pendingHtmlEdit?: { sourceMessageId: string }
-  pendingFileDelegation?: { sourceMessageId: string; selectedFile?: string; replyTo?: string; awaitingFilename?: true; proposal?: z.infer<typeof FileDelegationProposal> }
+  pendingFileDelegation?: { sourceMessageId: string; selectedFile?: string; replyTo?: string; awaitingFilename?: true; awaitingConfirmation?: true; proposal?: z.infer<typeof FileDelegationProposal> }
   personalFileDelegation?: true
   personalTodos?: PersonalTodoInventory
   personalTodoClarification?: PersonalTodoClarification
   delegationSelection?: { messageId: string; pageNumbers?: number[] }
-  pageContext?:AssistantPagePromptContext; consultationVersion?:number; projectExecution?:ProjectExecution; intakeOutputLimitRecovery?:{previousTurnId:string}; librarySnapshot?:ResearchContextSnapshot; libraryRead?:ResearchReadReceipt; skill?:SkillCall; workTaskId?:string; workTaskVersion?:number; scheduledFollowupId?:string; scheduledRunId?:string; continuous?:ContinuousInput; budget: { maxTokens: number; maxSeconds: number }; context: Resource[]; conversationVersion: number; inputSequence: number; agentContextFingerprint?: string; modelSelectionFingerprint?:string; dailyChat?:boolean; personalAssistant?:boolean; assistantMode?:'coordinate'; assistantProjectEntry?:boolean; projectEntryInventory?:{specialistIds:string[];humanIds:string[];messageIds:string[];fileMessageIds:string[];taskIds:string[];projects:{id:string;commitmentIds:string[]}[];expandedRoleProfile?:true}; delegatedByTurnId?:string; personalMemoryFingerprint?:string; assistantDirectoryFingerprint?:string; assistantReceipt?:AgentTurn['assistantReceipt'];memoryReceipt?:AgentTurn['memoryReceipt'];followupReceipt?:AgentTurn['followupReceipt']; externalConsent?:boolean; externalAgent?:boolean; externalConnectionVersion?:number; purpose?:'create_agent'; createdAgent?:AgentTurn['createdAgent']; creationFailure?:'AGENT_LIMIT_REACHED'; assistantFailure?:'AGENT_LIMIT_REACHED'; fileDocument?:FileDocument; fileSource?:AgentFileSelection; fileRead?:AgentTurn['fileRead']; modelInputDiagnostic?:{budgetMaxTokens:number;inputTokenBound:number;maxOutputTokens:number;admitted:boolean}; modelOutputDiagnostic?:{stage:string;returnedTextLength:number;trimEmpty:boolean;maxOutputTokens:number;reasoningEffort:string;finishReason?:string;failure?:string;errorCategory?:string}
+  pageContext?:AssistantPagePromptContext; consultationVersion?:number; projectExecution?:ProjectExecution; intakeOutputLimitRecovery?:{previousTurnId:string}; librarySnapshot?:ResearchContextSnapshot; libraryRead?:ResearchReadReceipt; skill?:SkillCall; workTaskId?:string; workTaskVersion?:number; scheduledFollowupId?:string; scheduledRunId?:string; continuous?:ContinuousInput; budget: { maxTokens: number; maxSeconds: number }; context: Resource[]; conversationVersion: number; inputSequence: number; agentContextFingerprint?: string; modelSelectionFingerprint?:string; dailyChat?:boolean; personalAssistant?:boolean; assistantMode?:'coordinate'; assistantProjectEntry?:boolean; projectEntryInventory?:{specialistIds:string[];humanIds:string[];messageIds:string[];fileMessageIds:string[];taskIds:string[];projects:{id:string;commitmentIds:string[]}[];expandedRoleProfile?:true}; delegatedByTurnId?:string; personalMemoryFingerprint?:string; assistantDirectoryFingerprint?:string; assistantReceipt?:AgentTurn['assistantReceipt'];memoryReceipt?:AgentTurn['memoryReceipt'];followupReceipt?:AgentTurn['followupReceipt']; externalConsent?:boolean; externalAgent?:boolean; externalConnectionVersion?:number; purpose?:'create_agent'; createdAgent?:AgentTurn['createdAgent']; creationFailure?:'AGENT_LIMIT_REACHED'; assistantFailure?:'AGENT_LIMIT_REACHED'; fileDocument?:FileDocument; fileSource?:AgentFileSelection; fileRead?:AgentTurn['fileRead']; modelInputDiagnostic?:{budgetMaxTokens:number;inputTokenBound:number;maxOutputTokens:number;admitted:boolean}; modelOutputDiagnostic?:{stage:string;returnedTextLength:number;trimEmpty:boolean;maxOutputTokens:number;reasoningEffort:string;finishReason?:string;failure?:string;errorCategory?:string;ownerReadOutcome?:ModelResult['ownerReadOutcome']}
 }
 export type ChatRequest = { params: { id?: string; contactId?: string; messageId?: string; noticeId?:string }; query: { known?: string; cursor?: string; limit?: number; search?: string; afterSequence?: number; memoryKinds?: 'all'; category?: 'all'|'ongoing'|'awaiting_me'|'completed'|'scheduled'; kind?: 'all'|'human'|'agent'; view?: 'directory'|'mine'|'public'|'entries'; direction?: 'all'|'incoming'|'outgoing'; status?: 'all'|'pending'|'confirmed'|'candidate'|'revoked'|'active'|'paused'|'completed'|'cancelled'; scope?: 'private_agent'|'conversation'|'local'|'global'|'personal'|'agent'; scopeId?: string; subjectId?: string; assistantId?: string; deviceId?: string; workbench?: 'result-v1'|'result-v2'; originals?: 'chat-v1'|'chat-v2'; edit?: 'html-v1'|'files-v1'; state?: 'active'|'paused'|'closed'|'all' }; headers: { 'Idempotency-Key'?: string }; body: unknown }
 type Request = ChatRequest
@@ -293,6 +296,7 @@ export class ChatService {
     // including inconsistent batches persisted by an older merge implementation.
     if(input.skill&&(input.purpose||input.assistantMode||input.personalAssistant))fail('VERSION_CONFLICT')
     if(exact&&input.dialogueSources&&!dialogueSourcesCurrent(this,input.dialogueSources))fail('VERSION_CONFLICT')
+    if(exact&&input.ownerSemanticRouteSources&&!dialogueSourcesCurrent(this,input.ownerSemanticRouteSources))fail('VERSION_CONFLICT')
     if(exact&&input.dialogueTaskSources&&!taskSourcesCurrent(this,input.dialogueTaskSources))fail('VERSION_CONFLICT')
     if(exact&&input.relationshipMemorySources&&!relationshipSourcesCurrent(this,input.relationshipMemorySources))fail('VERSION_CONFLICT')
     if(exact&&input.relationshipTopicIds?.some(id=>!topicPromptSourcesCurrent(this,id)))fail('VERSION_CONFLICT')
@@ -1004,7 +1008,7 @@ export class ChatService {
       for (const ref of input.context) this.checkResource(ref, group.id, true)
       const projected=this.turn(id);if(!projected.allowedActions.includes('retry'))fail('INVALID_STATE')
       const message = this.projectedMessage(turn.inputMessageId)
-      const {scopedMemoryRefs,ownerReadReceipts,ownerReadProgress,...previous}=input
+      const {scopedMemoryRefs,ownerReadReceipts,ownerReadProgress,ownerSemanticRouteSources,ownerSemanticRouteDiagnostic,modelInputDiagnostic,modelOutputDiagnostic,...previous}=input
       const retried=this.newTurn(group,message,turn.agentContactId,{...previous,budget:body.budget,conversationVersion:group.version},String(row.root_id))
       message.turnId=retried.id;this.db.prepare('UPDATE chat_messages SET document=? WHERE id=?').run(encode(legacyChatMessage(message)),message.id)
       if(input.delegatedByTurnId)retryDelegatedAssistantRelay(this,input.delegatedByTurnId,turn,retried)

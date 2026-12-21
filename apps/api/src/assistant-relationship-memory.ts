@@ -7,8 +7,8 @@ import {
 } from '@research-agent-platform/contracts'
 import type { ChatRequest, ChatService, TurnInput } from './chat.js'
 import { chatInputTokenBound, chatReplyTokenReserve } from './chat-model-input.js'
-import { relatedScore } from './dialogue-context.js'
-import { fail } from './errors.js'
+import { dialogueSourcesCurrent, legacyOwnerReadFallback, relatedScore } from './dialogue-context.js'
+import { ApiError, fail } from './errors.js'
 import { assistantProactiveSettings } from './assistant-greetings.js'
 import { topicReplyEntriesCurrent } from './assistant-topics.js'
 
@@ -207,7 +207,7 @@ export function safeRelationshipText(text: string) {
 }
 
 export function privateRelationshipMessage(s: ChatService, message: ChatMessage, { excludePageContext = false } = {}) {
-  if (!message.text || message.resources.length || message.mentions.length ||
+  if (legacyOwnerReadFallback(message) || !message.text || message.resources.length || message.mentions.length ||
     !safeRelationshipText(message.text) || sensitiveFact.test(message.text) || relationshipSourceSuppressed(s, message.id)) return false
   if (message.turnId) {
     const receipt = s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(message.turnId)
@@ -445,6 +445,10 @@ export function relationshipSourcesCurrent(s: ChatService, sources: Relationship
 
 export function relationshipDerivedContextCurrent(s: ChatService, input: TurnInput) {
   if(input.ownerReadReceipts?.length)return false
+  if(input.ownerSemanticRouteSources?.length){
+    try{if(!dialogueSourcesCurrent(s,input.ownerSemanticRouteSources))return false}
+    catch(error){if(error instanceof ApiError)return false;throw error}
+  }
   const suppressed = input.dialogueSources?.length && s.db.prepare(`SELECT 1 FROM json_each(?) source
     JOIN assistant_relationship_memories r ON r.message_id=source.value WHERE r.owner_id=? AND r.source_suppressed=1 LIMIT 1`)
     .get(JSON.stringify(input.dialogueSources.map(source => source.id)), s.c.actor.id)

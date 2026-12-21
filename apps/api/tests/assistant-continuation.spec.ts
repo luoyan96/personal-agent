@@ -192,3 +192,29 @@ it('keeps a missing-input blocker open through unrelated chat and applies only a
   expect(countDecisions()).toBe(1)
   expect(s.db.prepare("SELECT count(*) n FROM assistant_projects").get()?.n).toBe(1)
 })
+
+it.each(['continue', 'stop'] as const)('requires an explicit owner selection before a semantic %s request affects prior work', { timeout: 30000 }, async intent => {
+  const s = await setupAssistantProject()
+  const { project } = await s.create()
+  if (intent === 'continue') {
+    s.db.prepare("UPDATE assistant_projects SET status='blocked' WHERE id=?").run(project.id)
+    s.db.prepare("UPDATE assistant_project_commitments SET status='blocked',failure='MODEL_UNAVAILABLE' WHERE project_id=?").run(project.id)
+  }
+  const text = intent === 'continue' ? '把先前搁置的方案重新摆上日程。' : '把旧方案的定期播报收起来吧。'
+  const request = await s.send(text)
+  const eventKind = intent === 'continue' ? 'owner_decision' : 'tracking_stopped'
+  const decisions = () => s.db.prepare('SELECT document FROM assistant_project_events WHERE project_id=? AND kind=?').all(project.id, eventKind)
+  expect(request.turn.status).toBe('queued')
+  const worker = new ChatWorker(s.db, s.config, async () => { throw new Error('Clarification should be generated from actual work options') },
+    undefined, () => Date.now() + 30_000, undefined, async () => projectModelResult(JSON.stringify({ kind: intent, query: '研究方案', evidence: text })))
+  await worker.tick()
+  const turn = (await s.call('chatTurn', null, { id: request.turn.id })).value.data
+  expect(turn.status).toBe('succeeded')
+  const detail = (await s.call('chatMessageDetails', null, { id: turn.conversationId, messageId: turn.outputMessageId })).value.data
+  expect(detail.message.text).toContain('合成研究方案核对')
+  expect(decisions()).toHaveLength(0)
+  const selected = await s.call('agentChatMessage', { text: '1', replyToMessageId: turn.outputMessageId }, { id: turn.conversationId })
+  expect(selected.status, JSON.stringify(selected.value)).toBe(201)
+  expect(decisions()).toHaveLength(1)
+  expect(JSON.parse(String(decisions()[0]!.document))).toMatchObject({ authorizationMessageId: request.message.id })
+})

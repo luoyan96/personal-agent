@@ -66,6 +66,109 @@ export async function setup(models=true,{constitutionRules=false}={}){
 }
 
 describe('personal assistant actual HTTP/SQLite; model callbacks are synthetic',{timeout:30000},()=>{
+ it('routes a novel checklist instruction and binds explicit confirmation to the proposed item', async () => {
+  const s = await setup(true, { constitutionRules: true }), { conversation: { id } } = await s.own()
+  const text = 'Put the spectrometer check on my personal agenda.'
+  const sent = await s.send(id, text)
+  await new ChatWorker(s.db,s.config,async input=>{
+   const prompt=JSON.parse(input.prompt)
+   expect(prompt.personalTodos).toBeDefined()
+   return modelResult(JSON.stringify({kind:'personal_todo', action:'add', authority:{messageId:sent.message.id,quote:text},content:{messageId:sent.message.id,quote:'spectrometer check'}}))
+  },undefined,Date.now,undefined,async()=>modelResult(JSON.stringify({kind:'todo',evidence:text}))).tick()
+  expect(s.count('personal_work_tasks')).toBe(0)
+  const proposed=await s.turn(sent.turn.id)
+  expect(proposed.status).toBe('succeeded')
+  expect((await s.call('chatMessageDetails',null,{id,messageId:proposed.outputMessageId})).value.data.message.text).toContain('spectrometer check')
+  const confirmed=await s.send(id,'确认添加')
+  const unexpected=vi.fn(async()=>modelResult('unexpected'))
+  await new ChatWorker(s.db,s.config,unexpected,undefined,Date.now,undefined,unexpected).tick()
+  expect(unexpected).not.toHaveBeenCalled()
+  expect(await s.turn(confirmed.turn.id)).toMatchObject({status:'succeeded',assistantReceipt:{kind:'work_task'}})
+  expect(s.count('personal_work_tasks')).toBe(1)
+  expect(s.db.prepare('SELECT json_extract(document,\'$.title\') AS title from personal_work_tasks').get()?.title).toBe('spectrometer check')
+  const taskId=(await s.turn(confirmed.turn.id)).assistantReceipt.taskId
+  const completion='光谱仪核过了，把那一项打个勾。'
+  const completed=await s.send(id,completion)
+  await new ChatWorker(s.db,s.config,async input=>{
+   expect(JSON.parse(input.prompt).personalTodos.recentTaskId).toBe(taskId)
+   // The model identified the unique recent item, but omitted reference. It
+   // can propose confirmation and the server must not mark it done yet.
+   return modelResult(JSON.stringify({kind:'personal_todo',action:'complete',authority:{messageId:completed.message.id,quote:completion},taskId,target:'spectrometer check'}))
+  },undefined,Date.now,undefined,async()=>modelResult(JSON.stringify({kind:'todo',evidence:completion}))).tick()
+  expect(s.db.prepare('SELECT status FROM personal_work_tasks WHERE id=?').get(taskId)?.status).toBe('active')
+  const pending=await s.turn(completed.turn.id)
+  expect((await s.call('chatMessageDetails',null,{id,messageId:pending.outputMessageId})).value.data.message.text).toContain('确认完成')
+  const confirmCompletion=await s.send(id,'确认完成')
+  await new ChatWorker(s.db,s.config,unexpected,undefined,Date.now,undefined,unexpected).tick()
+  expect(unexpected).not.toHaveBeenCalled()
+  expect(await s.turn(confirmCompletion.turn.id)).toMatchObject({status:'succeeded'})
+  expect(s.db.prepare('SELECT status FROM personal_work_tasks WHERE id=?').get(taskId)?.status).toBe('completed')
+  const reopening='光谱检查那条我勾早了，把它放回未完成的清单。'
+  const reopen=await s.send(id,reopening)
+  await new ChatWorker(s.db,s.config,async input=>{
+   expect(JSON.parse(input.prompt).personalTodos.tasks).toContainEqual(expect.objectContaining({id:taskId,status:'completed'}))
+   return modelResult(JSON.stringify({kind:'personal_todo',action:'reopen',authority:{messageId:reopen.message.id,quote:reopening},taskId,reference:'named',target:'spectrometer check'}))
+  },undefined,Date.now,undefined,async()=>modelResult(JSON.stringify({kind:'todo',evidence:reopening}))).tick()
+  expect(s.db.prepare('SELECT status FROM personal_work_tasks WHERE id=?').get(taskId)?.status).toBe('completed')
+  const reopenProposal=await s.turn(reopen.turn.id)
+  expect((await s.call('chatMessageDetails',null,{id,messageId:reopenProposal.outputMessageId})).value.data.message.text).toContain('确认重开')
+  const confirmReopen=await s.send(id,'确认重开')
+  await new ChatWorker(s.db,s.config,unexpected,undefined,Date.now,undefined,unexpected).tick()
+  expect(unexpected).not.toHaveBeenCalled()
+  expect(await s.turn(confirmReopen.turn.id)).toMatchObject({status:'succeeded'})
+  expect(s.db.prepare('SELECT status FROM personal_work_tasks WHERE id=?').get(taskId)?.status).toBe('active')
+ })
+
+ it('routes a novel team hierarchy request directly to the preview and leaves the tree untouched', async () => {
+  const s=await setup(true,{constitutionRules:true}), {conversation:{id}}=await s.own()
+  const lab=(await s.call('createLab',{name:'合成课题组'})).value.data
+  expect((await s.call('selectLab',{labId:lab.id})).status).toBe(200)
+  const text='Under our work portfolio, I would like a new direction called Sample preparation.'
+  const sent=await s.send(id,text)
+  await new ChatWorker(s.db,s.config,async input=>{
+   expect(input.system).toContain('provisional team task tree')
+   expect(JSON.parse(input.prompt).selectedTeam.name).toBe('合成课题组')
+   return modelResult(JSON.stringify({nodes:[{kind:'direction',title:'Sample preparation',parent:null}]}))
+  },undefined,Date.now,undefined,async()=>modelResult(JSON.stringify({kind:'tree',evidence:text}))).tick()
+  expect((await s.call('chatTurn',null,{id:sent.turn.id},0,'',randomUUID(),{'x-acceptcat-team-tree':'preview-v1'})).value.data).toMatchObject({status:'succeeded',assistantReceipt:{kind:'team_tree'}})
+  expect(s.count('team_task_nodes')).toBe(0)
+ })
+
+ it('routes a novel file commission to explicit format confirmation and the existing workbench workflow', async () => {
+  const s=await setup(true,{constitutionRules:true}), {conversation:{id}}=await s.own()
+  const headers={'x-acceptcat-file-delegation':'files-v1'}
+  const request='A printable edition of the morning agenda on my desk.'
+  const sent=await s.call('agentChatMessage',{text:request},{id},0,'',randomUUID(),headers)
+  expect(sent.value.data.turn.status).toBe('queued')
+  await new ChatWorker(s.db,s.config,async input=>{
+   expect(input.system).toContain('file_delegation')
+   return modelResult(JSON.stringify({kind:'file_delegation', evidence:request, format:'pdf', source:'none'}))
+  },undefined,Date.now,undefined,async()=>modelResult(JSON.stringify({kind:'file',format:'pdf',evidence:request}))).tick()
+  expect(s.count('personal_work_tasks')).toBe(0)
+  const proposed=await s.turn(sent.value.data.turn.id)
+  expect((await s.call('chatMessageDetails',null,{id,messageId:proposed.outputMessageId})).value.data.message.text).toContain('PDF')
+  const confirmed=await s.call('agentChatMessage',{text:'PDF'},{id},0,'',randomUUID(),headers)
+  expect(confirmed.value.data.turn).toMatchObject({status:'succeeded',assistantReceipt:{kind:'work_task'}})
+  expect(s.count('personal_work_tasks')).toBe(1)
+ })
+
+ it('routes semantic specialist work only with current owner evidence and the shared remaining budget', async () => {
+  const s=await setup(true,{constitutionRules:true}), {conversation:{id}}=await s.own()
+  const specialist=(await s.call('createPersonalAgent',profile)).value.data
+  const text='Have the researcher who knows manuscript structure review this proposed abstract.'
+  const sent=await s.send(id,text)
+  const choose=async()=>modelResult(JSON.stringify({kind:'collaborate',agentIds:[specialist.id],evidence:text}))
+  await new ChatWorker(s.db,s.config,async input=>{
+   expect(JSON.parse(input.prompt).localSpecialists[0].id).toBe(specialist.id)
+   return modelResult(JSON.stringify({kind:'delegate',contactId:specialist.id,profile:null,authorizationEvidence:text,requiredCapability:'text'}))
+  },undefined,Date.now,undefined,choose).tick()
+  const turn=await s.turn(sent.turn.id)
+  expect(turn).toMatchObject({status:'succeeded',assistantReceipt:{kind:'delegate',contactId:specialist.id,budget:{maxTokens:15600},status:'queued'},usage:{inputTokens:200,outputTokens:200}})
+  const child=s.db.prepare('SELECT root_id,request_json FROM chat_turns WHERE id=?').get(turn.assistantReceipt.turnId)!
+  expect(child.root_id).toBe(sent.turn.id)
+  expect(JSON.parse(String(child.request_json)).budget.maxTokens).toBe(15600)
+ })
+
  it('routes structural additions to a private, server-issued team tree preview and confirms only on explicit action', async () => {
   const s = await setup(true, { constitutionRules: true }), own = await s.own(), id = own.conversation.id
   const lab = (await s.call('createLab', { name: '合成智能科研组' })).value.data

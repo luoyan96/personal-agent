@@ -25,10 +25,15 @@ export function relatedScore(text:string,query:string){
  const value=text.normalize('NFKC').toLocaleLowerCase(),terms=contextTerms(query)
  return terms.reduce((score,term)=>score+(value.includes(term)?term.length>2?3:1:0),0)
 }
+// Earlier read loops persisted this platform fallback as a model answer. Keep
+// the visible transcript intact, but never learn from or re-inject that text.
+export function legacyOwnerReadFallback(message:Pick<ChatMessage,'origin'|'text'>){
+ return message.origin==='model'&&message.text==='这次查询没有完成。请补充你想查的具体记录或范围。'
+}
 export function readableDialogueMessage(s:ChatService,id:string,fileMessageId?:string):DialogueMessage|null{
  try{
   const m=s.projectedMessage(id)
-  if(relationshipSourceSuppressed(s,id))return null
+  if(legacyOwnerReadFallback(m)||relationshipSourceSuppressed(s,id))return null
   // Memory management/candidate receipts must never teach a revoked, corrected,
   // or unconfirmed preference again through ordinary history retrieval.
   const receipt=m.turnId?s.db.prepare('SELECT owner_id,request_json FROM chat_turns WHERE id=?').get(m.turnId):null

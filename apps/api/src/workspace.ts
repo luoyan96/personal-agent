@@ -177,6 +177,15 @@ export function completePersonalTodo(s:ChatService,id:string,expectedVersion:num
  row.status='completed';save(s,row,doc)
  return personalWork(s,id)
 }
+export function reopenPersonalTodo(s:ChatService,id:string,expectedVersion:number){
+ const row=workRow(s,id),doc=decode(row.document) as StoredWork
+ if(viewerStatus(s,row)!=='owner')fail('FORBIDDEN')
+ if(!doc.personalTodo)fail('INVALID_STATE')
+ s.c.checkVersion(Number(row.version),expectedVersion)
+ if(row.status!=='completed')fail('INVALID_STATE')
+ row.status='active';save(s,row,doc)
+ return personalWork(s,id)
+}
 export function createActiveAssistantWork(s:ChatService,body:RequestFor<'createPersonalWorkTask'>['body'],
  source:{turnId:string;conversationId:string;messageId:string},workspaceSetup:AssistantWorkspaceSetup){
  const work=createWork(s,body,source),row=workRow(s,work.id),doc=decode(row.document) as StoredWork
@@ -279,23 +288,19 @@ export function workspaceHandle(s:ChatService,name:string,req:ChatRequest):unkno
  }
  if(name==='createPersonalWorkTask')return {data:createWork(s,req.body as RequestFor<'createPersonalWorkTask'>['body'])}
  if(name==='completePersonalTodo')return {data:completePersonalTodo(s,id,Number(body.expectedVersion))}
+ if(name==='reopenPersonalTodo')return {data:reopenPersonalTodo(s,id,Number(body.expectedVersion))}
  if(name==='personalWorkTask')return {data:personalWork(s,id)}
  const row=workRow(s,id),viewer=viewerStatus(s,row),doc=decode(row.document) as StoredWork
  if(name==='socialConversation'){if(!row.conversation_id)fail('NOT_FOUND');return {data:s.conversation(String(row.conversation_id))}}
  s.c.checkVersion(Number(row.version),Number(body.expectedVersion))
  const owner=viewer==='owner',full=owner||viewer==='accepted'
- if(name==='updatePersonalTodo'||name==='reopenPersonalTodo'){
+ if(name==='updatePersonalTodo'){
   if(!owner)fail('FORBIDDEN')
   if(!doc.personalTodo)fail('INVALID_STATE')
-  if(name==='reopenPersonalTodo'){
-   if(row.status!=='completed')fail('INVALID_STATE')
-   row.status='active'
-  }else{
-   if(row.status!=='active')fail('INVALID_STATE')
-   const {title,dueDate,notes}=req.body as RequestFor<'updatePersonalTodo'>['body']
-   if(doc.goal===doc.title)doc.goal=title
-   Object.assign(doc,{title,dueDate,notes})
-  }
+  if(row.status!=='active')fail('INVALID_STATE')
+  const {title,dueDate,notes}=req.body as RequestFor<'updatePersonalTodo'>['body']
+  if(doc.goal===doc.title)doc.goal=title
+  Object.assign(doc,{title,dueDate,notes})
   save(s,row,doc)
   return {data:personalWork(s,id)}
  }

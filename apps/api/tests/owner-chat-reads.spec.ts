@@ -11,6 +11,9 @@ import { ChatService, type TurnInput } from '../src/chat.js'
 import { serviceFor } from '../src/execution-worker.js'
 import { executeOwnerRead, OwnerReadRequest, revalidateOwnerRead } from '../src/owner-chat-reads.js'
 import { curatorSystem } from '../src/topic-curator-prompt.js'
+import { parseResearchImport, ResearchLibraryService } from '../src/research-library.js'
+import { dialogueSources } from '../src/dialogue-context.js'
+import { relationshipDerivedContextCurrent } from '../src/assistant-relationship-memory.js'
 
 const cleanup: (() => unknown)[] = []
 afterEach(() => { for (const close of cleanup.splice(0).reverse()) close() })
@@ -50,6 +53,10 @@ it('reads only current owner memory, checks source versions, and ignores unrelat
   expect(JSON.stringify(result.data)).toContain('Raman calibration reference')
   expect(JSON.stringify(result.data)).not.toContain('FOREIGN_MEMORY_CANARY')
   expect(result.sources).toMatchObject([{ kind: 'memory', id: memory.id, version: memory.version }])
+  const semantic = f.own.read({ kind: 'search_memories', query: '光谱仪器的标准化办法' })
+  expect(semantic.data).toMatchObject({ selection: 'semantic_candidates' })
+  expect(JSON.stringify(semantic.data)).toContain('Raman calibration reference')
+  expect(JSON.stringify(semantic.data)).not.toContain('FOREIGN_MEMORY_CANARY')
   f.call(f.owner, 'createPersonalMemory', { topic: 'Travel', content: 'Unrelated detail', scope: 'general' })
   expect(f.own.current(result)).toBe(true)
   f.call(f.owner, 'updatePersonalMemory', { expectedVersion: memory.version, topic: memory.topic, content: 'New calibration reference', scope: 'general' }, memory.id)
@@ -69,13 +76,67 @@ it('reads historical topics and owner messages with source withdrawal enforced a
   expect(JSON.stringify(index.data)).toContain('Raman history')
   expect(JSON.stringify(detail.data)).toContain('HISTORY_CANARY')
   expect(JSON.stringify(history.data)).toContain('HISTORY_CANARY')
+  const semanticTopic = f.own.read({ kind: 'search_topics', query: '光谱测量的决定' })
+  const semanticHistory = f.own.read({ kind: 'search_history', query: 'spectrometer' })
+  expect(JSON.stringify(semanticTopic.data)).toContain('Raman decision')
+  expect(JSON.stringify(semanticHistory.data)).toContain('HISTORY_CANARY')
+  const classified = { ...f.own.input, ownerSemanticRouteSources: dialogueSources(f.owner, [message.id]) }
+  expect(relationshipDerivedContextCurrent(f.owner, classified)).toBe(true)
   expect(f.peer.read({ kind: 'read_topic', id: topic.id }).data).toEqual({ state: 'unavailable' })
   f.db.prepare('INSERT INTO chat_message_retractions VALUES(?,?,?)').run(message.id, 'member_A', new Date().toISOString())
   expect(f.own.current(index)).toBe(false)
   expect(f.own.current(detail)).toBe(false)
   expect(f.own.current(history)).toBe(false)
+  expect(f.own.current(semanticTopic)).toBe(false)
+  expect(f.own.current(semanticHistory)).toBe(false)
+  expect(relationshipDerivedContextCurrent(f.owner, classified)).toBe(false)
   expect(f.own.read({ kind: 'read_topic', id: topic.id }).data).toEqual({ state: 'unavailable' })
   expect(curatorSystem).not.toContain('主人')
+})
+
+it('supplies bound library candidates for paraphrases and fences withdrawn or unbound passages', async () => {
+  const f = await fixture()
+  const library = new ResearchLibraryService(f.db, f.owner.c.actor, f.owner.config.blobRoot)
+  const request = (body: unknown, id?: string) => ({ body, params: (id ? { id } : {}) as Record<string, string>, query: {}, headers: { 'Idempotency-Key': randomUUID() } })
+  const collection = (name: string) => (library.run('createResearchCollection', request({ name, scope: 'owner_private', taskIds: [] })) as { data: { id: string; version: number } }).data
+  const bound = collection('Bound synthetic collection'), ignored = collection('Unbound synthetic collection')
+  const upload = async (target: typeof bound, text: string) => {
+    const body = { expectedCollectionVersion: target.version, filename: 'technique.txt', mediaType: 'text/plain', contentBase64: Buffer.from(text).toString('base64') }
+    return (library.run('importResearchFile', request(body, target.id), await parseResearchImport(body)) as {data: {id: string; version: number}}).data
+  }
+  const file = await upload(bound, 'Raman calibration reference BOUND_CANARY')
+  await upload(ignored, 'Raman calibration reference UNBOUND_CANARY')
+  library.run('bindAgentResearchCollections', request({ expectedVersion: 1, collectionIds: [bound.id] }, f.own.agent.id))
+  const search = { kind: 'search_library' as const, query: '光谱仪器的标准化办法' }
+  const result = f.own.read(search)
+  expect(JSON.stringify(result.data)).toContain('BOUND_CANARY')
+  expect(JSON.stringify(result.data)).not.toContain('UNBOUND_CANARY')
+  expect(result.sources[0]).toMatchObject({ kind: 'library_excerpt', citation: { sourceId: file.id, pageNumber: 1 } })
+  expect(f.own.current(result)).toBe(true)
+  expect(f.peer.read(search).sources).toHaveLength(0)
+  library.run('bindAgentResearchCollections', request({ expectedVersion: 2, collectionIds: [] }, f.own.agent.id))
+  expect(f.own.current(result)).toBe(false)
+  library.run('bindAgentResearchCollections', request({ expectedVersion: 3, collectionIds: [bound.id] }, f.own.agent.id))
+  const current = f.own.read(search)
+  expect(f.own.current(current)).toBe(true)
+  library.run('withdrawResearchFile', request({ expectedVersion: file.version }, file.id))
+  expect(f.own.current(current)).toBe(false)
+  expect(f.own.read(search).sources).toHaveLength(0)
+})
+
+it('reports a ready personal to-do as pending execution until the owner completes it', async () => {
+  const f = await fixture()
+  const todo = f.call(f.owner, 'createPersonalTodo', { title: '核对合成数据' })
+  const read = { kind: 'read_task' as const, id: todo.id, scope: 'personal' as const }
+  const result = f.own.read(read)
+  expect(result.data).toMatchObject({ record: { status: 'ready', personalTodo: true, pendingExecution: true, statusMeaning: expect.stringContaining('未完成的待办，等待执行') } })
+  expect(f.own.read({ kind: 'search_tasks', query: '' }).data).toMatchObject({ records: expect.arrayContaining([expect.objectContaining({ id: todo.id, pendingExecution: true })]) })
+  expect(f.own.read({ kind: 'search_tasks', query: '待执行' }).data).toMatchObject({ records: expect.arrayContaining([expect.objectContaining({ id: todo.id, pendingExecution: true })]) })
+  expect(f.own.current(result)).toBe(true)
+  f.call(f.owner, 'completePersonalTodo', { expectedVersion: todo.version }, todo.id)
+  expect(f.own.current(result)).toBe(false)
+  expect(f.own.read(read).data).toMatchObject({ record: { status: 'completed', statusMeaning: '已完成' } })
+  expect(f.own.read(read).data).not.toHaveProperty('record.pendingExecution')
 })
 
 it('uses task, plan, chain and delivery authorities with summary and revocation boundaries', async () => {

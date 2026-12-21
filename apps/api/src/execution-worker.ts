@@ -25,8 +25,8 @@ import { PlanningModelReply, PlanningConversationReply, parsePlanningOutput, par
 import { ChatService } from './chat.js'
 import { planningColleagueReader } from './planning-colleague.js'
 
-export interface ModelInput {provider?:'deepseek'|'qwen'|'doubao';system:string;prompt:string;model:string;maxTokens:number;timeoutMs:number;reasoningEffort?:'off'}
-export interface ModelResult {text:string;failure:string|null;inputTokens:number|null;outputTokens:number|null;elapsedMs:number;finishReason?:string}
+export interface ModelInput {provider?:'deepseek'|'qwen'|'doubao';system:string;prompt:string;model:string;maxTokens:number;timeoutMs:number;reasoningEffort?:'off';ownerReadSchema?:Record<string,unknown>}
+export interface ModelResult {text:string;failure:string|null;inputTokens:number|null;outputTokens:number|null;elapsedMs:number;finishReason?:string;ownerReadOutcome?:{status:'answered'|'incomplete',reads:number,reason?:string}}
 export type ModelCall=(input:ModelInput,signal:AbortSignal,credential:{apiKey:string},onTextDelta?:(text:string)=>void)=>Promise<ModelResult>
 const encode=JSON.stringify
 export function serviceFor(db:DatabaseSync,ownerId:string,config:Config,teamId?:string){
@@ -78,7 +78,8 @@ export function reconcile(db:DatabaseSync,config:Config){
   }
 }
 // Only this trusted coordinator has DB access. The Harness child receives bounded
-// authorized text over stdin, no DB path, cookie, blob path, service secret or tools.
+// authorized text over stdin, no DB path, cookie, blob path or service secret.
+// An owner read tool declaration carries only its schema, never an execution capability.
 export const callHarness:ModelCall=async(input,signal,credential,onTextDelta)=>new Promise(resolve=>{
   const childEnv:NodeJS.ProcessEnv={}
   for(const name of ['SystemRoot','WINDIR','PATH','TEMP','TMP','DEEPSEEK_BASE_URL'])if(process.env[name])childEnv[name]=process.env[name]

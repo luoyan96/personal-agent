@@ -12,6 +12,7 @@ import { memorySettings } from './personal-memories.js'
 import { parts } from './personal-time.js'
 import { resumeTopicContext } from './topic-context.js'
 import { personalWork } from './workspace.js'
+import { relatedScore } from './dialogue-context.js'
 
 type Kind = 'project' | 'file' | 'topic' | 'work' | 'research'
 type Intent = 'continue' | 'status' | 'stop'
@@ -24,6 +25,10 @@ export type AssistantContinuationState = {
   intent: Intent
   options: Reference[]
   inputRequired?: true
+  semantic?: true
+  // Set only by the deterministic pending-selection handler after a real owner
+  // message chooses an option, never by model output.
+  selected?: Reference
 }
 
 export type AssistantTopicResume = { id: string; fingerprint: string; requestMessageId: string }
@@ -37,6 +42,7 @@ type Authorization = {
   original: ChatMessage
   clarificationTurnId?: string
   instructions?: string
+  semantic?: true
 }
 
 type StartTurn = (input?: Pick<TurnInput, 'assistantContinuation' | 'assistantTopicResume'>) => AgentTurn
@@ -306,6 +312,46 @@ function reference(candidate: Candidate): Reference {
   return { kind, id, title, aliases, commitmentId, deliveryMessageId }
 }
 
+// The model can recognize a request to pick up or stop an existing activity
+// without knowing any of its authoritative identifiers. It may trigger a
+// bounded clarification only. Selecting an option still follows the existing
+// pending-selection path and rechecks the original owner message and record.
+export function semanticAssistantContinuation(s: ChatService, group: Conversation, turn: AgentTurn, input: TurnInput,
+  route: {kind: string; query?: string}): {text: string} | undefined {
+  if (route.kind !== 'continue' && route.kind !== 'stop' || group.kind !== 'personal' || group.ownerMemberId !== s.c.actor.id ||
+      group.members.filter(member => member.status === 'joined').length !== 2 || group.id !== turn.conversationId || !input.dailyChat ||
+      input.externalAgent || input.delegatedByTurnId || input.fileSource || input.fileDocument || input.pageContext || input.assistantTopicResume ||
+      input.workTaskId || input.projectExecution || input.purpose || input.skill || input.context?.length) return
+  const agent = s.joinedAgent(group, turn.agentContactId)
+  if (agent.identity.kind !== 'personal_agent' || agent.identity.ownerMemberId !== s.c.actor.id || agent.profile.role !== 'coordinator' ||
+      agent.agentRuntime || connectionRow(s, agent.id)?.configured === 1) return
+  const message = ownerSource(s, turn.inputMessageId, group.id)
+  if (!message?.text || message.text.length > 1600 || quotedOrHypothetical.test(message.text) || negatedAction.test(message.text)) return
+  const ownerText = unquotedOwnerText(message.text)
+  const query = route.query?.trim() ?? ''
+  const reply = s.db.prepare('SELECT reply_to_id FROM chat_message_relations WHERE message_id=?').get(message.id)
+  const replyTo = reply ? String(reply.reply_to_id) : undefined
+  // A reply to ordinary dialogue is still ordinary dialogue. Only currently
+  // visible stored-work references qualify for continuation options.
+  if (replyTo && isMessageRetracted(s, replyTo)) return
+  if (!replyTo && !query && !past.test(ownerText)) return
+  const now = s.clock(), zone = memorySettings(s).timeZone, date = referencedDay(ownerText, now, zone)
+  const candidates = candidateSet(s, message, agent.id, replyTo, route.kind, !!query)
+  const scored = candidates.filter(item => {
+    if (replyTo) return item.messageIds.includes(replyTo)
+    if (date !== undefined && !item.at.some(value => localDay(Date.parse(value), zone) === date)) return false
+    return route.kind !== 'stop' || !['completed', 'cancelled'].includes(item.status)
+  }).map(item => ({ item, score: query ? titleMatch(query, item) * 10 + relatedScore([item.title, ...(item.aliases ?? [])].join(' '), query) : 0 }))
+  const relevant = scored.filter(({ item, score }) => score > 0 || item.kind !== 'research' &&
+    (date !== undefined || replyTo || item.at.some(value => Date.parse(value) >= now - 14 * day && Date.parse(value) <= now)))
+  const latest = (item: Candidate) => [...item.at].sort().at(-1) ?? ''
+  const options = relevant.sort((a, b) => b.score - a.score || latest(b.item).localeCompare(latest(a.item))).slice(0, 8).map(({item}) => reference(item))
+  if (!options.length) return
+  input.assistantContinuation = { requestMessageId: message.id, intent: route.kind, options, semantic: true }
+  const confirmation = route.kind === 'stop' ? '回复编号或名称确认暂停该项目的跟进提醒。' : '回复编号或名称确认要接续的记录。'
+  return { text: promptFor(options, confirmation) }
+}
+
 function pendingSelection(s: ChatService, message: ChatMessage, agentId: string, replyTo?: string) {
   const row = s.db.prepare(`SELECT t.id,t.request_json,m.id reply_id
     FROM chat_turns t JOIN chat_messages m ON m.id=json_extract(t.document,'$.outputMessageId')
@@ -396,7 +442,7 @@ function continueProject(s: ChatService, candidate: Candidate, message: ChatMess
   }
   if (!target) {
     const options = blocked.slice(0, 8).map(item => ({ ...reference(candidate), title: item.title, aliases: [], commitmentId: item.id }))
-    return { turn: start({ assistantContinuation: { requestMessageId: auth.original.id, intent, options } }), response: promptFor(options) }
+    return { turn: start({ assistantContinuation: { requestMessageId: auth.original.id, intent, options, ...(auth.semantic ? { semantic: true } : {}) } }), response: promptFor(options) }
   }
   const evidence = auth.instructions && inputAnswer(auth.instructions, true) ? auth.instructions : undefined
   const supplementalSource = evidence ? (message.text?.includes(evidence) ? message : auth.original.text?.includes(evidence) ? auth.original : undefined) : undefined
@@ -498,11 +544,12 @@ export function assistantContinuation(s: ChatService, group: Conversation, messa
     if (!picked.original) return { turn: start(), response: unavailable }
     action = picked.pending.intent
     candidate = readCandidate(s, message, agentId, selection)
-    auth = { original: picked.original, clarificationTurnId: picked.id,
+    auth = { original: picked.original, clarificationTurnId: picked.id, semantic: picked.pending.semantic,
       instructions: picked.pending.inputRequired ? text : detailText(text, selection, true) ?? detailText(picked.original.text ?? '', selection, false) }
     // Retain the question as authorization provenance and stop accepting new selections.
     settleChoice(picked.id)
     if (!candidate) return { turn: start(), response: unavailable }
+    if (picked.pending.semantic) s.db.prepare(`UPDATE chat_turns SET request_json=json_set(request_json,'$.assistantContinuation.selected',json(?)) WHERE id=?`).run(JSON.stringify(selection), picked.id)
   } else {
     if (!intent) return replyTo && picked ? { turn: start(), response: '这次没有选中记录。可以回复原问题并填写完整名称或编号。' } : undefined
     action = intent
