@@ -17,6 +17,9 @@ import {arxivRecommendationRequest, parseArxivRecommendations, type ArxivSearch}
 import type {ModelCall,ModelInput,ModelResult} from '../src/execution-worker.js'
 import {ownerReadProtocolOverhead} from '../src/owner-chat-loop.js'
 import {DatabaseSync} from 'node:sqlite'
+import {ChatService} from '../src/chat.js'
+import {serviceFor} from '../src/execution-worker.js'
+import {completePersonalTodo} from '../src/workspace.js'
 
 const clean:(()=>unknown|Promise<unknown>)[]=[]
 afterEach(async()=>{for(const fn of clean.splice(0).reverse())await fn()})
@@ -98,6 +101,79 @@ describe('semantic owner routing', {timeout: 20000}, () => {
   const metadata=JSON.parse(String(s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(requested.turn.id)!.request_json))
   expect(metadata.ownerSemanticRouteDiagnostic).toMatchObject({status:'routed',kind:'read',inputTokens:300,outputTokens:20})
   expect(metadata.modelInputDiagnostic.budgetMaxTokens).toBe(15680)
+ })
+
+ it.each(['before_read', 'before_answer'] as const)('retains a semantic task query during transient database contention (%s)', async lockStage => {
+  const s=await setup({ownerPrompt:true,desktopFiles:true})
+  const created=await s.call('createPersonalTodo',{title:'合成待办：核对光谱数据'})
+  expect(created.status).toBe(201)
+  const todo=created.value.data
+  expect((await s.call('createPersonalTodo',{title:'FOREIGN_TASK_CANARY'},undefined,1)).status).toBe(201)
+  const sent=await s.send('我目前有什么需要执行的任务？')
+  const before=s.count('chat_messages')
+  s.db.exec('PRAGMA busy_timeout=1')
+  const writer=new DatabaseSync(s.config.databasePath)
+  let unlock:ReturnType<typeof setTimeout>|undefined
+  const lock=()=>{writer.exec('BEGIN IMMEDIATE');unlock=setTimeout(()=>writer.exec('ROLLBACK'),450)}
+  let calls=0
+  const route=vi.fn<ModelCall>(async()=>result(JSON.stringify({kind:'read',query:'待执行任务'}),{inputTokens:30,outputTokens:10}))
+  const answer:ModelCall=async input=>{
+   if(++calls===1){
+    expect(input.ownerReadSchema).toBeDefined()
+    if(lockStage==='before_read')lock()
+    return result(JSON.stringify({kind:'read',request:{kind:'search_tasks',query:''}}),{finishReason:'tool-calls'})
+   }
+   const {readResults}=JSON.parse(input.prompt)
+   expect(readResults).toHaveLength(1)
+   expect(readResults[0].data.records).toEqual(expect.arrayContaining([expect.objectContaining({id:todo.id,title:todo.title,status:'ready',pendingExecution:true})]))
+   expect(input.prompt).not.toContain('FOREIGN_TASK_CANARY')
+   if(lockStage==='before_answer')lock()
+   return result('你目前需要执行：核对光谱数据。')
+  }
+  try {
+   expect(await new ChatWorker(s.db,s.config,answer,undefined,()=>Date.now()+10000,undefined,route).tick()).toBe(true)
+   expect(route).toHaveBeenCalledTimes(1)
+   expect(calls).toBe(2)
+   expect(await s.turn(sent.turn.id)).toMatchObject({status:'succeeded',failure:null,usage:{inputTokens:230,outputTokens:210}})
+   expect(await s.progress(sent.turn.id)).toMatchObject({phase:'final',text:'你目前需要执行：核对光谱数据。'})
+   expect(s.count('chat_attempts')).toBe(1)
+   expect(s.count('chat_messages')).toBe(before+1)
+   expect(s.count('personal_work_tasks')).toBe(2)
+   const request=JSON.parse(String(s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(sent.turn.id)!.request_json))
+   expect(request.ownerReadReceipts).toHaveLength(1)
+   expect(request.ownerReadReceipts[0].sources).toEqual([expect.objectContaining({kind:'personal_task',id:todo.id,version:todo.version})])
+   expect(request.modelOutputDiagnostic.ownerReadOutcome).toEqual({status:'answered',reads:1})
+  } finally {clearTimeout(unlock);writer.close()}
+ })
+
+ it('fences a changed task source even when the owner-read authorization check has to wait for a writer', async () => {
+  const s=await setup({ownerPrompt:true,desktopFiles:true})
+  const created=await s.call('createPersonalTodo',{title:'合成待办：核对显微图像'})
+  expect(created.status).toBe(201)
+  const todo=created.value.data,sent=await s.send('我目前有什么需要执行的任务？')
+  const before=s.count('chat_messages')
+  s.db.exec('PRAGMA busy_timeout=1')
+  const writer=openDatabase(s.config.databasePath)
+  const route:ModelCall=async()=>result(JSON.stringify({kind:'read',query:'待执行任务'}))
+  let unlock:ReturnType<typeof setTimeout>|undefined,calls=0
+  const answer:ModelCall=async input=>{
+   if(++calls===1)return result(JSON.stringify({kind:'read',request:{kind:'search_tasks',query:''}}),{finishReason:'tool-calls'})
+   expect(JSON.parse(input.prompt).readResults[0].data.records).toEqual(expect.arrayContaining([expect.objectContaining({id:todo.id,status:'ready'})]))
+   writer.exec('BEGIN IMMEDIATE')
+   const owner=new ChatService(serviceFor(writer,s.actors[0]!.id,s.config).c,s.config)
+   expect(completePersonalTodo(owner,todo.id,todo.version).status).toBe('completed')
+   unlock=setTimeout(()=>writer.exec('COMMIT'),450)
+   return result('STALE_TASK_ANSWER_CANARY')
+  }
+  try {
+   expect(await new ChatWorker(s.db,s.config,answer,undefined,()=>Date.now()+10000,undefined,route).tick()).toBe(true)
+   expect(calls).toBe(2)
+   expect(await s.turn(sent.turn.id)).toMatchObject({status:'cancelled',failure:'INPUT_CHANGED',outputMessageId:null,usage:{inputTokens:300,outputTokens:300}})
+   expect(s.count('chat_messages')).toBe(before)
+   expect(s.count('chat_attempts')).toBe(1)
+   expect(await s.progress(sent.turn.id)).toMatchObject({phase:'stopped',text:'',finalMessageId:null})
+   expect(JSON.stringify((await s.call('chatMessages',null,s.own.conversation.id)).value.data)).not.toContain('STALE_TASK_ANSWER_CANARY')
+  } finally {clearTimeout(unlock);writer.close()}
  })
 
  it('fails safely on an invalid route and preserves actual usage', async () => {

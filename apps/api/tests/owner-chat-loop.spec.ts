@@ -230,4 +230,20 @@ describe('bounded owner read protocol',()=>{
   expect(call).toHaveBeenCalledTimes(1)
   expect(read).not.toHaveBeenCalled()
  })
+ it.each(['authorize','read','activity'] as const)('distinguishes exhausted database contention in %s from an authorization change',async stage=>{
+  const busy=Object.assign(new Error('private SQL'),{code:'ERR_SQLITE_ERROR',errcode:5})
+  let checks=0
+  const call=vi.fn<ModelCall>(async()=>output(request('one')))
+  const read=vi.fn(async (request:OwnerReadRequest):Promise<OwnerReadResult>=>{
+   if(stage==='read')throw busy
+   return {request,data:{state:'available',records:[]},sources:[],fingerprint:hash('empty')}
+  })
+  const result=await runOwnerReadLoop({initial,budget:{maxTokens:16000,maxSeconds:90},call,signal:new AbortController().signal,
+   credential:{apiKey:'synthetic'},authorize:async()=>{if(++checks===2&&stage==='authorize')throw busy},read,
+   activity:async()=>{if(stage==='activity')throw busy}})
+  expect(result).toMatchObject({failure:'MODEL_FAILED',text:'',inputTokens:stage==='activity'?200:100,outputTokens:stage==='activity'?200:100,
+   ownerReadOutcome:{status:'incomplete',reads:stage==='activity'?1:0,reason:'database_busy'}})
+  expect(call).toHaveBeenCalledTimes(stage==='activity'?2:1)
+  expect(read).toHaveBeenCalledTimes(stage==='authorize'?0:1)
+ })
 })
