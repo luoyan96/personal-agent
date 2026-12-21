@@ -116,11 +116,16 @@ describe('semantic owner routing', {timeout: 20000}, () => {
   let unlock:ReturnType<typeof setTimeout>|undefined
   const lock=()=>{writer.exec('BEGIN IMMEDIATE');unlock=setTimeout(()=>writer.exec('ROLLBACK'),450)}
   let calls=0
-  const route=vi.fn<ModelCall>(async()=>result(JSON.stringify({kind:'read',query:'待执行任务'}),{inputTokens:30,outputTokens:10}))
+  const route=vi.fn<ModelCall>(async input=>{
+   expect(input.system).toContain('Omit query for broad current-work inventories')
+   return result(JSON.stringify({kind:'read',query:'待执行任务'}),{inputTokens:30,outputTokens:10})
+  })
   const answer:ModelCall=async input=>{
    if(++calls===1){
     expect(input.ownerReadSchema).toBeDefined()
     expect(input.system).toContain('For current personal work (including awaiting review), use query=""')
+    expect(input.system).toContain('even if suggestedSearchQuery contains a task-status phrase')
+    expect(JSON.parse(input.prompt).suggestedSearchQuery).toBe('待执行任务')
     if(lockStage==='before_read')lock()
     return result(JSON.stringify({kind:'read',request:{kind:'search_tasks',query:''}}),{finishReason:'tool-calls'})
    }
