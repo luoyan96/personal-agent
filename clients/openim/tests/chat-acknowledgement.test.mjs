@@ -15,7 +15,7 @@ const turn = { id: "synthetic_turn", conversationId: message.conversationId, inp
 const entry = (id = "synthetic_request") => ({ id, generation: 1, conversationID: "synthetic_im", recvID: "synthetic_agent", groupID: "", html: "<p>合成需求</p>", text: "合成需求", state: "acknowledged", request: { route: "agentChatMessage", conversationId: message.conversationId, body: { text: "合成需求", continuous: true } }, receipt: { message, turns: [turn] } });
 async function compiled(file, imports, globals = {}) {
   const source = await readFile(new URL(file, import.meta.url), "utf8");
-  const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } }).outputText;
   const module = { exports: {} };
   vm.runInNewContext(code, { module, exports: module.exports, TextEncoder, Date, Set, Map, ...globals, require: name => {
     if (!(name in imports)) throw Error(`Unexpected dependency ${name}`);
@@ -315,4 +315,169 @@ test("stopped and superseded progress revalidate once after navigation; live upd
   assert.equal(progressNeedsRead({ ...stopped, validation: "new", error: "offline", checkedAt: undefined }, "new", 16000), true);
   assert.equal(progressNeedsRead({ error: "temporary", validation: "new", checkedAt: 10000 }, "new", 11000), false);
   assert.equal(progressNeedsRead({ error: "temporary", validation: "new", checkedAt: 10000 }, "new", 16000), true);
+});
+
+async function progressFixture() {
+  let clock = 10000, cursor = 0, nextTimer = 0;
+  const timers = new Map(), hooks = [], effects = [];
+  const createStore = initialize => {
+    let state = initialize();
+    const listeners = new Set();
+    return Object.assign(select => select(state), {
+      getState: () => state,
+      setState: value => {
+        const previous = state;
+        state = { ...state, ...(typeof value === "function" ? value(state) : value) };
+        listeners.forEach(listener => listener(state, previous));
+      },
+      subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener); },
+    });
+  };
+  const actor = createStore(() => ({ generation: 1, mappings: [{ imConversationID: "synthetic_im", researchConversationId: message.conversationId }] }));
+  const conversation = createStore(() => ({ currentConversation: { conversationID: "synthetic_im" } }));
+  const react = {
+    createContext: value => value,
+    useRef: value => hooks[cursor++] ??= { current: value },
+    useEffect(callback, deps) {
+      const i = cursor++, old = hooks[i];
+      if (!old || !deps.every((value, index) => Object.is(value, old.deps[index]))) {
+        hooks[i] = { deps, cleanup: old?.cleanup };
+        effects.push(() => { hooks[i].cleanup?.(); hooks[i].cleanup = callback(); });
+      }
+    },
+  };
+  const globals = {
+    AbortController, DOMException, Error, Date: { now: () => clock }, crypto,
+    document: { visibilityState: "visible", addEventListener() {}, removeEventListener() {} },
+    setTimeout: (callback, ms) => { const id = ++nextTimer; timers.set(id, { callback, at: clock + ms }); return id; },
+    clearTimeout: id => timers.delete(id),
+  };
+  const progress = { turnId: turn.id, conversationId: turn.conversationId, inputMessageIds: [turn.inputMessageId], revision: 3, phase: "streaming", text: "已读取的回复", finalMessageId: null, supersededByTurnId: null, updatedAt: stamp };
+  const f = { actor, conversation, progress, read: async () => ({ data: progress }), calls: 0 };
+  const imports = {
+    react, "react/jsx-runtime": {}, zustand: { create: createStore }, "@/store": { useConversationStore: conversation },
+    "./store": { useResearchStore: actor }, "./api": { researchApi: (...args) => { f.calls++; return f.read(...args); } },
+    "./SafeMessageMarkdown": {}, "@/research/ResearchAvatar": {}, "./DesktopWorkCard": {}, "./GroupChatRoster": {},
+    "./chat-outbox": { useChatOutbox: () => [], reconcileAcknowledgedMessages() {} },
+    "./useResearchRead": {}, "./useChatRecordChanges": {}, "./ResearchTurnStatus": {}, "./chat-reply": {}, "./ChatSticker": {},
+    "./agent-turn-timeline": {}, "./agent-progress-state": await compiled("../src/research/agent-progress-state.ts", {}, globals),
+  };
+  imports["./request-deadline"] = await compiled("../src/research/request-deadline.ts", {}, globals);
+  imports["./read-errors"] = await compiled("../src/research/read-errors.ts", imports, globals);
+  imports["./reply-read"] = await compiled("../src/research/reply-read.ts", imports, globals);
+  const module = await compiled("../src/research/agent-progress.tsx", imports, globals);
+  const history = { messageIds: new Set() };
+  f.register = value => module.registerAgentProgress(1, "synthetic_im", value);
+  f.acknowledge = id => module.acknowledgeAgentReply(1, "synthetic_im", turn.id, id);
+  f.render = () => {
+    cursor = 0;
+    f.result = module.useAgentReplyProgress(history, "synthetic_im");
+    effects.splice(0).forEach(fn => fn());
+    return f.result;
+  };
+  f.settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); return f.render(); };
+  f.advance = async ms => {
+    clock += ms;
+    for (const [id, timer] of [...timers]) if (timer.at <= clock && timers.delete(id)) timer.callback();
+    return f.settle();
+  };
+  f.close = () => hooks.forEach(hook => hook.cleanup?.());
+  f.register(turn);
+  f.render();
+  await f.settle();
+  return f;
+}
+
+test("one intermittent reply progress read failure keeps the visible provisional reply until recovery", async t => {
+  const f = await progressFixture(); t.after(f.close);
+  assert.equal(f.result.visible[0].progress.text, f.progress.text);
+  f.read = async () => { throw Object.assign(Error("busy"), { status: 503, code: "SERVICE_UNAVAILABLE" }); };
+  await f.advance(500);
+  assert.equal(f.result.visible[0].error, undefined);
+  assert.equal(f.result.visible[0].progress.text, f.progress.text);
+  f.read = async () => ({ data: { ...f.progress, revision: 4, text: "已恢复的回复" } });
+  await f.advance(500);
+  assert.equal(f.result.visible[0].progress.text, "已恢复的回复");
+});
+
+test("persistent unavailability clears provisional text after one retry and later polling recovers", async t => {
+  const f = await progressFixture(); t.after(f.close);
+  f.read = async () => { throw Object.assign(Error("busy"), { status: 503, code: "SERVICE_UNAVAILABLE" }); };
+  const before = f.calls;
+  await f.advance(500);
+  assert.equal(f.calls, before + 1);
+  assert.equal(f.result.visible[0].error, undefined);
+  await f.advance(500);
+  assert.equal(f.calls, before + 2);
+  assert.equal(f.result.visible[0].progress, undefined);
+  assert.equal(f.result.visible[0].error, "busy");
+  await f.advance(500);
+  assert.equal(f.calls, before + 2);
+  f.read = async () => ({ data: { ...f.progress, revision: 2, text: "过期回复" } });
+  await f.advance(5000);
+  assert.equal(f.result.visible[0].progress, undefined);
+  assert.equal(f.result.visible[0].error, "busy");
+  f.read = async () => ({ data: { ...f.progress, revision: 4 } });
+  await f.advance(500);
+  assert.equal(f.result.visible[0].error, undefined);
+});
+
+test("permissions and malformed responses clear provisional progress without a retry", async t => {
+  for (const failure of [Object.assign(Error("forbidden"), { status: 403 }), Object.assign(Error("invalid reply"), { status: 200, code: "INVALID_RESPONSE" })]) {
+    const f = await progressFixture(); t.after(f.close);
+    const before = f.calls;
+    f.read = async () => { throw failure; };
+    await f.advance(500);
+    assert.equal(f.result.visible[0].progress, undefined);
+    assert.equal(f.result.visible[0].error, failure.message);
+    await f.advance(500);
+    assert.equal(f.calls, before + 1);
+  }
+});
+
+test("late failures cannot replace a newer registered input", async t => {
+  const f = await progressFixture(); t.after(f.close);
+  let reject;
+  f.read = () => new Promise((_, fail) => { reject = fail; });
+  await f.advance(500);
+  f.register({ ...turn, version: turn.version + 1, inputMessageId: "newer_input" });
+  reject(Object.assign(Error("forbidden"), { status: 403 }));
+  await f.settle();
+  assert.equal(f.result.entries[0].inputMessageId, "newer_input");
+  assert.equal(f.result.entries[0].error, undefined);
+});
+
+test("a canonical reply arriving during recovery ends provisional polling", async t => {
+  const f = await progressFixture(); t.after(f.close);
+  f.read = async () => { throw Object.assign(Error("busy"), { status: 503, code: "SERVICE_UNAVAILABLE" }); };
+  await f.advance(500);
+  const before = f.calls;
+  f.acknowledge("canonical_message");
+  await f.advance(500);
+  assert.equal(f.calls, before);
+  assert.equal(f.result.visible.length, 0);
+  assert.equal(f.result.entries[0].error, undefined);
+});
+
+test("a stalled retry has a finite deadline and exposes a read failure", async t => {
+  const f = await progressFixture(); t.after(f.close);
+  f.read = async () => { throw Object.assign(Error("busy"), { status: 503, code: "SERVICE_UNAVAILABLE" }); };
+  await f.advance(500);
+  f.read = () => new Promise(() => {});
+  await f.advance(500);
+  assert.equal(f.result.visible[0].error, undefined);
+  await f.advance(5500);
+  assert.equal(f.result.visible[0].progress, undefined);
+  assert.match(f.result.visible[0].error, /超时/);
+});
+
+test("leaving a conversation before retry does not poll it again or publish a late error", async t => {
+  const f = await progressFixture(); t.after(f.close);
+  f.read = async () => { throw Object.assign(Error("busy"), { status: 503, code: "SERVICE_UNAVAILABLE" }); };
+  await f.advance(500);
+  const before = f.calls;
+  f.conversation.setState({ currentConversation: { conversationID: "other_im" } });
+  await f.advance(500);
+  assert.equal(f.calls, before);
+  assert.equal(f.result.entries[0].error, undefined);
 });

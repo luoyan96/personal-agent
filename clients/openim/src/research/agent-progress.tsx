@@ -16,6 +16,7 @@ import { ResearchTurnStatus } from "./ResearchTurnStatus";
 import { coordinatorChatText } from "./chat-reply";
 import ChatSticker, { getPersonalStickerId } from "./ChatSticker";
 import { progressActivityLabel } from "./agent-turn-timeline";
+import { readReply } from "./reply-read";
 
 export type Entry = {
   generation: number;
@@ -29,6 +30,7 @@ export type Entry = {
   displayName?: string;
   inputText?: string;
   progress?: AgentTurnProgress;
+  progressRevision?: number;
   error?: string;
   canonicalSeen?: string;
   checkedAt?: number;
@@ -94,7 +96,7 @@ export function registerAgentProgress(
         entry.inputMessageId === inputMessageId && entry.finalMessageId === finalMessageId && entry.turnVersion === turnVersion) return s;
       const changedInput = entry.inputMessageId && inputMessageId !== entry.inputMessageId;
       return { entries: s.entries.map(e => e === entry ? { ...e, agentContactId, displayName, inputText, inputMessageId,
-        turnVersion, finalMessageId, ...(changedInput ? { validation: undefined, progress: undefined, error: undefined } : {}) } : e) };
+        turnVersion, finalMessageId, ...(changedInput ? { validation: undefined, progress: undefined, progressRevision: undefined, error: undefined } : {}) } : e) };
     }
     return { entries: [...s.entries, { generation, imID, conversationId: turn.conversationId, turnId: turn.id, agentContactId, displayName, inputText, inputMessageId, turnVersion, finalMessageId }].slice(-100) };
   });
@@ -120,8 +122,20 @@ useResearchStore.subscribe((next, previous) => {
 function ReplyTurnControls({ entry, active = false, icons = false }: { entry: Entry; active?: boolean; icons?: boolean }) {
   const manager = useResearchStore(s => s.actor?.isLabManager || false);
   const read = useResearchRead(
-    signal => researchApi("chatTurn", { params: { id: entry.turnId }, signal }),
-    `${entry.generation}:${entry.imID}:${entry.turnId}`,
+    signal => readReply(async requestSignal => {
+      const actor = useResearchStore.getState();
+      if (actor.generation !== entry.generation ||
+          progressMapping(actor, entry.imID)?.researchConversationId !== entry.conversationId ||
+          useConversationStore.getState().currentConversation?.conversationID !== entry.imID)
+        throw new DOMException("Reply read expired", "AbortError");
+      const result = await researchApi("chatTurn", { params: { id: entry.turnId }, signal: requestSignal });
+      const turn = result.data;
+      if (turn.id !== entry.turnId || turn.conversationId !== entry.conversationId ||
+          (entry.agentContactId && turn.agentContactId !== entry.agentContactId))
+        throw new Error("回复详情与当前会话不一致。");
+      return result;
+    }, signal),
+    `${entry.generation}:${entry.imID}:${entry.conversationId}:${entry.turnId}:${entry.turnVersion ?? ""}`,
     true,
     { poll: value => active && !supportsTranscriptSync() && (!value || isPendingAgentReply(value.data.status)) },
   );
@@ -129,7 +143,7 @@ function ReplyTurnControls({ entry, active = false, icons = false }: { entry: En
   useEffect(() => { void read.refresh(); }, [entry.progress?.phase, read.refresh]);
   const turn = read.data?.data;
   if (read.error) return <p className="desktop-chat-error" role="alert">回复详情暂时无法读取。<button onClick={() => void read.refresh()}>重新读取</button></p>;
-  if (!turn || turn.id !== entry.turnId || turn.conversationId !== entry.conversationId ||
+  if (!turn || turn.version < (entry.turnVersion ?? 0) || turn.id !== entry.turnId || turn.conversationId !== entry.conversationId ||
       (entry.agentContactId && turn.agentContactId !== entry.agentContactId))
     return active ? null : <p role="status" className="text-xs text-slate-500">正在核对回复详情…</p>;
   if (active && entry.progress && !isPendingAgentReply(turn.status)) return null;
@@ -175,61 +189,65 @@ export function useAgentReplyProgress(history: { messageIds: Set<string> }, imID
   useEffect(() => {
     const current = ++epoch.current;
     const abort = new AbortController();
+    const conversationId = mapping?.researchConversationId;
+    const scopeCurrent = () => {
+      const actor = useResearchStore.getState();
+      return !abort.signal.aborted && epoch.current === current && actor.generation === generation &&
+        Boolean(conversationId) && progressMapping(actor, imID)?.researchConversationId === conversationId &&
+        useConversationStore.getState().currentConversation?.conversationID === imID;
+    };
     let timer: ReturnType<typeof setTimeout>;
     const read = async () => {
-      if (document.visibilityState === "visible") {
+      if (scopeCurrent() && document.visibilityState === "visible") {
         const pending = useProgress
           .getState()
           .entries.filter(
             (e) =>
               e.generation === generation &&
               e.imID === imID &&
+              e.conversationId === conversationId &&
               progressNeedsRead(e, token),
           )
           .sort((a, b) => (a.checkedAt || 0) - (b.checkedAt || 0))
           .slice(0, progressLimit);
         await Promise.all(
           pending.map(async (entry) => {
+            const sameRead = (e: Entry) => e.turnId === entry.turnId && e.generation === generation &&
+              e.imID === imID && e.conversationId === conversationId && !e.canonicalSeen &&
+              e.turnVersion === entry.turnVersion && e.inputMessageId === entry.inputMessageId &&
+              e.progress === entry.progress && e.error === entry.error &&
+              e.checkedAt === entry.checkedAt && e.validation === entry.validation;
             try {
-              const { data } = await researchApi("chatTurnProgress", {
-                params: { id: entry.turnId },
-                signal: abort.signal,
-              });
-              if (
-                abort.signal.aborted ||
-                epoch.current !== current ||
-                generation !== useResearchStore.getState().generation ||
-                useConversationStore.getState().currentConversation?.conversationID !==
-                  imID
-              )
-                return;
+              const { data } = await readReply(signal => {
+                if (!scopeCurrent() || !useProgress.getState().entries.some(sameRead))
+                  throw new DOMException("Reply read expired", "AbortError");
+                return researchApi("chatTurnProgress", { params: { id: entry.turnId }, signal });
+              }, abort.signal);
+              if (!scopeCurrent()) return;
               if (
                 data.turnId !== entry.turnId ||
                 data.conversationId !== entry.conversationId
               )
                 throw new Error("回复进度与当前会话不一致。");
+              let applied = false;
               useProgress.setState((s) => ({
                 entries: s.entries.map((e) => {
-                  if (e.turnId !== entry.turnId || e.generation !== generation || e.imID !== imID ||
-                    e.canonicalSeen || (e.inputMessageId && !data.inputMessageIds.includes(e.inputMessageId)) ||
-                    (e.progress && data.revision < e.progress.revision)) return e;
-                  return { ...e, progress: data, error: undefined, checkedAt: Date.now(), validation: token };
+                  if (!sameRead(e) || (e.inputMessageId && !data.inputMessageIds.includes(e.inputMessageId)) ||
+                    data.revision < (e.progressRevision ?? 0)) return e;
+                  applied = true;
+                  return { ...e, progress: data, progressRevision: data.revision, error: undefined, checkedAt: Date.now(), validation: token };
                 }),
               }));
-              if (data.phase === "superseded" && data.supersededByTurnId)
+              if (applied && data.phase === "superseded" && data.supersededByTurnId)
                 registerAgentProgress(generation, imID, {
                   id: data.supersededByTurnId,
                   conversationId: data.conversationId,
                 });
             } catch (error) {
-              if (!abort.signal.aborted && epoch.current === current)
+              if (scopeCurrent())
                 useProgress.setState((s) => ({
                   entries: s.entries.map((e) =>
-                    e.turnId === entry.turnId &&
-                    e.imID === imID &&
-                    e.generation === generation &&
-                    e.turnVersion === entry.turnVersion &&
-                    !e.canonicalSeen
+                    sameRead(e)
                       ? {
                           ...e,
                           inputMessageId: e.progress?.inputMessageIds[e.progress.inputMessageIds.length - 1] || e.inputMessageId,
@@ -255,6 +273,7 @@ export function useAgentReplyProgress(history: { messageIds: Set<string> }, imID
           entries: s.entries.map((e) =>
             e.generation === generation &&
             e.imID === imID &&
+            e.conversationId === conversationId &&
             !e.canonicalSeen &&
             e.progress?.phase !== "superseded" &&
             e.progress?.phase !== "stopped"

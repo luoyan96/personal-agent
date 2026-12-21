@@ -6,9 +6,10 @@ const requireClient = createRequire(client + "/package.json");
 const esbuild = createRequire(requireClient.resolve("vite/package.json"))("esbuild"),
   sass = requireClient("sass");
 const root = __dirname;
+const replyProgress = process.argv.includes("--reply-progress");
 const output =
   process.env.ACCEPTCAT_CHAT_UI_OUTPUT ||
-  path.join(require("node:os").tmpdir(), "acceptcat-chat-experience-ui");
+  path.join(require("node:os").tmpdir(), replyProgress ? "acceptcat-reply-progress-ui" : "acceptcat-chat-experience-ui");
 const mocked = new Set([
   "useResearchContactChat",
   "SkillLibrary",
@@ -32,7 +33,7 @@ const plugin = {
       full = full.replaceAll("\\", "/").replace(/\.(tsx?|jsx?)$/, "");
       if (full === client + "/src/store" || full === client + "/src/research/store")
         return { path: path.join(root, "mock-state.ts") };
-      if (full === client + "/src/research/api")
+      if (!replyProgress && full === client + "/src/research/api")
         return { path: path.join(root, "mock-api.ts") };
       if (full === client + "/src/i18n") return { path: "i18n", namespace: "fixture" };
       if (full === client + "/src/research/ImagePasteTray")
@@ -68,7 +69,7 @@ const plugin = {
 };
 (async () => {
   const ctx = await esbuild.context({
-    entryPoints: [root + "/main.tsx"],
+    entryPoints: { main: root + (replyProgress ? "/reply-progress-app.tsx" : "/main.tsx") },
     outdir: output + "/dist",
     bundle: true,
     format: "esm",
@@ -111,7 +112,7 @@ const plugin = {
   await ctx.watch();
   const server = await ctx.serve({
     host: "127.0.0.1",
-    port: 4389,
+    port: replyProgress ? 4391 : 4389,
     servedir: output + "/dist",
   });
   console.log("UI fixture http://127.0.0.1:" + server.port);
