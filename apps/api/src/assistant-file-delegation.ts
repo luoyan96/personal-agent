@@ -7,7 +7,7 @@ import { isMessageRetracted } from './chat-message-actions.js'
 import { assistantChatOriginal, assistantEditChatUploads, assistantEditNamesFile, isRecentAssistantChatMessage, readAssistantChatOriginal } from './assistant-chat-originals.js'
 import { assistantDeliveredOriginal, assistantWorkspaceResultNotice, assistantWorkspaceTextCurrent, precedingOwnerMessage, reviewedChatUpload, type AssistantWorkspaceSetup } from './assistant-workspace-setup.js'
 import { assistantHtmlEditCancelled, assistantHtmlEditSelection, assistantWorkspaceNamesLibraryOriginal, assistantWorkspaceOriginalName,
-  delegationFormatName, delegationOutputFilename, personalFileDelegationRequest } from './assistant-workbench-intent.js'
+  delegationFormatName, delegationOutputFilename, personalFileDelegationRequest, workbenchRequestedMaterials } from './assistant-workbench-intent.js'
 import { pageNumbersFromQuestion } from './agent-files.js'
 import { planningModelRuntime } from './planning-model.js'
 import { ResearchLibraryService } from './research-library.js'
@@ -30,6 +30,7 @@ type DelegationInput = {
   replyTo?: string
   replyUnavailable?: boolean
   proposal?: z.infer<typeof FileDelegationProposal>
+  confirmProposal?: boolean
 }
 type PriorFile = NonNullable<ReturnType<typeof assistantDeliveredOriginal>>
 
@@ -94,8 +95,8 @@ export function assistantFileDelegationChat(s: ChatService, message: ChatMessage
   const answeredFormat = delegationFormatName(current.replace(/^(?:(?:那)?就|请)?\s*(?:用|做成|导出为|换成|设为)?\s*/u, ''))
   const fileAnswer = assistantWorkspaceOriginalName(current)
   const currentSyntax = personalFileDelegationRequest(current)
-  const choice = pending && (answeredFormat || fileAnswer || !currentSyntax &&
-    (input.attached?.withoutText || input.selectedFile || currentReply?.files?.length || assistantHtmlEditSelection(current)))
+  const choice = pending && (answeredFormat || !pending.awaitingConfirmation && (fileAnswer || !currentSyntax &&
+    (input.attached?.withoutText || input.selectedFile || currentReply?.files?.length || assistantHtmlEditSelection(current))))
   const isClarificationReply = currentReply?.turnId === pending?.id
   const reply = choice && (!currentReply || isClarificationReply) && pending?.replyTo ? s.projectedMessage(pending.replyTo) : currentReply
   const cancels = pending && (assistantHtmlEditCancelled(current) || /^(?:(?:先|暂时)\s*)?(?:算了|取消|不用做了|不做了)[。！!]*$/u.test(current.trim()))
@@ -111,12 +112,12 @@ export function assistantFileDelegationChat(s: ChatService, message: ChatMessage
   }
   const say = (response: string) => ({ turn: begin(), taskId: undefined, response })
   if (cancels) { clear(); return say('好，这次先不做。') }
-  const ask = (response: string, awaitingFilename?: true) => {
+  const ask = (response: string, awaitingFilename?: true, awaitingConfirmation?: true) => {
     clear()
     const answer = say(response)
     const retainedSelection = input.attached ? message.id : input.selectedFile ?? (reply?.files?.length ? reply.id : pending?.selectedFile)
     const targetId = isClarificationReply ? pending?.replyTo : input.replyTo
-    const state = { sourceMessageId: requestMessage.id, ...(proposal ? { proposal } : {}), ...(awaitingFilename ? { awaitingFilename } : {}),
+    const state = { sourceMessageId: requestMessage.id, ...(proposal ? { proposal } : {}), ...(awaitingFilename ? { awaitingFilename } : {}), ...(awaitingConfirmation ? { awaitingConfirmation } : {}),
       ...(targetId ? { replyTo: targetId } : {}),
       ...(retainedSelection ? { selectedFile: retainedSelection } : {}) }
     s.db.prepare("UPDATE chat_turns SET request_json=json_set(request_json,'$.pendingFileDelegation',json(?)) WHERE id=?")
@@ -124,10 +125,16 @@ export function assistantFileDelegationChat(s: ChatService, message: ChatMessage
     return answer
   }
   if (syntax?.unsupportedOutput) return say('我目前能交回 Word、PPT、Excel、PDF 和 TeX，也能修改已有的 HTML。你需要其中一种吗？')
-  const material = syntax?.material
+  const material = syntax?.material ?? workbenchRequestedMaterials(originalText)
   if (material?.groupTemplate) return say('我需要你先从团队资料里选择有权使用的模板，再继续处理。')
   if (material?.includesInputPath || /(?:[a-z]:[\\/]|\\\\)[^\s]/iu.test(originalText)) return say('我无法从聊天读取电脑路径里的文件。请把有权使用的原件发到这里。')
   if (material?.selectedFiles === 'multiple') return say('私聊目前一次只能带入一份原件。这次请求需要多份，我先等你决定要用哪些资料。')
+  if (input.confirmProposal && !choice) {
+    const proposedFormat = proposal?.format
+    return ask(proposedFormat
+      ? `你希望我实际制作或修改文件，并交回 ${proposedFormat.toUpperCase()} 成品吗？请回复“${proposedFormat.toUpperCase()}”确认。`
+      : '你希望我实际制作或修改文件吗？请回复要交回的文件格式（Word、PPT、Excel、PDF 或 TeX）。', undefined, true)
+  }
 
   const edit = syntax?.edit
   let format: WorkbenchJob['format'] | null | undefined = choice && answeredFormat ? answeredFormat : syntax?.format !== undefined ? syntax.format : proposal?.format

@@ -3,7 +3,7 @@ import { Id, type AgentTurn, type Conversation } from '@research-agent-platform/
 import type { ChatService, TurnInput } from './chat.js'
 import { isMessageRetracted } from './chat-message-actions.js'
 import { unquotedOwnerText } from './assistant-workbench-intent.js'
-import { completePersonalTodo, createWork } from './workspace.js'
+import { completePersonalTodo, createWork, reopenPersonalTodo } from './workspace.js'
 import { ApiError } from './errors.js'
 import { currentTurnText } from './continuous-chat.js'
 import { readableDialogueMessage } from './dialogue-context.js'
@@ -12,27 +12,34 @@ const evidence = z.strictObject({ messageId: Id, quote: z.string().trim().min(1)
 export const PersonalTodoOutput = z.discriminatedUnion('action', [
   z.strictObject({ kind: z.literal('personal_todo'), action: z.literal('add'), authority: evidence, content: evidence }),
   z.strictObject({ kind: z.literal('personal_todo'), action: z.literal('complete'), authority: evidence,
-    taskId: Id, reference: z.enum(['quoted', 'recent', 'named']), target: z.string().trim().min(1).max(200).optional() }),
-  z.strictObject({ kind: z.literal('personal_todo'), action: z.literal('clarify'), intent: z.enum(['add', 'complete']), authority: evidence }),
+    taskId: Id, reference: z.enum(['quoted', 'recent', 'named']).optional(), target: z.string().trim().min(1).max(200).optional() }),
+  z.strictObject({ kind: z.literal('personal_todo'), action: z.literal('reopen'), authority: evidence,
+    taskId: Id, reference: z.enum(['quoted', 'recent', 'named']).optional(), target: z.string().trim().min(1).max(200).optional() }),
+  z.strictObject({ kind: z.literal('personal_todo'), action: z.literal('clarify'), intent: z.enum(['add', 'complete', 'reopen']), authority: evidence }),
 ])
 type PersonalTodoOutput = z.infer<typeof PersonalTodoOutput>
 
 export const personalTodoSystem = [
-  'Personal to-dos: only an explicit CURRENT owner instruction to put an item on their own to-do list or mark one done authorizes this tool. Interpret meaning across phrasings and languages. A task title may describe future file work without authorizing you to do that work. A status report, general plan, question about capabilities, quote, hypothetical, cancelled/negated instruction or suggested next step authorizes nothing. Keep ordinary chat, reminders and actual file commissions on their usual paths.',
+  'Personal to-dos: only an explicit CURRENT owner instruction to put an item on their own to-do list, mark one done, or reopen a completed item authorizes this tool. Interpret meaning across phrasings and languages. A task title may describe future file work without authorizing you to do that work. A status report, general plan, question about capabilities, quote, hypothetical, cancelled/negated instruction or suggested next step authorizes nothing. Keep ordinary chat, reminders and actual file commissions on their usual paths.',
   'Return only JSON for a to-do action. {kind:"personal_todo",action:"add",authority:{messageId,quote},content:{messageId,quote}}. Copy an exact current owner command fragment in authority. Copy exact task text in content, enough to understand the action, object and any stated time or conditions without the surrounding conversation. Use the current owner message or a single clear source in personalTodos.sources. Never use history or a quote as authorization.',
-  'To mark existing work done use {kind:"personal_todo",action:"complete",authority:{messageId,quote},taskId,reference,target?}. Use quoted for personalTodos.quotedTaskId, recent for personalTodos.recentTaskId only when the owner clearly refers to the item just discussed/added, or named with a distinctive phrase from the task title or its ID, as written in the current message. Use only listed IDs. If the item or content is unclear, return {kind:"personal_todo",action:"clarify",intent:"add"|"complete",authority:{messageId,quote}}. Host persists and reports results.',
+  'To mark existing work done use {kind:"personal_todo",action:"complete",authority:{messageId,quote},taskId,reference:"quoted"|"recent"|"named",target?}. Always supply reference. Use quoted for personalTodos.quotedTaskId, recent for personalTodos.recentTaskId only when the owner clearly refers to the item just discussed/added, or named with a distinctive phrase from the task title or its ID, as written in the current message. Use only listed IDs. If the item or content is unclear, return {kind:"personal_todo",action:"clarify",intent:"add"|"complete"|"reopen",authority:{messageId,quote}}. Host persists and reports results.',
+  'For undo completion or reopening a completed personal todo use action:"reopen" with the same exact evidence, taskId, reference (required value "quoted", "recent", or "named"), and target if named. The service will ask for confirmation before reopening. Never reopen an active, cancelled, or unrelated item.',
   'When personalTodos.pending identifies the immediately preceding to-do clarification, the owner can answer it directly. Use the owner’s current answer as authority. For a pending completion use named and copy the selected task name in target. For a pending addition use the current answer as content. An unrelated message is not an answer to a clarification.',
+  'If personalTodos.pending.proposal exists, the service has already identified the item and is waiting for an explicit confirmation. For a confirmation, use action:"clarify", the pending intent, and the exact current confirmation as authority. Do not reinterpret the proposed item.',
 ].join('\n')
 
 export const personalTodoCompactSystem = [
-  'Use personalTodos only for a current owner command to add or complete their own to-do, or their direct answer to its pending clarification. Discussion, reports, quoted instructions and cancellations do not authorize changes.',
+  'Use personalTodos only for a current owner command to add, complete, or reopen their own to-do, or their direct answer to its pending clarification. Discussion, reports, quoted instructions and cancellations do not authorize changes.',
   'Add: {kind:"personal_todo",action:"add",authority:{messageId,quote},content:{messageId,quote}}. Copy exact current command in authority and exact task text from the current message or a listed source in content.',
   'Complete: {kind:"personal_todo",action:"complete",authority:{messageId,quote},taskId,reference:"quoted"|"recent"|"named",target?}. Use only listed tasks. Quoted and recent need a clear reference to that item; named needs exact target words from the current message.',
-  'If target or content is unclear: {kind:"personal_todo",action:"clarify",authority:{messageId,quote},intent:"add"|"complete"}. For other requests reply naturally; the service reports any saved change.',
+  'Reopen: same schema as complete but action:"reopen" and a completed task. Reopen requires owner confirmation.',
+  'If target or content is unclear: {kind:"personal_todo",action:"clarify",authority:{messageId,quote},intent:"add"|"complete"|"reopen"}. For other requests reply naturally; the service reports any saved change.',
+  'If personalTodos.pending.proposal exists, use action:"clarify" with the pending intent and exact current confirmation as authority only when the owner explicitly confirms it.',
 ].join('\n')
 
-type TodoRow = { id: string; title: string; version: number; status: 'active' | 'completed'; sourceMessageId: string; receiptMessageId: string | null; sourceSequence: number | null }
-export type PersonalTodoClarification = { intent: 'add' | 'complete'; authorizationMessageId: string }
+type TodoRow = { id: string; title: string; version: number; status: 'active' | 'completed'; sourceMessageId: string | null; receiptMessageId: string | null; sourceSequence: number | null }
+export type PersonalTodoClarification = { intent: 'add' | 'complete' | 'reopen'; authorizationMessageId: string; proposal?:
+  { action: 'add'; content: z.infer<typeof evidence> } | { action: 'complete' | 'reopen'; taskId: string; version: number } }
 export type PersonalTodoInventory = {
   tasks: { id: string; version: number }[]
   sources: string[]
@@ -42,6 +49,12 @@ export type PersonalTodoInventory = {
 }
 
 const normalized = (value: string) => value.normalize('NFKC').trim().toLowerCase().replace(/\s+/gu, ' ')
+const addConfirmation = /^(?:请)?确认添加(?:到个人待办)?[。！!]*$/u
+const completeConfirmation = /^(?:请)?确认完成(?:该待办)?[。！!]*$/u
+const reopenConfirmation = /^(?:请)?确认重开(?:该待办)?[。！!]*$/u
+export function isTodoProposalConfirmation(text: string) {
+  return addConfirmation.test(text.trim()) || completeConfirmation.test(text.trim()) || reopenConfirmation.test(text.trim())
+}
 const nonInstruction = /^(?:比如|例如|举例|请问?\s*(?:如何|怎么)|如何|怎么|我想知道|我想了解|what|how|whether|for example)/iu
 const withdrew = /(?:^|[，,。；;\n])\s*(?:但|不过|其实)?\s*(?:请|先|暂时)?\s*(?:别|不要|不用|不必|无需)\s*(?:记|存|添|加|列|建|标|改|设|打勾|创建|完成|操作)|\b(?:do not|don't|never)\s+(?:add|save|mark|create|complete)\b/iu
 const recentReference = /刚刚|刚才|方才|刚(?:记|加|建|存|登记|创建)|上一(?:条|个|项)|上(?:面|边)那|\b(?:just\s+(?:added|created|mentioned|saved)|previous|last\s+(?:to[ -]?do|item|task))\b/iu
@@ -142,7 +155,7 @@ function todos(s: ChatService, conversationId: string): TodoRow[] {
   return s.db.prepare(`SELECT task.id, task.version, task.status, json_extract(task.document,'$.title') AS title,
     json_extract(task.document,'$.sourceMessageId') AS sourceMessageId,
     json_extract(turn.document,'$.outputMessageId') AS receiptMessageId, source.sequence AS sourceSequence
-    FROM personal_work_tasks task JOIN chat_turns turn ON turn.id=task.source_turn_id
+    FROM personal_work_tasks task LEFT JOIN chat_turns turn ON turn.id=task.source_turn_id
     LEFT JOIN chat_messages source ON source.id=json_extract(task.document,'$.sourceMessageId') AND source.conversation_id=?
     WHERE task.owner_id=? AND task.status IN ('active','completed') AND json_extract(task.document,'$.personalTodo')=1
     ORDER BY task.updated_at DESC, task.id`).all(conversationId, s.c.actor.id) as TodoRow[]
@@ -174,7 +187,7 @@ function priorClarification(s: ChatService, turn: AgentTurn, sequence: number): 
     ownerMessage.senderContactId === s.human().id) return pending
 }
 
-export function todoInventory(s: ChatService, group: Conversation, turn: AgentTurn, input: TurnInput, currentText: string) {
+export function todoInventory(s: ChatService, group: Conversation, turn: AgentTurn, input: TurnInput, currentText: string, semanticTodo = false) {
   if (group.kind !== 'personal' || group.ownerMemberId !== s.c.actor.id || !input.assistantProjectEntry ||
     input.pageContext || input.fileSource || input.workTaskId || input.scheduledFollowupId || input.projectExecution ||
     input.intakeOutputLimitRecovery || input.continuous?.structuredSuppressed || input.skill || input.purpose ||
@@ -193,7 +206,7 @@ export function todoInventory(s: ChatService, group: Conversation, turn: AgentTu
   const command = normalized(currentText)
   const named = rows.filter(row => command.includes(normalized(row.title)) || command.includes(row.id))
   const tasks = [...new Set([...named, ...(quotedTask ? [quotedTask] : []), ...(recentTask ? [recentTask] : []), ...rows])].slice(0, 8)
-  const mayNeedContent = pending?.intent === 'add' || (todoObject.test(command) && addSignal.test(command))
+  const mayNeedContent = semanticTodo || pending?.intent === 'add' || (todoObject.test(command) && addSignal.test(command))
   const recent = mayNeedContent
     ? s.db.prepare("SELECT id FROM chat_messages WHERE conversation_id=? AND sequence<? AND json_extract(document,'$.senderContactId')=? ORDER BY sequence DESC LIMIT 4")
       .all(group.id, input.inputSequence, s.human().id).map(row => String(row.id))
@@ -222,7 +235,7 @@ function todoMessage(s: ChatService, turn: AgentTurn, input: TurnInput, value: z
   if (current ? message.origin === 'human' && message.senderContactId === s.human().id : readableDialogueMessage(s, value.messageId)) return message
 }
 
-export function applyTodoOutput(s: ChatService, turn: AgentTurn, input: TurnInput, output: PersonalTodoOutput): {
+export function applyTodoOutput(s: ChatService, turn: AgentTurn, input: TurnInput, output: PersonalTodoOutput, semanticTodo = false): {
   text: string
   taskId?: string
   replyTo?: string
@@ -236,50 +249,90 @@ export function applyTodoOutput(s: ChatService, turn: AgentTurn, input: TurnInpu
   const pending = inventory?.pending
   const continuing = pending?.intent === intent && authority && priorClarification(s, turn,
     s.projectedMessage(input.continuous?.messageIds[0] ?? turn.inputMessageId).sequence)?.authorizationMessageId === pending.authorizationMessageId
-  const explicit = explicitTodoAuthority(command, intent)
+  const explicit = intent !== 'reopen' && explicitTodoAuthority(command, intent)
+  const proposing = semanticTodo && !explicit && !continuing
+  const confirmation = intent === 'add' ? addConfirmation : intent === 'reopen' ? reopenConfirmation : completeConfirmation
+  const saveAddition = (content: string) => {
+    const task = createWork(s, { title: content.replace(/\s+/gu, ' ').slice(0, 200), goal: content, contactIds: [], agentContactId: null }, {
+      turnId: turn.id, conversationId: turn.conversationId, messageId: output.authority.messageId, personalTodo: true,
+    })
+    return { text: `已添加个人待办“${task.title}”。`, taskId: task.id }
+  }
+  if (continuing && pending.proposal && confirmation.test(command) && quote && command.includes(quote) && !disclaimsTodoWrite(currentTurnText(s, turn.id))) {
+    const proposal = pending.proposal
+    if (proposal.action === 'add') {
+      const content = readableDialogueMessage(s, proposal.content.messageId)
+      if (content && !isMessageRetracted(s, proposal.content.messageId) && content.text?.includes(proposal.content.quote)) return saveAddition(proposal.content.quote)
+    } else {
+      const task = todos(s, turn.conversationId).find(row => row.id === proposal.taskId && row.version === proposal.version)
+      if (task && task.status === (proposal.action === 'reopen' ? 'completed' : 'active')) {
+        const changed = proposal.action === 'reopen' ? reopenPersonalTodo(s, task.id, proposal.version) : completePersonalTodo(s, task.id, proposal.version)
+        return { text: `“${changed.title}”${proposal.action === 'reopen' ? '已重新打开。' : '已标为完成。'}`, replyTo: task.sourceSequence !== null ? task.receiptMessageId ?? undefined : undefined }
+      }
+    }
+    return { text: '这条待办的信息已变化，请重新核对。' }
+  }
+  const propose = (proposal: NonNullable<PersonalTodoClarification['proposal']>, title: string) => ({
+    text: intent === 'add' ? `要把“${title}”添加到个人待办吗？请回复“确认添加”。` : intent === 'reopen' ? `要把“${title}”重新打开吗？请回复“确认重开”。` : `要把“${title}”标为完成吗？请回复“确认完成”。`,
+    clarification: { intent, authorizationMessageId: output.authority.messageId, proposal },
+  })
   const clarify = () => ({
-    text: intent === 'add' ? '要加到个人待办的是哪件事？' : '你要完成哪条个人待办？可以直接告诉我事项名称。',
+    text: intent === 'add' ? '要加到个人待办的是哪件事？' : intent === 'reopen' ? '你要重新打开哪条已完成的个人待办？可以直接告诉我事项名称。' : '你要完成哪条个人待办？可以直接告诉我事项名称。',
     ...((explicit || continuing) ? { clarification: { intent, authorizationMessageId: continuing ? pending.authorizationMessageId : output.authority.messageId } } : {}),
   })
   const turnText = unquotedOwnerText(currentTurnText(s, turn.id))
-  if (!inventory || !quote || !command.includes(quote) || nonInstruction.test(command) || disclaimsTodoWrite(turnText) || (!explicit && !continuing) ||
+  if (!inventory || !quote || !command.includes(quote) || nonInstruction.test(command) || disclaimsTodoWrite(turnText) || (!explicit && !continuing && !proposing) ||
+    (proposing && !authority) || (continuing && pending.proposal && !explicit) ||
     (continuing && !explicit && (/[？?]/u.test(command) || advisoryQuestion.test(command) ||
       /^(?:算了|不用了|别了|先不|往后再|取消|never mind|no thanks|cancel)/iu.test(command)))) {
     return { text: '我还没有修改个人待办。你可以直接告诉我要添加或完成哪一项。' }
   }
   if (output.action === 'clarify') return clarify()
   if (output.action === 'add') {
-    if ((!explicit && !(continuing && output.content.messageId === output.authority.messageId)) ||
+    if ((!explicit && !proposing && !(continuing && output.content.messageId === output.authority.messageId)) ||
       !todoMessage(s, turn, input, output.content, inventory)) return clarify()
     const goal = output.content.quote
-    const title = goal.replace(/\s+/gu, ' ').slice(0, 200)
-    const task = createWork(s, { title, goal, contactIds: [], agentContactId: null }, {
-      turnId: turn.id, conversationId: turn.conversationId, messageId: output.authority.messageId, personalTodo: true,
-    })
-    return { text: `已添加个人待办“${task.title}”。`, taskId: task.id }
+    if (proposing) return propose({ action: 'add', content: output.content }, goal)
+    return saveAddition(goal)
   }
 
   const candidate = inventory.tasks.find(task => task.id === output.taskId)
   const rows = todos(s, turn.conversationId)
   const task = rows.find(row => row.id === output.taskId)
-  if (!candidate || !task || (!explicit && !(continuing && output.reference === 'named'))) return clarify()
+  if (!candidate || !task || (!explicit && !proposing && !(continuing && output.reference === 'named'))) return clarify()
+  const desiredStatus = output.action === 'reopen' ? 'completed' : 'active'
+  const alone = task.sourceSequence !== null && rows.filter(row => row.status === desiredStatus &&
+    row.sourceSequence !== null && row.sourceSequence >= input.inputSequence - 20).length <= 1
+  const isRecent = task.id === inventory.recentTaskId && task.id === recentTodo(rows,input.inputSequence)?.id
+  const target = output.target && normalized(output.target)
+  const namedMatches = target && normalized(authority!.text!).includes(target) ? rows.filter(row => normalized(row.title).includes(target) || normalized(row.id) === target) : []
+  const matchesNamed = namedMatches.length === 1 && namedMatches[0]!.id === task.id
+  const quoted = quotedMessage(s, turn)
+  const isQuoted = task.id === inventory.quotedTaskId && !!quoted && (task.receiptMessageId === quoted || task.sourceMessageId === quoted)
+  const suggest = () => task.status === desiredStatus && candidate.version === task.version
+    ? propose({ action: output.action, taskId: task.id, version: task.version }, task.title) : clarify()
+  if (!output.reference) {
+    // Missing model reference can produce a confirmation of an unambiguous
+    // visible item, but cannot authorize completion or reopening on its own.
+    return semanticTodo && (isQuoted || matchesNamed || alone && isRecent) ? suggest() : clarify()
+  }
   if (output.reference === 'quoted') {
-    const quoted = quotedMessage(s, turn)
-    if (task.id !== inventory.quotedTaskId || !quoted || (task.receiptMessageId !== quoted && task.sourceMessageId !== quoted)) return clarify()
+    if (!isQuoted) return clarify()
   }
   if (output.reference === 'recent') {
-    const alone = task.sourceSequence !== null && rows.filter(row => row.status === 'active' &&
-      row.sourceSequence !== null && row.sourceSequence >= input.inputSequence - 20).length <= 1
-    if (task.id !== inventory.recentTaskId || task.id !== recentTodo(rows, input.inputSequence)?.id ||
-      (!recentReference.test(command) && !(alone && localReference.test(command)))) return clarify()
+    if (!isRecent) return clarify()
+    if (!recentReference.test(command) && !(alone && localReference.test(command))) {
+      return semanticTodo && alone ? suggest() : clarify()
+    }
   }
   if (output.reference === 'named') {
-    const target = output.target && normalized(output.target)
-    if (!target || !normalized(authority!.text!).includes(target)) return clarify()
-    if (!explicit && normalized(command).replace(/^(?:就(?:是)?|选|是)\s*/u, '').replace(/(?:那|这)(?:一)?(?:条|个|项)$|[。.!！]$/gu, '').trim() !== target) return clarify()
-    const matches = rows.filter(row => normalized(row.title).includes(target) || normalized(row.id) === target)
-    if (matches.length !== 1 || matches[0]!.id !== task.id) return clarify()
+    if (!target || !matchesNamed) {
+      const matchesTask = !!target && (normalized(task.title).includes(target) || normalized(task.id) === target)
+      return semanticTodo && matchesTask && alone && isRecent ? suggest() : clarify()
+    }
+    if (!explicit && !proposing && normalized(command).replace(/^(?:就(?:是)?|选|是)\s*/u, '').replace(/(?:那|这)(?:一)?(?:条|个|项)$|[。.!！]$/gu, '').trim() !== target) return clarify()
   }
+  if (proposing || output.action==='reopen') return suggest()
   try {
     const completed = completePersonalTodo(s, task.id, candidate.version)
     return { text: `“${completed.title}”已标为完成。`, replyTo: task.sourceSequence !== null ? task.receiptMessageId ?? undefined : undefined }

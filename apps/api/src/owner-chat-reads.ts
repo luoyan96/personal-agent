@@ -1,9 +1,9 @@
-import { AssistantMemory, AssistantTopicWithEntries, type AgentTurn, type AgentTurnActivity } from '@research-agent-platform/contracts'
+import { AssistantMemory, AssistantTopicWithEntries, type AgentTurn, type AgentTurnActivity, type ResearchCitation } from '@research-agent-platform/contracts'
 import { z } from 'zod'
 import type { ChatService, TurnInput } from './chat.js'
 import { hash } from './auth.js'
 import { ApiError, fail } from './errors.js'
-import { contextTerms, relatedScore } from './dialogue-context.js'
+import { contextTerms, legacyOwnerReadFallback, relatedScore } from './dialogue-context.js'
 import { assistantPreferenceView, listPersonalPreferences, preferenceSourceCurrent } from './personal-preferences.js'
 import { relationshipSourceSuppressed, topicRelationshipSourcesCurrent } from './assistant-relationship-memory.js'
 import { handleAssistantMemory } from './assistant-memories.js'
@@ -21,6 +21,7 @@ export const OwnerReadRequest = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('search_memories'), query }),
   z.strictObject({ kind: z.literal('search_topics'), query }),
   z.strictObject({ kind: z.literal('search_history'), query }),
+  z.strictObject({ kind: z.literal('search_library'), query }),
   z.strictObject({ kind: z.literal('read_topic'), id }),
   z.strictObject({ kind: z.literal('search_tasks'), query }),
   z.strictObject({ kind: z.literal('read_task'), id, scope }),
@@ -30,14 +31,14 @@ export const OwnerReadRequest = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('read_deliveries'), id, scope }),
 ])
 export type OwnerReadRequest = z.infer<typeof OwnerReadRequest>
-export type OwnerReadSource = { kind: string; id: string; version: number | null; fingerprint?: string }
+export type OwnerReadSource = { kind: string; id: string; version: number | null; fingerprint?: string; citation?: ResearchCitation; bindingVersion?: number }
 export type OwnerReadReceipt = { request: OwnerReadRequest; sources: OwnerReadSource[]; fingerprint: string }
 export type OwnerReadResult = OwnerReadReceipt & { data: unknown }
 
 export const ownerReadCatalog = [
   'Read-only requests are strict JSON objects with kind and only the listed fields. query is a short keyword string (empty means recent records).',
   'search_memories(query): confirmed owner memories. search_topics(query): current and historical topic indexes. read_topic(id): current recorded version and active/resolved entries.',
-  'search_history(query): earlier readable owner messages in this private conversation. search_tasks(query): authorized personal and team task summaries and owned plans.',
+  'search_history(query): earlier readable owner messages in this private conversation. search_library(query): extracted text candidates from the owner\'s library collections bound to this assistant. search_tasks(query): authorized personal and team task summaries and owned plans.',
   'read_task(id,scope): current authoritative task status and permitted detail. scope is personal or lab. read_plan(id): owned plan detail.',
   'search_task_chains(query): authorized task chain indexes. read_task_chain(id,beforeSeq?): recorded actions, possibly incomplete, with a cursor for older points.',
   'read_deliveries(id,scope): task delivery summaries and review decisions/comments. Personal work exposes the currently recorded result only.',
@@ -46,6 +47,7 @@ export const ownerReadCatalog = [
 export const ownerReadProgress: Record<OwnerReadRequest['kind'], AgentTurnActivity> = {
   search_memories: 'memory', search_topics: 'topics', read_topic: 'topics',
   search_history: 'history', search_tasks: 'tasks', read_task: 'tasks',
+  search_library: 'memory',
   read_plan: 'tasks', search_task_chains: 'tasks', read_task_chain: 'tasks',
   read_deliveries: 'delivery',
 }
@@ -85,18 +87,24 @@ function fitRecords<T>(values: readonly T[], maxBytes: number, maxItems: number)
   }
   return selected
 }
-function ranked(records: RecordRead[], query: string, scanOmitted = false): ReadData {
-  const matches = records.map(record => ({ record, score: query ? relatedScore(JSON.stringify(record.value), query) : 1 }))
-    .filter(match => match.score > 0).sort((a, b) => b.score - a.score)
+function ranked(records: RecordRead[], query: string, scanOmitted = false, semantic = false): ReadData {
+  const scored = records.map(record => ({ record, score: query ? relatedScore(JSON.stringify(record.source.kind === 'personal_task' || record.source.kind === 'lab_task' ? taskStatusMeaning(record.value) : record.value), query) : 1 }))
+  const matches = scored.filter(match => match.score > 0).sort((a, b) => b.score - a.score)
+  // Keep a few nonlexical candidates even when the query contains generic words
+  // that happen to match other records. The answer model screens all candidates
+  // for semantic relevance, using the actual request and surrounding dialogue.
+  const unrelated = semantic ? scored.filter(match => match.score === 0) : []
+  const lexicalLimit = itemLimit - Math.min(3, unrelated.length)
+  const candidates = [...matches.slice(0, lexicalLimit), ...unrelated, ...matches.slice(lexicalLimit)]
   const selected: RecordRead[] = []
   let bytes = 0
-  for (const { record } of matches) {
+  for (const { record } of candidates) {
     const size = Buffer.byteLength(JSON.stringify(record.value), 'utf8')
     if (selected.length >= itemLimit || bytes + size > resultBytes) continue
     selected.push(record)
     bytes += size
   }
-  return { data: { state: 'available', records: selected.map(record => record.value), limited: scanOmitted || selected.length < matches.length }, sources: selected.map(record => ({ ...record.source, fingerprint: hash(JSON.stringify(record.value)) })) }
+  return { data: { state: 'available', records: selected.map(record => record.value), limited: scanOmitted || selected.length < candidates.length, ...(semantic && query ? { selection: 'semantic_candidates' } : {}) }, sources: selected.map(record => ({ ...record.source, fingerprint: hash(JSON.stringify(record.value)) })) }
 }
 
 function ownerScope(s: ChatService, turn: AgentTurn, input: TurnInput) {
@@ -114,7 +122,9 @@ function messageCurrent(s: ChatService, messageId: string) {
   // Do not traverse model answers from other multi-step turns as original sources.
   const row = s.db.prepare(`SELECT m.document, t.request_json FROM chat_messages m LEFT JOIN chat_turns t
     ON t.id=json_extract(m.document,'$.turnId') WHERE m.id=?`).get(messageId)
-  if (!row || (JSON.parse(String(row.document)).origin === 'model' && row.request_json && JSON.parse(String(row.request_json)).ownerReadReceipts?.length)) return false
+  if (!row) return false
+  const message = JSON.parse(String(row.document))
+  if (legacyOwnerReadFallback(message) || (message.origin === 'model' && row.request_json && JSON.parse(String(row.request_json)).ownerReadReceipts?.length)) return false
   return visible(() => s.projectedMessage(messageId)) !== undefined
 }
 
@@ -148,7 +158,7 @@ function memories(s: ChatService, query: string): ReadData {
     value: memoryValue(s, value),
     source: source('memory', value),
   }))
-  return ranked(records, query, rows.length > scanLimit)
+  return ranked(records, query, rows.length > scanLimit, true)
 }
 
 function topicCurrent(s: ChatService, assistantId: string, id: string) {
@@ -190,11 +200,13 @@ function topics(s: ChatService, assistantId: string, query: string): ReadData {
   const rows = s.db.prepare(`SELECT id FROM assistant_topics WHERE owner_id=? AND assistant_id=?
     AND (?='' OR EXISTS(SELECT 1 FROM json_each(?) term WHERE instr(lower(title||' '||summary),term.value)>0))
     ORDER BY last_active_at DESC,id DESC LIMIT ?`).all(s.c.actor.id, assistantId, query, queryTerms(query), scanLimit + 1)
-  const records = rows.slice(0, scanLimit).flatMap(row => {
-    const value = topicCurrent(s, assistantId, String(row.id))
+  const recent = query ? s.db.prepare(`SELECT id FROM assistant_topics WHERE owner_id=? AND assistant_id=? ORDER BY last_active_at DESC,id DESC LIMIT ?`).all(s.c.actor.id, assistantId, scanLimit + 1) : []
+  const ids = new Set([...rows.slice(0, scanLimit), ...recent.slice(0, scanLimit)].map(row => String(row.id)))
+  const records = [...ids].flatMap(id => {
+    const value = topicCurrent(s, assistantId, id)
     return value ? [{ value, source: source('topic', value) }] : []
   })
-  return ranked(records, query, rows.length > scanLimit)
+  return ranked(records, query, rows.length > scanLimit || recent.length > scanLimit, true)
 }
 
 function topic(s: ChatService, assistantId: string, id: string): ReadData {
@@ -209,11 +221,13 @@ function history(s: ChatService, turn: AgentTurn, input: TurnInput, query: strin
   const rows = s.db.prepare(`SELECT id FROM chat_messages WHERE conversation_id=? AND sequence<? AND json_extract(document,'$.origin')='human'
     AND json_extract(document,'$.senderContactId')=? AND (?='' OR EXISTS(SELECT 1 FROM json_each(?) term WHERE instr(lower(json_extract(document,'$.text')),term.value)>0))
     ORDER BY sequence DESC LIMIT ?`).all(turn.conversationId, input.inputSequence, s.human().id, query, queryTerms(query), scanLimit + 1)
-  return ranked(rows.slice(0, scanLimit).flatMap(row => {
-    const id = String(row.id)
+  const recent = query ? s.db.prepare(`SELECT id FROM chat_messages WHERE conversation_id=? AND sequence<? AND json_extract(document,'$.origin')='human'
+    AND json_extract(document,'$.senderContactId')=? ORDER BY sequence DESC LIMIT ?`).all(turn.conversationId, input.inputSequence, s.human().id, scanLimit + 1) : []
+  const ids = new Set([...rows.slice(0, scanLimit), ...recent.slice(0, scanLimit)].map(row => String(row.id)))
+  return ranked([...ids].flatMap(id => {
     const value = historyMessage(s, turn, input, id)
     return value ? [{ value, source: source('message', { id, version: 1 }) }] : []
-  }), query, rows.length > scanLimit)
+  }), query, rows.length > scanLimit || recent.length > scanLimit, true)
 }
 
 function historyMessage(s: ChatService, turn: AgentTurn, input: TurnInput, id: string) {
@@ -224,12 +238,45 @@ function historyMessage(s: ChatService, turn: AgentTurn, input: TurnInput, id: s
   return { id, sequence: message.sequence, createdAt: message.createdAt, text: clip(message.text, 900) }
 }
 
+function librarySearch(s: ChatService, turn: AgentTurn, query: string): ReadData {
+  const library = new ResearchLibraryService(s.db, s.c.actor)
+  const { bindingVersion, excerpts } = library.semanticAgentCandidates(turn.agentContactId, query)
+  const records = fitRecords(excerpts, resultBytes, itemLimit)
+  return {
+    data: { state: 'available', records, selection: 'semantic_candidates', limited: true, limitation: 'Bounded extracted passages only. Cite the actual filename and page when relying on a passage. Original-only assets and whole documents have not been read.' },
+    sources: records.map(record => {
+      const { citation } = record
+      return { kind: 'library_excerpt', id: `${citation.sourceId}:${citation.pageNumber}:${citation.start}:${citation.end}`, version: citation.version, citation, bindingVersion, fingerprint: hash(JSON.stringify(record)) }
+    }),
+  }
+}
+
 function personalTask(s: ChatService, id: string, detail = false) {
   const task = visible(() => personalWork(s, id))
   if (!task) return undefined
   if (task.sourceMessageId && !messageCurrent(s, task.sourceMessageId)) return undefined
   const common = { id, scope: 'personal', title: task.title, status: task.status, version: task.version, summaryOnly: task.summaryOnly, updatedAt: task.updatedAt }
   return detail && !task.summaryOnly ? { ...common, goal: clip(task.goal), notes: clip(task.notes), dueDate: task.dueDate, personalTodo: task.personalTodo, owner: task.owner.displayName } : common
+}
+
+const personalTaskStatus = {
+  proposed: '草稿，等待确认', ready: '已确认，未完成，等待执行', running: '正在执行，未完成',
+  blocked: '未完成，当前受阻', awaiting_review: '已提交，等待验收', completed: '已完成', cancelled: '已取消',
+}
+const teamTaskStatus = {
+  unassigned: '尚未分配', awaiting_acceptance: '等待负责人接受', ready: '已分配，未完成，等待开始',
+  in_progress: '正在执行，未完成', blocked: '未完成，当前受阻', in_review: '已提交，等待评审',
+  changes_requested: '未完成，等待修改', completed: '已完成', cancelled: '已取消',
+}
+
+function taskStatusMeaning(record: object) {
+  if (!('scope' in record) || !('status' in record)) return record
+  if (record.scope === 'personal') {
+    const status = record.status as keyof typeof personalTaskStatus
+    const activeTodo = 'personalTodo' in record && record.personalTodo === true && status === 'ready'
+    return { ...record, statusMeaning: activeTodo ? '本人未完成的待办，等待执行，仍在待执行清单中。' : personalTaskStatus[status], ...(activeTodo ? { pendingExecution: true } : {}) }
+  }
+  return record.scope === 'lab' ? { ...record, statusMeaning: teamTaskStatus[record.status as keyof typeof teamTaskStatus] } : record
 }
 
 function labTask(s: ChatService, id: string, detail = false) {
@@ -343,6 +390,7 @@ function read(s: ChatService, turn: AgentTurn, input: TurnInput, request: OwnerR
     case 'search_memories': return memories(s, request.query)
     case 'search_topics': return topics(s, turn.agentContactId, request.query)
     case 'search_history': return history(s, turn, input, request.query)
+    case 'search_library': return librarySearch(s, turn, request.query)
     case 'read_topic': return topic(s, turn.agentContactId, request.id)
     case 'search_tasks': return tasks(s, request.query)
     case 'read_task': {
@@ -362,7 +410,16 @@ export function executeOwnerRead(s: ChatService, turn: AgentTurn, input: TurnInp
   const { data, sources } = read(s, turn, input, request)
   // Only identifiers, versions and a digest persist. The actual text is never
   // written to turn diagnostics or a second copy of the source records.
-  return { request, sources, data, fingerprint: hash(JSON.stringify({ data, sources })) }
+  const fingerprint = hash(JSON.stringify({ data, sources }))
+  // Annotate the existing authoritative task projection without changing its
+  // source fingerprints or invalidating earlier receipts for unchanged tasks.
+  if (data && typeof data === 'object') {
+    if (request.kind === 'search_tasks' && 'records' in data && Array.isArray(data.records))
+      return { request, sources, data: { ...data, records: data.records.map(taskStatusMeaning) }, fingerprint }
+    if (request.kind === 'read_task' && 'record' in data && data.record && typeof data.record === 'object')
+      return { request, sources, data: { ...data, record: taskStatusMeaning(data.record) }, fingerprint }
+  }
+  return { request, sources, data, fingerprint }
 }
 
 function selectedSource(s: ChatService, turn: AgentTurn, input: TurnInput, ref: OwnerReadSource) {
@@ -370,6 +427,15 @@ function selectedSource(s: ChatService, turn: AgentTurn, input: TurnInput, ref: 
     case 'memory': return memory(s, ref.id)
     case 'topic': return topicCurrent(s, turn.agentContactId, ref.id)
     case 'message': return historyMessage(s, turn, input, ref.id)
+    case 'library_excerpt': {
+      const citation = ref.citation
+      if (!citation || !ref.bindingVersion) return undefined
+      return visible(() => {
+        const library = new ResearchLibraryService(s.db, s.c.actor)
+        library.validateSnapshot({ agentId: turn.agentContactId, bindingVersion: ref.bindingVersion!, collections: [{ id: citation.collectionId, version: citation.collectionVersion }], citations: [citation] })
+        return library.excerpt(citation.sourceId, citation.version, citation.pageNumber, citation.start, citation.end)
+      })
+    }
     case 'personal_task': return personalTask(s, ref.id, true)
     case 'lab_task': return labTask(s, ref.id, true)
     case 'plan': {

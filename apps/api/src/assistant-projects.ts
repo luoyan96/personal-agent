@@ -138,14 +138,17 @@ function ownerProjectTurn(s:ChatService,row:Row,source:ProjectOwnerTurn) {
 }
 function projectOwnerAuthorization(s:ChatService,row:Row,source:ProjectOwnerTurn,commitmentId?:string) {
  const {message,input}=ownerProjectTurn(s,row,source)
- if(!source.authorizationMessageId||source.authorizationMessageId===message.id)return {message,input,authorization:message}
+ if(!source.authorizationMessageId||source.authorizationMessageId===message.id)return {message,input,authorization:message,semanticIntent:undefined}
  const saved=s.db.prepare('SELECT document,request_json,conversation_id FROM chat_turns WHERE id=? AND owner_id=?').get(source.clarificationTurnId??'',s.c.actor.id)
  const savedInput=saved&&decode<TurnInput&{assistantContinuationResolved?:string}>(saved.request_json),clarification=savedInput?.assistantContinuation
  const document=saved&&decode<{inputMessageId:string;outputMessageId:string|null;status:string}>(saved.document)
  if(!saved||saved.conversation_id!==row.conversation_id||savedInput?.assistantContinuationResolved!==message.id||document?.status!=='succeeded'||!document.outputMessageId||isMessageRetracted(s,document.outputMessageId)||clarification?.requestMessageId!==source.authorizationMessageId||!clarification.options.some(option=>option.kind==='project'&&option.id===row.id&&(!commitmentId||!option.commitmentId||option.commitmentId===commitmentId)))fail('FORBIDDEN')
  const authorization=s.projectedMessage(source.authorizationMessageId),prompt=s.projectedMessage(document.outputMessageId)
  if(authorization.origin!=='human'||authorization.senderContactId!==message.senderContactId||authorization.conversationId!==message.conversationId||prompt.origin!=='service'||prompt.conversationId!==message.conversationId||authorization.sequence>=prompt.sequence||prompt.sequence>=message.sequence||isMessageRetracted(s,authorization.id))fail('FORBIDDEN')
- return {message,input,authorization}
+ const selected=clarification.selected
+ if(clarification.semantic&&(selected?.kind!=='project'||selected.id!==row.id||commitmentId&&selected.commitmentId&&selected.commitmentId!==commitmentId))fail('FORBIDDEN')
+ const semanticIntent=clarification.semantic?clarification.intent:undefined
+ return {message,input,authorization,semanticIntent}
 }
 function commitmentResumeMode(s:ChatService,row:Row):ProjectResumeMode|null {
  if(row.kind==='human')return ['blocked','waiting'].includes(String(row.status))?'input':null
@@ -165,9 +168,9 @@ function denyProjectFollowups(db:DatabaseSync,projectId:string,at:string){
 }
 
 export function stopAssistantProjectFollowup(s:ChatService,id:string,source:ProjectOwnerTurn,now=Date.now()) {
- const row=projectRow(s,id),messages=projectSource(s,row),{message,authorization}=projectOwnerAuthorization(s,row,source)
+ const row=projectRow(s,id),messages=projectSource(s,row),{message,authorization,semanticIntent}=projectOwnerAuthorization(s,row,source)
  const text=unquotedOwnerText(authorization.text??'')
- if(!stopTracking.test(text)||discussionLead.test(text)||/[？?]\s*$/u.test(text))fail('FORBIDDEN')
+ if((semanticIntent?semanticIntent!=='stop':!stopTracking.test(text))||discussionLead.test(text)||/[？?]\s*$/u.test(text))fail('FORBIDDEN')
  if(!trackingAllowed(s,row,messages))return {project:assistantProject(s,id),stopped:false}
  const at=new Date(now).toISOString()
  event(s,id,null,'tracking-stopped','tracking_stopped',{authorizationMessageId:authorization.id},at,message.id)
@@ -236,7 +239,7 @@ export function assistantProjectEntryState(s:ChatService,id?:string) {
 export function resolveAssistantProjectDecision(s:ChatService,id:string,source:ProjectOwnerTurn,resolution:{commitmentId:string;instructions:string;authorizationEvidence:string;mode?:ProjectResumeMode;authorizationMessageId?:string;clarificationTurnId?:string},now=Date.now()) {
  const row=projectRow(s,id),at=new Date(now).toISOString()
  projectSource(s,row)
- const {message,input,authorization}=projectOwnerAuthorization(s,row,{...source,authorizationMessageId:source.authorizationMessageId??resolution.authorizationMessageId,clarificationTurnId:source.clarificationTurnId??resolution.clarificationTurnId},resolution.commitmentId)
+ const {message,input,authorization,semanticIntent}=projectOwnerAuthorization(s,row,{...source,authorizationMessageId:source.authorizationMessageId??resolution.authorizationMessageId,clarificationTurnId:source.clarificationTurnId??resolution.clarificationTurnId},resolution.commitmentId)
  if(s.db.prepare('SELECT 1 FROM assistant_project_events WHERE project_id=? AND event_key=?').get(id,`owner-decision:${source.turnId}`))return assistantProject(s,id)
  const work=s.db.prepare('SELECT status FROM personal_work_tasks WHERE id=?').get(row.work_task_id!)!
  if(source.turnId===row.source_turn_id||work.status!=='active'||!['active','blocked','awaiting_review'].includes(String(row.status)))fail('INVALID_STATE')
@@ -251,7 +254,7 @@ export function resolveAssistantProjectDecision(s:ChatService,id:string,source:P
  const validQuote=!!evidence&&authorization.text?.includes(evidence)&&quote&&ownerText.includes(quote)&&!/[？?]\s*$/u.test(quote)
  if(!validQuote&&!(fileId&&!evidence&&authorization.id===message.id))fail('FORBIDDEN')
  if(discussionLead.test(ownerText)||denyTracking.test(ownerText)||denyContinuing.test(ownerText))fail('FORBIDDEN')
- if(mode==='retry'&&!continuing.test(quote)||mode==='input'&&!fileId&&bareContinuation.test(quote.replace(continuing,'')))fail('INVALID_STATE')
+ if(semanticIntent&&semanticIntent!=='continue'||mode==='retry'&&!semanticIntent&&!continuing.test(quote)||mode==='input'&&!fileId&&bareContinuation.test(quote.replace(continuing,'')))fail('INVALID_STATE')
  if(fileId)requireProjectReadableFile(s,fileId,message.conversationId)
  const doc=decode<CommitmentDocument>(commitment.document),projectDoc=decode<Input>(row.document)
  if(doc.kind==='human'&&evaluateHumanCommitment(s,actionContext(row),commitmentContext(commitment),now).status==='completed')fail('INVALID_STATE')

@@ -84,9 +84,9 @@ export function rankedAssistantCandidates(s:ChatService,text:string){
  return assistantCandidates(s).map(candidate=>{const role=(candidate.displayName+' '+candidate.profile.introduction+' '+candidate.profile.capabilityDescription).toLocaleLowerCase();return {candidate,score:[...tokens].filter(t=>role.includes(t)).length}}).sort((a,b)=>b.score-a.score||a.candidate.id.localeCompare(b.candidate.id)).map(v=>v.candidate)
 }
 export class AssistantBudgetError extends Error {}
-export function delegateWork(s:ChatService,turn:AgentTurn,input:TurnInput,choice:z.infer<typeof PersonalAssistantOutput>&{kind:'delegate'},used:{tokens:number;seconds:number}){
+export function delegateWork(s:ChatService,turn:AgentTurn,input:TurnInput,choice:z.infer<typeof PersonalAssistantOutput>&{kind:'delegate'},used:{tokens:number;seconds:number},semanticDelegation=false){
  const budget={maxTokens:input.budget.maxTokens-used.tokens,maxSeconds:Math.floor(input.budget.maxSeconds-used.seconds)};if(budget.maxTokens<64||budget.maxSeconds<1)throw new AssistantBudgetError()
- if(input.assistantMode!=='coordinate'||input.context.length||input.fileSource||input.externalAgent||input.skill)fail('FORBIDDEN')
+ if((input.assistantMode!=='coordinate'&&!semanticDelegation)||input.context.length||input.fileSource||input.externalAgent||input.skill)fail('FORBIDDEN')
  requireProjectTextExecutor(s,turn.agentContactId)
  const original=s.projectedMessage(turn.inputMessageId),request=currentTurnText(s,turn.id)
  if(original.origin!=='human'||original.senderContactId!==s.human().id)fail('FORBIDDEN')

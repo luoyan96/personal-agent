@@ -15,6 +15,7 @@ import {TopicCuratorWorker} from '../src/topic-curator-worker.js'
 import {extendContinuous,startContinuous} from '../src/continuous-chat.js'
 import {arxivRecommendationRequest, parseArxivRecommendations, type ArxivSearch} from '../src/arxiv-recommendations.js'
 import type {ModelCall,ModelInput,ModelResult} from '../src/execution-worker.js'
+import {ownerReadProtocolOverhead} from '../src/owner-chat-loop.js'
 import {DatabaseSync} from 'node:sqlite'
 
 const clean:(()=>unknown|Promise<unknown>)[]=[]
@@ -70,6 +71,80 @@ function captureChatLogs() {
  clean.push(()=>log.mockRestore())
  return log
 }
+
+describe('semantic owner routing', {timeout: 20000}, () => {
+ it('classifies a natural request first and accounts for both model calls in one attempt', async () => {
+  const s = await setup({ownerPrompt:true})
+  const requested = await s.send('那个数据筛选的口径，到底定的是哪一种？')
+  const events: string[] = []
+  const route: ModelCall = async (input, _signal, credential) => {
+   events.push('route')
+   expect(input.reasoningEffort).toBe('off')
+   expect(credential.apiKey).toBe('synthetic-no-live-key')
+   expect(JSON.parse(input.prompt).currentRequest).toContain('数据筛选')
+   expect(s.db.prepare('SELECT status FROM chat_turns WHERE id=?').get(requested.turn.id)?.status).toBe('running')
+   return result(JSON.stringify({kind:'read',query:'数据筛选口径'}), {inputTokens:300,outputTokens:20})
+  }
+  const answer: ModelCall = async (input) => {
+   events.push('answer')
+   expect(input.ownerReadSchema).toBeDefined()
+   return result(JSON.stringify({kind:'answer',answer:'我们需要核对原始记录。'}), {inputTokens:400,outputTokens:30})
+  }
+  expect(await new ChatWorker(s.db,s.config,answer,undefined,()=>Date.now()+10000,undefined,route).tick()).toBe(true)
+  expect(events).toEqual(['route','answer'])
+  const final=await s.turn(requested.turn.id)
+  expect(final).toMatchObject({status:'succeeded',usage:{inputTokens:700,outputTokens:50},budget:{maxTokens:16000,maxSeconds:90},remainingBudget:{maxTokens:15250}})
+  expect(s.count('chat_attempts')).toBe(1)
+  const metadata=JSON.parse(String(s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(requested.turn.id)!.request_json))
+  expect(metadata.ownerSemanticRouteDiagnostic).toMatchObject({status:'routed',kind:'read',inputTokens:300,outputTokens:20})
+  expect(metadata.modelInputDiagnostic.budgetMaxTokens).toBe(15680)
+ })
+
+ it('fails safely on an invalid route and preserves actual usage', async () => {
+  const s = await setup({ownerPrompt:true})
+  const requested = await s.send('给我记一个待办，明天检查数据。')
+  const answer=vi.fn<ModelCall>(async()=>result('must not dispatch'))
+  const route:ModelCall=async()=>result(JSON.stringify({kind:'todo',extra:'arbitrary operation'}))
+  expect(await new ChatWorker(s.db,s.config,answer,undefined,()=>Date.now()+10000,undefined,route).tick()).toBe(true)
+  expect(answer).not.toHaveBeenCalled()
+  expect(await s.turn(requested.turn.id)).toMatchObject({status:'failed',failure:'INVALID_MODEL_OUTPUT',usage:{inputTokens:100,outputTokens:100}})
+  expect(s.count('personal_work_tasks')).toBe(0)
+ })
+
+ it('preserves classifier usage and never dispatches after cancellation during the classifier call', async () => {
+  const s = await setup({ownerPrompt:true})
+  const requested = await s.send('帮忙接手那份材料。')
+  let entered!:()=>void, release!:()=>void
+  const ready=new Promise<void>(resolve=>{entered=resolve}), hold=new Promise<void>(resolve=>{release=resolve})
+  const answer=vi.fn<ModelCall>(async()=>result('must not dispatch'))
+  const route:ModelCall=async()=>{entered();await hold;return result(JSON.stringify({kind:'collaborate'}))}
+  const run=new ChatWorker(s.db,s.config,answer,undefined,()=>Date.now()+10000,undefined,route).tick()
+  await ready
+  const cancelled=await s.call('cancelChatTurn',{expectedVersion:(await s.turn(requested.turn.id)).version},requested.turn.id)
+  expect(cancelled.status).toBe(200)
+  release()
+  expect(await run).toBe(true)
+  expect(answer).not.toHaveBeenCalled()
+  expect(await s.turn(requested.turn.id)).toMatchObject({status:'cancelled',usage:{inputTokens:100,outputTokens:100}})
+ })
+
+ it('fences a withdrawn prior owner message before using its classification', async () => {
+  const s=await setup({ownerPrompt:true})
+  const prior=await s.send('合成口径A是独立样本分析。')
+  await s.tick(async()=>result('收到。'))
+  const requested=await s.send('那一项之后如何处理？')
+  const answer=vi.fn<ModelCall>(async()=>result('must not dispatch'))
+  const route:ModelCall=async input=>{
+   expect(JSON.parse(input.prompt).recentOwnerDialogue).toEqual(expect.arrayContaining([expect.objectContaining({id:prior.message.id,text:expect.stringContaining('合成口径A')})]))
+   const withdrawn=await s.call('withdrawChatMessage',{expectedVersion:1},s.own.conversation.id,0,randomUUID(),undefined,prior.message.id)
+   expect(withdrawn.status).toBe(200)
+   return result(JSON.stringify({kind:'read'}))
+  }
+  expect(await new ChatWorker(s.db,s.config,answer,undefined,()=>Date.now()+10000,undefined,route).tick()).toBe(true)
+  expect(answer).not.toHaveBeenCalled()
+  expect(await s.turn(requested.turn.id)).toMatchObject({status:'cancelled',failure:'INPUT_CHANGED',usage:{inputTokens:100,outputTokens:100}})
+ })
+})
 
 function expectPromptRoute(log: ReturnType<typeof captureChatLogs>, mode: string, conversationId: string, turnId: string, reason?: string) {
  expect(log).toHaveBeenCalledWith(`CHAT_PROMPT mode=${mode} conversation=${conversationId} turn=${turnId}${reason?` reason=${reason}`:''}`)
@@ -186,7 +261,8 @@ describe('continuous local chat: actual HTTP/SQLite, synthetic ModelCall only',{
    calls++
    expect(onDelta).toBeUndefined()
    expect(input.system).toContain('Private chat read protocol')
-   if(calls===1)return result(JSON.stringify({kind:'read',request:{kind:'search_topics',query:'合成查询'}}))
+   expect(input.ownerReadSchema).toBeDefined()
+   if(calls===1)return result(JSON.stringify({kind:'read',request:{kind:'search_topics',query:'合成查询'}}),{finishReason:'tool-calls'})
    const payload=JSON.parse(input.prompt)
    const old=await s.progress(sent.turn.id)
    expect(old).not.toHaveProperty('activity')
@@ -195,7 +271,7 @@ describe('continuous local chat: actual HTTP/SQLite, synthetic ModelCall only',{
    expect(s.count('chat_messages')).toBe(before)
    if(calls===2){
     expect(payload.readResults[0].data.records).toEqual(expect.arrayContaining([expect.objectContaining({id:topicId})]))
-    return result(JSON.stringify({kind:'read',request:{kind:'read_topic',id:topicId}}))
+    return result(JSON.stringify({kind:'read',request:{kind:'read_topic',id:topicId}}),{finishReason:'tool-calls'})
    }
    expect(payload.currentTopic).toBeUndefined()
    expect(payload.readResults[0].data.records).toHaveLength(0)
@@ -211,6 +287,7 @@ describe('continuous local chat: actual HTTP/SQLite, synthetic ModelCall only',{
   expect(final.value.data).not.toHaveProperty('activity')
   const requests=JSON.parse(String(s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(sent.turn.id)!.request_json))
   expect(requests.ownerReadReceipts).toHaveLength(2)
+  expect(requests.modelOutputDiagnostic.ownerReadOutcome).toEqual({status:'answered',reads:2})
   expect(JSON.stringify(requests.ownerReadReceipts)).not.toContain('READ_CANARY_2026')
   const changed=await s.call('updateAssistantTopic',{expectedVersion:created.value.data.version,summary:'已变化的摘要'},topicId)
   expect(changed.status).toBe(200)
@@ -229,14 +306,87 @@ describe('continuous local chat: actual HTTP/SQLite, synthetic ModelCall only',{
   const s=await setup({ownerPrompt:true,desktopFiles:true}),sent=await s.send('我的计划到哪一步了？')
   let calls=0
   const before=s.count('chat_messages')
-  expect(await s.tick(async()=>{
+  expect(await s.tick(async input=>{
    calls++
+   if(calls===3){
+    expect(input.ownerReadSchema).toBeUndefined()
+    expect(input.system).toContain('No further read is permitted')
+   }
    return result(JSON.stringify({kind:'read',request:{kind:'search_tasks',query:'合成任务'}}))
   })).toBe(true)
-  expect(calls).toBe(2)
-  expect(s.count('chat_messages')).toBe(before+1)
-  expect(await s.progress(sent.turn.id)).toMatchObject({phase:'final',text:'这次查询没有完成。请补充你想查的具体记录或范围。'})
+  expect(calls).toBe(3)
+  expect(s.count('chat_messages')).toBe(before)
+  expect(await s.turn(sent.turn.id)).toMatchObject({status:'failed',failure:'INVALID_MODEL_OUTPUT',outputMessageId:null,usage:{inputTokens:300,outputTokens:300}})
+  expect(await s.progress(sent.turn.id)).toMatchObject({phase:'stopped',text:'',finalMessageId:null})
+  const requests=JSON.parse(String(s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(sent.turn.id)!.request_json))
+  expect(requests.ownerReadReceipts).toHaveLength(1)
+  expect(requests.modelOutputDiagnostic).toMatchObject({stage:'owner_read_incomplete',ownerReadOutcome:{status:'incomplete',reads:1,reason:'repeated_read'}})
   expect(s.count('personal_work_tasks')).toBe(0)
+  expect(s.count('assistant_topic_curator_jobs')).toBe(0)
+ })
+
+ it.each(['model_failure','read_failure'] as const)('does not publish an incomplete %s and records only operational metadata',async reason=>{
+  const s=await setup({ownerPrompt:true,desktopFiles:true}),sent=await s.send('我的计划到哪一步了？')
+  const before=s.count('chat_messages')
+  const canary='SYNTHETIC_PRIVATE_DIAGNOSTIC_CANARY'
+  if(reason==='read_failure')s.db.exec(`CREATE TRIGGER fail_read_receipt BEFORE UPDATE OF request_json ON chat_turns
+    WHEN json_type(NEW.request_json,'$.ownerReadReceipts')='array' BEGIN SELECT RAISE(ABORT,'${canary}'); END`)
+  expect(await s.tick(async()=>{
+   if(reason==='model_failure')return result(canary,{failure:'MODEL_FAILED'})
+   return result(JSON.stringify({kind:'read',request:{kind:'search_tasks',query:'合成任务'}}))
+  })).toBe(true)
+  expect(await s.turn(sent.turn.id)).toMatchObject({status:'failed',failure:'MODEL_FAILED',usage:{inputTokens:100,outputTokens:100},outputMessageId:null})
+  expect(s.count('chat_messages')).toBe(before)
+  const request=JSON.parse(String(s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(sent.turn.id)!.request_json))
+  expect(request.modelOutputDiagnostic).toMatchObject({stage:'owner_read_incomplete',ownerReadOutcome:{status:'incomplete',reads:0,reason}})
+  expect(JSON.stringify(request.modelOutputDiagnostic)).not.toContain(canary)
+  expect(request.ownerReadReceipts).toBeUndefined()
+ })
+
+ it('does not call a model without read support when the read protocol cannot be admitted',async()=>{
+  const s=await setup({ownerPrompt:true,desktopFiles:true}),sent=await s.send('我的计划到哪一步了？')
+  const pending=JSON.parse(String(s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(sent.turn.id)!.request_json))
+  pending.budget.maxTokens=2500
+  s.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(pending),sent.turn.id)
+  const model=vi.fn<ModelCall>()
+  expect(await s.tick(model)).toBe(false)
+  expect(model).not.toHaveBeenCalled()
+  expect(await s.turn(sent.turn.id)).toMatchObject({status:'failed',failure:'BUDGET_EXCEEDED',outputMessageId:null})
+ })
+
+ it('retains authorized reads with the compact owner prompt when its protocol fits the budget',async()=>{
+  const s=await setup({ownerPrompt:true,desktopFiles:true}),sent=await s.send('我的计划到哪一步了？')
+  const pending=JSON.parse(String(s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(sent.turn.id)!.request_json))
+  pending.budget.maxTokens=3000+ownerReadProtocolOverhead({provider:'deepseek'})
+  s.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(pending),sent.turn.id)
+  let calls=0
+  expect(await s.tick(async input=>{
+   expect(input.system).toContain('only the server-defined read protocol is available')
+   expect(input.system).not.toContain('no tools/actions')
+   expect(input.ownerReadSchema).toBeDefined()
+   if(++calls===1)return result(JSON.stringify({kind:'read',request:{kind:'search_tasks',query:''}}),{finishReason:'tool-calls'})
+   expect(JSON.parse(input.prompt).readResults).toHaveLength(1)
+   return result('暂未找到匹配的计划。')
+  })).toBe(true)
+  expect(await s.turn(sent.turn.id)).toMatchObject({status:'succeeded'})
+  expect(calls).toBe(2)
+ })
+
+ it('preserves an old no-read fallback in transcript but excludes it from later model history',async()=>{
+  const s=await setup({ownerPrompt:true,desktopFiles:true})
+  const sent=await s.send('请查一下我的旧话题。')
+  const oldFallback='这次查询没有完成。请补充你想查的具体记录或范围。'
+  expect(await s.tick(async()=>result('旧版合成回复'))).toBe(true)
+  const turn=await s.turn(sent.turn.id)
+  const row=JSON.parse(String(s.db.prepare('SELECT document FROM chat_messages WHERE id=?').get(turn.outputMessageId)!.document))
+  s.db.prepare('UPDATE chat_messages SET document=? WHERE id=?').run(JSON.stringify({...row,text:oldFallback}),turn.outputMessageId)
+  const history=await s.call('chatMessages',null,s.own.conversation.id)
+  expect(history.value.data).toContainEqual(expect.objectContaining({text:oldFallback,origin:'model'}))
+  await s.send('今天午饭吃什么？')
+  expect(await s.tick(async input=>{
+   expect(input.prompt).not.toContain(oldFallback)
+   return result('吃碗面。')
+  })).toBe(true)
  })
 
  it('fences read results when their recorded version changes during the model loop',async()=>{
