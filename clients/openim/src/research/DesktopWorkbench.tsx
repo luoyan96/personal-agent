@@ -1,5 +1,5 @@
 import { Alert, Button, Dropdown, Input, Modal, Segmented, Select } from "antd";
-import { CalendarOutlined, EllipsisOutlined, PlusOutlined, SettingOutlined } from "@ant-design/icons";
+import { AppstoreOutlined, CalendarOutlined, EllipsisOutlined, MenuOutlined, PlusOutlined, SearchOutlined, SettingOutlined } from "@ant-design/icons";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link, Navigate, useSearchParams } from "react-router-dom";
 import type { PersonalFollowup, TeamTaskNodeModel, WorkbenchCard } from "@research-agent-platform/contracts";
@@ -20,7 +20,7 @@ import { collectTeamWorkspace } from "./team-progress";
 import SafeMessageMarkdown from "./SafeMessageMarkdown";
 import "./workspace.scss";
 import "./blue-task-page.scss";
-import { TaskWeekSchedule, taskDate, taskDateTime, taskDeadline, taskSchedule } from "./TaskWeekSchedule";
+import { TaskWeekSchedule, taskDate, taskDateTime, taskDeadline, taskDeadlineValue, taskSchedule } from "./TaskWeekSchedule";
 import { PersonalAssistantPanel } from "./PersonalAssistantPanel";
 import { useWorkspaceAvailability } from "./useWorkspaceAvailability";
 import { WorkspaceUnavailable } from "./WorkspaceUnavailable";
@@ -151,6 +151,7 @@ export function DesktopWorkbench() {
     valid: requestedValid,
   } = workbenchTaskTarget(params);
   const [taskSearch, setTaskSearch] = useState("");
+  const [taskSearchOpen, setTaskSearchOpen] = useState(false);
   const [taskSort, setTaskSort] = useState<TaskSort>("recent");
   const [reminderId, setReminderId] = useState<string>();
   const [remindersOpen, setRemindersOpen] = useState(false);
@@ -240,6 +241,7 @@ export function DesktopWorkbench() {
     setCreating(undefined);
     setTeamRootCreation(undefined);
     setTaskSearch("");
+    setTaskSearchOpen(false);
     setTaskSort("recent");
     setReminderId(undefined);
     setRemindersOpen(false);
@@ -276,6 +278,21 @@ export function DesktopWorkbench() {
     const row = researchRow(card);
     return row ? taskDeadline(row.task.schedule) : undefined;
   };
+  const deadlineLabel = (card: WorkbenchCard) => {
+    const due = deadline(card);
+    if (!due) return;
+    const now = new Date();
+    const tomorrow = new Date(now);
+    tomorrow.setDate(now.getDate() + 1);
+    const weekday = new Date(`${due}T12:00:00`);
+    const daysAhead = Math.round((weekday.getTime() - new Date(`${taskDate(now)}T12:00:00`).getTime()) / 86400000);
+    const dateLabel = due === taskDate(now) ? "今天" : due === taskDate(tomorrow) ? "明天" :
+      daysAhead > 1 && daysAhead < 7 ? `周${"日一二三四五六"[weekday.getDay()]}` :
+      weekday.getFullYear() === now.getFullYear() ? `${weekday.getMonth() + 1}/${weekday.getDate()}` : due;
+    const row = researchRow(card);
+    const schedule = row && taskDeadlineValue(row.task.schedule);
+    return schedule?.kind === "instant" && !card.dueDate ? `${dateLabel} ${taskDateTime(schedule.at).slice(11)}` : dateLabel;
+  };
   const groups = todoDateGroups(cards, taskDate(new Date()), completed, deadline);
   const cardMemberName = (card: WorkbenchCard) => {
     const row = researchRow(card);
@@ -303,6 +320,7 @@ export function DesktopWorkbench() {
     setSelected(undefined);
     setReminderId(undefined);
     setTaskSearch("");
+    setTaskSearchOpen(false);
     setParams(new URLSearchParams({
       view: value,
       ...(layout === "week" ? { layout } : {}),
@@ -311,6 +329,7 @@ export function DesktopWorkbench() {
   };
   const setLayout = (layout: WorkbenchLayout) => {
     setTaskSearch("");
+    setTaskSearchOpen(false);
     const next = new URLSearchParams(params);
     if (layout === "week" || layout === "list" && tab === "tasks") next.set("layout", layout);
     else next.delete("layout");
@@ -504,8 +523,11 @@ export function DesktopWorkbench() {
       <Button onClick={() => setRemindersOpen(true)}>管理任务与提醒</Button>
     </section>
   ) : null;
+  const matrixHeader = tab === "tasks" && layout === "matrix" && supported;
+  const matrixMenu = { ...creationMenu, items: [...creationMenu.items,
+    { key: "assistant-settings", label: <Link to="/me?view=assistant-settings"><SettingOutlined aria-hidden /> 个人助理设置</Link> }] };
   return (
-    <div className="social-workspace workspace-workbench blue-task-page">
+    <div className={`social-workspace workspace-workbench blue-task-page${matrixHeader ? " personal-matrix-page" : ""}`}>
       <header className="workspace-heading">
         <h1>任务</h1>
         <div className="workspace-heading-actions">
@@ -519,6 +541,15 @@ export function DesktopWorkbench() {
               { label: "团队任务", value: "team" },
             ]}
           />}
+          {matrixHeader && <>
+            <Segmented className="personal-matrix-layout-control" aria-label="待办展示方式" value="matrix"
+              options={[{ value: "matrix", label: "四象限", icon: <AppstoreOutlined /> },
+                { value: "list", label: "列表", icon: <MenuOutlined /> },
+                { value: "week", label: "周安排", icon: <CalendarOutlined /> }]}
+              onChange={(value) => setLayout(value as WorkbenchLayout)} />
+            <Button className="personal-matrix-search-button" icon={<SearchOutlined />} aria-label="搜索任务" aria-pressed={taskSearchOpen}
+              onClick={() => { if (taskSearchOpen) setTaskSearch(""); setTaskSearchOpen(!taskSearchOpen); }} />
+          </>}
           {(tab === "team" || tab === "tasks" && layout === "week") && (
             <Button icon={<CalendarOutlined aria-hidden />} aria-pressed={layout === "week"}
               onClick={() => setLayout(layout === "week" ? tab === "tasks" ? "matrix" : "list" : "week")}>
@@ -529,12 +560,12 @@ export function DesktopWorkbench() {
             <Button type="primary" icon={<PlusOutlined aria-hidden />} disabled={!teamCreationAvailable}
               onClick={() => startTask("research")}>新建任务</Button>
           )}
-          {tab !== "history" && (
+          {tab !== "history" && !matrixHeader && (
             <Dropdown trigger={["click"]} menu={creationMenu}>
               <Button aria-label="更多任务操作" icon={<EllipsisOutlined />} disabled={!supported} />
             </Dropdown>
           )}
-          {tab === "tasks" && (
+          {tab === "tasks" && !matrixHeader && (
             <Link className="blue-task-settings-link" to="/me?view=assistant-settings">
               <SettingOutlined aria-hidden />个人助理设置
             </Link>
@@ -612,6 +643,12 @@ export function DesktopWorkbench() {
             cardRevision={allCards.map((card) => `${card.id}:${card.version}:${card.updatedAt}`).sort().join("|")}
             groups={groups}
             deadline={deadline}
+            deadlineLabel={deadlineLabel}
+            searchOpen={taskSearchOpen}
+            externalMatrixHeader={matrixHeader}
+            matrixToolbarExtra={<Dropdown trigger={["click"]} menu={matrixMenu}>
+              <Button aria-label="更多任务操作" icon={<EllipsisOutlined />} disabled={!supported} />
+            </Dropdown>}
             activeCount={allCards.filter((card) => card.category !== "completed" && card.status !== "cancelled").length}
             completedCount={completedCount}
             truncated={Boolean(read.data?.truncated)}
