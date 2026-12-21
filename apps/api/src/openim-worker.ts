@@ -9,7 +9,7 @@ import { imConfiguration } from './openim-client.js'
 import type { DatabaseSync } from 'node:sqlite'
 import type { Config } from './config.js'
 import { OpenImClient } from './openim-client.js'
-import { isDatabaseBusy } from './worker-database.js'
+import { isDatabaseBusy, waitForWorkerDatabase } from './worker-database.js'
 
 export class OpenImWorker {
   readonly owner=randomUUID()
@@ -36,7 +36,10 @@ export class OpenImWorker {
   async tick(){
     if(Date.now()<this.retryAfter)return false
     try{imConfiguration(this.config)}catch{return false}
-    const revoked=transaction(this.db,()=>{
+    // A busy local database is independent of remote delivery. Retry only
+    // the transaction and keep every provisioning/send request outside it.
+    const write = <T>(operation:()=>T) => waitForWorkerDatabase(()=>transaction(this.db,operation))
+    const revoked=await write(()=>{
       const lease=this.db.prepare(`SELECT l.*,i.user_id FROM im_token_leases l JOIN sessions s ON s.token_hash=l.session_hash JOIN auth_accounts a ON a.member_id=l.member_id JOIN chat_contacts c ON c.owner_id=l.member_id AND c.kind='human' JOIN im_identities i ON i.contact_id=c.id
         WHERE (l.state='ready' AND (l.expires_at<=? OR s.expires_at<=? OR s.revoked_at IS NOT NULL OR a.disabled=1)) OR (l.state!='ready' AND l.operation_until<=?) LIMIT 1`).get(new Date().toISOString(),new Date().toISOString(),Date.now())
       if(!lease)return null
@@ -44,19 +47,19 @@ export class OpenImWorker {
       return {member_id:String(lease.member_id),platform_id:Number(lease.platform_id),user_id:String(lease.user_id),operationID}
     })
     if(revoked){
-      try{await this.bridge.client.request('/auth/force_logout',{userID:revoked.user_id,platformID:revoked.platform_id});transaction(this.db,()=>this.db.prepare('DELETE FROM im_token_leases WHERE member_id=? AND platform_id=? AND operation_id=?').run(revoked.member_id!,revoked.platform_id!,revoked.operationID))}
-      catch{this.retryAfter=Date.now()+10000;transaction(this.db,()=>this.db.prepare('UPDATE im_token_leases SET operation_until=? WHERE member_id=? AND platform_id=? AND operation_id=?').run(this.retryAfter,revoked.member_id!,revoked.platform_id!,revoked.operationID));return false}
+      try{await this.bridge.client.request('/auth/force_logout',{userID:revoked.user_id,platformID:revoked.platform_id});await write(()=>this.db.prepare('DELETE FROM im_token_leases WHERE member_id=? AND platform_id=? AND operation_id=?').run(revoked.member_id!,revoked.platform_id!,revoked.operationID))}
+      catch{this.retryAfter=Date.now()+10000;await write(()=>this.db.prepare('UPDATE im_token_leases SET operation_until=? WHERE member_id=? AND platform_id=? AND operation_id=?').run(this.retryAfter,revoked.member_id!,revoked.platform_id!,revoked.operationID));return false}
       return true
     }
-    const friendOwner=transaction(this.db,()=>this.db.prepare("SELECT DISTINCT l.member_id FROM im_token_leases l JOIN sessions s ON s.token_hash=l.session_hash JOIN auth_accounts a ON a.member_id=l.member_id WHERE l.state='ready' AND l.expires_at>? AND s.expires_at>? AND s.revoked_at IS NULL AND a.disabled=0 ORDER BY l.member_id").all(new Date().toISOString(),new Date().toISOString()).find(row=>(this.checkedFriends.get(String(row.member_id))??0)<Date.now()-60000))
+    const friendOwner=await write(()=>this.db.prepare("SELECT DISTINCT l.member_id FROM im_token_leases l JOIN sessions s ON s.token_hash=l.session_hash JOIN auth_accounts a ON a.member_id=l.member_id WHERE l.state='ready' AND l.expires_at>? AND s.expires_at>? AND s.revoked_at IS NULL AND a.disabled=0 ORDER BY l.member_id").all(new Date().toISOString(),new Date().toISOString()).find(row=>(this.checkedFriends.get(String(row.member_id))??0)<Date.now()-60000))
     if(friendOwner){
       this.checkedFriends.set(String(friendOwner.member_id),Date.now())
-      try{await this.bridge.reconcileFriends(serviceFor(this.db,String(friendOwner.member_id),this.config).c.actor)}catch{this.retryAfter=Date.now()+10000;return false}
+      try{await this.bridge.reconcileFriends(serviceFor(this.db,String(friendOwner.member_id),this.config).c.actor)}catch(error){if(!isDatabaseBusy(error))this.retryAfter=Date.now()+10000;return false}
     }
     // A membership change blocks SDK group sends until this live reconciliation removes stale recipients.
-    const changed=transaction(this.db,()=>this.db.prepare("SELECT i.conversation_id,m.owner_id FROM im_conversations i JOIN chat_conversations c ON c.id=i.conversation_id JOIN chat_members x ON x.conversation_id=c.id AND x.status='joined' JOIN chat_contacts m ON m.id=x.contact_id AND m.kind='human' JOIN auth_accounts a ON a.member_id=m.owner_id AND a.disabled=0 WHERE i.group_id IS NOT NULL AND (i.status='pending' OR i.synced_version!=json_extract(c.document,'$.version')) ORDER BY i.updated_at,(m.owner_id=c.owner_id) DESC LIMIT 1").get())
-    if(changed){try{const actor=serviceFor(this.db,String(changed.owner_id),this.config).c.actor;const mapped=await this.bridge.syncConversation(actor,String(changed.conversation_id));if(mapped.transportStatus!=='ready'){this.retryAfter=Date.now()+10000;return false}}catch{this.retryAfter=Date.now()+10000;return false}}
-    const claim=transaction(this.db,()=>{
+    const changed=await write(()=>this.db.prepare("SELECT i.conversation_id,m.owner_id FROM im_conversations i JOIN chat_conversations c ON c.id=i.conversation_id JOIN chat_members x ON x.conversation_id=c.id AND x.status='joined' JOIN chat_contacts m ON m.id=x.contact_id AND m.kind='human' JOIN auth_accounts a ON a.member_id=m.owner_id AND a.disabled=0 WHERE i.group_id IS NOT NULL AND (i.status='pending' OR i.synced_version!=json_extract(c.document,'$.version')) ORDER BY i.updated_at,(m.owner_id=c.owner_id) DESC LIMIT 1").get())
+    if(changed){try{const actor=serviceFor(this.db,String(changed.owner_id),this.config).c.actor;const mapped=await this.bridge.syncConversation(actor,String(changed.conversation_id));if(mapped.transportStatus!=='ready'){this.retryAfter=Date.now()+10000;return false}}catch(error){if(!isDatabaseBusy(error))this.retryAfter=Date.now()+10000;return false}}
+    const claim=await write(()=>{
       // Only an expired claim with no persisted submission can be reclaimed.
       // Historic/restored uncertain rows remain quarantined, even with no ID.
       this.db.prepare("UPDATE im_message_outbox SET status=CASE WHEN operation_id IS NULL THEN 'pending' ELSE 'uncertain' END,lease_until=NULL WHERE status='sending' AND lease_until<=?").run(Date.now())
@@ -70,25 +73,30 @@ export class OpenImWorker {
     const {id,attempt,leaseUntil}=claim
     let sending=false,operationID:string|null=null
     try{
-      let value=transaction(this.db,()=>this.snapshot(id))
+      const value=await write(()=>this.snapshot(id))
       const synced=await this.bridge.syncConversation(value.actor,value.mapping.researchConversationId)
       if(synced.transportStatus!=='ready')throw new Error('Transport not ready')
-      value=transaction(this.db,()=>this.snapshot(id))
-      const {mapping,sender,pointer,extension}=value
-      const self=transaction(this.db,()=>{const chat=this.bridge.chat(value.actor);return this.bridge.identity(chat,chat.human().id).userID})
       operationID=randomUUID()
-      const changed=transaction(this.db,()=>{
-        authorizeProjectFollowupDelivery(this.bridge.chat(value.actor),id)
-        return this.db.prepare("UPDATE im_message_outbox SET operation_id=? WHERE message_id=? AND status='sending' AND attempts=? AND lease_until=? AND lease_until>? AND operation_id IS NULL").run(operationID,id,attempt,leaseUntil,Date.now())
+      const submission=await write(()=>{
+        // Recheck the whole message and mapping after any lock wait, in the
+        // same transaction that records the submission fence.
+        const current=this.snapshot(id),{mapping,sender,pointer,extension}=current
+        if(mapping.transportStatus!=='ready')throw new Error('Transport not ready')
+        const chat=this.bridge.chat(current.actor),self=this.bridge.identity(chat,chat.human().id).userID
+        const changed=this.db.prepare("UPDATE im_message_outbox SET operation_id=? WHERE message_id=? AND status='sending' AND attempts=? AND lease_until=? AND lease_until>? AND operation_id IS NULL").run(operationID,id,attempt,leaseUntil,Date.now())
+        return changed.changes===1?{mapping,sender,pointer,extension,self}:null
       })
-      if(changed.changes!==1)throw new Error('IM claim no longer owned')
+      if(!submission)throw new Error('IM claim no longer owned')
+      const {mapping,sender,pointer,extension,self}=submission
       sending=true
       const response=await this.bridge.client.request('/msg/send_msg',{sendID:sender.userID,recvID:mapping.groupID?'':sender.userID===self?mapping.peerUserID:self,groupID:mapping.groupID??'',senderNickname:sender.contact.displayName,senderFaceURL:'',senderPlatformID:10,sessionType:mapping.groupID?3:1,contentType:110,content:{data:JSON.stringify(pointer),description:extension?'大肥鱼表情':'科研协作记录',extension},isOnlineOnly:false,notOfflinePush:true},operationID)
-      transaction(this.db,()=>this.db.prepare("UPDATE im_message_outbox SET status='sent',lease_until=NULL,server_message_id=coalesce(nullif(?,''),server_message_id),updated_at=? WHERE message_id=? AND attempts=? AND operation_id=? AND status IN ('sending','uncertain','sent')").run(String(response.serverMsgID??''),new Date().toISOString(),id,attempt,operationID))
-    }catch{
+      // A successful remote response is evidence of receipt. Retry its local
+      // persistence on SQLite contention without submitting the message again.
+      await write(()=>this.db.prepare("UPDATE im_message_outbox SET status='sent',lease_until=NULL,server_message_id=coalesce(nullif(?,''),server_message_id),updated_at=? WHERE message_id=? AND attempts=? AND operation_id=? AND status IN ('sending','uncertain','sent')").run(String(response.serverMsgID??''),new Date().toISOString(),id,attempt,operationID))
+    }catch(error){
       // A lost send response is not proof of failure: never blindly replay and duplicate an IM message.
-      transaction(this.db,()=>this.db.prepare("UPDATE im_message_outbox SET status=?,lease_until=NULL,updated_at=? WHERE message_id=? AND status='sending' AND attempts=? AND lease_until=? AND operation_id IS ?").run(sending?'uncertain':'pending',new Date().toISOString(),id,attempt,leaseUntil,sending?operationID:null))
-      if(!sending){this.retryAfter=Date.now()+10000;return false}
+      await write(()=>this.db.prepare("UPDATE im_message_outbox SET status=?,lease_until=NULL,updated_at=? WHERE message_id=? AND status='sending' AND attempts=? AND lease_until=? AND operation_id IS ?").run(sending?'uncertain':'pending',new Date().toISOString(),id,attempt,leaseUntil,sending?operationID:null))
+      if(!sending){if(!isDatabaseBusy(error))this.retryAfter=Date.now()+10000;return false}
     }
     return true
   }

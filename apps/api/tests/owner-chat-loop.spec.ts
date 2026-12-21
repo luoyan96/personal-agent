@@ -63,6 +63,46 @@ describe('bounded owner read protocol',()=>{
   expect(await value.result).toMatchObject({failure:null,ownerReadOutcome:{status:'answered',reads:1}})
   expect(calls).toBe(2)
  })
+ it.each([false,true])('keeps owner review and named-search relevance guidance when forced synthesis=%s',async forceAnswer=>{
+  const ownedReview={id:'owned-review',title:'合成文档验收',scope:'personal',status:'awaiting_review',myTask:true,myActions:['review','cancel']}
+  const otherReview={id:'other-review',title:'协作成果等待他人验收',scope:'personal',status:'awaiting_review',myTask:true,myActions:['submit']}
+  const records=[ownedReview,otherReview]
+  const read=vi.fn((request:OwnerReadRequest):OwnerReadResult=>({request,data:{state:'available',records,limited:false},
+   sources:records.map(record=>({kind:'personal_task',id:record.id,version:1})),fingerprint:hash('reviews')}))
+  let calls=0
+  const answer='需要你处理一项合成文档验收。另一项协作成果正在等待对方验收。'
+  const call:ModelCall=async input=>{
+   expect(input.system).toContain('items awaiting their review or acceptance')
+   expect(input.system).toContain('without that action, it is waiting for the reviewer')
+   expect(input.system).toContain('never say there is nothing to do when the owner has items to review or accept')
+   expect(input.system).toContain('omit unrelated tasks')
+   if(++calls===1){
+    expect(input.system).toContain('For current personal work (including awaiting review), use query=""')
+    return output(request(''),forceAnswer?5000:100,100)
+   }
+   expect(Boolean(input.ownerReadSchema)).toBe(!forceAnswer)
+   expect(JSON.parse(input.prompt).readResults[0].data.records).toEqual(records)
+   return output(answer)
+  }
+  const maxTokens=forceAnswer?chatInputTokenBound(initial.system,initial.prompt)+ownerReadProtocolOverhead(initial)+5100:16000
+  const result=await runOwnerReadLoop({initial,budget:{maxTokens,maxSeconds:90},call,signal:new AbortController().signal,
+   credential:{apiKey:'synthetic'},authorize:()=>{},read,activity:()=>{}})
+  expect(result).toMatchObject({failure:null,text:answer,ownerReadOutcome:{status:'answered',reads:1}})
+  expect(read).toHaveBeenCalledExactlyOnceWith({kind:'search_tasks',query:''},'tasks')
+  expect(calls).toBe(2)
+ })
+ it('keeps the specific no-match answer separate from unrelated current work',async()=>{
+  let calls=0
+  const answer='没有查到短视频插件相关任务。'
+  const value=run(async input=>{
+   expect(input.system).toContain('For a specific named task with no matching record, answer that the search found no match and omit unrelated tasks.')
+   if(++calls===1)return output(request('短视频插件'))
+   expect(JSON.parse(input.prompt).readResults[0].data.records).toEqual([])
+   return output(answer)
+  })
+  expect(await value.result).toMatchObject({failure:null,text:answer,ownerReadOutcome:{status:'answered',reads:1}})
+  expect(value.read).toHaveBeenCalledExactlyOnceWith({kind:'search_tasks',query:'短视频插件'},'tasks')
+ })
  it('preserves reported usage and blocks further reads after cancellation',async()=>{
   const controller=new AbortController()
   const value=run(async()=>{controller.abort();return output(request('one'))},16000,controller.signal)
@@ -229,5 +269,21 @@ describe('bounded owner read protocol',()=>{
   expect(result).toMatchObject({failure:'MODEL_FAILED',inputTokens:100,outputTokens:100,text:'',ownerReadOutcome:{status:'incomplete',reads:0,reason:'authorization_failure'}})
   expect(call).toHaveBeenCalledTimes(1)
   expect(read).not.toHaveBeenCalled()
+ })
+ it.each(['authorize','read','activity'] as const)('distinguishes exhausted database contention in %s from an authorization change',async stage=>{
+  const busy=Object.assign(new Error('private SQL'),{code:'ERR_SQLITE_ERROR',errcode:5})
+  let checks=0
+  const call=vi.fn<ModelCall>(async()=>output(request('one')))
+  const read=vi.fn(async (request:OwnerReadRequest):Promise<OwnerReadResult>=>{
+   if(stage==='read')throw busy
+   return {request,data:{state:'available',records:[]},sources:[],fingerprint:hash('empty')}
+  })
+  const result=await runOwnerReadLoop({initial,budget:{maxTokens:16000,maxSeconds:90},call,signal:new AbortController().signal,
+   credential:{apiKey:'synthetic'},authorize:async()=>{if(++checks===2&&stage==='authorize')throw busy},read,
+   activity:async()=>{if(stage==='activity')throw busy}})
+  expect(result).toMatchObject({failure:'MODEL_FAILED',text:'',inputTokens:stage==='activity'?200:100,outputTokens:stage==='activity'?200:100,
+   ownerReadOutcome:{status:'incomplete',reads:stage==='activity'?1:0,reason:'database_busy'}})
+  expect(call).toHaveBeenCalledTimes(stage==='activity'?2:1)
+  expect(read).toHaveBeenCalledTimes(stage==='authorize'?0:1)
  })
 })

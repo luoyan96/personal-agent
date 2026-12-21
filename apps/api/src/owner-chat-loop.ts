@@ -6,6 +6,7 @@ import type { ModelCall, ModelInput, ModelResult } from './execution-worker.js'
 import { OwnerReadRequest, ownerReadProgress, type OwnerReadResult } from './owner-chat-reads.js'
 import { unquotedOwnerText } from './assistant-workbench-intent.js'
 import { ownerReadCorrections, ownerReadProtocol, ownerReadProtocolOverhead, ownerReadSchema, ownerReadSchemaOverhead, usesNativeOwnerRead } from './owner-chat-protocol.js'
+import { isDatabaseBusy } from './worker-database.js'
 
 export { ownerReadProtocolOverhead } from './owner-chat-protocol.js'
 
@@ -64,7 +65,9 @@ function readProjection(results: OwnerReadResult[]) {
       const records=data.records.filter((_,index)=>{
         const source=sources[index]
         if(!source)return true
-        const key=`${source.kind}:${source.id}:${source.version}`
+        // The task search projection also records the current owner's actions,
+        // which older task-detail receipts do not contain.
+        const key=`${source.kind}:${source.id}:${source.version}${source.projection?`:${source.projection}`:''}`
         if(seen.has(key))return false
         seen.add(key);return true
       })
@@ -82,8 +85,8 @@ function readProjection(results: OwnerReadResult[]) {
 
 export async function runOwnerReadLoop(opts: {
   initial: ModelInput; budget: {maxTokens:number;maxSeconds:number}; call: ModelCall; signal: AbortSignal; credential:{apiKey:string};
-  authorize: ()=>void; read: (request: z.infer<typeof OwnerReadRequest>, activity: AgentTurnActivity)=>OwnerReadResult;
-  activity: (activity: AgentTurnActivity)=>void;
+  authorize: ()=>void | Promise<void>; read: (request: z.infer<typeof OwnerReadRequest>, activity: AgentTurnActivity)=>OwnerReadResult | Promise<OwnerReadResult>;
+  activity: (activity: AgentTurnActivity)=>void | Promise<void>;
 }): Promise<ModelResult> {
   const started=Date.now(), {initial,budget,call,signal,credential}=opts
   const base=JSON.parse(initial.prompt) as Record<string,unknown>
@@ -105,7 +108,8 @@ export async function runOwnerReadLoop(opts: {
   for(let step=0;step<maxCalls;step++){
     errorReason='authorization_failure'
     signal.throwIfAborted()
-    opts.authorize()
+    await opts.authorize()
+    signal.throwIfAborted()
     let forceAnswer=finalSynthesis||step===maxCalls-1||results.length>=maxReads
     let nativeRead=usesNativeOwnerRead(initial)&&!forceAnswer
     const protocolSystem=()=>initial.system+'\n'+ownerReadProtocol(initial,forceAnswer)+(correction&&(!forceAnswer||correction==='repeated_read')?'\n'+ownerReadCorrections[correction]:'')
@@ -119,13 +123,18 @@ export async function runOwnerReadLoop(opts: {
       // can leave no budget to answer from already acquired source evidence.
       forceAnswer=true;nativeRead=false;system=protocolSystem();maxTokens=outputAllowance()
     }
-    const timeoutMs=budget.maxSeconds*1000-usage()
+    let timeoutMs=budget.maxSeconds*1000-usage()
     if(maxTokens<minimumOutput||timeoutMs<=0){
       // No extra call if the conservative prompt bound cannot fit. Never
       // discard usage already spent in an attempt to produce another answer.
       return incomplete('budget','OUTPUT_LIMIT')
     }
-    if(forceAnswer)opts.activity('composing')
+    if(forceAnswer){
+      await opts.activity('composing')
+      signal.throwIfAborted()
+      timeoutMs=budget.maxSeconds*1000-usage()
+      if(timeoutMs<=0)return incomplete('budget','OUTPUT_LIMIT')
+    }
     errorReason='model_failure'
     callPending=true
     const result=await call({...initial,system,prompt,maxTokens,timeoutMs,ownerReadSchema:nativeRead?ownerReadSchema:undefined,
@@ -137,7 +146,8 @@ export async function runOwnerReadLoop(opts: {
     if(usedInput+usedOutput>budget.maxTokens||result.outputTokens>maxTokens||usage()>budget.maxSeconds*1000)return incomplete('budget','OUTPUT_LIMIT')
     if(result.failure)return incomplete('model_failure',result.failure)
     errorReason='authorization_failure'
-    signal.throwIfAborted();opts.authorize()
+    signal.throwIfAborted();await opts.authorize();signal.throwIfAborted()
+    if(usage()>budget.maxSeconds*1000)return incomplete('budget','OUTPUT_LIMIT')
     const parsed=parseOutput(result.text)
     const output=result.finishReason==='tool-calls'&&(!nativeRead||parsed?.kind!=='read')?null:parsed
     const answer=output&&output.kind!=='read'?output.answer.trim():null
@@ -166,7 +176,7 @@ export async function runOwnerReadLoop(opts: {
     correction=undefined
     seen.add(key)
     errorReason='read_failure'
-    const value=opts.read(output.request,ownerReadProgress[output.request.kind])
+    const value=await opts.read(output.request,ownerReadProgress[output.request.kind])
     results.push(value)
     // Avoid presenting the same auto-injected topic/preference records twice.
     // Receipts for the original context remain attached to the owning turn.
@@ -182,8 +192,8 @@ export async function runOwnerReadLoop(opts: {
     if(output.request.kind==='read_topic'&&currentTopic&&typeof currentTopic==='object'&&'id' in currentTopic&&value.sources.some(source=>source.id===currentTopic.id))delete base.currentTopic
   }
   return incomplete('read_limit')
-  } catch {
-    const result=incomplete(errorReason,'MODEL_FAILED')
+  } catch (error) {
+    const result=incomplete(isDatabaseBusy(error)?'database_busy':errorReason,'MODEL_FAILED')
     return callPending?{...result,inputTokens:null,outputTokens:null}:result
   }
 }

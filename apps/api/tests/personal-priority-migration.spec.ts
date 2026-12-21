@@ -26,9 +26,12 @@ it('upgrades populated 057 priorities with a migration-time progress clock and p
              ('member_B','same_card','important_not_urgent',90,45,NULL,3),
              ('member_A','no_progress','urgent_important',120,NULL,'2026-11-01T00:00:00Z',1)`).run()
     const priorities = () => db.prepare('SELECT * FROM personal_task_priorities ORDER BY owner_id,card_id').all()
-    const before = priorities(), startedAt = Date.now()
+    // Use the same SQLite clock as migration 058. On Windows the SQLite and
+    // JavaScript wall clocks can differ by a millisecond at a rounding boundary.
+    const migrationClock = () => Date.parse(String(db.prepare("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now') AS at").get()!.at))
+    const before = priorities(), startedAt = migrationClock()
     migrate(db)
-    const finishedAt = Date.now()
+    const finishedAt = migrationClock()
     expect(priorities()).toEqual(before)
     const progress = () => db.prepare('SELECT * FROM personal_priority_progress ORDER BY owner_id,card_id').all()
     const seeded = progress()

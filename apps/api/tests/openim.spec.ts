@@ -1140,39 +1140,117 @@ describe('OpenIM bridge with explicit synthetic management adapter, not live ser
     expect(s.sent).toHaveLength(1)
     expect(s.db.prepare('SELECT status,attempts FROM im_message_outbox').get()).toMatchObject({status:'sent',attempts:2})
   })
-  it('propagates a transient snapshot database busy without permanently denying the pending message',async()=>{
+  it('retries a transient snapshot database busy without permanently denying the pending message',async()=>{
     const s=await setup()
     const group=(await s.request('personalConversation',{})).value.data.conversation
     await s.request('sendChatMessage',{text:'合成快照忙'},{id:group.id})
     const worker=new OpenImWorker(s.db,s.config,s.client),busy=Object.assign(new Error('synthetic SQLite busy'),{code:'ERR_SQLITE_ERROR',errcode:5})
     vi.spyOn(worker,'snapshot').mockImplementationOnce(()=>{throw busy})
-    await expect(worker.tick()).rejects.toBe(busy)
-    expect(s.db.prepare('SELECT status,attempts,operation_id FROM im_message_outbox').get()).toMatchObject({status:'pending',attempts:0,operation_id:null})
-    expect(s.sent).toHaveLength(0)
+    expect(await worker.tick()).toBe(true)
+    expect(s.db.prepare('SELECT status,attempts,operation_id FROM im_message_outbox').get()).toMatchObject({status:'sent',attempts:1,operation_id:s.sent[0]!.operationID})
+    expect(s.sent).toHaveLength(1)
   })
   it('preserves the positive callback server ID when the send response omits it',async()=>{
     const s=await setup()
     const group=(await s.request('personalConversation',{})).value.data.conversation
     await s.request('sendChatMessage',{text:'合成空响应编号'},{id:group.id})
     const request=s.client.request.bind(s.client)
-    vi.spyOn(s.client,'request').mockImplementation(async(path,body,operationID)=>{const response=await request(path,body,operationID);return path==='/msg/send_msg'?{}:response})
+    vi.spyOn(s.client,'request').mockImplementation(async(path,body,operationID)=>{const response=await request(path,body,operationID);if(path!=='/msg/send_msg')return response
+      expect(s.db.prepare('SELECT status,lease_until FROM im_message_outbox').get()).toMatchObject({status:'sent',lease_until:null});return {}})
     expect(await new OpenImWorker(s.db,s.config,s.client).tick()).toBe(true)
     expect(s.db.prepare('SELECT status,server_message_id FROM im_message_outbox').get()).toMatchObject({status:'sent',server_message_id:s.sent[0]!.serverMsgID})
   })
-  it('recovers an expired no-operation claim after a real SQLite write lock prevented cleanup',async()=>{
+  it('retains a successful send receipt across a competing writer without submitting a second message',async()=>{
+    const s=await setup();s.setAfterSend(false)
+    const group=(await s.request('personalConversation',{})).value.data.conversation
+    await s.request('sendChatMessage',{text:'合成已接收消息的回执写锁'},{id:group.id})
+    const writer=openDatabase(s.config.databasePath)
+    s.db.exec('PRAGMA busy_timeout=1')
+    let unlock:ReturnType<typeof setTimeout>|undefined
+    const request=s.client.request.bind(s.client)
+    vi.spyOn(s.client,'request').mockImplementation(async(path,body,operationID)=>{
+      const response=await request(path,body,operationID)
+      if(path==='/msg/send_msg'){
+        writer.exec('BEGIN IMMEDIATE')
+        unlock=setTimeout(()=>writer.exec('ROLLBACK'),450)
+      }
+      return response
+    })
+    try{
+      const worker=new OpenImWorker(s.db,s.config,s.client)
+      expect(await worker.tick()).toBe(true)
+      expect(s.sent).toHaveLength(1)
+      expect(s.db.prepare('SELECT status,attempts,operation_id,server_message_id,lease_until FROM im_message_outbox').get()).toMatchObject({status:'sent',attempts:1,operation_id:s.sent[0]!.operationID,server_message_id:s.sent[0]!.serverMsgID,lease_until:null})
+      expect(await worker.tick()).toBe(false)
+      expect(s.sent).toHaveLength(1)
+    }finally{clearTimeout(unlock);writer.close()}
+  })
+  it('completes the unsubmitted claim after a real transient SQLite write lock during transport preparation',async()=>{
     const s=await setup()
     const group=(await s.request('personalConversation',{})).value.data.conversation
     await s.request('sendChatMessage',{text:'合成领取后写锁'},{id:group.id})
-    const lock=openDatabase(s.config.databasePath);cleanup.push(()=>lock.close());s.db.exec('PRAGMA busy_timeout=1')
+    const lock=openDatabase(s.config.databasePath);s.db.exec('PRAGMA busy_timeout=1')
+    let unlock:ReturnType<typeof setTimeout>|undefined
     const worker=new OpenImWorker(s.db,s.config,s.client),sync=worker.bridge.syncConversation.bind(worker.bridge)
-    vi.spyOn(worker.bridge,'syncConversation').mockImplementation(async(...args)=>{const mapped=await sync(...args);lock.exec('BEGIN IMMEDIATE');return mapped})
-    try{await expect(worker.tick()).rejects.toThrow(/locked|busy/i)}finally{lock.exec('ROLLBACK')}
-    expect(s.sent).toHaveLength(0)
-    expect(s.db.prepare('SELECT status,attempts,operation_id FROM im_message_outbox').get()).toMatchObject({status:'sending',attempts:1,operation_id:null})
-    s.db.prepare('UPDATE im_message_outbox SET lease_until=?').run(Date.now()-1)
+    vi.spyOn(worker.bridge,'syncConversation').mockImplementation(async(...args)=>{const mapped=await sync(...args);lock.exec('BEGIN IMMEDIATE');unlock=setTimeout(()=>lock.exec('ROLLBACK'),450);return mapped})
+    try{
+      expect(await worker.tick()).toBe(true)
+      expect(s.sent).toHaveLength(1)
+      expect(s.db.prepare('SELECT status,attempts,operation_id,lease_until FROM im_message_outbox').get()).toMatchObject({status:'sent',attempts:1,operation_id:s.sent[0]!.operationID,lease_until:null})
+    }finally{clearTimeout(unlock);lock.close()}
+  })
+  it('rechecks the sender authorization after waiting for a write lock before submitting a pointer',async()=>{
+    const s=await setup(),group=(await s.request('personalConversation',{})).value.data.conversation
+    await s.request('sendChatMessage',{text:'合成领取后账号撤权'},{id:group.id})
+    const lock=openDatabase(s.config.databasePath);s.db.exec('PRAGMA busy_timeout=1')
+    let unlock:ReturnType<typeof setTimeout>|undefined
+    const worker=new OpenImWorker(s.db,s.config,s.client),sync=worker.bridge.syncConversation.bind(worker.bridge)
+    vi.spyOn(worker.bridge,'syncConversation').mockImplementation(async(...args)=>{
+      const mapped=await sync(...args)
+      lock.exec('BEGIN IMMEDIATE');lock.prepare("UPDATE auth_accounts SET disabled=1 WHERE member_id='member_A'").run()
+      unlock=setTimeout(()=>lock.exec('COMMIT'),450)
+      return mapped
+    })
+    try{
+      expect(await worker.tick()).toBe(false)
+      expect(s.sent).toHaveLength(0)
+      expect(s.db.prepare('SELECT status,attempts,operation_id,lease_until FROM im_message_outbox').get()).toMatchObject({status:'pending',attempts:1,operation_id:null,lease_until:null})
+      expect(await new OpenImWorker(s.db,s.config,s.client).tick()).toBe(true)
+      expect(s.db.prepare('SELECT status,operation_id FROM im_message_outbox').get()).toMatchObject({status:'denied',operation_id:null})
+      expect(s.sent).toHaveLength(0)
+    }finally{clearTimeout(unlock);lock.close()}
+  })
+  it.each(['remote','database_busy'] as const)('releases the unsubmitted claim promptly on %s during transport preparation',async failure=>{
+    const s=await setup(),group=(await s.request('personalConversation',{})).value.data.conversation
+    await s.request('sendChatMessage',{text:'合成准备失败时的领取释放'},{id:group.id})
+    const lock=openDatabase(s.config.databasePath);s.db.exec('PRAGMA busy_timeout=1')
+    let unlock:ReturnType<typeof setTimeout>|undefined
+    const worker=new OpenImWorker(s.db,s.config,s.client)
+    vi.spyOn(worker.bridge,'syncConversation').mockImplementationOnce(async()=>{
+      lock.exec('BEGIN IMMEDIATE');unlock=setTimeout(()=>lock.exec('ROLLBACK'),450)
+      if(failure==='database_busy')s.db.exec('BEGIN IMMEDIATE')
+      throw new ImUnavailable('backend_unreachable')
+    })
+    try{
+      expect(await worker.tick()).toBe(false)
+      expect(s.sent).toHaveLength(0)
+      expect(s.db.prepare('SELECT status,attempts,operation_id,lease_until FROM im_message_outbox').get()).toMatchObject({status:'pending',attempts:1,operation_id:null,lease_until:null})
+      if(failure==='remote'){
+        expect(await worker.tick()).toBe(false)
+        expect(s.sent).toHaveLength(0)
+        expect(await new OpenImWorker(s.db,s.config,s.client).tick()).toBe(true)
+      }else expect(await worker.tick()).toBe(true)
+      expect(s.sent).toHaveLength(1)
+      expect(s.db.prepare('SELECT status,attempts FROM im_message_outbox').get()).toMatchObject({status:'sent',attempts:2})
+    }finally{clearTimeout(unlock);lock.close()}
+  })
+  it('reclaims an expired no-operation claim from a stopped worker',async()=>{
+    const s=await setup(),group=(await s.request('personalConversation',{})).value.data.conversation
+    await s.request('sendChatMessage',{text:'合成已中止的未提交领取'},{id:group.id})
+    s.db.prepare("UPDATE im_message_outbox SET status='sending',attempts=1,lease_until=?").run(Date.now()-1)
     expect(await new OpenImWorker(s.db,s.config,s.client).tick()).toBe(true)
     expect(s.sent).toHaveLength(1)
-    expect(s.db.prepare('SELECT status,attempts FROM im_message_outbox').get()).toMatchObject({status:'sent',attempts:2})
+    expect(s.db.prepare('SELECT status,attempts,lease_until FROM im_message_outbox').get()).toMatchObject({status:'sent',attempts:2,lease_until:null})
   })
   it('fences a suspended worker before HTTP after another worker reclaims its expired unsubmitted lease',async()=>{
     const s=await setup()

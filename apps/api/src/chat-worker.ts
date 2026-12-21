@@ -1051,20 +1051,29 @@ export class ChatWorker {
       const chat=service(this.db,job.ownerId,this.config,job.id)
       return {chat,...chat.checkTurnInputRow(row)}
     }
+    // A second SQLite connection can hold a write lock while the model is
+    // running. Retry only the local transaction, checking the fence and input
+    // again on entry. Never repeat the model call to recover from a busy lock.
+    const ownerReadTransaction = <T>(operation: () => T) => waitForWorkerDatabase(() => {
+      controller.signal.throwIfAborted()
+      return transaction(this.db, operation)
+    })
     const activity = (input: TurnInput, activity:AgentTurnActivity) => {
       input.ownerReadProgress={activity,revision:(input.ownerReadProgress?.revision??0)+1,updatedAt:instant()}
     }
     const multiRead = () => !ownerReadLoopFits(job.modelInput,job.input.budget) ? Promise.resolve<ModelResult>({ text:'',failure:'OUTPUT_LIMIT',inputTokens:0,outputTokens:0,elapsedMs:0,ownerReadOutcome:{status:'incomplete',reads:0,reason:'budget'} }) : runOwnerReadLoop({initial:job.modelInput,budget:job.input.budget,credential:job.credential,call:this.call,signal:controller.signal,
-      authorize:()=>transaction(this.db,()=>{liveOwnerRead()}),
-      activity:value=>transaction(this.db,()=>{const {input}=liveOwnerRead();activity(input,value);this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input),job.id)}),
-      read:(request,value)=>transaction(this.db,()=>{
+      authorize:()=>ownerReadTransaction(()=>{liveOwnerRead()}),
+      activity:value=>ownerReadTransaction(()=>{const {input}=liveOwnerRead();activity(input,value);this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input),job.id)}),
+      read:(request,value)=>ownerReadTransaction(()=>{
         const {chat,turn,input}=liveOwnerRead()
         const result=executeOwnerRead(chat,turn,input,request)
         const {data,...receipt}=result
         input.ownerReadReceipts=[...(input.ownerReadReceipts??[]),receipt]
         activity(input,value)
-        job.input.ownerReadReceipts=input.ownerReadReceipts
         this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input),job.id)
+        return {result,receipts:input.ownerReadReceipts}
+      }).then(({result,receipts})=>{
+        job.input.ownerReadReceipts=receipts
         return result
       }),
     })

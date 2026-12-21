@@ -6,7 +6,7 @@ import { afterEach, expect, it } from 'vitest'
 import { routes, type AgentTurn, type RouteName } from '@research-agent-platform/contracts'
 import { readConfig } from '../src/config.js'
 import { openDatabase, migrate, seed, transaction } from '../src/database.js'
-import { provisionTestAccounts } from '../src/auth.js'
+import { hash, provisionTestAccounts } from '../src/auth.js'
 import { ChatService, type TurnInput } from '../src/chat.js'
 import { serviceFor } from '../src/execution-worker.js'
 import { executeOwnerRead, OwnerReadRequest, revalidateOwnerRead } from '../src/owner-chat-reads.js'
@@ -137,6 +137,81 @@ it('reports a ready personal to-do as pending execution until the owner complete
   expect(f.own.current(result)).toBe(false)
   expect(f.own.read(read).data).toMatchObject({ record: { status: 'completed', statusMeaning: '已完成' } })
   expect(f.own.read(read).data).not.toHaveProperty('record.pendingExecution')
+})
+
+it('keeps previously saved task-search receipts current only while their original source remains readable and unchanged', async () => {
+  const f = await fixture()
+  const task = f.call(f.owner, 'createPersonalTodo', { title: '合成旧版查询任务' })
+  // Match the original search projection and persisted digest from 1.0.39.
+  const record = { id: task.id, scope: 'personal', title: task.title, status: task.status, version: task.version, summaryOnly: task.summaryOnly,
+    updatedAt: task.updatedAt, goal: task.goal, notes: task.notes, dueDate: task.dueDate, personalTodo: task.personalTodo, owner: task.owner.displayName }
+  const data = { state: 'available', records: [record], limited: false }
+  const sources = [{ kind: 'personal_task', id: task.id, version: task.version, fingerprint: hash(JSON.stringify(record)) }]
+  const saved = { request: { kind: 'search_tasks' as const, query: '' }, data, sources, fingerprint: hash(JSON.stringify({ data, sources })) }
+  expect(f.own.current(saved)).toBe(true)
+  expect(f.peer.current(saved)).toBe(false)
+  f.call(f.owner, 'completePersonalTodo', { expectedVersion: task.version }, task.id)
+  expect(f.own.current(saved)).toBe(false)
+})
+
+it('finds current personal and collaborative work ahead of newer closed tasks while retaining named historical lookups', async () => {
+  const f = await fixture()
+  const friendship = f.call(f.owner, 'requestContact', {}, f.other.human().id).relationship
+  f.call(f.other, 'decideContactRequest', { expectedVersion: friendship.version, decision: 'accept' }, friendship.requestId)
+  const todo = f.call(f.owner, 'createPersonalTodo', { title: '核对合成光谱数据', quadrant: 'important_not_urgent' })
+  const draft = f.call(f.owner, 'createPersonalWorkTask', { title: '分析合成显微图像', goal: '协作者提交图像分析结果', contactIds: [f.other.human().id] })
+  const active = f.call(f.owner, 'activatePersonalWorkTask', { expectedVersion: draft.version }, draft.id)
+  const accepted = f.call(f.other, 'decidePersonalWorkTask', { expectedVersion: active.version, decision: 'accept' }, draft.id)
+  f.call(f.other, 'submitPersonalWorkResult', { expectedVersion: accepted.version, text: '已提交合成图像分析结果' }, draft.id)
+  const review = f.call(f.owner, 'personalWorkTask', null, draft.id)
+  expect(review).toMatchObject({ status: 'awaiting_review', allowedActions: expect.arrayContaining(['review']) })
+  f.db.prepare("UPDATE personal_work_tasks SET updated_at='2025-01-01T00:00:00.000Z' WHERE owner_id=?").run(f.owner.c.actor.id)
+
+  const cancelled: { id: string }[] = []
+  for (let n = 0; n < 10; n++) {
+    const title = n === 0 ? '已取消的历史实验待办 EXACT_CANCELLED_CANARY' : `已取消的历史实验待办 ${n}`
+    const item = f.call(f.owner, 'createPersonalTodo', { title })
+    cancelled.push(f.call(f.owner, 'cancelPersonalWorkTask', { expectedVersion: item.version }, item.id))
+  }
+  const completed = f.call(f.owner, 'createPersonalTodo', { title: '历史已完成校准事项' })
+  f.call(f.owner, 'completePersonalTodo', { expectedVersion: completed.version }, completed.id)
+  const foreign = f.call(f.other, 'createPersonalTodo', { title: '仅另一账号可见的待办' })
+
+  const workbench = f.call(f.owner, 'workbench')
+  expect(workbench).toEqual(expect.arrayContaining([
+    expect.objectContaining({ taskId: todo.id, status: 'ready' }),
+    expect.objectContaining({ taskId: review.id, status: 'awaiting_review', category: 'awaiting_me', allowedActions: expect.arrayContaining(['review']) }),
+  ]))
+  const broad = f.own.read({ kind: 'search_tasks', query: '' })
+  expect(broad.data).toMatchObject({ records: expect.arrayContaining([
+    expect.objectContaining({ id: todo.id, status: 'ready', pendingExecution: true, myTask: true }),
+    expect.objectContaining({ id: review.id, status: 'awaiting_review', myTask: true, myActions: expect.arrayContaining(['review']) }),
+  ]) })
+  expect(broad.sources.some(source => source.id === foreign.id)).toBe(false)
+  expect(broad.sources.some(source => cancelled.some(item => item.id === source.id))).toBe(false)
+  expect(f.own.current(broad)).toBe(true)
+  expect(f.own.read({ kind: 'search_tasks', query: '待验收' }).sources.some(source => source.id === review.id)).toBe(true)
+  expect(f.own.read({ kind: 'search_tasks', query: '待执行' }).sources.some(source => source.id === todo.id)).toBe(true)
+  const unrelated = f.own.read({ kind: 'search_tasks', query: '短视频插件' })
+  expect(unrelated.data).toMatchObject({ records: [] })
+  expect(unrelated.sources).toEqual([])
+  const historical = f.own.read({ kind: 'search_tasks', query: 'EXACT_CANCELLED_CANARY' })
+  const cancelledId = cancelled[0]!.id
+  expect(historical.data).toMatchObject({ records: expect.arrayContaining([expect.objectContaining({ id: cancelledId, status: 'cancelled' })]) })
+  expect(f.own.read({ kind: 'read_task', scope: 'personal', id: cancelledId }).data).toMatchObject({ record: { id: cancelledId, status: 'cancelled' } })
+  expect(f.peer.read({ kind: 'read_task', scope: 'personal', id: todo.id }).data).toEqual({ state: 'unavailable' })
+  expect(f.peer.read({ kind: 'read_task', scope: 'personal', id: review.id }).data).toMatchObject({ record: { id: review.id, status: 'awaiting_review' } })
+  const peerSearch = f.peer.read({ kind: 'search_tasks', query: '' })
+  expect(peerSearch.data).toMatchObject({ records: expect.arrayContaining([expect.objectContaining({ id: review.id, status: 'awaiting_review', myActions: expect.not.arrayContaining(['review']) })]) })
+  expect(peerSearch.sources.some(source => source.id === todo.id)).toBe(false)
+  expect(f.peer.current(peerSearch)).toBe(true)
+  expect(f.call(f.other, 'personalWorkTask', null, review.id).allowedActions).not.toContain('review')
+  const relationship = f.call(f.owner, 'chatContact', null, f.other.human().id).relationship
+  f.call(f.owner, 'revokeContact', { expectedVersion: relationship.version }, f.other.human().id)
+  expect(f.peer.current(peerSearch)).toBe(false)
+  expect(f.peer.read({ kind: 'read_task', scope: 'personal', id: review.id }).data).toEqual({ state: 'unavailable' })
+  f.call(f.owner, 'reviewPersonalWorkResult', { expectedVersion: review.version, messageId: review.result.messageId, decision: 'accept' }, review.id)
+  expect(f.own.current(broad)).toBe(false)
 })
 
 it('uses task, plan, chain and delivery authorities with summary and revocation boundaries', async () => {

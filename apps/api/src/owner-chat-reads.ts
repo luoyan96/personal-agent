@@ -31,14 +31,14 @@ export const OwnerReadRequest = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('read_deliveries'), id, scope }),
 ])
 export type OwnerReadRequest = z.infer<typeof OwnerReadRequest>
-export type OwnerReadSource = { kind: string; id: string; version: number | null; fingerprint?: string; citation?: ResearchCitation; bindingVersion?: number }
+export type OwnerReadSource = { kind: string; id: string; version: number | null; fingerprint?: string; citation?: ResearchCitation; bindingVersion?: number; projection?: 'task_search_v2' }
 export type OwnerReadReceipt = { request: OwnerReadRequest; sources: OwnerReadSource[]; fingerprint: string }
 export type OwnerReadResult = OwnerReadReceipt & { data: unknown }
 
 export const ownerReadCatalog = [
   'Read-only requests are strict JSON objects with kind and only the listed fields. query is a short keyword string (empty means recent records).',
   'search_memories(query): confirmed owner memories. search_topics(query): current and historical topic indexes. read_topic(id): current recorded version and active/resolved entries.',
-  'search_history(query): earlier readable owner messages in this private conversation. search_library(query): extracted text candidates from the owner\'s library collections bound to this assistant. search_tasks(query): authorized personal and team task summaries and owned plans.',
+  'search_history(query): earlier readable owner messages in this private conversation. search_library(query): extracted text candidates from the owner\'s library collections bound to this assistant. search_tasks(query): authorized tasks and owned plans. For current personal work (including awaiting review), use query="" even if suggestedSearchQuery contains a task-status phrase. Retry a general list with empty query before reporting no matches. myTask marks involvement; myActions lists permitted owner actions. Use myTask=true for personal lists. Named/status searches include completed/cancelled history.',
   'read_task(id,scope): current authoritative task status and permitted detail. scope is personal or lab. read_plan(id): owned plan detail.',
   'search_task_chains(query): authorized task chain indexes. read_task_chain(id,beforeSeq?): recorded actions, possibly incomplete, with a cursor for older points.',
   'read_deliveries(id,scope): task delivery summaries and review decisions/comments. Personal work exposes the currently recorded result only.',
@@ -95,16 +95,20 @@ function ranked(records: RecordRead[], query: string, scanOmitted = false, seman
   // for semantic relevance, using the actual request and surrounding dialogue.
   const unrelated = semantic ? scored.filter(match => match.score === 0) : []
   const lexicalLimit = itemLimit - Math.min(3, unrelated.length)
-  const candidates = [...matches.slice(0, lexicalLimit), ...unrelated, ...matches.slice(lexicalLimit)]
+  const candidates = [...matches.slice(0, lexicalLimit), ...unrelated, ...matches.slice(lexicalLimit)].map(match => match.record)
+  return boundedRecords(candidates, scanOmitted, semantic && !!query)
+}
+
+function boundedRecords(candidates: RecordRead[], scanOmitted: boolean, semantic = false): ReadData {
   const selected: RecordRead[] = []
   let bytes = 0
-  for (const { record } of candidates) {
+  for (const record of candidates) {
     const size = Buffer.byteLength(JSON.stringify(record.value), 'utf8')
     if (selected.length >= itemLimit || bytes + size > resultBytes) continue
     selected.push(record)
     bytes += size
   }
-  return { data: { state: 'available', records: selected.map(record => record.value), limited: scanOmitted || selected.length < candidates.length, ...(semantic && query ? { selection: 'semantic_candidates' } : {}) }, sources: selected.map(record => ({ ...record.source, fingerprint: hash(JSON.stringify(record.value)) })) }
+  return { data: { state: 'available', records: selected.map(record => record.value), limited: scanOmitted || selected.length < candidates.length, ...(semantic ? { selection: 'semantic_candidates' } : {}) }, sources: selected.map(record => ({ ...record.source, fingerprint: hash(JSON.stringify(record.value)) })) }
 }
 
 function ownerScope(s: ChatService, turn: AgentTurn, input: TurnInput) {
@@ -251,12 +255,13 @@ function librarySearch(s: ChatService, turn: AgentTurn, query: string): ReadData
   }
 }
 
-function personalTask(s: ChatService, id: string, detail = false) {
+function personalTask(s: ChatService, id: string, detail = false, search = false) {
   const task = visible(() => personalWork(s, id))
   if (!task) return undefined
   if (task.sourceMessageId && !messageCurrent(s, task.sourceMessageId)) return undefined
   const common = { id, scope: 'personal', title: task.title, status: task.status, version: task.version, summaryOnly: task.summaryOnly, updatedAt: task.updatedAt }
-  return detail && !task.summaryOnly ? { ...common, goal: clip(task.goal), notes: clip(task.notes), dueDate: task.dueDate, personalTodo: task.personalTodo, owner: task.owner.displayName } : common
+  const value = detail && !task.summaryOnly ? { ...common, goal: clip(task.goal), notes: clip(task.notes), dueDate: task.dueDate, personalTodo: task.personalTodo, owner: task.owner.displayName } : common
+  return search ? { ...value, myTask: !task.summaryOnly || task.allowedActions.includes('accept'), myActions: task.allowedActions } : value
 }
 
 const personalTaskStatus = {
@@ -279,34 +284,71 @@ function taskStatusMeaning(record: object) {
   return record.scope === 'lab' ? { ...record, statusMeaning: teamTaskStatus[record.status as keyof typeof teamTaskStatus] } : record
 }
 
-function labTask(s: ChatService, id: string, detail = false) {
+function labTask(s: ChatService, id: string, detail = false, search = false, mine?: boolean) {
   const access = visible(() => s.c.access(id))
   if (!access) return undefined
   if (access === 'summary') {
     const task = s.c.summary(id)
-    return { id, scope: 'lab', title: task.title, status: task.visibleStatus, version: task.version, summaryOnly: true, ...(detail ? { summary: clip(task.summary), deliverable: clip(task.deliverable), acceptanceCriteria: clip(task.acceptanceCriteria), schedule: task.schedule } : {}) }
+    const value = { id, scope: 'lab', title: task.title, status: task.visibleStatus, version: task.version, summaryOnly: true, ...(detail ? { summary: clip(task.summary), deliverable: clip(task.deliverable), acceptanceCriteria: clip(task.acceptanceCriteria), schedule: task.schedule } : {}) }
+    return search ? { ...value, myTask: (mine ?? mineLabTask(s, id)) && task.allowedActions.length > 0, myActions: task.allowedActions } : value
   }
   const task = s.c.task(id)
   const common = { id, scope: 'lab', title: task.title, status: task.status, version: task.version, summaryOnly: false, updatedAt: task.updatedAt }
-  return detail ? { ...common, planId: task.planId, planVersion: task.planVersion, goal: clip(task.goal), acceptanceCriteria: clip(task.acceptanceCriteria), schedule: task.schedule, blocker: task.blocker, leadId: task.leadId } : common
+  const value = detail ? { ...common, planId: task.planId, planVersion: task.planVersion, goal: clip(task.goal), acceptanceCriteria: clip(task.acceptanceCriteria), schedule: task.schedule, blocker: task.blocker, leadId: task.leadId } : common
+  return search ? { ...value, myTask: mine ?? mineLabTask(s, id), myActions: s.c.actions(task).allowedActions } : value
+}
+
+function mineLabTask(s: ChatService, id: string) {
+  const mine = s.c.visible('mine')
+  return !!s.db.prepare(`SELECT t.id ${mine.sql} AND t.id=?`).get(...mine.values, id)
+}
+
+function rankTasks(records: RecordRead[], query: string, limited: boolean): ReadData {
+  const normalized = query.normalize('NFKC').toLocaleLowerCase()
+  const scored = records.map(record => {
+    const value = record.value
+    const current = 'status' in value && !['completed', 'cancelled'].includes(String(value.status))
+    const mine = current && 'myTask' in value && value.myTask === true
+    const fields = value as {title?: string; goal?: string; summary?: string}
+    const named = !!query && [fields.title,fields.goal,fields.summary].some(text => text?.normalize('NFKC').toLocaleLowerCase().includes(normalized))
+    return { record, current, mine, named, score: relatedScore(JSON.stringify(taskStatusMeaning(value)), query) }
+  })
+  // Empty queries are the protocol's broad current-task inventory. Named and
+  // status searches remain lexical, including completed and cancelled history.
+  // A failed named search must not silently substitute unrelated current tasks.
+  const ordered = query ? scored.filter(item => item.score > 0 || item.named)
+    .sort((a, b) => Number(b.named) - Number(a.named) || b.score - a.score || Number(b.mine) - Number(a.mine)) :
+    scored.filter(item => item.current).sort((a, b) => Number(b.mine) - Number(a.mine))
+  return boundedRecords(ordered.map(item => item.record), limited)
 }
 
 function tasks(s: ChatService, query: string): ReadData {
-  const work = s.db.prepare(`SELECT DISTINCT t.id FROM personal_work_tasks t LEFT JOIN personal_work_participants p ON p.task_id=t.id
-    LEFT JOIN chat_contacts c ON c.id=p.contact_id WHERE t.owner_id=? OR (c.kind='human' AND c.owner_id=?) ORDER BY t.updated_at DESC,t.id DESC LIMIT ?`)
-    .all(s.c.actor.id, s.c.actor.id, scanLimit + 1)
-  const records: RecordRead[] = work.slice(0, scanLimit).flatMap(row => {
-    const value = personalTask(s, String(row.id), true)
-    return value ? [{ value, source: source('personal_task', value) }] : []
+  const workScope = `FROM personal_work_tasks t LEFT JOIN personal_work_participants p ON p.task_id=t.id
+    LEFT JOIN chat_contacts c ON c.id=p.contact_id WHERE (t.owner_id=? OR (c.kind='human' AND c.owner_id=?))`
+  const work = s.db.prepare(`SELECT DISTINCT t.id ${workScope} AND t.status NOT IN ('completed','cancelled')
+    AND (t.owner_id=? OR p.status IN ('invited','accepted')) ORDER BY t.updated_at DESC,t.id DESC LIMIT ?`)
+    .all(s.c.actor.id, s.c.actor.id, s.c.actor.id, scanLimit + 1)
+  const recentWork = query ? s.db.prepare(`SELECT DISTINCT t.id ${workScope} AND EXISTS(SELECT 1 FROM json_each(?) term WHERE instr(lower(json_extract(t.document,'$.title')),term.value)>0)
+    ORDER BY t.updated_at DESC,t.id DESC LIMIT ?`).all(s.c.actor.id, s.c.actor.id, queryTerms(query), scanLimit + 1) : []
+  const closedWork = query ? s.db.prepare(`SELECT DISTINCT t.id ${workScope} AND t.status IN ('completed','cancelled') ORDER BY t.updated_at DESC,t.id DESC LIMIT ?`)
+    .all(s.c.actor.id, s.c.actor.id, scanLimit + 1) : []
+  const ids = new Set([...work.slice(0, scanLimit), ...recentWork.slice(0, scanLimit), ...closedWork.slice(0, scanLimit)].map(row => String(row.id)))
+  const records: RecordRead[] = [...ids].flatMap(id => {
+    const value = personalTask(s, id, true, true)
+    return value ? [{ value, source: { ...source('personal_task', value), projection: 'task_search_v2' } }] : []
   })
-  let limited = work.length > scanLimit
+  let limited = work.length > scanLimit || recentWork.length > scanLimit || closedWork.length > scanLimit
   const visibility = visible(() => s.c.visible('lab'))
   if (visibility) {
+    const mine = s.c.visible('mine')
+    const mineRows = s.db.prepare(`SELECT t.id ${mine.sql} AND t.status NOT IN ('completed','cancelled') ORDER BY t.created_at DESC,t.id DESC LIMIT ?`).all(...mine.values, scanLimit + 1)
     const rows = s.db.prepare(`SELECT t.id ${visibility.sql} ORDER BY t.created_at DESC,t.id DESC LIMIT ?`).all(...visibility.values, scanLimit + 1)
-    limited ||= rows.length > scanLimit
-    for (const row of rows.slice(0, scanLimit)) {
-      const value = labTask(s, String(row.id), true)
-      if (value) records.push({ value, source: source('lab_task', value) })
+    limited ||= mineRows.length > scanLimit || rows.length > scanLimit
+    const labIds = [...new Set([...mineRows.slice(0, scanLimit), ...rows.slice(0, scanLimit)].map(row => String(row.id)))]
+    const myLabIds = new Set(s.db.prepare(`SELECT t.id ${mine.sql} AND t.id IN (SELECT value FROM json_each(?))`).all(...mine.values, JSON.stringify(labIds)).map(row => String(row.id)))
+    for (const id of labIds) {
+      const value = labTask(s, id, true, true, myLabIds.has(id))
+      if (value) records.push({ value, source: { ...source('lab_task', value), projection: 'task_search_v2' } })
     }
     const plans = s.db.prepare('SELECT id FROM plans WHERE owner_id=? AND lab_id=? ORDER BY rowid DESC LIMIT ?').all(s.c.actor.id, s.c.labId, scanLimit + 1)
     limited ||= plans.length > scanLimit
@@ -315,7 +357,7 @@ function tasks(s: ChatService, query: string): ReadData {
       if (plan) records.push({ value: { id: plan.id, scope: 'plan', goal: clip(plan.goal), status: plan.status, version: plan.version }, source: source('plan', plan) })
     }
   }
-  return ranked(records, query, limited)
+  return rankTasks(records, query, limited)
 }
 
 function plan(s: ChatService, id: string): ReadData {
@@ -436,8 +478,8 @@ function selectedSource(s: ChatService, turn: AgentTurn, input: TurnInput, ref: 
         return library.excerpt(citation.sourceId, citation.version, citation.pageNumber, citation.start, citation.end)
       })
     }
-    case 'personal_task': return personalTask(s, ref.id, true)
-    case 'lab_task': return labTask(s, ref.id, true)
+    case 'personal_task': return personalTask(s, ref.id, true, ref.projection === 'task_search_v2')
+    case 'lab_task': return labTask(s, ref.id, true, ref.projection === 'task_search_v2')
     case 'plan': {
       const record = visible(() => s.c.plan(ref.id))
       return record && { id: record.id, scope: 'plan', goal: clip(record.goal), status: record.status, version: record.version }
