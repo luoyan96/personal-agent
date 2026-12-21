@@ -120,6 +120,7 @@ describe('semantic owner routing', {timeout: 20000}, () => {
   const answer:ModelCall=async input=>{
    if(++calls===1){
     expect(input.ownerReadSchema).toBeDefined()
+    expect(input.system).toContain('For current personal work or to-do lists, use query=""')
     if(lockStage==='before_read')lock()
     return result(JSON.stringify({kind:'read',request:{kind:'search_tasks',query:''}}),{finishReason:'tool-calls'})
    }
