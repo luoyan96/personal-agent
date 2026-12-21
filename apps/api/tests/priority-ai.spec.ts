@@ -10,7 +10,7 @@ import { migrate, openDatabase, seed, transaction } from '../src/database.js'
 import { serviceFor, type ModelCall } from '../src/execution-worker.js'
 import { revokeMemory, saveMemory } from '../src/personal-memories.js'
 import { runPersonalModel } from '../src/personal-models.js'
-import { preparePriorityAI, priorityAIBatchLimit, priorityCalendarDay, suggestPriorities, type PriorityAIItem } from '../src/priority-ai.js'
+import { preparePriorityAI, priorityAIBatchLimit, priorityAIContexts, priorityCalendarDay, suggestPriorities, type PriorityAIFeedback, type PriorityAIItem } from '../src/priority-ai.js'
 import { writeScopedMemory } from '../src/scoped-memory-context.js'
 
 const cleanup: Array<() => void> = []
@@ -44,9 +44,10 @@ async function fixture() {
 it('uses the owned configured model, confirmed preference and explicit correction examples; revocation fences context', async () => {
   const f = await fixture()
   const preference = saveMemory(f.owner, { topic: '优先级', content: 'Prioritize synthetic marker OWNER_PREF over routine tasks.', scope: 'general' })
+  transaction(f.db, () => writeScopedMemory(f.owner, 'personal', undefined, { title: '长期目标', text: 'Synthetic GOAL_CONTEXT marker.', kind: 'decision', status: 'active' }, randomUUID()))
   saveMemory(f.owner, { topic: '候选优先级', content: 'Prioritize CANDIDATE_PRIVATE.', scope: 'general' }, 'inferred')
   saveMemory(f.other, { topic: '优先级', content: 'Prioritize OTHER_OWNER_PRIVATE.', scope: 'general' })
-  const active = item('actual'), correction = { ...item('corrected', 'Equipment handover'), quadrant: null, estimatedMinutes: 45 }
+  const active = item('actual'), correction = { ...item('corrected', 'NEBULA-81 calibration notes'), quadrant: null, estimatedMinutes: 45 }
   const snapshot = f.prepare([active], [correction])
   const call: ModelCall = async (input, signal, credential) => {
     expect(signal.aborted).toBe(false)
@@ -55,8 +56,9 @@ it('uses the owned configured model, confirmed preference and explicit correctio
     expect(credential.apiKey).toBe('synthetic-priority-A-key')
     expect(input.prompt).not.toContain(credential.apiKey)
     expect(input.prompt).toContain('OWNER_PREF')
+    expect(input.prompt).toContain('GOAL_CONTEXT')
     expect(input.prompt).not.toMatch(/CANDIDATE_PRIVATE|OTHER_OWNER_PRIVATE/)
-    expect(JSON.parse(input.prompt).ownerCorrections).toEqual([expect.objectContaining({ cardId: 'corrected', quadrant: null, estimatedMinutes: 45 })])
+    expect(JSON.parse(input.prompt).items[0].ownerCorrections).toEqual([expect.objectContaining({ cardId: 'corrected', quadrant: null, estimatedMinutes: 45 })])
     return modelResult(JSON.stringify([suggestion(0)]))
   }
   expect(await suggestPriorities(snapshot, undefined, call)).toEqual({ status: 'model', suggestions: [{ cardId: 'actual', quadrant: 'urgent_important', estimatedMinutes: 90, reason: expect.stringContaining('截止日期') }] })
@@ -66,8 +68,40 @@ it('uses the owned configured model, confirmed preference and explicit correctio
   expect(after.prompt).not.toContain('OWNER_PREF')
   expect(after.fingerprint).not.toBe(snapshot.fingerprint)
   expect(after.itemContextFingerprints.get(active.cardId)).not.toBe(snapshot.itemContextFingerprints.get(active.cardId))
+  expect(after.itemImportanceFingerprints.get(active.cardId)).not.toBe(snapshot.itemImportanceFingerprints.get(active.cardId))
+  expect(f.prepare([active], []).itemImportanceFingerprints.get(active.cardId)).not.toBe(after.itemImportanceFingerprints.get(active.cardId))
   expect(f.prepare([active], [{ ...correction, quadrant: 'urgent_not_important' }]).fingerprint).not.toBe(after.fingerprint)
   expect(f.prepare([{ ...active, progressLabel: '50%', version: 2 }], [correction]).fingerprint).not.toBe(after.fingerprint)
+})
+
+it('selects repeated similar corrections including completed work and keeps importance stable across urgency changes', async () => {
+  const f = await fixture()
+  const target = item('calibration'), unrelated = item('admin', 'Submit transport reimbursement')
+  const historical: PriorityAIFeedback[] = [
+    { ...item('old', 'NEBULA-81 calibration table', { status: 'completed' }), quadrant: 'important_not_urgent', estimatedMinutes: 60, correctedAt: '2026-11-20T02:00:00Z' },
+    { ...item('recent', 'NEBULA-81 calibration report'), quadrant: 'urgent_important', estimatedMinutes: 90, correctedAt: '2026-12-20T02:00:00Z' },
+    { ...item('unrelated', 'Unrelated reimbursement expense'), quadrant: 'neither', estimatedMinutes: 10 },
+    { ...target, quadrant: 'neither', estimatedMinutes: 10 },
+  ]
+  const snapshot = f.prepare([target], historical)
+  expect(JSON.parse(snapshot.prompt).items[0].ownerCorrections).toEqual([
+    expect.objectContaining({ cardId: 'recent', quadrant: 'urgent_important', correctedAt: historical[1]!.correctedAt }),
+    expect.objectContaining({ cardId: 'old', currentStatus: 'completed', quadrant: 'important_not_urgent' }),
+  ])
+  const context = priorityAIContexts(f.db, f.owner.c.actor, f.config, [target, unrelated], historical)
+  const before = context.itemImportanceFingerprints.get(target.cardId)
+  expect(before).toBe(snapshot.itemImportanceFingerprints.get(target.cardId))
+  const progressed = f.prepare([{ ...target, progressLabel: '75%', dueDate: '2026-12-31', version: 2 }], historical)
+  expect(progressed.itemImportanceFingerprints.get(target.cardId)).toBe(before)
+  expect(progressed.fingerprint).not.toBe(snapshot.fingerprint)
+  const updated = historical.map(example => example.cardId === 'old' ? { ...example, quadrant: 'neither' as const } : example)
+  const after = priorityAIContexts(f.db, f.owner.c.actor, f.config, [target, unrelated], updated)
+  expect(after.itemImportanceFingerprints.get(target.cardId)).not.toBe(before)
+  expect(after.itemImportanceFingerprints.get(unrelated.cardId)).toBe(context.itemImportanceFingerprints.get(unrelated.cardId))
+  const today = priorityAIContexts(f.db, f.owner.c.actor, f.config, [target], historical, Date.parse('2026-12-20T14:00:00Z'))
+  const tomorrow = priorityAIContexts(f.db, f.owner.c.actor, f.config, [target], historical, Date.parse('2026-12-20T17:00:00Z'))
+  expect(tomorrow.itemImportanceFingerprints.get(target.cardId)).toBe(today.itemImportanceFingerprints.get(target.cardId))
+  expect(tomorrow.itemContextFingerprints.get(target.cardId)).not.toBe(today.itemContextFingerprints.get(target.cardId))
 })
 
 it('only reads authorized current project knowledge and authoritative team schedule, then drops it after source revocation', async () => {
@@ -80,15 +114,29 @@ it('only reads authorized current project knowledge and authoritative team sched
   const active = item('team', 'Prepare NEBULA-81 calibration', { taskId: current, source: 'research_task' })
   const before = f.prepare([active])
   expect(before.prompt).toContain('PROJECT_MARKER')
-  expect(JSON.parse(before.prompt).items[0].teamFacts.schedule).toMatchObject({ estimatedHumanHours: 6, hardDeadline: { confirmed: true } })
+  const facts = JSON.parse(before.prompt).items[0].teamFacts
+  expect(facts.schedule).toMatchObject({ estimatedHumanHours: 6, hardDeadline: { confirmed: true } })
+  expect(facts.planGoal).toBe('NEBULA-81 project')
+  const archived: PriorityAIFeedback = { ...item('source', 'NEBULA-81 calibration SOURCE_PRIVATE', { source: 'research_task', taskId: source, status: 'completed' }), quadrant: 'important_not_urgent', estimatedMinutes: 30 }
+  expect(f.prepare([active], [archived]).prompt).toContain('SOURCE_PRIVATE')
+  const personal = item('personal')
+  expect(f.prepare([personal], [archived]).prompt).not.toContain('SOURCE_PRIVATE')
+  expect(f.prepare([personal], [archived]).itemImportanceFingerprints.get(personal.cardId)).toBe(f.prepare([personal]).itemImportanceFingerprints.get(personal.cardId))
   f.model(f.other, 'B')
   const unauthorized = preparePriorityAI(f.db, f.other.c.actor, f.config, [active], [])
   expect(unauthorized.selected).toEqual([])
   expect(unauthorized.prompt).not.toContain('PROJECT_MARKER')
+  f.db.prepare("INSERT INTO task_access VALUES (?,?,'full')").run(current, f.other.c.actor.id)
+  f.db.prepare("UPDATE tasks SET document=json_set(document,'$.participantIds',json_array(?)) WHERE id=?").run(f.other.c.actor.id, current)
+  const participant = preparePriorityAI(f.db, f.other.c.actor, f.config, [active], [])
+  expect(participant.selected).toEqual([active])
+  expect(JSON.parse(participant.prompt).items[0].teamFacts.planGoal).toBeNull()
+  expect(participant.prompt).not.toContain('PROJECT_MARKER')
   f.db.prepare("UPDATE task_access SET access='revoked' WHERE task_id=? AND member_id=?").run(source, f.owner.c.actor.id)
-  const after = f.prepare([active])
+  const after = f.prepare([active], [archived])
   expect(after.selected).toEqual([active])
   expect(after.prompt).not.toContain('PROJECT_MARKER')
+  expect(after.prompt).not.toContain('SOURCE_PRIVATE')
   expect(after.fingerprint).not.toBe(before.fingerprint)
 })
 
@@ -119,4 +167,16 @@ it('bounds the batch and respects the owner calendar day around midnight', async
   expect(snapshot.selected).toHaveLength(priorityAIBatchLimit)
   expect(Buffer.byteLength(snapshot.prompt, 'utf8')).toBeLessThan(65536)
   expect((await suggestPriorities(snapshot, undefined, async () => modelResult(JSON.stringify(snapshot.selected.map((_, index) => suggestion(index)))))).suggestions).toHaveLength(priorityAIBatchLimit)
+})
+
+it('keeps at least one suggestion in large batches with dense escaped text and related corrections', async () => {
+  const f = await fixture(), filler = '\\'.repeat(2000), title = `Calibration ${filler}`
+  for (let i = 0; i < 3; i++) transaction(f.db, () => writeScopedMemory(f.owner, 'personal', undefined, { title: `Calibration ${i} ${filler.slice(0, 90)}`, text: filler.slice(0, 260), kind: 'decision', status: 'active' }, randomUUID()))
+  const items = Array.from({ length: priorityAIBatchLimit }, (_, index) => item(`active-${index}`, title, { goal: filler, notes: filler }))
+  const feedback: PriorityAIFeedback[] = Array.from({ length: 4 }, (_, index) => ({ ...item(`correction-${index}`, title, { goal: filler }), quadrant: 'important_not_urgent', estimatedMinutes: 30 }))
+  const snapshot = f.prepare(items, feedback)
+  expect(snapshot.selected.length).toBeGreaterThan(0)
+  expect(snapshot.selected.length).toBeLessThan(priorityAIBatchLimit)
+  expect(snapshot.itemContextFingerprints.size).toBe(snapshot.selected.length)
+  expect((await suggestPriorities(snapshot, undefined, async () => modelResult(JSON.stringify(snapshot.selected.map((_, index) => suggestion(index)))))).suggestions).toHaveLength(snapshot.selected.length)
 })

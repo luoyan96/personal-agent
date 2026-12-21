@@ -15,6 +15,7 @@ import {assistantWorkspaceChatSource,assistantWorkspaceSetupLabel,canDeliverAssi
 import {automaticEditJob,automaticEditJobs,recordAutomaticEditOutcome,recordAutomaticEditResult} from './assistant-automatic-edit.js'
 import {recordPersonalTaskChainPoint} from './task-chain.js'
 import {initializePersonalPriority,readPersonalPriorities,updatePersonalPriority,readPriorityCard} from './personal-priority.js'
+import {hasLabMembership} from './lab-access.js'
 
 export type StoredWork={title:string;goal:string;contactIds:string[];agentContactId:string|null;sourceConversationId:string|null;sourceMessageId:string|null;messageId:string|null;turnId:string|null;resultMessageId:string|null;acceptedMessageId:string|null;personalTodo?:true;dueDate?:string|null;notes?:string;resultSources?:{messageId:string;sources:NonNullable<PersonalWorkTask['result']>['sources']};resultReview?:{messageId:string;comment:string;decision?:'accept'|'request_changes'};workspaceSetup?:AssistantWorkspaceSetup}
 type ResultSources=NonNullable<PersonalWorkTask['result']>['sources']
@@ -368,7 +369,8 @@ export function workspaceHandle(s:ChatService,name:string,req:ChatRequest):unkno
 export function workbenchCardId(key:string){return `workbench_${hash(key).slice(0,40)}`}
 export function priorityCards(s:ChatService,targetCardId?:string){
  const own=s.c.visible('mine')
- const keys=[...s.db.prepare(`SELECT t.id ${own.sql}`).all(...own.values).map(r=>'research:'+r.id),...s.db.prepare(`SELECT DISTINCT t.id FROM personal_work_tasks t LEFT JOIN personal_work_participants p ON p.task_id=t.id LEFT JOIN chat_contacts c ON c.id=p.contact_id WHERE t.owner_id=? OR (c.kind='human' AND c.owner_id=?)`).all(s.c.actor.id,s.c.actor.id).map(r=>'work:'+r.id),...s.db.prepare('SELECT id FROM personal_followups WHERE member_id=?').all(s.c.actor.id).map(r=>'schedule:'+r.id)]
+ const research=hasLabMembership(s.db,s.c.actor.id,s.c.labId)?s.db.prepare(`SELECT t.id ${own.sql}`).all(...own.values).map(r=>'research:'+r.id):[]
+ const keys=[...research,...s.db.prepare(`SELECT DISTINCT t.id FROM personal_work_tasks t LEFT JOIN personal_work_participants p ON p.task_id=t.id LEFT JOIN chat_contacts c ON c.id=p.contact_id WHERE t.owner_id=? OR (c.kind='human' AND c.owner_id=?)`).all(s.c.actor.id,s.c.actor.id).map(r=>'work:'+r.id),...s.db.prepare('SELECT id FROM personal_followups WHERE member_id=?').all(s.c.actor.id).map(r=>'schedule:'+r.id)]
  return keys.flatMap(key=>{
   if(targetCardId&&workbenchCardId(key)!==targetCardId)return []
   try { const value=card(s,key,true);return value.status==='cancelled'||value.summaryOnly&&!value.allowedActions.length?[]:[{key,card:value}] }

@@ -3,7 +3,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { AndroidFcm } from './android-fcm.js'
 import { AndroidJPush } from './android-jpush.js'
 import type { AndroidPushProvider, AndroidPushProviderName, AndroidPushResult } from './android-push-provider.js'
-import { authorizeProactiveDelivery } from './assistant-greetings.js'
+import { authorizeAssistantProactiveDelivery } from './personal-priority-worker.js'
 import { ChatService } from './chat.js'
 import type { Config } from './config.js'
 import { transaction } from './database.js'
@@ -110,7 +110,8 @@ export class AndroidPushWorker {
     if (row && typeof row.registration_token === 'string') {
       try {
         const chat = new ChatService(serviceFor(this.db, String(row.member_id), this.config).c, this.config)
-        authorizeProactiveDelivery(chat, chat.projectedMessage(claim.message_id), at)
+        const message = chat.projectedMessage(claim.message_id)
+        authorizeAssistantProactiveDelivery(chat, message, at)
         return { token: row.registration_token, conversationId: String(row.conversation_id), ttl: Math.ceil((claim.expires_at - at) / 1000) }
       } catch (error) {
         if (!(error instanceof ApiError)) throw error

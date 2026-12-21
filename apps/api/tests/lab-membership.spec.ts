@@ -1,4 +1,4 @@
-import { rewindCompanionMigrations } from './helpers/legacy-companion-migrations.js'
+import { rewindCompanionMigrations, rewindPriorityMigrations } from './helpers/legacy-companion-migrations.js'
 import {createHmac,randomUUID,randomBytes} from 'node:crypto'
 import {mkdtempSync,mkdirSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
@@ -52,10 +52,10 @@ describe('research group membership: real HTTP and isolated SQLite, synthetic ac
   const tables=['tasks','assignments','personal_work_tasks','task_chains','task_chain_points']
   const digest=()=>tables.map(table=>JSON.stringify(s.db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()))
   const original=digest()
-  s.db.exec('DROP TABLE personal_priority_refreshes; DROP TABLE personal_task_priorities; DELETE FROM schema_migrations WHERE version=57')
+  s.db.exec(rewindPriorityMigrations)
   migrate(s.db);migrate(s.db)
   expect(digest()).toEqual(original)
-  expect(s.db.prepare('SELECT max(version) v FROM schema_migrations').get()!.v).toBe(57)
+  expect(s.db.prepare('SELECT max(version) v FROM schema_migrations').get()!.v).toBe(58)
   expect(s.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
   const priorities=async(actor='A')=>s.ok('personalPriorities',null,{},actor)
   const A=(await priorities()).find((entry:{taskId:string})=>entry.taskId===taskId),B=(await priorities('B')).find((entry:{taskId:string})=>entry.taskId===taskId)
@@ -331,6 +331,6 @@ describe('research group membership: real HTTP and isolated SQLite, synthetic ac
   expect(s.db.prepare('SELECT * FROM effective_lab_memberships').all()).toContainEqual({member_id:'A',lab_id:'home_A'})
   expect(s.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
   expect(s.db.prepare('PRAGMA integrity_check').get()!.integrity_check).toBe('ok')
-  expect(s.db.prepare('SELECT max(version) v FROM schema_migrations').get()!.v).toBe(57)
+  expect(s.db.prepare('SELECT max(version) v FROM schema_migrations').get()!.v).toBe(58)
  })
 })

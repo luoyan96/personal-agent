@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { timingSafeEqual } from 'node:crypto'
 import { OpenImResearchPointer } from '@research-agent-platform/contracts'
-import { authorizeProactiveDelivery } from './assistant-greetings.js'
+import { authorizeAssistantProactiveDelivery } from './personal-priority-worker.js'
 import { hash } from './auth.js'
 import { serviceFor } from './execution-worker.js'
 import { OpenImBridge } from './openim-bridge.js'
@@ -55,7 +55,7 @@ export class OpenImCallbacks {
     const server=body.msgFrom===200&&body.senderPlatformID===10
     if(server&&!operator.admin)fail('FORBIDDEN')
     const canonical=server?this.serverPointer(body):null
-    if(beforeSend&&canonical)authorizeProactiveDelivery(canonical.chat,canonical.message)
+    if(beforeSend&&canonical)authorizeAssistantProactiveDelivery(canonical.chat,canonical.message)
     if(!server){if(operator.admin||operator.userID!==body.sendID||body.msgFrom!==100||body.senderPlatformID!==(operator.platform==='Windows'?3:5))fail('FORBIDDEN');this.actor(body.sendID,body.senderPlatformID)}
     if(body.groupID){const {chat,group,members}=this.group(body.groupID),mapping=this.bridge.mapping(chat,group.id);if(mapping.transportStatus!=='ready')fail('FORBIDDEN');if(!members.includes(String(body.sendID)))fail('FORBIDDEN');if(canonical&&canonical.message.conversationId!==group.id)fail('FORBIDDEN');chat.contact(this.contact(body.sendID).id)}
     else if(canonical){
