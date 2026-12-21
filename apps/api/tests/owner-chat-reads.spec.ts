@@ -167,7 +167,7 @@ it('finds current personal and collaborative work ahead of newer closed tasks wh
   expect(review).toMatchObject({ status: 'awaiting_review', allowedActions: expect.arrayContaining(['review']) })
   f.db.prepare("UPDATE personal_work_tasks SET updated_at='2025-01-01T00:00:00.000Z' WHERE owner_id=?").run(f.owner.c.actor.id)
 
-  const cancelled = []
+  const cancelled: { id: string }[] = []
   for (let n = 0; n < 10; n++) {
     const title = n === 0 ? '已取消的历史实验待办 EXACT_CANCELLED_CANARY' : `已取消的历史实验待办 ${n}`
     const item = f.call(f.owner, 'createPersonalTodo', { title })

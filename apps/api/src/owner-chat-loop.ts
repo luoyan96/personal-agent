@@ -65,7 +65,9 @@ function readProjection(results: OwnerReadResult[]) {
       const records=data.records.filter((_,index)=>{
         const source=sources[index]
         if(!source)return true
-        const key=`${source.kind}:${source.id}:${source.version}`
+        // The task search projection also records the current owner's actions,
+        // which older task-detail receipts do not contain.
+        const key=`${source.kind}:${source.id}:${source.version}${source.projection?`:${source.projection}`:''}`
         if(seen.has(key))return false
         seen.add(key);return true
       })
