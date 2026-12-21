@@ -31,7 +31,7 @@ vm.runInNewContext(
   }).outputText,
   { module, exports: module.exports, require: (name) => imports[name] },
 );
-const { TaskWeekSchedule, taskDate, taskSchedule, taskDeadline } = module.exports;
+const { TaskWeekSchedule, taskDate, taskSchedule, taskDeadline, taskDeadlineValue } = module.exports;
 const walk = (node) =>
   Array.isArray(node)
     ? node.flatMap(walk)
@@ -59,6 +59,9 @@ test("weekly scheduling uses confirmed commitments and preserves date-only value
     undefined,
   );
   assert.equal(taskDeadline({ hardDeadline: suggestion, committed: null }), undefined);
+  const timed = dated({ kind: "instant", at: "2026-11-30T10:00:00+08:00" }, true, "user");
+  assert.equal(taskDeadlineValue({ hardDeadline: timed, committed }).at, timed.value.at);
+  assert.equal(taskDeadlineValue({ hardDeadline: suggestion, committed }).kind, "date");
   assert.equal(taskDate(new Date(2026, 10, 26, 12)), "2026-11-26");
 });
 

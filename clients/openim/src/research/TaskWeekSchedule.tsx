@@ -46,8 +46,12 @@ export function taskSchedule(schedule?: TeamSchedule) {
 }
 
 export function taskDeadline(schedule: TeamSchedule) {
-  const value = confirmed(schedule.hardDeadline) || confirmed(schedule.committed);
+  const value = taskDeadlineValue(schedule);
   return value ? (value.kind === "date" ? value.date : taskDate(value.at)) : undefined;
+}
+
+export function taskDeadlineValue(schedule: TeamSchedule) {
+  return confirmed(schedule.hardDeadline) || confirmed(schedule.committed);
 }
 
 type WeekItem = {

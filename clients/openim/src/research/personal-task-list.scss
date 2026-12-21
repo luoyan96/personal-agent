@@ -475,3 +475,267 @@
     padding-inline: 12px;
   }
 }
+
+/* Personal task matrix uses the full work area, with an inspector only when a task is selected. */
+.personal-agent-desktop .workspace-workbench.blue-task-page.personal-matrix-page {
+  background: #f5f8fc;
+  > .workspace-heading {
+    gap: 22px;
+    padding-block: 14px 8px;
+    .workspace-heading-actions { align-items: center; }
+    .personal-matrix-layout-control {
+      background: #fafbfc;
+      .ant-segmented-item-label {
+        height: 36px;
+        line-height: 36px;
+        padding-inline: clamp(10px, 1.35vw, 20px);
+      }
+      .anticon { margin-inline-end: 3px; }
+      .ant-segmented-item-selected .anticon { color: #0079de; }
+    }
+    .personal-matrix-search-button.ant-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding-inline: 0;
+      width: 40px;
+      height: 38px;
+      color: #37526c;
+      background: #fafbfc;
+      font-size: 20px;
+      &[aria-pressed="true"] { color: #0079de; background: #dcecff; }
+    }
+  }
+}
+
+.personal-task-list.matrix-layout {
+  gap: 22px;
+  padding-top: 14px;
+
+  .personal-matrix-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 16px;
+  }
+  .personal-matrix-search { flex: 1 0 100%; }
+  .personal-matrix-search .ant-input-affix-wrapper {
+    min-height: 40px;
+    max-width: 340px;
+    border-color: #cddceb;
+    border-radius: 9px;
+  }
+  .personal-task-quick {
+    flex: 1 1 250px;
+    min-width: 0;
+    margin-top: 0;
+    .ant-input-affix-wrapper {
+      min-height: 48px;
+      padding: 8px 13px;
+      background: #f9fbfe;
+      border-color: #bfd5ed;
+      font-size: 15px;
+    }
+    .ant-input-prefix {
+      display: grid;
+      place-items: center;
+      margin-inline-end: 11px;
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      background: #0089e4;
+      color: white;
+      font-size: 17px;
+    }
+    .ant-btn { min-width: 38px; height: 29px; font-size: 17px; }
+  }
+  .personal-matrix-active-label { flex: 1; font-size: 16px; font-weight: 650; }
+  .personal-matrix-toolbar-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    > .ant-btn {
+      display: inline-flex;
+      align-items: center;
+      height: 36px;
+      border-radius: 9px;
+      border-color: #d7e4f0;
+      font-size: 14px;
+      &.ant-btn-icon-only { width: 36px; padding-inline: 0; justify-content: center; }
+      &.ant-btn-primary:not(:disabled) { background: #0085df; color: #fff; }
+      &.priority-pending-button {
+        background: transparent;
+        border-color: transparent;
+        color: #172b40;
+        &[aria-pressed="true"] { border-color: #c9ddf3; background: #edf5ff; }
+        .priority-pending-count { margin-inline-start: 4px; padding: 2px 6px; background: #deedfd; color: #075ca6; border-radius: 6px; }
+      }
+    }
+  }
+  .personal-task-split.is-matrix {
+    border: 0;
+    background: transparent;
+    border-radius: 0;
+    gap: 14px;
+    &.has-detail { grid-template-columns: minmax(0, 2fr) minmax(280px, 1fr); }
+    > aside { background: transparent; }
+    > main {
+      position: relative;
+      display: block;
+      overflow: auto;
+      border: 1px solid #dce5ef;
+      border-radius: 14px;
+      background: #fff;
+    }
+  }
+  .priority-matrix-scroll {
+    display: flex;
+    flex-direction: column;
+    padding: 0;
+    gap: 10px;
+  }
+  .priority-board-toolbar {
+    display: flex;
+    flex: 0 0 auto;
+    gap: 6px;
+    align-items: center;
+    color: #536a80;
+    font-size: 12px;
+    line-height: 1.5;
+  }
+  .priority-detail-tools {
+    position: sticky;
+    z-index: 2;
+    top: 0;
+    height: 0;
+    display: flex;
+    justify-content: flex-end;
+    padding: 9px 8px 0;
+    > .ant-btn { flex: none; color: #344657; background: #fff; }
+  }
+  .priority-inspector {
+    padding: 22px 17px 10px;
+    color: #142335;
+    > h2 { margin: 0 30px 20px 0; overflow-wrap: anywhere; font-size: clamp(18px, 1.7vw, 24px); line-height: 1.4; font-weight: 700; }
+  }
+  .priority-inspector-facts {
+    margin: 0 0 16px;
+    > div {
+      display: grid;
+      align-items: center;
+      grid-template-columns: minmax(95px, 42%) minmax(0, 1fr);
+      gap: 7px;
+      min-height: 44px;
+      border-bottom: 1px solid #e8edf4;
+      font-size: 14px;
+      &:last-child { border: 0; }
+    }
+    dt { display: flex; align-items: center; gap: 8px; color: #59697b; }
+    dd { margin: 0; overflow-wrap: anywhere; }
+    .anticon { font-size: 16px; }
+  }
+  .priority-inspector-badge {
+    display: inline-block;
+    padding: 2px 7px;
+    border-radius: 7px;
+    background: #eef2f8;
+    color: #425d7e;
+    font-size: 13px;
+    &[data-tone="urgent"] { background: #ffdfd7; color: #bd3e27; }
+    &[data-tone="important"] { background: #e1f3e9; color: #16634c; }
+    &[data-tone="routine"] { background: #fef0d2; color: #935c15; }
+    &[data-tone="later"] { background: #e5edfb; color: #2c5595; }
+  }
+  .priority-inspector-progress {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    > span { flex: none; font-variant-numeric: tabular-nums; font-size: 13px; }
+    input[type="range"] {
+      flex: 1;
+      min-width: 0;
+      height: 7px;
+      margin: 8px 2px;
+      border-radius: 9px;
+      appearance: none;
+      background: linear-gradient(to right, #0076d6 var(--priority-progress), #dbe3ed var(--priority-progress));
+      cursor: pointer;
+      &::-webkit-slider-thumb { appearance: none; width: 15px; height: 15px; border: 1px solid #0076d6; border-radius: 50%; background: #fff; }
+      &:focus-visible { outline: 2px solid #0968b4; outline-offset: 3px; }
+      &:disabled { cursor: default; opacity: .6; }
+    }
+  }
+  .priority-inspector-reason {
+    padding: 14px;
+    border-radius: 11px;
+    background: #edf5fd;
+    h3 { display: flex; gap: 7px; align-items: center; margin: 0 0 8px; font-size: 15px; font-weight: 700; }
+    .anticon { color: #0079de; }
+    p { margin: 0; font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; }
+  }
+  .priority-inspector-adjust { padding-inline: 0; margin: 8px 0; }
+  .priority-inspector-failure { margin-top: 10px; overflow-wrap: anywhere; }
+  .priority-inspector-form {
+    display: grid;
+    gap: 10px;
+    padding: 9px 0 6px;
+    label { display: grid; gap: 5px; font-size: 13px; }
+    .ant-input-number { width: 100%; }
+    > div { display: flex; justify-content: flex-end; gap: 8px; }
+  }
+  .priority-inspector ~ .personal-todo-detail {
+    min-height: 0;
+    --todo-detail-gutter: 17px;
+    .personal-todo-detail-heading { display: none; }
+    .personal-todo-detail-bar { min-height: 35px; justify-content: flex-end; border-top: 1px solid #e4ebf2; border-bottom: 0; padding-block: 8px 0; }
+    .personal-todo-detail-bar > span { display: none; }
+    .personal-todo-detail-body { padding-top: 0; }
+    .personal-todo-facts {
+      padding: 4px 0 10px;
+      margin: 0;
+      border-top: 0;
+      &[data-terminal="false"] { display: none; }
+      > div:first-child { grid-template-columns: minmax(95px, 42%) minmax(0, 1fr); }
+      > div:last-child { display: none; }
+    }
+    .personal-todo-note {
+      margin-top: 14px;
+      h3 { color: #506478; font-weight: 500; }
+      > p, > div { padding: 12px; border: 1px solid #dce5ef; border-radius: 9px; min-height: 64px; }
+    }
+  }
+  .priority-inspector ~ .task-work-page,
+  .priority-inspector ~ .task-work-review-page {
+    height: auto;
+    min-height: 0;
+    overflow: visible;
+    border-top: 1px solid #e6edf4;
+    .task-review-document { overflow: visible; min-height: auto; }
+    .task-work-title-row > h2,
+    .task-review-manuscript > header > h2,
+    .blue-task-returned-title > h2 { display: none; }
+  }
+  .priority-inspector ~ .workspace-task-detail > header > h2 { display: none; }
+}
+
+@media (max-width: 880px) {
+  .personal-task-list.matrix-layout .personal-task-split.is-matrix.has-detail {
+    position: relative;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    > main {
+      position: absolute;
+      z-index: 4;
+      inset: 0 0 0 auto;
+      width: min(100%, 430px);
+      box-shadow: -8px 0 28px rgb(37 62 87 / 12%);
+    }
+  }
+}
+@media (max-width: 710px) {
+  .personal-agent-desktop .workspace-workbench.blue-task-page.personal-matrix-page > .workspace-heading { gap: 8px; }
+  .personal-task-list.matrix-layout { gap: 10px; padding-top: 4px; }
+  .personal-task-list.matrix-layout .personal-task-quick { flex-basis: 100%; }
+  .personal-task-list.matrix-layout .personal-matrix-toolbar { gap: 7px; }
+}
