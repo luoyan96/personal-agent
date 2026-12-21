@@ -196,8 +196,9 @@ it('finds current personal and collaborative work ahead of newer closed tasks wh
   expect(unrelated.data).toMatchObject({ records: [] })
   expect(unrelated.sources).toEqual([])
   const historical = f.own.read({ kind: 'search_tasks', query: 'EXACT_CANCELLED_CANARY' })
-  expect(historical.data).toMatchObject({ records: expect.arrayContaining([expect.objectContaining({ id: cancelled[0].id, status: 'cancelled' })]) })
-  expect(f.own.read({ kind: 'read_task', scope: 'personal', id: cancelled[0].id }).data).toMatchObject({ record: { id: cancelled[0].id, status: 'cancelled' } })
+  const cancelledId = cancelled[0]!.id
+  expect(historical.data).toMatchObject({ records: expect.arrayContaining([expect.objectContaining({ id: cancelledId, status: 'cancelled' })]) })
+  expect(f.own.read({ kind: 'read_task', scope: 'personal', id: cancelledId }).data).toMatchObject({ record: { id: cancelledId, status: 'cancelled' } })
   expect(f.peer.read({ kind: 'read_task', scope: 'personal', id: todo.id }).data).toEqual({ state: 'unavailable' })
   expect(f.peer.read({ kind: 'read_task', scope: 'personal', id: review.id }).data).toMatchObject({ record: { id: review.id, status: 'awaiting_review' } })
   const peerSearch = f.peer.read({ kind: 'search_tasks', query: '' })
