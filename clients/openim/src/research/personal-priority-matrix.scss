@@ -21,7 +21,7 @@
 .priority-quadrant {
   --tone: #963d30;
   --icon: #d9614c;
-  --tint: #fcf3f1;
+  --tint: #fef9f8;
   --border: #f5e9e6;
   display: flex;
   flex-direction: column;
@@ -37,21 +37,21 @@
   &[data-tone="important"] {
     --tone: #176956;
     --icon: #15967c;
-    --tint: #eef8f4;
+    --tint: #f7fcfa;
     --border: #e0f0e9;
   }
 
   &[data-tone="routine"] {
     --tone: #895812;
     --icon: #dc9b2b;
-    --tint: #fdf7eb;
+    --tint: #fefbf5;
     --border: #f4ebd9;
   }
 
   &[data-tone="later"] {
     --tone: #245187;
     --icon: #547ab2;
-    --tint: #f0f4fd;
+    --tint: #f8fafe;
     --border: #e4ebf8;
   }
 
