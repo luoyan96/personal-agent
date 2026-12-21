@@ -158,6 +158,7 @@ function ordinaryOwnerPrompt(s: ChatService, group: Conversation, turn: AgentTur
   const serialize = () => JSON.stringify({
     currentRequest: { messageIds: currentIds }, requestedAgent, senderIds,
     ...(semanticRoute?.query && ['read','library'].includes(semanticRoute.kind) ? { suggestedSearchQuery: semanticRoute.query } : {}),
+    ...(semanticRoute?.kind==='read'&&semanticRoute.taskSearchScope ? { taskSearchScope: semanticRoute.taskSearchScope } : {}),
     messageColumns: ['id', 'origin', 'sender', 'text'],
     messages: messages.map(message => [required.has(message.id) ? message.id : null, message.origin,
       message.senderContactId ? senderIds.indexOf(message.senderContactId) : null, message.text]),
@@ -443,7 +444,7 @@ export class ChatWorker {
         const { result, usage, valid, route } = routePhase
         const usedTokens = usage.inputTokens === null || usage.outputTokens === null ? null : usage.inputTokens + usage.outputTokens
         const failed = !!result.failure || usedTokens === null || result.outputTokens! > routePhase.job.modelInput.maxTokens
-        input.ownerSemanticRouteDiagnostic = { status: failed ? 'failed' : valid ? 'routed' : 'invalid', kind: route.kind,
+        input.ownerSemanticRouteDiagnostic = { status: failed ? 'failed' : valid ? 'routed' : 'invalid', kind: route.kind, ...(route.taskSearchScope?{taskSearchScope:route.taskSearchScope}:{}),
           inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, elapsedMs: usage.elapsedMs }
         this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input), turn.id)
         console.log(`CHAT_OWNER_ROUTE kind=${route.kind} status=${input.ownerSemanticRouteDiagnostic.status} conversation=${group.id} turn=${turn.id}`)
@@ -1061,7 +1062,7 @@ export class ChatWorker {
     const activity = (input: TurnInput, activity:AgentTurnActivity) => {
       input.ownerReadProgress={activity,revision:(input.ownerReadProgress?.revision??0)+1,updatedAt:instant()}
     }
-    const multiRead = () => !ownerReadLoopFits(job.modelInput,job.input.budget) ? Promise.resolve<ModelResult>({ text:'',failure:'OUTPUT_LIMIT',inputTokens:0,outputTokens:0,elapsedMs:0,ownerReadOutcome:{status:'incomplete',reads:0,reason:'budget'} }) : runOwnerReadLoop({initial:job.modelInput,budget:job.input.budget,credential:job.credential,call:this.call,signal:controller.signal,
+    const multiRead = () => !ownerReadLoopFits(job.modelInput,job.input.budget) ? Promise.resolve<ModelResult>({ text:'',failure:'OUTPUT_LIMIT',inputTokens:0,outputTokens:0,elapsedMs:0,ownerReadOutcome:{status:'incomplete',reads:0,reason:'budget'} }) : runOwnerReadLoop({initial:job.modelInput,budget:job.input.budget,credential:job.credential,call:this.call,signal:controller.signal,taskSearchScope:job.semanticRoute?.kind==='read'?job.semanticRoute.taskSearchScope:undefined,
       authorize:()=>ownerReadTransaction(()=>{liveOwnerRead()}),
       activity:value=>ownerReadTransaction(()=>{const {input}=liveOwnerRead();activity(input,value);this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input),job.id)}),
       read:(request,value)=>ownerReadTransaction(()=>{

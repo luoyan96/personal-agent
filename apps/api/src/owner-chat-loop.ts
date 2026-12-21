@@ -7,6 +7,7 @@ import { OwnerReadRequest, ownerReadProgress, type OwnerReadResult } from './own
 import { unquotedOwnerText } from './assistant-workbench-intent.js'
 import { ownerReadCorrections, ownerReadProtocol, ownerReadProtocolOverhead, ownerReadSchema, ownerReadSchemaOverhead, usesNativeOwnerRead } from './owner-chat-protocol.js'
 import { isDatabaseBusy } from './worker-database.js'
+import type { OwnerSemanticRoute } from './owner-semantic-route.js'
 
 export { ownerReadProtocolOverhead } from './owner-chat-protocol.js'
 
@@ -85,6 +86,7 @@ function readProjection(results: OwnerReadResult[]) {
 
 export async function runOwnerReadLoop(opts: {
   initial: ModelInput; budget: {maxTokens:number;maxSeconds:number}; call: ModelCall; signal: AbortSignal; credential:{apiKey:string};
+  taskSearchScope?: OwnerSemanticRoute['taskSearchScope'];
   authorize: ()=>void | Promise<void>; read: (request: z.infer<typeof OwnerReadRequest>, activity: AgentTurnActivity)=>OwnerReadResult | Promise<OwnerReadResult>;
   activity: (activity: AgentTurnActivity)=>void | Promise<void>;
 }): Promise<ModelResult> {
@@ -112,7 +114,7 @@ export async function runOwnerReadLoop(opts: {
     signal.throwIfAborted()
     let forceAnswer=finalSynthesis||step===maxCalls-1||results.length>=maxReads
     let nativeRead=usesNativeOwnerRead(initial)&&!forceAnswer
-    const protocolSystem=()=>initial.system+'\n'+ownerReadProtocol(initial,forceAnswer)+(correction&&(!forceAnswer||correction==='repeated_read')?'\n'+ownerReadCorrections[correction]:'')
+    const protocolSystem=()=>initial.system+'\n'+ownerReadProtocol(initial,forceAnswer)+(correction&&(!forceAnswer||correction!=='invalid_output')?'\n'+ownerReadCorrections[correction]:'')
     let system=protocolSystem()
     const prompt=JSON.stringify({...base,...(results.length?{readResults:readProjection(results)}:{})})
     const outputAllowance=()=>Math.min(4096,budget.maxTokens-usedInput-usedOutput-chatInputTokenBound(system,prompt)-(nativeRead?ownerReadSchemaOverhead:0))
@@ -154,19 +156,22 @@ export async function runOwnerReadLoop(opts: {
     if(answer!==null&&validAnswer(answer))return complete(answer)
     const key=output?.kind==='read'?JSON.stringify(output.request):null
     const invalid=!output||output.kind!=='read'
-    if(invalid||key!==null&&seen.has(key)){
-      const reason=invalid?'invalid_output':'repeated_read'
-      if(forceAnswer)return incomplete(reason)
+    const outsideTaskScope=opts.taskSearchScope==='specific'&&output?.kind==='read'&&(output.request.kind==='search_tasks'||output.request.kind==='search_task_chains')&&!output.request.query
+    if(invalid||outsideTaskScope||key!==null&&seen.has(key)){
+      const reason=invalid?'invalid_output':outsideTaskScope?'specific_task_scope':'repeated_read'
+      const failureReason=reason==='specific_task_scope'?'invalid_output':reason
+      if(forceAnswer)return incomplete(failureReason)
       // Once any read has succeeded, let the model synthesize from those
       // authorized results without tools rather than retrying a duplicate
       // or spending another correction on malformed requests.
-      if(results.length&&(corrected||reason==='repeated_read')){
+      const specificReadCompleted=outsideTaskScope&&results.some(({request})=>request.kind==='search_tasks'||request.kind==='search_task_chains'||request.kind==='read_task'||request.kind==='read_task_chain')
+      if(results.length&&(corrected||reason==='repeated_read'||specificReadCompleted)){
         finalSynthesis=true
-        correction=reason==='repeated_read'?reason:undefined
+        correction=reason==='invalid_output'?undefined:reason
         corrected=true
         continue
       }
-      if(corrected)return incomplete(reason)
+      if(corrected)return incomplete(failureReason)
       correction=reason
       corrected=true
       continue

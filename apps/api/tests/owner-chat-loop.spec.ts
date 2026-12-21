@@ -103,6 +103,40 @@ describe('bounded owner read protocol',()=>{
   expect(await value.result).toMatchObject({failure:null,text:answer,ownerReadOutcome:{status:'answered',reads:1}})
   expect(value.read).toHaveBeenCalledExactlyOnceWith({kind:'search_tasks',query:'短视频插件'},'tasks')
  })
+ it.each(['inventory','mixed',undefined] as const)('allows broad recovery from a non-empty task search for scope %s',async taskSearchScope=>{
+  const current={id:'todo',title:'当前待办',myTask:true,status:'ready',myActions:['complete']}
+  const read=vi.fn((request:OwnerReadRequest):OwnerReadResult=>({request,
+   data:{state:'available',records:request.kind==='search_tasks'&&!request.query?[current]:[],limited:false},sources:[],fingerprint:hash('candidate')}))
+  let calls=0
+  const call:ModelCall=async input=>{
+   if(++calls===1)return output(request('待执行'))
+   if(calls===2)return output(request(''))
+   expect(JSON.parse(input.prompt).readResults[1].data.records).toEqual([current])
+   return output('当前待办')
+  }
+  const result=await runOwnerReadLoop({initial,budget:{maxTokens:16000,maxSeconds:90},call,signal:new AbortController().signal,
+   credential:{apiKey:'synthetic'},authorize:()=>{},read,activity:()=>{},taskSearchScope})
+  expect(result).toMatchObject({failure:null,text:'当前待办',ownerReadOutcome:{status:'answered',reads:2}})
+  expect(read).toHaveBeenNthCalledWith(1,{kind:'search_tasks',query:'待执行'},'tasks')
+  expect(read).toHaveBeenNthCalledWith(2,{kind:'search_tasks',query:''},'tasks')
+ })
+ it('corrects a first empty task search for a specific lookup before allowing a named search',async()=>{
+  const read=vi.fn((request:OwnerReadRequest):OwnerReadResult=>({request,data:{state:'available',records:[],limited:false},sources:[],fingerprint:hash('empty')}))
+  let calls=0
+  const call:ModelCall=async input=>{
+   if(++calls===1)return output(request(''))
+   if(calls===2){
+    expect(input.system).toContain('The empty task search is outside the specific task request and was not executed')
+    expect(JSON.parse(input.prompt)).not.toHaveProperty('readResults')
+    return output(request('合成任务'))
+   }
+   return output('没有查到合成任务。')
+  }
+  const result=await runOwnerReadLoop({initial,budget:{maxTokens:16000,maxSeconds:90},call,signal:new AbortController().signal,
+   credential:{apiKey:'synthetic'},authorize:()=>{},read,activity:()=>{},taskSearchScope:'specific'})
+  expect(result).toMatchObject({failure:null,text:'没有查到合成任务。',ownerReadOutcome:{status:'answered',reads:1}})
+  expect(read).toHaveBeenCalledExactlyOnceWith({kind:'search_tasks',query:'合成任务'},'tasks')
+ })
  it('preserves reported usage and blocks further reads after cancellation',async()=>{
   const controller=new AbortController()
   const value=run(async()=>{controller.abort();return output(request('one'))},16000,controller.signal)

@@ -4,14 +4,14 @@
 
 [#407](https://github.com/luoyan96/personal-agent/pull/407) 将 DeepSeek 本人私聊语义分类与原生只读查询接入 Windows 1.0.39 配套服务，覆盖个人待办、团队任务树预览、资料、续接、文件委托和协作。[#409](https://github.com/luoyan96/personal-agent/pull/409) 的后端修复已在一个生产账号完成七次私聊查询核对。部分回复有同步延迟，文件交付、多成员场景及持续项目执行未在本轮实测。适用条件与限制见[查询协议](development/assistant-rules.md#本人私聊按需查询)。
 
-上次七轮中两条回复从生成到确认发送分别用了约 247 秒和 127 秒。#409 后续改动补充了本人待验收与具名查询的回答规则，并处理 OpenIM 发送前后 SQLite 短时写锁。以下线上版本仍为上次核验的基线。
+广州更新后，七次查询都在桌面收到正式回复。四次泛问和一次文档进度查询都指出了本人待验收事项。两次具名查询都没有匹配，其中一次额外提及了无关待办。部分轮次曾短暂显示状态读取失败后自行恢复。
 
 ## 线上基线
 
 | 端或服务 | 版本 | 发布证据 |
 | --- | --- | --- |
 | Windows x64 | [1.0.39](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.39) | #407 合并为 `0cc24408`。已核对 GitHub Latest、标签、四份发布文件摘要和[官网](https://deepchat.acceptcat.com/)两个下载入口。安装包未签名。 |
-| 广州 API 与 worker | 契约 `0.71.0` | 两项服务使用 [#409](https://github.com/luoyan96/personal-agent/pull/409) 的 `acc20be7` 构建的同一镜像，已开启本人私聊规则。正式库为迁移 058，切换后内外网就绪检查通过。 |
+| 广州 API 与 worker | 契约 `0.71.0` | 两项服务使用 [#409](https://github.com/luoyan96/personal-agent/pull/409) 的合并提交 `e3bf6922` 构建的同一镜像，已开启本人私聊规则。正式库为迁移 058，切换后内外网就绪检查通过。 |
 | Android ARM64 | 0.4.0 预览版 | 这次核验了旧版下载入口。移动端功能和推送需单独验证。 |
 
 ## 四象限与右侧详情（1.0.38 已发布）
