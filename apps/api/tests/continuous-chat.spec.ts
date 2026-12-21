@@ -20,6 +20,7 @@ import {DatabaseSync} from 'node:sqlite'
 import {ChatService} from '../src/chat.js'
 import {serviceFor} from '../src/execution-worker.js'
 import {completePersonalTodo} from '../src/workspace.js'
+import {parseOwnerSemanticRoute} from '../src/owner-semantic-route.js'
 
 const clean:(()=>unknown|Promise<unknown>)[]=[]
 afterEach(async()=>{for(const fn of clean.splice(0).reverse())await fn()})
@@ -76,6 +77,12 @@ function captureChatLogs() {
 }
 
 describe('semantic owner routing', {timeout: 20000}, () => {
+ it('requires an identifying query before marking a task read specific',()=>{
+  expect(parseOwnerSemanticRoute(result(JSON.stringify({kind:'read',taskSearchScope:'specific'})),[])).toEqual({kind:'read'})
+  expect(parseOwnerSemanticRoute(result(JSON.stringify({kind:'read',query:'  合成文档  ',taskSearchScope:'specific'})),[])).toEqual({kind:'read',query:'合成文档',taskSearchScope:'specific'})
+  expect(parseOwnerSemanticRoute(result(JSON.stringify({kind:'read',taskSearchScope:'inventory'})),[])).toEqual({kind:'read',taskSearchScope:'inventory'})
+  expect(parseOwnerSemanticRoute(result(JSON.stringify({kind:'read',query:'合成文档'})),[])).toEqual({kind:'read',query:'合成文档'})
+ })
  it('classifies a natural request first and accounts for both model calls in one attempt', async () => {
   const s = await setup({ownerPrompt:true})
   const requested = await s.send('那个数据筛选的口径，到底定的是哪一种？')
@@ -101,6 +108,37 @@ describe('semantic owner routing', {timeout: 20000}, () => {
   const metadata=JSON.parse(String(s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(requested.turn.id)!.request_json))
   expect(metadata.ownerSemanticRouteDiagnostic).toMatchObject({status:'routed',kind:'read',inputTokens:300,outputTokens:20})
   expect(metadata.modelInputDiagnostic.budgetMaxTokens).toBe(15680)
+ })
+
+ it('keeps a classified specific task lookup scoped after an empty search', async()=>{
+  const s=await setup({ownerPrompt:true,desktopFiles:true})
+  expect((await s.call('createPersonalTodo',{title:'UNRELATED_ACTIVE_TASK_CANARY'})).status).toBe(201)
+  const sent=await s.send('查一下「短视频插件」这个任务详情')
+  const route:ModelCall=async input=>{
+   expect(input.system).toContain('taskSearchScope')
+   return result(JSON.stringify({kind:'read',query:'短视频插件',taskSearchScope:'specific'}))
+  }
+  let calls=0
+  const answer='没有查到短视频插件任务的记录。'
+  const model:ModelCall=async input=>{
+   const prompt=JSON.parse(input.prompt)
+   expect(prompt.taskSearchScope).toBe('specific')
+   expect(input.prompt).not.toContain('UNRELATED_ACTIVE_TASK_CANARY')
+   if(++calls===1)return result(JSON.stringify({kind:'read',request:{kind:'search_tasks',query:'短视频插件'}}),{finishReason:'tool-calls'})
+   expect(prompt.readResults).toEqual([{request:{kind:'search_tasks',query:'短视频插件'},data:{state:'available',records:[],limited:false}}])
+   if(calls===2)return result(JSON.stringify({kind:'read',request:{kind:'search_tasks',query:''}}),{finishReason:'tool-calls'})
+   expect(input.ownerReadSchema).toBeUndefined()
+   expect(input.system).toContain('The empty task search is outside the specific task request and was not executed')
+   return result(answer)
+  }
+  expect(await new ChatWorker(s.db,s.config,model,undefined,()=>Date.now()+10000,undefined,route).tick()).toBe(true)
+  expect(calls).toBe(3)
+  expect(await s.turn(sent.turn.id)).toMatchObject({status:'succeeded',failure:null,usage:{inputTokens:400,outputTokens:400}})
+  expect(await s.progress(sent.turn.id)).toMatchObject({phase:'final',text:answer})
+  const stored=JSON.parse(String(s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(sent.turn.id)!.request_json))
+  expect(stored.ownerSemanticRouteDiagnostic).toMatchObject({taskSearchScope:'specific'})
+  expect(stored.ownerReadReceipts).toEqual([expect.objectContaining({request:{kind:'search_tasks',query:'短视频插件'},sources:[]})])
+  expect(stored.modelOutputDiagnostic.ownerReadOutcome).toEqual({status:'answered',reads:1})
  })
 
  it.each(['before_read', 'before_answer'] as const)('retains a semantic task query during transient database contention (%s)', async lockStage => {
