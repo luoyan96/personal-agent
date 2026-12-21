@@ -124,7 +124,7 @@ describe('bounded owner read protocol',()=>{
   const read=vi.fn((request:OwnerReadRequest):OwnerReadResult=>({request,data:{state:'available',records:[],limited:false},sources:[],fingerprint:hash('empty')}))
   let calls=0
   const call:ModelCall=async input=>{
-   if(++calls===1)return output(request(''))
+   if(++calls===1)return output(request('  '))
    if(calls===2){
     expect(input.system).toContain('The empty task search is outside the specific task request and was not executed')
     expect(JSON.parse(input.prompt)).not.toHaveProperty('readResults')
