@@ -103,3 +103,208 @@ test("a late classification result cannot establish the next account's status", 
   await f.state.result.classify();
   assert.equal(f.state.calls, 1);
 });
+
+const componentSources = new Map();
+for (const name of ["PersonalPriorityMatrix", "PersonalPriorityInspector", "PersonalTaskList"]) {
+  const source = await readFile(new URL(`../src/research/${name}.tsx`, import.meta.url), "utf8");
+  componentSources.set(name, ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
+  }).outputText);
+}
+
+function priorityComponentFixture(name, dependencies = {}, viewport = {}) {
+  const states = [], effects = [];
+  let cursor, pending = [];
+  const jsx = (type, props) => ({ type, props });
+  const componentNames = new Proxy({}, { get: (_, key) => key });
+  const imports = {
+    react: {
+      useRef(initial) { const index = cursor++; return states[index] ||= { current: initial }; },
+      useLayoutEffect(callback, deps) {
+        const index = cursor++;
+        const previous = effects[index];
+        if (previous?.deps.length === deps.length && deps.every((value, i) => Object.is(value, previous.deps[i]))) return;
+        pending.push(() => {
+          previous?.cleanup?.();
+          effects[index] = { deps, cleanup: callback() };
+        });
+      },
+      useState(initial) {
+        const index = cursor++;
+        if (!(index in states)) states[index] = initial;
+        return [states[index], next => { states[index] = typeof next === "function" ? next(states[index]) : next; }];
+      },
+    },
+    "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
+    antd: componentNames,
+    "@ant-design/icons": componentNames,
+    "./task-inbox": { workbenchNextAction: () => "查看任务" },
+    "./TaskWeekSchedule": { taskDate: date => date.toLocaleDateString("sv-SE") },
+    ...dependencies,
+  };
+  const module = { exports: {} };
+  vm.runInThisContext(`(function(module,exports,require,document,HTMLElement,requestAnimationFrame,window){${componentSources.get(name)}\n})`)(
+    module, module.exports, key => key.endsWith(".png") ? key : imports[key] || {},
+    viewport.document || { activeElement: null }, viewport.HTMLElement || class {}, callback => callback(), viewport.window,
+  );
+  const render = props => {
+    cursor = 0;
+    const view = module.exports[name](props);
+    viewport.attachRefs?.(view);
+    pending.splice(0).forEach(effect => effect());
+    return view;
+  };
+  return { render, exports: module.exports };
+}
+
+const walkPriority = node => Array.isArray(node) ? node.flatMap(walkPriority) :
+  node && typeof node === "object" ? [node, ...walkPriority(node.props?.children)] : [];
+const priorityText = node => Array.isArray(node) ? node.map(priorityText).join("") :
+  node && typeof node === "object" ? priorityText(node.props?.children) :
+  typeof node === "string" || typeof node === "number" ? String(node) : "";
+const personalCard = { id: "paper", taskId: "paper", title: "合成研究待办", personalTodo: true,
+  status: "ready", allowedActions: ["complete"], progress: { completed: 1, total: 4 } };
+const teamCard = { ...personalCard, id: "team", taskId: "team", title: "合成团队事项", personalTodo: false };
+const aiPriority = { cardId: "paper", quadrant: "urgent_important", origin: "ai",
+  estimatedMinutes: 45, estimatedMinutesOrigin: "ai", reason: "合成分类依据", progressPercent: null, version: 3 };
+
+test("compact matrix rows preserve separate selection and completion actions and pending tasks remain reachable", () => {
+  const ui = priorityComponentFixture("PersonalPriorityMatrix");
+  const selected = [], toggled = [];
+  const props = {
+    cards: [personalCard, teamCard], entries: new Map([[personalCard.id, aiPriority]]),
+    loaded: true, writable: true, available: true, completed: false, busy: "", failure: "",
+    deadline: () => undefined, matches: card => selected.includes(card), renderOrigin: () => null,
+    showUnclassified: false, onSelect: card => selected.push(card), onToggle: card => toggled.push(card),
+    onCreate() {}, onUpdate() {}, onDismissFailure() {}, scope: "member",
+  };
+  const render = () => walkPriority(ui.render(props));
+  let view = render();
+  assert.equal(view.filter(node => node.props.className === "priority-quadrant").length, 4);
+  assert.equal(view.filter(node => node.props.className === "priority-card").length, 1);
+  view.find(node => node.props.className === "priority-card-title").props.onClick();
+  assert.deepEqual(selected, [personalCard]);
+  assert.deepEqual(toggled, []);
+  view = render();
+  assert.equal(view.find(node => node.props.className === "priority-card-title").props["aria-current"], true);
+  view.find(node => node.props["aria-label"] === "完成：合成研究待办").props.onClick();
+  assert.deepEqual(toggled, [personalCard]);
+
+  props.showUnclassified = true;
+  view = render();
+  const pending = view.find(node => node.props["aria-label"] === "待分类任务");
+  assert.match(priorityText(pending), /合成团队事项/);
+
+  props.showUnclassified = false;
+  props.available = false;
+  props.entries = undefined;
+  view = render();
+  assert.equal(view.filter(node => node.props.className === "priority-card").length, 2);
+});
+
+test("the selected-task inspector renders actual priority facts and commits private progress without task completion", () => {
+  const matrix = priorityComponentFixture("PersonalPriorityMatrix");
+  const ui = priorityComponentFixture("PersonalPriorityInspector", { "./PersonalPriorityMatrix": matrix.exports });
+  const updates = [];
+  const props = {
+    card: personalCard, priority: aiPriority, deadline: "今天", busy: false, available: true,
+    onUpdate: (priority, patch) => updates.push({ priority, patch }),
+  };
+  const tree = ui.render(props);
+  let view = walkPriority(tree);
+  const text = priorityText(tree);
+  assert.match(text, /合成研究待办/);
+  assert.match(text, /重要且紧急/);
+  assert.match(text, /45 分钟/);
+  assert.match(text, /合成分类依据/);
+  assert.match(text, /25%/);
+  view.find(node => node.props.type === "range").props.onChange({ target: { valueAsNumber: 70 } });
+  assert.match(priorityText(ui.render(props)), /70%/);
+  assert.deepEqual(updates, []);
+  view = walkPriority(ui.render(props));
+  view.find(node => node.props.type === "range").props.onKeyUp({ currentTarget: { valueAsNumber: 70 } });
+  assert.deepEqual(updates, [{ priority: aiPriority, patch: { progressPercent: 70 } }]);
+
+  const doneTree = ui.render({ ...props, card: { ...personalCard, status: "completed" } });
+  assert.match(priorityText(doneTree), /100%/);
+  assert.equal(walkPriority(doneTree).some(node => node.props?.type === "range"), false);
+  const unavailableTree = ui.render({ ...props, priority: undefined, available: false });
+  assert.match(priorityText(unavailableTree), /暂不支持个人优先级/);
+  assert.equal(walkPriority(unavailableTree).some(node => node.props?.type === "range"), false);
+});
+
+test("adjusting selected priority sends only the chosen field and retains the form until a successful response", () => {
+  const matrix = priorityComponentFixture("PersonalPriorityMatrix");
+  const ui = priorityComponentFixture("PersonalPriorityInspector", { "./PersonalPriorityMatrix": matrix.exports });
+  const updates = [];
+  const props = {
+    card: personalCard, priority: aiPriority, busy: false, available: true,
+    onUpdate: (priority, patch, done) => updates.push({ priority, patch, done }),
+  };
+  const view = () => walkPriority(ui.render(props));
+  const button = label => view().find(node => node.type === "Button" && node.props.children === label);
+  button("调整分类").props.onClick();
+  assert.equal(button("保存").props.disabled, true);
+  view().find(node => node.props["aria-label"] === "预估用时（分钟）").props.onChange(90);
+  button("保存").props.onClick();
+  assert.deepEqual(updates[0].patch, { estimatedMinutes: 90 });
+  assert.equal(updates[0].priority.version, 3);
+  assert.equal(view().find(node => node.props["aria-label"] === "预估用时（分钟）").props.value, 90);
+  updates[0].done();
+  assert.equal(button("保存"), undefined);
+});
+
+test("selecting a matrix item opens its own inspector and existing details, including a narrow focus-isolated panel", () => {
+  let focused, inert = false;
+  class TestElement {
+    isConnected = true;
+    focus() { focused = this; }
+  }
+  const row = new TestElement(), close = new TestElement();
+  const media = { matches: true, addEventListener() {}, removeEventListener() {} };
+  const viewport = {
+    document: { activeElement: row }, HTMLElement: TestElement, window: { matchMedia: () => media },
+    attachRefs(view) {
+      for (const node of walkPriority(view)) {
+        if (node.type === "aside") node.props.ref.current = {
+          toggleAttribute: (name, enabled) => { assert.equal(name, "inert"); inert = enabled; },
+          removeAttribute: name => { assert.equal(name, "inert"); inert = false; },
+        };
+        if (node.props.className === "priority-detail-tools") node.props.ref.current = { querySelector: () => close };
+      }
+    },
+  };
+  const fixture = priorityComponentFixture("PersonalTaskList", {
+    "./PersonalPriorityMatrix": { PersonalPriorityMatrix: "Matrix" },
+    "./PersonalPriorityInspector": { PersonalPriorityInspector: "Inspector" },
+    "./usePersonalPriorities": { usePersonalPriorities: () => ({ data: { entries: new Map([[personalCard.id, aiPriority]]) } }) },
+    "./usePersonalOperation": { usePersonalOperation: () => ({ scope: "member" }) },
+    "./api": {},
+  }, viewport);
+  let selected;
+  const props = {
+    layout: "matrix", priorityAvailable: true, cards: [personalCard, teamCard], groups: [],
+    loaded: true, writable: true, completed: false, loading: false, search: "", sort: "recent",
+    deadline: () => undefined, deadlineLabel: () => "今天",
+    matches: card => card === selected, memberName: () => "合成成员",
+    onSelect: card => { selected = card; }, onCloseDetail: () => { selected = undefined; },
+  };
+  const draw = () => walkPriority(fixture.render({
+    ...props, children: selected ? { type: "TaskDetail", props: { card: selected } } : undefined,
+  }));
+  let view = draw();
+  assert.equal(view.some(node => node.type === "Inspector"), false);
+  view.find(node => node.type === "Matrix").props.onSelect(personalCard);
+  view = draw();
+  const inspector = view.find(node => node.type === "Inspector");
+  assert.equal(inspector.props.card, personalCard);
+  assert.equal(inspector.props.priority, aiPriority);
+  assert.equal(inspector.props.deadline, "今天");
+  assert.equal(view.find(node => node.type === "TaskDetail").props.card, personalCard);
+  assert.equal(inert, true);
+  assert.equal(focused, close);
+  view.find(node => node.props["aria-label"] === "关闭任务详情").props.onClick();
+  assert.equal(draw().some(node => node.type === "Inspector" || node.type === "TaskDetail"), false);
+  assert.equal(inert, false);
+  assert.equal(focused, row);
+});

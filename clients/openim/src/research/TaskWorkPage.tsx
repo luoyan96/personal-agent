@@ -540,7 +540,7 @@ export function TaskWorkPage({
                   <h2>{todoTask.title}</h2>
                 </div>
               </div>
-              <dl className="personal-todo-facts">
+              <dl className="personal-todo-facts" data-terminal={completed}>
                 <div><dt><CheckCircleOutlined aria-hidden />状态</dt>
                   <dd><span data-completed={serviceStatus === "completed"}>{completed ? statusLabel : "待开始"}</span></dd></div>
                 <div><dt><CalendarOutlined aria-hidden />截止日期</dt>
