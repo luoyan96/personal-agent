@@ -16,6 +16,7 @@ import { TopicCuratorWorker } from './topic-curator-worker.js'
 import { ScopedMemoryWorker } from './scoped-memory-worker.js'
 import { waitForWorkerDatabase, workerStep } from './worker-database.js'
 import { runWorkerStages } from './worker-scheduler.js'
+import { PersonalPriorityWorker } from './personal-priority-worker.js'
 const config=readConfig()
 const releaseProcess=processGuard(config.databasePath);process.once('exit',releaseProcess)
 const db=openDatabase(config.databasePath)
@@ -39,6 +40,7 @@ const invitationWorker=new TaskInvitationWorker(db,config)
 const memoryWorker=new MemoryCompressionWorker(db,config)
 const topicWorker=new TopicCuratorWorker(db,config)
 const scopedMemoryWorker=new ScopedMemoryWorker(db,config)
+const priorityWorker=new PersonalPriorityWorker(db,config)
 const once = process.argv.includes('--once')
 console.log('B3 worker started; task invitation notices enabled; historical notification kinds remain dormant.')
 const bestEffort = (operation: () => Promise<boolean>, message: string) => async () => {
@@ -53,6 +55,7 @@ try {
     memory: bestEffort(() => memoryWorker.tick(), 'Assistant memory compression failed; prior memories preserved.'),
     topic: bestEffort(() => topicWorker.tick(), 'Assistant topic curation failed; prior topics preserved.'),
     scopedMemory: bestEffort(() => scopedMemoryWorker.tick(), 'Scoped memory reconciliation failed.'),
+    priority: bestEffort(() => workerStep('PRIORITY', () => priorityWorker.tick()), 'Personal priority background worker unavailable.'),
     invitation: () => workerStep('INVITATION', () => invitationWorker.tick()),
     reminder: () => workerStep('FOLLOWUP', () => followupWorker.tick()),
     greeting: bestEffort(() => workerStep('GREETING', () => greetingWorker.tick()), 'Assistant greeting worker unavailable.'),

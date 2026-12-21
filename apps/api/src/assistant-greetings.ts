@@ -125,11 +125,18 @@ export function updateAssistantProactiveSettings(chat: ChatService, body: Reques
         SELECT message_id FROM assistant_proactive_deliveries WHERE member_id=? AND (?='off' OR context_key IS NOT NULL)
       )`).run(memberId, body.mode)
   }
+  if (body.mode !== 'contextual') {
+    chat.db.prepare(`UPDATE im_message_outbox SET status='denied',lease_until=NULL
+      WHERE operation_id IS NULL AND status IN ('pending','sending') AND message_id IN (
+        SELECT message_id FROM personal_priority_notices WHERE owner_id=?)`).run(memberId)
+    chat.db.prepare(`UPDATE android_assistant_push_jobs SET status='discarded',lease_id=NULL
+      WHERE status='pending' AND message_id IN (SELECT message_id FROM personal_priority_notices WHERE owner_id=?)`).run(memberId)
+  }
   if (body.mode !== current.mode) rescheduleAssistantGreeting(chat.db, memberId, chat.clock())
   return assistantProactiveSettings(chat.db, memberId)
 }
 
-function policyFor(db: DatabaseSync, memberId: string, deviceTimeZone: string | null): Policy {
+export function policyFor(db: DatabaseSync, memberId: string, deviceTimeZone: string | null): Policy {
   const settings = db.prepare('SELECT time_zone,version,quiet_hours_json FROM personal_memory_settings WHERE member_id=?').get(memberId)
   const accountTimeZone = settings && (Number(settings.version) > 1 || settings.time_zone !== defaultTimeZone)
     ? Timezone.safeParse(settings.time_zone).data : undefined
@@ -176,7 +183,7 @@ function nextCheck(at: number, policy: Policy, state: Pick<GreetingState, 'last_
   return { at: wallTime(local, 1, morning.start, timeZone) ?? at + 30 * minute, window: null }
 }
 
-function privateConversation(chat: ChatService, conversationId: string, assistantId: string) {
+export function privateConversation(chat: ChatService, conversationId: string, assistantId: string) {
   const conversation = chat.conversation(conversationId, false)
   const humanId = chat.human().id
   if (conversation.kind !== 'personal' || conversation.ownerMemberId !== chat.c.actor.id ||
@@ -277,6 +284,22 @@ function hasMatchingReminder(db: DatabaseSync, memberId: string, subject: string
   })
 }
 
+export function recordAssistantProactiveDelivery(db: DatabaseSync, config: Config, memberId: string, date: string, at: number, messageId: string,
+  draft?: { context_key: string; source_message_id: string }) {
+  db.prepare(`INSERT INTO assistant_proactive_deliveries(member_id,context_key,local_date,recorded_at,source_message_id,message_id)
+    VALUES (?,?,?,?,?,?)`).run(memberId, draft?.context_key ?? null, date, iso(at), draft?.source_message_id ?? null, messageId)
+  const fcm = Number(!!config.androidFcmCredentialsFile)
+  const jpush = Number(!!config.androidJPushCredentialsFile)
+  if (!fcm && !jpush) return
+  db.prepare(`INSERT INTO android_assistant_push_jobs(message_id,installation_id,binding_id,provider,available_at,expires_at)
+    SELECT ?,d.installation_id,d.binding_id,d.provider,?,? FROM android_push_devices d
+    JOIN auth_accounts a ON a.member_id=d.member_id AND a.disabled=0
+    JOIN sessions s ON s.token_hash=d.session_hash AND s.member_id=d.member_id AND s.revoked_at IS NULL
+    WHERE d.member_id=? AND d.binding_id IS NOT NULL AND d.registration_token IS NOT NULL
+      AND ((d.provider='fcm' AND ?) OR (d.provider='jpush' AND ?))`)
+    .run(messageId, at, at + pushLifetime, memberId, fcm, jpush)
+}
+
 export class AssistantGreetingWorker {
   constructor(readonly db: DatabaseSync, readonly config: Config, readonly call: ModelCall = callHarness,
     readonly clock: () => number = Date.now, readonly modelTimeoutMs = 12_000) {}
@@ -366,7 +389,7 @@ export class AssistantGreetingWorker {
       if (draft && !seen && !hasMatchingReminder(this.db, row.member_id, draft.detail)) {
         const message = sendGreeting(chat, conversation.id, assistantId, draft.text)
         linkMessageReply(chat, message.id, draft.source_message_id)
-        this.recordDelivery(row.member_id, date, at, message.id, draft)
+        recordAssistantProactiveDelivery(this.db, this.config, row.member_id, date, at, message.id, draft)
         return { delivered: true }
       }
       if (!isMorning) return { retryAt: at + hour }
@@ -374,10 +397,11 @@ export class AssistantGreetingWorker {
     if (text) {
       const recent = this.db.prepare(`SELECT json_extract(m.document,'$.text') text FROM assistant_proactive_deliveries d
         JOIN chat_messages m ON m.id=d.message_id WHERE d.member_id=? AND d.context_key IS NULL
+        AND NOT EXISTS(SELECT 1 FROM personal_priority_notices n WHERE n.message_id=d.message_id)
         ORDER BY d.recorded_at DESC LIMIT 7`).all(row.member_id)
       if (recent.some(message => typeof message.text === 'string' && greetingKey(message.text) === greetingKey(text))) return {}
       const message = sendGreeting(chat, conversation.id, assistantId, text)
-      this.recordDelivery(row.member_id, date, at, message.id)
+      recordAssistantProactiveDelivery(this.db, this.config, row.member_id, date, at, message.id)
       return { delivered: true }
     }
     const lastAttemptAt = row.last_morning_attempt_at && Date.parse(row.last_morning_attempt_at)
@@ -407,22 +431,6 @@ export class AssistantGreetingWorker {
         prompt: JSON.stringify({ ...prompt, ...(addressPreference ? { userAddressPreference: addressPreference.content } : {}) }),
       },
     }
-  }
-
-  private recordDelivery(memberId: string, date: string, at: number, messageId: string,
-    draft?: { context_key: string; source_message_id: string }) {
-    this.db.prepare(`INSERT INTO assistant_proactive_deliveries(member_id,context_key,local_date,recorded_at,source_message_id,message_id)
-      VALUES (?,?,?,?,?,?)`).run(memberId, draft?.context_key ?? null, date, iso(at), draft?.source_message_id ?? null, messageId)
-    const fcm = Number(!!this.config.androidFcmCredentialsFile)
-    const jpush = Number(!!this.config.androidJPushCredentialsFile)
-    if (!fcm && !jpush) return
-    this.db.prepare(`INSERT INTO android_assistant_push_jobs(message_id,installation_id,binding_id,provider,available_at,expires_at)
-      SELECT ?,d.installation_id,d.binding_id,d.provider,?,? FROM android_push_devices d
-      JOIN auth_accounts a ON a.member_id=d.member_id AND a.disabled=0
-      JOIN sessions s ON s.token_hash=d.session_hash AND s.member_id=d.member_id AND s.revoked_at IS NULL
-      WHERE d.member_id=? AND d.binding_id IS NOT NULL AND d.registration_token IS NOT NULL
-        AND ((d.provider='fcm' AND ?) OR (d.provider='jpush' AND ?))`)
-      .run(messageId, at, at + pushLifetime, memberId, fcm, jpush)
   }
 
   private async compose(request: MorningRequest | ResearchRequest) {
@@ -467,7 +475,7 @@ export class AssistantGreetingWorker {
     const content = pending.link ? `${text}\n\n[论文题录](${pending.link})` : text
     const message = sendGreeting(target.chat, target.conversation.id, request.assistantId, content)
     linkMessageReply(target.chat, message.id, pending.replyTo)
-    this.recordDelivery(row.member_id, date, at, message.id, pending)
+    recordAssistantProactiveDelivery(this.db, this.config, row.member_id, date, at, message.id, pending)
     if (request.window === morning) {
       row.last_greeting_date = date
       row.last_daily_at = iso(at)

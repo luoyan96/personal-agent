@@ -1,7 +1,34 @@
 /** Use only when simulating a historical schema from a fully migrated fixture. */
-export const rewindCompanionMigrations = `
+export const rewindPriorityMigrations = `
+  DROP TRIGGER priority_review_account_insert;
+  DROP TRIGGER priority_review_account_update;
+  DROP TRIGGER priority_review_membership_insert;
+  DROP TRIGGER priority_review_membership_update;
+  DROP TRIGGER priority_review_work_insert;
+  DROP TRIGGER priority_review_work_update;
+  DROP TRIGGER priority_review_task_insert;
+  DROP TRIGGER priority_review_task_update;
+  DROP TRIGGER priority_review_access_insert;
+  DROP TRIGGER priority_review_access_update;
+  DROP TRIGGER priority_review_manual_insert;
+  DROP TRIGGER priority_review_manual_update;
+  DROP TRIGGER priority_review_assignment_insert;
+  DROP TRIGGER priority_review_assignment_update;
+  DROP TRIGGER priority_review_followup_insert;
+  DROP TRIGGER priority_review_followup_update;
+  DROP TRIGGER priority_review_model_insert;
+  DROP TRIGGER priority_review_model_update;
+  DROP TRIGGER priority_review_policy_insert;
+  DROP TRIGGER priority_review_policy_update;
+  DROP TRIGGER priority_review_quiet_update;
+  DROP TABLE personal_priority_notices;
+  DROP TABLE personal_priority_progress;
+  DROP TABLE personal_priority_review_jobs;
   DROP TABLE personal_priority_refreshes;
   DROP TABLE personal_task_priorities;
+  DELETE FROM schema_migrations WHERE version>=57;
+`
+export const rewindCompanionMigrations = rewindPriorityMigrations + `
   DROP TABLE task_chain_points;
   DROP TABLE task_chains;
   DROP TABLE team_task_nodes;

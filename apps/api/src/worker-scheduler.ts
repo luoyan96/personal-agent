@@ -7,6 +7,7 @@ export type WorkerStages = {
   memory: Stage
   topic: Stage
   scopedMemory: Stage
+  priority?: Stage
   invitation: Stage
   reminder: Stage
   greeting: Stage
@@ -35,6 +36,7 @@ async function runOnce(stages: WorkerStages, controller: AbortController) {
     void start(stages.memory)
     void start(stages.topic)
     void start(stages.scopedMemory)
+    void start(stages.priority)
     await start(stages.invitation)
     await start(stages.reminder)
     const greeting = start(stages.greeting)
