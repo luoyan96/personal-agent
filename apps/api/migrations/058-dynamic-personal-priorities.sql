@@ -17,6 +17,11 @@ CREATE TABLE personal_priority_progress (
  updated_at TEXT NOT NULL,
  PRIMARY KEY(owner_id,card_id)
 ) STRICT;
+-- Earlier overlays recorded progress without its own timestamp. Begin the
+-- inactivity clock at migration rather than inferring when a user last edited it.
+INSERT INTO personal_priority_progress(owner_id,card_id,updated_at)
+ SELECT owner_id,card_id,strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM personal_task_priorities
+ WHERE manual_progress IS NOT NULL;
 CREATE TABLE personal_priority_notices (
  owner_id TEXT NOT NULL REFERENCES members(id),
  card_id TEXT NOT NULL,
