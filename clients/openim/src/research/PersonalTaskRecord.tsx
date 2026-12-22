@@ -1,0 +1,211 @@
+import { CalendarOutlined, CheckOutlined, DeleteOutlined, EditOutlined, FileTextOutlined, LockOutlined, RedoOutlined, StarOutlined } from "@ant-design/icons";
+import { Alert, Button, Collapse, Input, InputNumber, Modal, Popconfirm, Select, Spin } from "antd";
+import { useRef, useState } from "react";
+import type { PersonalPriority, PersonalTodoPlanItem, PersonalWorkTask, TaskProgressEntry } from "@research-agent-platform/contracts";
+import { researchApi } from "./api";
+import { quadrants, type PriorityPatch, type PriorityQuadrant } from "./PersonalPriorityMatrix";
+import { ProgressReferenceEditor, ProgressReferenceLink, TaskProgressTimeline, type ProgressDraft, type ProgressReference } from "./TaskProgressTimeline";
+import { usePersonalOperation } from "./usePersonalOperation";
+import { useWorkspaceConversation } from "./workspace-api";
+import { useResearchRead } from "./useResearchRead";
+import "./personal-task-record.scss";
+
+type RecordDetails = {
+  version: number; title: string; dueDate: string; notes: string; planItems: PersonalTodoPlanItem[]; references: ProgressReference[];
+};
+
+export function PersonalTaskRecord({ taskId, task, loading, error, progressAvailable, priority, priorityAvailable, onPriorityChanged, onRefresh, onClose }: {
+  taskId: string;
+  task?: PersonalWorkTask;
+  loading: boolean;
+  error: string;
+  progressAvailable: boolean;
+  priority?: PersonalPriority;
+  priorityAvailable: boolean;
+  onPriorityChanged: () => Promise<void>;
+  onRefresh: () => Promise<void>;
+  onClose: () => void;
+}) {
+  const operation = usePersonalOperation(true, `personal-record:${taskId}`);
+  const openConversation = useWorkspaceConversation();
+  const [edit, setEdit] = useState<RecordDetails>();
+  const [planText, setPlanText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState("");
+  const inFlight = useRef(false);
+  const source = useResearchRead(
+    (signal) => researchApi("chatMessageDetails", {
+      params: { id: task!.sourceConversationId!, messageId: task!.sourceMessageId! }, signal,
+    }),
+    `personal-record-source:${task?.sourceConversationId}:${task?.sourceMessageId}`,
+    Boolean(task?.sourceConversationId && task.sourceMessageId && !task.summaryOnly),
+    { poll: false },
+  );
+  const canEdit = task?.allowedActions.includes("edit") === true;
+  const complete = task?.allowedActions.includes("complete");
+  const reopen = task?.allowedActions.includes("reopen");
+  const canCancel = task?.allowedActions.includes("cancel");
+  const note = task?.notes ?? (task?.goal !== task?.title ? task?.goal ?? "" : "");
+  const quadrant = quadrants.find((item) => item.key === priority?.quadrant);
+  const write = async (action: () => Promise<unknown>, done?: () => void, refresh = onRefresh) => {
+    const { isCurrent } = operation.capture();
+    if (inFlight.current || !isCurrent()) throw new Error("请等待当前操作完成。");
+    inFlight.current = true; setBusy(true); setFailure("");
+    try {
+      await action();
+      if (isCurrent()) {
+        await refresh();
+        if (isCurrent()) done?.();
+      }
+    } catch (err) {
+      if (isCurrent()) {
+        setFailure(err instanceof Error ? err.message : "操作未完成，请重试。");
+        await refresh();
+      }
+      throw err;
+    } finally {
+      inFlight.current = false;
+      if (isCurrent()) setBusy(false);
+    }
+  };
+  const perform = (action: () => Promise<unknown>, done?: () => void, refresh?: () => Promise<void>) =>
+    void write(action, done, refresh).catch(() => {});
+  const startEdit = () => {
+    if (!task || !canEdit) return;
+    setEdit({ version: task.version, title: task.title, dueDate: task.dueDate ?? "", notes: note,
+      planItems: task.planItems ?? [], references: task.references ?? [] });
+  };
+  const updateEdit = (patch: Partial<RecordDetails>) => setEdit((value) => value ? { ...value, ...patch } : value);
+  const saveEdit = () => {
+    if (!edit?.title.trim() || !task || !canEdit) return;
+    perform(() => researchApi("updatePersonalTodo", {
+      params: { id: taskId },
+      body: { expectedVersion: edit.version, title: edit.title.trim(), notes: edit.notes.trim(), dueDate: edit.dueDate || null,
+        ...(progressAvailable ? { planItems: edit.planItems, references: edit.references } : {}) },
+    }), () => { setEdit(undefined); setPlanText(""); });
+  };
+  const updatePriority = (patch: PriorityPatch) => {
+    if (!priority) return;
+    perform(() => researchApi("updatePersonalPriority", {
+      body: { cardId: priority.cardId, expectedVersion: priority.version, ...patch },
+    }), undefined, onPriorityChanged);
+  };
+  const recordProgress = (input: ProgressDraft) => write(() => researchApi("createPersonalTodoProgress", { params: { id: taskId }, body: input }));
+  const editProgress = (entry: TaskProgressEntry, input: ProgressDraft) => write(() => researchApi("updatePersonalTodoProgress", {
+    params: { id: taskId, entryId: entry.id }, body: { ...input, expectedVersion: entry.version },
+  }));
+  const deleteProgress = (entry: TaskProgressEntry) => write(() => researchApi("deletePersonalTodoProgress", {
+    params: { id: taskId, entryId: entry.id }, body: { expectedVersion: entry.version },
+  }));
+  const changeStatus = (route: "completePersonalTodo" | "reopenPersonalTodo" | "cancelPersonalWorkTask") => {
+    if (!task) return;
+    perform(() => researchApi(route, { params: { id: taskId }, body: { expectedVersion: task.version } }),
+      route === "cancelPersonalWorkTask" ? onClose : undefined);
+  };
+  const planItems = task?.planItems ?? [];
+  const references = task?.references ?? [];
+  const details = edit ? <div className="personal-record-editor">
+    <label>标题<Input aria-label="标题" value={edit.title} maxLength={200} disabled={busy} onChange={(e) => updateEdit({ title: e.target.value })} /></label>
+    <label>截止日期<Input aria-label="截止日期" type="date" value={edit.dueDate} disabled={busy} onChange={(e) => updateEdit({ dueDate: e.target.value })} /></label>
+    <label>说明<Input.TextArea aria-label="说明" rows={2} value={edit.notes} maxLength={8000} disabled={busy} onChange={(e) => updateEdit({ notes: e.target.value })} /></label>
+    {progressAvailable && <>
+      <h4>计划与节点</h4>
+      {edit.planItems.map((item) => <div className="personal-plan-row" key={item.id}>
+        <input type="checkbox" aria-label={`完成计划：${item.text}`} checked={item.completed} disabled={busy}
+          onChange={(e) => updateEdit({ planItems: edit.planItems.map((p) => p.id === item.id ? { ...p, completed: e.target.checked } : p) })} />
+        <Input aria-label="计划内容" value={item.text} maxLength={8000} disabled={busy}
+          onChange={(e) => updateEdit({ planItems: edit.planItems.map((p) => p.id === item.id ? { ...p, text: e.target.value } : p) })} />
+        <Input type="date" aria-label={`计划节点日期：${item.text}`} value={item.dueDate ?? ""} disabled={busy}
+          onChange={(e) => updateEdit({ planItems: edit.planItems.map((p) => p.id === item.id ? { ...p, dueDate: e.target.value || null } : p) })} />
+        <Button icon={<DeleteOutlined />} type="text" aria-label={`删除计划：${item.text}`} disabled={busy}
+          onClick={() => updateEdit({ planItems: edit.planItems.filter((p) => p.id !== item.id) })} />
+      </div>)}
+      <div className="personal-plan-add">
+        <Input aria-label="添加计划" placeholder="增加一项计划" maxLength={8000} value={planText} disabled={busy} onChange={(e) => setPlanText(e.target.value)} />
+        <Button disabled={busy || !planText.trim() || edit.planItems.length >= 100} onClick={() => {
+          updateEdit({ planItems: [...edit.planItems, { id: crypto.randomUUID(), text: planText.trim(), completed: false, dueDate: null }] });
+          setPlanText("");
+        }}>添加计划</Button>
+      </div>
+      <h4>参考资料</h4>
+      <ProgressReferenceEditor references={edit.references} onChange={(references) => updateEdit({ references })} disabled={busy} />
+    </>}
+    {edit.version !== task?.version && <Alert type="warning" message="任务已更新，请取消编辑并查看最新内容后再保存。" />}
+    <div className="personal-record-edit-actions">
+      <Button disabled={busy} onClick={() => { setEdit(undefined); setPlanText(""); }}>取消编辑</Button>
+      <Button type="primary" loading={busy} disabled={!edit.title.trim() || edit.planItems.some((item) => !item.text.trim()) || edit.version !== task?.version} onClick={saveEdit}>保存</Button>
+    </div>
+  </div> : <div className="personal-record-details">
+    {note && <p className="personal-record-note">{note}</p>}
+    <div>截止日期　{task?.dueDate || "未设置"}</div>
+    {progressAvailable && <>
+      <h4>计划与节点</h4>
+      {planItems.length === 0 && <p>暂无计划</p>}
+      {planItems.map((item) => <div className="personal-plan-read" key={item.id}>
+        <input type="checkbox" aria-label={`完成计划：${item.text}`} checked={item.completed} disabled={busy || !canEdit}
+          onChange={(e) => {
+            if (!task) return;
+            perform(() => researchApi("updatePersonalTodo", { params: { id: taskId }, body: {
+              expectedVersion: task.version, title: task.title, dueDate: task.dueDate ?? null, notes: note,
+              planItems: planItems.map((p) => p.id === item.id ? { ...p, completed: e.target.checked } : p),
+            } }));
+          }} />
+        <span>{item.text}</span>{item.dueDate && <time>{item.dueDate}</time>}
+      </div>)}
+      <h4>参考资料</h4>
+      {references.length === 0 ? <p>暂无参考资料</p> : references.map((reference, i) => <div key={i}><ProgressReferenceLink reference={reference} /></div>)}
+    </>}
+    {canEdit && <Button icon={<EditOutlined />} onClick={startEdit} disabled={busy}>编辑记录</Button>}
+    {priorityAvailable && priority && <div className="personal-record-priority-details">
+      <label>预估用时（分钟）<InputNumber key={priority.version} min={1} max={600000} precision={0} disabled={busy}
+        defaultValue={priority.estimatedMinutes ?? undefined} onBlur={(e) => {
+          const value = e.target.value ? Number(e.target.value) : null;
+          if (value !== priority.estimatedMinutes && (value === null || Number.isInteger(value) && value >= 1 && value <= 600000)) updatePriority({ estimatedMinutes: value });
+        }} /></label>
+      <label>个人记录进度（%）<InputNumber key={`progress:${priority.version}`} min={0} max={100} precision={0} disabled={busy}
+        defaultValue={priority.progressPercent ?? undefined} onBlur={(e) => {
+          const value = e.target.value ? Number(e.target.value) : null;
+          if (value !== priority.progressPercent && (value === null || Number.isInteger(value) && value >= 0 && value <= 100)) updatePriority({ progressPercent: value });
+        }} /></label>
+      <p><StarOutlined /> {priority.origin === "manual" ? "由你手动安排" : priority.reason || "助理尚未提供分类依据"}</p>
+    </div>}
+  </div>;
+  return <Modal open centered width={680} className="personal-task-record-dialog" title={<span className="personal-record-privacy"><LockOutlined /> 仅自己可见</span>}
+    onCancel={onClose} closable={!busy} keyboard={!busy} maskClosable={!busy} footer={
+      <>
+        {canCancel && <Popconfirm title="取消这项个人待办？" okText="确认取消" cancelText="返回" onConfirm={() => changeStatus("cancelPersonalWorkTask")}>
+          <Button type="text" danger className="personal-record-cancel" disabled={busy || !!edit}>取消待办</Button>
+        </Popconfirm>}
+        <Button disabled={busy} onClick={onClose}>关闭</Button>
+        {complete && <Button type="primary" icon={<CheckOutlined />} disabled={!!edit} loading={busy} onClick={() => changeStatus("completePersonalTodo")}>标记完成</Button>}
+        {reopen && <Button type="primary" icon={<RedoOutlined />} loading={busy} onClick={() => changeStatus("reopenPersonalTodo")}>重新打开</Button>}
+      </>
+    }>
+    {error && <Alert type="error" message="暂时无法读取任务" description={error} action={<Button size="small" onClick={() => void onRefresh()}>重试</Button>} />}
+    {failure && <Alert type="error" showIcon message={failure} />}
+    {!task && !error && <Spin spinning={loading || !task} />}
+    {task && <div className="personal-record-body">
+      <header>
+        <h2>{task.title}</h2>
+        <div className="personal-record-meta">
+          <span><CalendarOutlined /> {task.dueDate || "未设置期限"}</span>
+          <Select<PriorityQuadrant | "auto"> aria-label="优先级" bordered={false} className="personal-record-quadrant"
+            data-tone={quadrant?.tone} disabled={!priorityAvailable || !priority || busy}
+            value={priority?.quadrant ?? "auto"}
+            options={[{ value: "auto", label: "由 AI 自动分类" }, ...quadrants.map(({ key, title }) => ({ value: key, label: title }))]}
+            onChange={(value) => updatePriority({ quadrant: value === "auto" ? null : value })} />
+          <span className="personal-record-status" data-completed={task.status === "completed"}>{task.status === "completed" ? "已完成" : task.status === "cancelled" ? "已取消" : "进行中"}</span>
+        </div>
+      </header>
+      {progressAvailable ? <TaskProgressTimeline entries={task.progressEntries ?? []} busy={busy || !!edit}
+        onCreate={canEdit ? recordProgress : undefined} onUpdate={canEdit ? editProgress : undefined} onDelete={canEdit ? deleteProgress : undefined} /> :
+        <Alert type="info" message="服务更新后即可记录进展、计划及参考链接。" />}
+      <Collapse items={[{ key: "details", label: <span><FileTextOutlined /> 计划、期限与参考资料</span>, children: details }]} />
+      {task.sourceConversationId && task.sourceMessageId && <section className="personal-record-source">
+        <strong><StarOutlined /> 来源 · 个人助理</strong>
+        <p>{source.data?.data.withdrawn ? "原消息已撤回" : source.data?.data.message.text?.slice(0, 500) || (source.error ? "原消息暂不可用" : "正在读取原消息…")}</p>
+        <Button size="small" disabled={busy} onClick={() => perform(() => openConversation(task.sourceConversationId!, operation.capture().isCurrent, "personal"))}>返回个人助理</Button>
+      </section>}
+    </div>}
+  </Modal>;
+}

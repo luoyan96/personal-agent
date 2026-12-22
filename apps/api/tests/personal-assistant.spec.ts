@@ -1160,6 +1160,38 @@ describe('personal assistant actual HTTP/SQLite; model callbacks are synthetic',
   let calls=0;expect(await s.tick(async()=>{calls++;return modelResult('不应调用')})).toBe(false);expect(calls).toBe(0)
   s.legacyStored()
  })
+ it('vetoes restricted memory writes and only revokes a uniquely matched current record',async()=>{
+  const s=await setup(false),own=await s.own()
+  const settings=(await s.call('personalMemorySettings')).value.data
+  await s.call('updatePersonalMemorySettings',{...settings,candidateLearning:true,expectedVersion:settings.version,version:undefined})
+  const saved=(await s.send(own.conversation.id,'记住：以后叫我小林')).turn.memoryReceipt
+  expect(saved).toMatchObject({operation:'saved',status:'confirmed',version:1})
+  const before=(await s.call('personalMemories')).value.data
+  for(const text of [
+   '记住：以后叫我小周，但别存到长期记忆里',
+   '以后回复简短一点，只限这次',
+   '记住：这只是举例，以后叫我小周',
+   '记住：只是举个例子，以后叫我小周','记住：打个比方，以后叫我小周',
+   '记住：“以后叫我小周”',
+   '记住：以后叫我小周？我只是问问。',
+   '以后叫我小刘好不好','以后称呼我小周行不行','记住：以后叫我小周可以不',
+   '记住：以后叫我小周，但不要真的保存','记住：以后叫我小周，但不要将它写入长期记忆',
+   '记住：每天早上九点总结进度，但别设置定时任务',
+   '我通常喜欢你回复简短一点，临时要求',
+   '调整你的交流方式：简短一点，但别存到长期记忆里',
+   '忘记叫我小周的要求','忘记称呼，但先别删',
+   `删除记忆：${saved.memoryId}，版本2`,
+  ]){
+   const sent=await s.send(own.conversation.id,text)
+   expect(['saved','corrected','candidate','forgotten'],text).not.toContain(sent.turn.memoryReceipt?.operation)
+   expect((await s.call('personalMemories')).value.data,text).toEqual(before)
+   expect(s.count('chat_memories')).toBe(0)
+   expect(s.count('personal_followups'),text).toBe(0)
+  }
+  const forgotten=(await s.send(own.conversation.id,'忘记叫我小林的要求')).turn.memoryReceipt
+  expect(forgotten).toMatchObject({operation:'forgotten',status:'revoked',memoryId:saved.memoryId,version:2})
+  expect((await s.call('personalMemories',null,{},0,'?status=confirmed')).value.data).toEqual([])
+ })
  it('learns only explicit opt-in candidates and retains the original source on confirmation',async()=>{
   const s=await setup(),own=await s.own()
   for(const text of ['这次短一点','我通常喜欢先看结论','“记住我喜欢咖啡”','记住这件事？','材料：以后回答先给结论']){const sent=await s.send(own.conversation.id,text);expect(sent.turn.memoryReceipt).toBeUndefined();await s.tick(async()=>modelResult('只讨论当前文字。'))}
@@ -1423,7 +1455,7 @@ it('migration017→020 changes no old table row and is repeatable',async()=>{
  s.db.exec(rewindCompanionMigrations+'DROP TABLE IF EXISTS agent_consultations; DELETE FROM schema_migrations WHERE version=43; DROP TABLE IF EXISTS assistant_greetings; DELETE FROM schema_migrations WHERE version=42; DROP TABLE IF EXISTS assistant_topic_curator_jobs; DROP TABLE IF EXISTS assistant_topic_revisions; DROP TABLE IF EXISTS assistant_topics; DELETE FROM schema_migrations WHERE version=41; DROP TABLE IF EXISTS assistant_project_events; DROP TABLE IF EXISTS assistant_project_commitments; DROP TABLE IF EXISTS assistant_projects; DROP VIEW IF EXISTS assistant_memory_index; DROP TABLE IF EXISTS assistant_memory_compression_jobs; DROP TABLE IF EXISTS assistant_memory_revisions; DROP TABLE IF EXISTS assistant_memories; DELETE FROM schema_migrations WHERE version>=37; DROP TABLE IF EXISTS assistant_feedback; DROP TABLE IF EXISTS group_dialogue_preferences; DELETE FROM schema_migrations WHERE version=36; DROP TABLE IF EXISTS group_notices; DROP TABLE IF EXISTS group_governance_events; DROP TABLE IF EXISTS group_retired_agents; DELETE FROM schema_migrations WHERE version=35; DROP TABLE IF EXISTS personal_work_rule_revisions; DROP TABLE IF EXISTS personal_work_rules; DELETE FROM schema_migrations WHERE version=34; DROP TABLE IF EXISTS team_library_repositories; DELETE FROM schema_migrations WHERE version=33; DROP TABLE IF EXISTS library_index_entries; DELETE FROM schema_migrations WHERE version=32; DROP TABLE task_handoffs; DELETE FROM schema_migrations WHERE version=31; DROP TABLE team_work; DROP TABLE work_executions; DROP TABLE work_devices; DELETE FROM schema_migrations WHERE version=30; DROP TABLE work_context_revisions; DROP TABLE work_context_records; DELETE FROM schema_migrations WHERE version=29; DROP TABLE chat_message_retractions; DROP TABLE chat_message_relations; DELETE FROM schema_migrations WHERE version=28; DROP TABLE deleted_personal_agents; DROP TABLE peer_library_signals; DROP TABLE peer_library_requests; DROP TABLE peer_library_devices; DROP TABLE chat_turn_lab_contexts; DROP TABLE research_collection_labs; DROP TABLE lab_member_invitations; DROP TABLE member_lab_contexts; DROP VIEW effective_lab_memberships; DROP TABLE lab_memberships; DROP TABLE feishu_library_sources; DROP TABLE feishu_previews; DROP TABLE feishu_connections; DROP TABLE feishu_oauth_states; DROP TABLE research_agent_bindings; DROP TABLE research_file_pages; DROP TABLE research_file_versions; DROP TABLE research_files; DROP TABLE research_collections; DROP TABLE installed_skill_uses; DROP TABLE installed_skill_versions; DROP TABLE installed_skills; DROP TABLE social_groups; DROP TABLE personal_work_participants; DROP TABLE personal_work_tasks; DROP TABLE capability_publications; DROP TABLE personal_followup_runs; DROP TABLE personal_followups; DROP TABLE personal_memory_revisions; DROP TABLE personal_memories; DROP TABLE personal_memory_settings; DELETE FROM schema_migrations WHERE version>=18')
  const tables=s.db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(r=>String(r.name))
  const digest=()=>Object.fromEntries(tables.filter(t=>t!=='schema_migrations').map(t=>[t,createHash('sha256').update(JSON.stringify(s.db.prepare(`SELECT * FROM ${t} ORDER BY rowid`).all())).digest('hex')]))
- const before=digest();migrate(s.db);migrate(s.db);expect(digest()).toEqual(before);expect(s.db.prepare('SELECT max(version) v FROM schema_migrations').get()!.v).toBe(58);expect(s.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+ const before=digest();migrate(s.db);migrate(s.db);expect(digest()).toEqual(before);expect(s.db.prepare('SELECT max(version) v FROM schema_migrations').get()!.v).toBe(59);expect(s.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
 })
 
 describe('recurring reminders and persistent local Agent jobs; synthetic model callbacks',{timeout:30000},()=>{
@@ -1447,6 +1479,32 @@ describe('recurring reminders and persistent local Agent jobs; synthetic model c
   expect((await s.call('personalFollowup',null,{id:reminded.turn.followupReceipt.followupId})).value.data).toMatchObject({recurrence:{frequency:'daily'},execution:null})
   expect((await s.call('personalFollowup',null,{id:executed.turn.followupReceipt.followupId})).value.data).toMatchObject({recurrence:{frequency:'weekly',weekdays:[5]},execution:{contactId:own.agent.id,budget:{maxTokens:4000,maxSeconds:90}}})
   expect(await s.tick(async()=>result('不应执行'))).toBe(false)
+ })
+ it('declines negated, quoted, uncertain and malformed chat schedules before either write path',async()=>{
+  const s=await setup(false),own=await s.own()
+  for(const text of [
+   '明天上午九点别提醒我交材料','明天上午九点提醒我交材料，但不要真的安排',
+   '每天早上九点总结进度，但别设置定时任务','每天早上九点提醒我总结进度，不过不用创建定时任务',
+   '每天早上九点总结进度，但请不要生成任何定时任务',
+   '明天上午九点提醒我交材料？我只是问一下','提醒我明天九点交材料可以吗',
+   '明天上午九点提醒我交材料，这只是举个例子','明天上午九点提醒我交材料，举例子而已',
+   '每天上午九点提醒我交材料，打个比方','明天上午九点提醒我交材料好不好',
+   '每天九点请不要总结进度','每天早上九点帮我取消提醒','每天早上九点请你帮我先取消之前的提醒',
+   '明天上午九点提醒我交材料，但不要记住这条长期记忆',
+   '明天九点只是举例，提醒我交材料','明天九点我会提醒同事交材料',
+   '提醒我明天9份材料','明天上午九点提醒我交材料，但暂不执行',
+  ]){
+   const sent=await s.send(own.conversation.id,text)
+   expect(sent.turn.followupReceipt?.operation,text).not.toBe('created')
+   expect(s.count('personal_followups'),text).toBe(0)
+   expect(s.count('personal_followup_runs'),text).toBe(0)
+   expect((await s.call('personalMemories')).value.data,text).toEqual([])
+  }
+  const key=randomUUID(),reminded=await s.send(own.conversation.id,'提醒我明天上午九点交材料',0,key)
+  expect(reminded.turn.followupReceipt).toMatchObject({operation:'created'})
+  expect((await s.send(own.conversation.id,'提醒我明天上午九点交材料',0,key)).turn.followupReceipt).toEqual(reminded.turn.followupReceipt)
+  expect(s.count('personal_followups')).toBe(1)
+  expect(s.count('personal_followup_runs')).toBe(0)
  })
  it('coalesces overdue periods, remains daily, and atomically deduplicates competing workers after restart',async()=>{
   const s=await setup(false),due=Date.now()+60000,created=await s.call('createPersonalFollowup',{...fields(due),recurrence:{frequency:'daily'}}),id=created.value.data.id

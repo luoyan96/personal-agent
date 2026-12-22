@@ -1,0 +1,128 @@
+import { expect, it, vi } from 'vitest'
+import { createHash } from 'node:crypto'
+import { setupAssistantProject, projectModelResult as result } from './helpers/assistant-project-fixture.js'
+import { ChatWorker } from '../src/chat-worker.js'
+import type { OwnerSemanticRoute } from '../src/owner-semantic-route.js'
+import type { ModelInput } from '../src/execution-worker.js'
+
+const headers = {'X-AcceptCat-File-Delegation':'files-v1','X-AcceptCat-Owner-File-Routing':'semantic-v1','X-AcceptCat-Workbench-Edit':'html-v1','X-AcceptCat-Task-Files':'files-v1','X-AcceptCat-Workbench-Jobs':'jobs-v1'}
+
+it('uses the current semantic file commission and never commits rejected, quoted or failed requests', async () => {
+  const a = await setupAssistantProject(headers)
+  const count = () => a.db.prepare('SELECT count(*) n FROM personal_work_tasks').get()!.n
+  for(const [text, fileUsage] of [
+    ['不是请你做，只是问问能否生成 Word 文件','create'],
+    ['不要把这段内容做成 Word 文档','create'],
+    ['比如“给我一份报告”只是举例说明','create'],
+    ['不要创建论文写作工作区','workspace'],
+    ['你支持生成 Word 吗？','create'],
+  ] as const){
+    const sent=await a.send(text)
+    expect(sent.turn.status).toBe('queued')
+    const answer=vi.fn(async()=>result('意外执行'))
+    await new ChatWorker(a.db,a.config,answer,undefined,Date.now,undefined,async()=>result(JSON.stringify({kind:'file',fileUsage,format:'docx',evidence:text,fileSource:'none'}))).tick()
+    expect((await a.call('chatTurn',null,{id:sent.turn.id})).value.data).not.toHaveProperty('assistantReceipt')
+    expect(answer).not.toHaveBeenCalled()
+    expect(count()).toBe(0)
+  }
+  const request='A printable edition of the morning agenda would be perfect.'
+  const sent=await a.send(request)
+  const answer=vi.fn(async()=>result('意外执行'))
+  await new ChatWorker(a.db,a.config,answer,undefined,Date.now,undefined,async()=>result(JSON.stringify({kind:'file',fileUsage:'create',format:'pdf',fileSource:'none',evidence:request}))).tick()
+  expect(answer).not.toHaveBeenCalled()
+  const turn=(await a.call('chatTurn',null,{id:sent.turn.id})).value.data
+  expect(turn).toMatchObject({status:'succeeded',assistantReceipt:{kind:'work_task'}})
+  expect((await a.call('personalWorkTask',null,{id:turn.assistantReceipt.taskId})).value.data).toMatchObject({goal:request,workbenchJob:{format:'pdf',delegation:true}})
+  expect(count()).toBe(1)
+
+  const failed=await a.send('Make a second printable edition.')
+  await new ChatWorker(a.db,a.config,answer,undefined,Date.now,undefined,async()=>({...result(''),failure:'MODEL_FAILED'})).tick()
+  expect((await a.call('chatTurn',null,{id:failed.turn.id})).value.data).not.toHaveProperty('assistantReceipt')
+  expect(count()).toBe(1)
+})
+
+it('authorizes selected attachment metadata for semantic read and revision, then omits it when changing topic', async () => {
+  const a=await setupAssistantProject(headers)
+  const secret='SYNTHETIC_ATTACHMENT_CONTENT_0123456789'
+  const file=await a.file('notes.txt',secret)
+  const messages=[
+    {request:'把上面那份东西的要点归纳给我', route:{kind:'chat',fileUsage:'read',fileSource:'attachment',fileMessageId:file.id},includesFile:true},
+    {request:'换个话题，今晚吃啥？',route:{kind:'chat'},includesFile:false},
+  ] satisfies {request:string;route:OwnerSemanticRoute;includesFile:boolean}[]
+  for(const {request,route,includesFile} of messages){
+    const sent=await a.send(request)
+    const semantic=vi.fn(async(input:ModelInput)=>{
+      expect(JSON.parse(input.prompt).files).toContainEqual(expect.objectContaining({id:file.id,filename:'notes.txt'}))
+      expect(input.prompt).not.toContain(secret)
+      return result(JSON.stringify(route))
+    })
+    const answer=vi.fn(async(input:ModelInput)=>{
+      expect(input.prompt.includes(secret)).toBe(includesFile)
+      return result('收到，按本轮要求回答。')
+    })
+    await new ChatWorker(a.db,a.config,answer,undefined,Date.now,undefined,semantic).tick()
+    expect(semantic).toHaveBeenCalledOnce();expect(answer).toHaveBeenCalledOnce()
+    expect((await a.call('chatTurn',null,{id:sent.turn.id})).value.data).toMatchObject({status:'succeeded'})
+  }
+  const request='把刚才材料重排成各段小标题，每段另附一行要点，交一份可打印版本。'
+  const sent=await a.send(request)
+  await new ChatWorker(a.db,a.config,async()=>result('Unexpected model call'),undefined,Date.now,undefined,async()=>result(JSON.stringify({kind:'file',fileUsage:'revise',fileSource:'attachment',fileMessageId:file.id,format:'pdf',evidence:request}))).tick()
+  const turn=(await a.call('chatTurn',null,{id:sent.turn.id})).value.data
+  expect(turn).toMatchObject({status:'succeeded',assistantReceipt:{kind:'work_task'}})
+  expect((await a.call('personalWorkTask',null,{id:turn.assistantReceipt.taskId})).value.data.workbenchJob).toMatchObject({format:'pdf',delegation:true})
+})
+
+it('limits semantic specialist selection to the model-selected authorized role and rejects denied collaboration',async()=>{
+  const a=await setupAssistantProject(headers)
+  const other=(await a.call('createPersonalAgent',{displayName:'文字编辑助理',introduction:'修订文字',capabilityDescription:'编辑标题及通顺度',personality:'直接'})).value.data
+  for(const [request,selected,proposed] of [
+    ['让最懂方案比较的同事复核我们的选择。',a.specialist.id,other.id],
+    ['不要让其他助理参与这项工作。',a.specialist.id,a.specialist.id],
+  ] as const){
+    const sent=await a.send(request)
+    const answer=vi.fn(async(input:ModelInput)=>{
+      return result(JSON.stringify({kind:'delegate',contactId:proposed,profile:null,authorizationEvidence:request,requiredCapability:'text'}))
+    })
+    await new ChatWorker(a.db,a.config,answer,undefined,Date.now,undefined,async()=>result(JSON.stringify({kind:'collaborate',agentIds:[selected],evidence:request}))).tick()
+    expect(answer).toHaveBeenCalledOnce()
+    expect(JSON.parse(answer.mock.calls[0]![0].prompt).localSpecialists.map((x:{id:string})=>x.id)).toEqual([selected])
+    expect((await a.call('chatTurn',null,{id:sent.turn.id})).value.data).not.toHaveProperty('assistantReceipt')
+  }
+  const request='交由最擅长比较研究方案的同事，核对当前两个方案的差异。'
+  const sent=await a.send(request)
+  const answer=vi.fn(async(input:ModelInput)=>result(JSON.stringify({kind:'delegate',contactId:a.specialist.id,profile:null,authorizationEvidence:request,requiredCapability:'text'})))
+  await new ChatWorker(a.db,a.config,answer,undefined,Date.now,undefined,async()=>result(JSON.stringify({kind:'collaborate',agentIds:[a.specialist.id],evidence:request}))).tick()
+  const turn=(await a.call('chatTurn',null,{id:sent.turn.id})).value.data
+  expect(turn).toMatchObject({status:'succeeded',assistantReceipt:{kind:'delegate',contactId:a.specialist.id,status:'queued'}})
+  expect(JSON.parse(answer.mock.calls[0]![0].prompt).localSpecialists.map((x:{id:string})=>x.id)).toEqual([a.specialist.id])
+  const child=a.db.prepare('SELECT root_id,document FROM chat_turns WHERE id=?').get(turn.assistantReceipt.turnId)!
+  expect(child.root_id).toBe(sent.turn.id)
+  expect(JSON.parse(String(child.document)).agentContactId).toBe(a.specialist.id)
+})
+
+it('keeps the actual HTML original and preserves scoped edit instructions',async()=>{
+  const a=await setupAssistantProject(headers)
+  const original=Buffer.from('<h1 style="color:blue">冬季读书会</h1>\n<p>Keep this</p>')
+  const sha256=createHash('sha256').update(original).digest('hex')
+  const request='把这个网页上“冬季读书会”的蓝色标题改成紫色（#7C3AED），其他地方保持原样。'
+  const sent=(await a.call('agentFileMessage',{filename:'winter.html',text:request,mediaType:'text/html',contentBase64:original.toString('base64')},{id:a.own.conversation.id})).value.data
+  expect(sent.turn.status).toBe('queued')
+  const answer=vi.fn(async()=>result('Unexpected model call'))
+  const run=async(text:string,fileMessageId:string)=>new ChatWorker(a.db,a.config,answer,undefined,Date.now,undefined,async()=>result(JSON.stringify({kind:'file',fileUsage:'revise',format:'html',fileSource:'attachment',fileMessageId,evidence:text}))).tick()
+  await run(request,sent.message.id)
+  const first=(await a.call('chatTurn',null,{id:sent.turn.id})).value.data
+  expect(first).toMatchObject({status:'succeeded',assistantReceipt:{kind:'work_task'}})
+  const checkTask=(taskId:string,text:string)=>{
+    const doc=JSON.parse(String(a.db.prepare('SELECT document FROM personal_work_tasks WHERE id=?').get(taskId)!.document))
+    expect(doc.goal).toBe(text)
+    expect(doc.workspaceSetup).toMatchObject({chatOriginal:{messageId:sent.message.id,sha256,html:true},automaticEdit:{delegation:{format:'html'}}})
+  }
+  checkTask(first.assistantReceipt.taskId,request)
+  const nextText='标题紫色再深一档，其他地方别动，不要修改其他地方。'
+  const next=(await a.call('agentChatMessage',{text:nextText,fileSelection:{messageId:sent.message.id}},{id:a.own.conversation.id})).value.data
+  await run(nextText,sent.message.id)
+  const second=(await a.call('chatTurn',null,{id:next.turn.id})).value.data
+  expect(second).toMatchObject({status:'succeeded',assistantReceipt:{kind:'work_task'}})
+  checkTask(second.assistantReceipt.taskId,nextText)
+  expect(answer).not.toHaveBeenCalled()
+})

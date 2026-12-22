@@ -15,6 +15,7 @@ import {planTasks, researchWorkspace} from './research-team.js'
 import { pendingHandoff } from './task-handoffs.js'
 import { TeamTaskTree, teamTaskTreeCommands, type TeamTaskTreeCommand } from './team-task-tree.js'
 import { recordTeamTaskChainPoint, type TeamTaskChainPointInput } from './task-chain.js'
+import { changeProgress, createProgress, currentTeamParticipant, readProgress, teamProgressCommands, teamProgressWritable } from './task-progress.js'
 
 export const authorizedPlanSources=`NOT EXISTS(SELECT 1 FROM reuse_denials rd WHERE rd.target_kind='plan' AND rd.target_id=plans.id AND rd.member_id=plans.owner_id) AND NOT EXISTS (SELECT 1 FROM execution_jobs j,json_each(j.request_json,'$.inputs') ref
  LEFT JOIN artifacts f ON f.id=json_extract(ref.value,'$.id') LEFT JOIN tasks source ON source.id=f.task_id
@@ -37,7 +38,7 @@ function canonical(value: unknown): string {
   if (value && typeof value === 'object') return `{${Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([key, v]) => `${JSON.stringify(key)}:${canonical(v)}`).join(',')}}`
   return JSON.stringify(value)
 }
-export const collaborationCommands = [...coordinationCommands, ...teamTaskTreeCommands, 'researchWorkspace', 'planTasks', 'overview', 'plans', 'actionItems', 'availability', 'me', 'members', 'createPlan', 'getPlan', 'editPlan', 'confirmPlan', 'tasks', 'task', 'invite', 'cancelInvitation', 'invitationDecision', 'claim', 'start', 'submit', 'review'] as const satisfies readonly RouteName[]
+export const collaborationCommands = [...coordinationCommands, ...teamTaskTreeCommands, ...teamProgressCommands, 'researchWorkspace', 'planTasks', 'overview', 'plans', 'actionItems', 'availability', 'me', 'members', 'createPlan', 'getPlan', 'editPlan', 'confirmPlan', 'tasks', 'task', 'invite', 'cancelInvitation', 'invitationDecision', 'claim', 'start', 'submit', 'review'] as const satisfies readonly RouteName[]
 export type CollaborationCommand = typeof collaborationCommands[number]
 type Handlers = { [K in Exclude<CollaborationCommand,CoordinationCommand | TeamTaskTreeCommand>]: (request: RequestFor<K>) => unknown }
 
@@ -164,8 +165,13 @@ export class Collaboration {
     if (this.access(taskId) === 'summary') return this.summary(taskId)
     const task = this.actions(this.task(taskId))
     if (!detail) return task
-    return { task, assignments: this.db.prepare('SELECT document FROM assignments WHERE task_id=? ORDER BY id').all(taskId).map(r => Assignment.parse(JSON.parse(String(r.document)))),
+    return { task, ...(currentTeamParticipant(task,this.actor.id)?this.teamProgress(task):{}), assignments: this.db.prepare('SELECT document FROM assignments WHERE task_id=? ORDER BY id').all(taskId).map(r => Assignment.parse(JSON.parse(String(r.document)))),
       deliverables: this.db.prepare('SELECT document FROM deliverables WHERE task_id=? ORDER BY revision').all(taskId).map(r => Deliverable.parse(JSON.parse(String(r.document)))), executions: this.db.prepare("SELECT id FROM execution_jobs WHERE task_id=? AND kind='capability' ORDER BY created_at DESC LIMIT 100").all(taskId).map(r=>new AiService(this,this.execution?.enabled??false,this.execution?.model??'deepseek-v4-flash').projectedRun(String(r.id))), changes: this.db.prepare('SELECT document FROM change_proposals WHERE task_id=? ORDER BY rowid').all(taskId).map(r=>ChangeProposal.parse(JSON.parse(String(r.document)))), dependencyImpacts: this.db.prepare('SELECT document FROM dependency_impacts WHERE task_id=? ORDER BY acknowledged,rowid DESC LIMIT 100').all(taskId).map(r=>{const impact=DependencyImpact.parse(JSON.parse(String(r.document)));const v=this.visible();const visible=this.db.prepare(`SELECT t.id ${v.sql} AND t.id=?`).get(...v.values,impact.upstreamTaskId);return visible?impact:{...impact,upstreamTaskId:null,upstreamVersion:null}}), dependencyImpactsTruncated: Number(this.db.prepare('SELECT count(*) n FROM dependency_impacts WHERE task_id=?').get(taskId)!.n)>100, artifacts: this.db.prepare('SELECT document FROM artifacts WHERE task_id=? ORDER BY rowid').all(taskId).map(r=>Artifact.parse(JSON.parse(String(r.document)))) }
+  }
+  teamProgress(task: TaskModel) {
+    if (!currentTeamParticipant(task,this.actor.id)) fail('FORBIDDEN')
+    const canRecordProgress=teamProgressWritable(task,this.actor.id)
+    return {progressEntries:readProgress(this.db,'team',task.id,this.actor.id,canRecordProgress),canRecordProgress}
   }
   savePlan(plan: PlanModel) {
     Plan.parse(plan)
@@ -238,6 +244,10 @@ export class Collaboration {
     for (const itemId of ids) visit(itemId)
   }
   authorize(name: CollaborationCommand, resourceId: string, body: unknown) {
+    if ((teamProgressCommands as readonly string[]).includes(name)) {
+      if (!currentTeamParticipant(this.task(resourceId),this.actor.id)) fail('FORBIDDEN')
+      return
+    }
     if ((coordinationCommands as readonly string[]).includes(name)) {this.coordination.authorize(name as CoordinationCommand,resourceId,body);return}
     if (name === 'createPlan') { this.sameLab((body as RequestFor<'createPlan'>['body']).labId); return }
     if (['editPlan', 'confirmPlan', 'getPlan', 'planTasks'].includes(name)) { this.plan(resourceId); return }
@@ -283,6 +293,7 @@ export class Collaboration {
       const cached = this.db.prepare('SELECT request_hash,response_json FROM idempotency_results WHERE actor_id=? AND command=? AND resource_id=? AND key=?').get(this.actor.id, name, resource, key!)
       if (cached) {
         if (cached.request_hash !== requestHash) fail('IDEMPOTENCY_CONFLICT')
+        if ((teamProgressCommands as readonly string[]).includes(name)) return route.response.parse({data:this.teamProgress(this.task(resource))})
         const value=JSON.parse(String(cached.response_json))
         if(name==='upload') this.coordination.artifact(value.data.id)
         if(name==='submit' || name==='review') this.coordination.attachments(value.data.taskId,value.data.artifactRefs)
@@ -299,7 +310,8 @@ export class Collaboration {
     // Validate before commit so an invalid response cannot leave committed effects.
     const validated = route.response.parse(route.method === 'GET' && name !== 'content' ? { ...response as object, snapshot: this.readSnapshot } : response)
     if (route.idempotent) {
-      this.db.prepare('INSERT INTO idempotency_results VALUES (?,?,?,?,?,?,?,?)').run(this.actor.id, name, resource, key!, requestHash, encode(validated), route.status, now())
+      const receipt=(teamProgressCommands as readonly string[]).includes(name)?{data:{id:resource}}:validated
+      this.db.prepare('INSERT INTO idempotency_results VALUES (?,?,?,?,?,?,?,?)').run(this.actor.id, name, resource, key!, requestHash, encode(receipt), route.status, now())
       this.changed()
     }
     return validated
@@ -360,6 +372,24 @@ export class Collaboration {
     if (this.db.prepare("SELECT 1 FROM task_access WHERE task_id=? AND member_id=? AND access='revoked'").get(task.id, memberId)) fail('FORBIDDEN')
   }
   readonly handlers: Handlers = {
+    createTeamTaskProgress: ({params,body}) => {
+      const task=this.task(params.id)
+      if (!teamProgressWritable(task,this.actor.id)) fail('INVALID_STATE')
+      createProgress(this.db,'team',task.id,this.actor.id,body)
+      return {data:this.teamProgress(task)}
+    },
+    updateTeamTaskProgress: ({params,body}) => {
+      const task=this.task(params.id)
+      if (!teamProgressWritable(task,this.actor.id)) fail('INVALID_STATE')
+      changeProgress(this.db,'team',task.id,this.actor.id,params.entryId,body.expectedVersion,body)
+      return {data:this.teamProgress(task)}
+    },
+    deleteTeamTaskProgress: ({params,body}) => {
+      const task=this.task(params.id)
+      if (!teamProgressWritable(task,this.actor.id)) fail('INVALID_STATE')
+      changeProgress(this.db,'team',task.id,this.actor.id,params.entryId,body.expectedVersion)
+      return {data:this.teamProgress(task)}
+    },
     planTasks: request => planTasks(this,request),
     researchWorkspace: request => researchWorkspace(this,request),
     availability: ({ body }) => {

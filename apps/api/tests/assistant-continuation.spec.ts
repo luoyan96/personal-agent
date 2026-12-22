@@ -206,7 +206,11 @@ it.each(['continue', 'stop'] as const)('requires an explicit owner selection bef
   const decisions = () => s.db.prepare('SELECT document FROM assistant_project_events WHERE project_id=? AND kind=?').all(project.id, eventKind)
   expect(request.turn.status).toBe('queued')
   const worker = new ChatWorker(s.db, s.config, async () => { throw new Error('Clarification should be generated from actual work options') },
-    undefined, () => Date.now() + 30_000, undefined, async () => projectModelResult(JSON.stringify({ kind: intent, query: '研究方案', evidence: text })))
+    undefined, () => Date.now() + 30_000, undefined, async input => {
+      const candidates = JSON.parse(input.prompt).continuationCandidates
+      expect(candidates).toContainEqual(expect.objectContaining({id:`project:${project.id}`,title:'合成研究方案核对'}))
+      return projectModelResult(JSON.stringify({ kind: intent, query: '旧安排', evidence: text, continuationIds:[`project:${project.id}`] }))
+    })
   await worker.tick()
   const turn = (await s.call('chatTurn', null, { id: request.turn.id })).value.data
   expect(turn.status).toBe('succeeded')

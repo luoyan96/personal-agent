@@ -1,6 +1,6 @@
 import { Alert, Button, Dropdown, Input, Modal, Segmented, Select } from "antd";
-import { AppstoreOutlined, CalendarOutlined, EllipsisOutlined, MenuOutlined, PlusOutlined, SearchOutlined, SettingOutlined } from "@ant-design/icons";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { AppstoreOutlined, ArrowLeftOutlined, CalendarOutlined, EllipsisOutlined, MenuOutlined, PlusOutlined, SearchOutlined, SettingOutlined } from "@ant-design/icons";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Link, Navigate, useSearchParams } from "react-router-dom";
 import type { PersonalFollowup, TeamTaskNodeModel, WorkbenchCard } from "@research-agent-platform/contracts";
 import { useResearchRead } from "./useResearchRead";
@@ -33,6 +33,9 @@ import { useOwnAssistantConversation } from "./useOwnAssistantConversation";
 import { workbenchTaskPath, workbenchTaskTarget } from "./workbench-links";
 import { workbenchView, personalTaskTitle, type WorkbenchTab, type WorkbenchLayout } from "./workbench-view";
 import { PersonalTaskList, type TaskSort } from "./PersonalTaskList";
+import { PersonalTaskRecord } from "./PersonalTaskRecord";
+import { usePersonalPriorities } from "./usePersonalPriorities";
+import { TaskPriorityDialog } from "./PersonalPriorityInspector";
 import { currentTimeZone } from "./personal-time";
 
 const emptyTaskForm = {
@@ -223,6 +226,9 @@ export function DesktopWorkbench() {
     { timeoutMs: 10000, keepDataOnError: transientReadFailure },
   );
   const [selected, setSelected] = useState<WorkbenchCard>();
+  const selectionTrigger = useRef<HTMLElement>();
+  const returnToList = useRef<HTMLElement>(null);
+  const collectionRef = useRef<HTMLDivElement>(null);
   const [busy, setBusy] = useState(false),
     [failure, setFailure] = useState("");
   const [form, setForm] = useState(emptyTaskForm);
@@ -238,6 +244,7 @@ export function DesktopWorkbench() {
   }, [supported, creating, teamCreationAvailable]);
   useLayoutEffect(() => {
     setSelected(undefined);
+    selectionTrigger.current = undefined;
     setCreating(undefined);
     setTeamRootCreation(undefined);
     setTaskSearch("");
@@ -254,6 +261,24 @@ export function DesktopWorkbench() {
   const query = taskSearch.trim().toLocaleLowerCase();
   const completed = filter === "completed";
   const allCards = read.data?.data || [];
+  const requestedCard = allCards.find((card) => card.source === "personal_task" && card.taskId === requestedTask);
+  const teamTaskOpen = tab === "tasks" && requestedValid && requestedKind === "research";
+  const requestedTeamCard = allCards.find((card) => card.source === "research_task" && card.taskId === requestedTask);
+  const personalRead = useResearchRead(
+    (signal) => researchApi("personalWorkTask", { params: { id: requestedTask! }, signal }),
+    `personal-record-selection:${requestedTask}`,
+    tab === "tasks" && supported && !!actor && requestedValid && requestedKind === "personal" && (!requestedCard || !!requestedCard.personalTodo),
+    { keepDataOnError: transientReadFailure },
+  );
+  const personalRecord = personalRead.data?.data;
+  const openPersonalRecord = Boolean(requestedValid && requestedKind === "personal" &&
+    (personalRecord?.personalTodo || !personalRecord && requestedCard?.personalTodo));
+  const pendingPersonalRecord = requestedValid && requestedKind === "personal" && !personalRecord && !requestedCard;
+  const priorities = usePersonalPriorities(tab === "tasks" && availability.supports(71) &&
+    (layout === "matrix" || openPersonalRecord || teamTaskOpen), allCards.map((card) => `${card.id}:${card.version}:${card.updatedAt}`).sort().join("|"));
+  useLayoutEffect(() => {
+    if (teamTaskOpen) returnToList.current?.focus();
+  }, [teamTaskOpen, requestedTask]);
   const completedCount = allCards.filter((card) => card.category === "completed").length;
   const cards = allCards
     .filter((card) => card.status !== "cancelled" && (card.category === "completed") === completed &&
@@ -337,6 +362,7 @@ export function DesktopWorkbench() {
     setParams(next);
   };
   const select = (card: WorkbenchCard, replace = false) => {
+    if (document.activeElement instanceof HTMLElement) selectionTrigger.current = document.activeElement;
     setReminderId(undefined);
     const next = new URLSearchParams(params);
     next.delete("plan");
@@ -355,13 +381,7 @@ export function DesktopWorkbench() {
     }
     setParams(next, { replace });
   };
-  const firstCard = groups.find((group) => group.items.length)?.items[0];
   const visibleSelection = cards.some(matches);
-  useEffect(() => {
-    if (tab === "tasks" && layout === "list" && !creating && firstCard &&
-        ((!requestedTask && !selected) || (query && !visibleSelection)))
-      select(firstCard, true);
-  }, [tab, layout, requestedTask, selected?.id, creating, firstCard?.id, query, visibleSelection]);
 
   const refreshCards = async () => {
     read.invalidate();
@@ -373,6 +393,12 @@ export function DesktopWorkbench() {
     setSelected(undefined);
     setReminderId(undefined);
     setParams(next, { replace: true });
+    requestAnimationFrame(() => {
+      const trigger = selectionTrigger.current;
+      if (trigger?.isConnected) trigger.focus();
+      else collectionRef.current?.querySelector<HTMLElement>("button:not([disabled]), input:not([disabled])")?.focus();
+      selectionTrigger.current = undefined;
+    });
   };
 
   const canCreate = !!form.goal.trim() && (creating === "personal" ||
@@ -491,7 +517,9 @@ export function DesktopWorkbench() {
       else if (key === "direction" || key === "project") startTeamNode(key);
     },
   };
-  const taskDetail = requestedTask ? (
+  const taskDetail = openPersonalRecord ? null : pendingPersonalRecord ? (
+    <TaskReadNotice error={personalRead.error} stale={false} loading={personalRead.loading} onRetry={personalRead.refresh} />
+  ) : requestedTask ? (
     requestedValid ? (
       <WorkspaceTaskDetail
         key={`${generation}:${requestedKind}:${requestedTask}`}
@@ -634,13 +662,24 @@ export function DesktopWorkbench() {
               </div>
             </section>
           )
-        ) : layout !== "week" ? (
+        ) : <>
+          {teamTaskOpen && <section className="personal-teams-task-workspace">
+            <div>
+              <Button ref={returnToList} icon={<ArrowLeftOutlined />} onClick={clearSelection}>返回我的待办</Button>
+              {requestedTeamCard && <TaskPriorityDialog key={`${generation}:${requestedTeamCard.id}`} card={requestedTeamCard}
+                priority={priorities.data?.entries.get(requestedTeamCard.id)} deadline={deadlineLabel(requestedTeamCard)}
+                available={availability.supports(71)} onRefresh={priorities.reload} />}
+            </div>
+            {taskDetail}
+          </section>}
+          <div ref={collectionRef} className="personal-task-collection" hidden={teamTaskOpen}>
+          {layout !== "week" ? (
           <PersonalTaskList
             key={generation}
             layout={layout}
             priorityAvailable={availability.supports(71)}
+            priorities={priorities}
             cards={cards}
-            cardRevision={allCards.map((card) => `${card.id}:${card.version}:${card.updatedAt}`).sort().join("|")}
             groups={groups}
             deadline={deadline}
             deadlineLabel={deadlineLabel}
@@ -689,7 +728,7 @@ export function DesktopWorkbench() {
             }}
             onStateChanged={(card) => { if (matches(card)) clearSelection(); }}
           >
-            {(!query || visibleSelection) && taskDetail}
+            {!teamTaskOpen && (!query || visibleSelection) && taskDetail}
           </PersonalTaskList>
         ) : (
           <TaskWorkspace
@@ -739,10 +778,23 @@ export function DesktopWorkbench() {
               />
             }
           >
-            {taskDetail || (read.data && <div className="workspace-empty"><h2>选择一项任务</h2></div>)}
+            {!teamTaskOpen && (taskDetail || (read.data && <div className="workspace-empty"><h2>选择一项任务</h2></div>))}
           </TaskWorkspace>
-        )}
+          )}
+          </div>
+        </>}
       </div>
+      {tab === "tasks" && openPersonalRecord && requestedTask && <PersonalTaskRecord
+        key={`${generation}:${requestedTask}`} taskId={requestedTask} task={personalRecord?.personalTodo ? personalRecord : undefined}
+        progressAvailable={availability.supports(72)} priorityAvailable={availability.supports(71)}
+        priority={requestedCard && priorities.data?.entries.get(requestedCard.id)}
+        onPriorityChanged={priorities.reload} loading={personalRead.loading} error={personalRead.error}
+        onRefresh={async () => {
+          personalRead.invalidate();
+          await Promise.all([personalRead.refresh(), refreshCards()]);
+        }}
+        onClose={clearSelection}
+      />}
       {remindersOpen && <PersonalAssistantPanel open initialTab="followups" onClose={() => setRemindersOpen(false)} />}
       <Modal
         title={creating === "research" ? "新建课题组任务" : "新建个人任务"}

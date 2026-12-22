@@ -193,6 +193,17 @@ export function ResearchTeamWorkbench({
   const pageCount = Math.max(1, Math.ceil(visible.length / 8)),
     currentPage = Math.min(page, pageCount);
   const selectedRow = rows.find((row) => row.task.id === selectedTask);
+  const selectedNode = read.data?.tree?.nodes.find(node => node.taskId === selectedTask);
+  const ancestors: string[] = [];
+  const seenParents = new Set<string>();
+  let parentId = selectedNode?.parentId;
+  while (parentId && !seenParents.has(parentId)) {
+    seenParents.add(parentId);
+    const parent = read.data?.tree?.nodes.find(node => node.id === parentId);
+    if (!parent) break;
+    ancestors.unshift(parent.title);
+    parentId = parent.parentId;
+  }
   if (!actor) return <p role="status">正在确认课题组身份…</p>;
   if (!laboratory)
     return (
@@ -207,7 +218,7 @@ export function ResearchTeamWorkbench({
       key={`${generation}:research:${selectedTask}`}
       taskId={selectedTask}
       kind="research"
-      reviewContext={selectedRow?.planGoal || "团队任务"}
+      reviewContext={ancestors.join(" / ") || selectedRow?.planGoal || "团队任务"}
       memberNames={people}
       onChanged={async () => {
         read.invalidate();
@@ -284,6 +295,11 @@ export function ResearchTeamWorkbench({
   const groups = visible.slice((currentPage - 1) * 8, currentPage * 8);
   return (
     <>
+      {layout === "list" && detailOpen && selectedTask && <div className="team-task-full-page">
+        <Button type="text" onClick={() => onSelectTask(undefined)}>‹ 返回任务树</Button>
+        {detail}
+      </div>}
+      <div hidden={layout === "list" && detailOpen && !!selectedTask} className="team-task-list-host">
       {layout === "week" ? (
         <TaskWorkspace weekly list={
           <>
@@ -433,13 +449,7 @@ export function ResearchTeamWorkbench({
           )}
         </section>
       )}
-      {layout === "list" && (
-        <Drawer title={selectedRow?.task.title || "团队任务"} open={detailOpen && !!selectedTask}
-          width="min(780px, 100vw)" onClose={() => onSelectTask(selectedTask)} destroyOnClose
-          rootClassName="blue-team-detail-drawer" bodyStyle={{ padding: 0 }}>
-          {detailOpen && detail}
-        </Drawer>
-      )}
+      </div>
       <Drawer title="成员分工" open={membersOpen} width={420} onClose={() => setMembersOpen(false)}>
         {read.data?.truncated && <Alert type="warning" message="当前仅统计已读取的任务。" />}
         {members.error && <Alert type="warning" message="成员姓名暂不可用，可刷新后查看。" />}

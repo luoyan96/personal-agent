@@ -556,9 +556,10 @@ export function assistantPrivateHtmlEditChat(s: ChatService, message: ChatMessag
 }
 
 export function assistantWorkspaceChat(s: ChatService, message: ChatMessage, agentId: string,
-  replyTo: string | undefined, selectedFile: string | undefined, startTurn: () => AgentTurn, replyUnavailable = false) {
+  replyTo: string | undefined, selectedFile: string | undefined, startTurn: () => AgentTurn, replyUnavailable = false,
+  semanticKind?: 'document' | 'paper' | 'handoff', pendingOnly = false) {
   const text = message.text ?? ''
-  const request = assistantWorkspaceRequest(text), continuation = assistantWorkspaceContinuation(text)
+  const request = semanticKind ?? (pendingOnly ? undefined : assistantWorkspaceRequest(text)), continuation = assistantWorkspaceContinuation(text)
   const handoff = request === 'webpage' || request === 'handoff'
   const kind = handoff ? 'document' : request
   const parts = request === 'document' ? text.split(/[，,。；;\n]/u).filter(part => part.trim()) : []

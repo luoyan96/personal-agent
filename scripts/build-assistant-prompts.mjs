@@ -21,11 +21,12 @@ const compile = id => {
   if (!content || Buffer.byteLength(content, 'utf8') > maxBytes) throw new Error(`Empty or oversized prompt layer ${id}`)
   return content
 }
-const bundle = {
-  version: manifest.version,
-  contract: compile('contract'),
-  owner: compile('owner'),
+const ids = manifest.layers.map(layer => layer.id)
+if (ids.some(id => typeof id !== 'string' || !/^[a-z][a-zA-Z0-9]*$/.test(id) || id === 'version') ||
+    new Set(ids).size !== ids.length || !ids.includes('contract') || !ids.includes('owner')) {
+  throw new Error('Invalid or duplicate prompt layer identifier')
 }
+const bundle = { version: manifest.version, ...Object.fromEntries(ids.map(id => [id, compile(id)])) }
 const digest = createHash('sha256').update(JSON.stringify(bundle)).digest('hex')
 const generated = `// Generated from prompts/personal-assistant. Do not edit.\n`
   + `export const PERSONAL_ASSISTANT_PROMPTS = ${JSON.stringify(bundle, null, 2)}\n\n`

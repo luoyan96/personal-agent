@@ -100,16 +100,16 @@ function state(s:ChatService,targetCardId?:string,now=Date.now()){
   const priority=PersonalPriority.parse({cardId:entry.card.id,taskId:entry.card.taskId,source:entry.card.source,quadrant:row?.manual_quadrant??aiQuadrant,
    estimatedMinutes:row?.manual_minutes??(authorizedAI?row!.ai_minutes:null),progressPercent:row?.manual_progress??null,origin:row?.manual_quadrant?'manual':authorizedAI?'ai':'unclassified',
    estimatedMinutesOrigin:row?.manual_minutes!=null?'manual':authorizedAI&&row!.ai_minutes!==null?'ai':'unclassified',reason,stale,version:row?.version??0})
-  return [item.cardId,{item,priority,row,pressure,entry,active}] as const
+  return [item.cardId,{item,priority,row,pressure,entry,active,deadline}] as const
  }))
  return {indexed,feedback}
 }
 
 export function priorityReview(s:ChatService,now=Date.now(),options:{researchOnly?:boolean}={}){
  const {indexed}=state(s,undefined,now)
- return [...indexed.values()].filter(({entry,active})=>active&&(!options.researchOnly||entry.card.source==='research_task')).map(({entry,item,pressure,priority})=>{
+ return [...indexed.values()].filter(({entry,active})=>active&&(!options.researchOnly||entry.card.source==='research_task')).map(({entry,item,pressure,priority,deadline})=>{
   const notify=!entry.card.summaryOnly&&entry.card.source!=='followup'
-  return {cardId:item.cardId,title:entry.card.title,dueDate:item.dueDate,risk:notify?pressure.risk:'none' as const,reason:notify?pressure.reason:'',stalled:notify&&pressure.stalled,
+  return {cardId:item.cardId,title:entry.card.title,dueDate:item.dueDate,deadlineAt:deadline?.at??null,risk:notify?pressure.risk:'none' as const,reason:notify?pressure.reason:'',stalled:notify&&pressure.stalled,
    manual:priority.origin==='manual',quadrant:priority.quadrant,stale:priority.stale}
  })
 }

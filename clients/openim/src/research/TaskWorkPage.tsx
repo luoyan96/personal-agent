@@ -2,6 +2,7 @@ import "./task-work-page.scss";
 import "./personal-task-list.scss";
 
 import { CalendarOutlined, CheckCircleOutlined, CheckOutlined, CommentOutlined, EditOutlined, LockOutlined, PaperClipOutlined, ProfileOutlined, RedoOutlined, StarOutlined, UserOutlined } from "@ant-design/icons";
+import type { TaskProgressEntry } from "@research-agent-platform/contracts";
 import { Alert, App, Button, Input, Select } from "antd";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
@@ -33,6 +34,11 @@ import { NativeWorkbenchTaskButton } from "./NativeWorkbenchTaskButton";
 import { taskStatusFailure, taskStatusRouteMatches } from "./task-status-read";
 import { taskDate } from "./TaskWeekSchedule";
 import { TaskExecutionRecords } from "./TaskExecutionRecords";
+import { TaskProgressTimeline } from "./TaskProgressTimeline";
+import { TeamTaskVersionComparison, TeamTaskHandoffs } from "./TeamTaskVersionComparison";
+import { TaskArtifactDownload } from "./TaskArtifactDownload";
+import { planDate } from "./task-planning";
+import "./team-task-work-page.scss";
 
 const phases = {
   ready: "可以开始",
@@ -111,6 +117,9 @@ export function TaskWorkPage({
     dueDate: string;
     notes: string;
   }>();
+  const [focusedModule, setFocusedModule] = useState<string>();
+  const page = useRef<HTMLElement>(null);
+  const scrollBeforeFocus = useRef(0);
   useEffect(() => {
     flight.current = false;
     setBusy(false);
@@ -125,6 +134,7 @@ export function TaskWorkPage({
     setError("");
     setConnectionError("");
     setShowTaskDetails(Boolean(deliveryOpen));
+    setFocusedModule(undefined);
     noteLoaded.current = false;
   }, [operation.scope]);
   const detail = useResearchRead(async (signal) => {
@@ -141,13 +151,16 @@ export function TaskWorkPage({
           task: r.data.task,
           artifacts: r.data.artifacts || [],
           deliverables: r.data.deliverables || [],
+          teamTask: r.data.task,
+          progressEntries: r.data.progressEntries,
+          canRecordProgress: r.data.canRecordProgress,
         }
       : { task: r.data, artifacts: [], deliverables: [] };
   }, `work-page:${kind}:${taskId}`);
   const collections = useResearchRead(
     () => researchApi("researchCollections", { query: { limit: 100 } }),
     `task-collections:${taskId}`,
-    section.materials === true,
+    section.materials ?? (materialsOpen || kind === "research"),
   );
   const library = useResearchRead(
     () =>
@@ -156,7 +169,7 @@ export function TaskWorkPage({
         query: { limit: 100 },
       }),
     `task-library:${collection}`,
-    section.materials === true && Boolean(collection),
+    (section.materials ?? (materialsOpen || kind === "research")) && Boolean(collection),
   );
   const task = detail.data?.task,
     actions: string[] = task?.allowedActions || [];
@@ -164,7 +177,7 @@ export function TaskWorkPage({
       ? task : undefined;
   const personalTodo = !!todoTask;
   const executionRecords = task && !personalTodo && (
-    <TaskExecutionRecords taskId={taskId} scope={kind === "personal" ? "personal" : "lab"} memberNames={memberNames} />
+    <TaskExecutionRecords taskId={taskId} scope={kind === "personal" ? "personal" : "lab"} memberNames={memberNames} label={kind === "research" ? "查看任务链" : undefined} />
   );
   const nativeStatusReady = !personalTodo && (kind === "research" || Boolean(task));
   const todoSourceConversation = todoTask?.sourceConversationId;
@@ -182,6 +195,7 @@ export function TaskWorkPage({
   const personalResult =
     kind === "personal" && task && "result" in task ? task.result : undefined;
   const deliveries = detail.data?.deliverables || [];
+  const teamTask = detail.data?.teamTask;
   const {
     hasServerDelivery, latestDelivery, latestAccepted, completed, awaitingReview,
     statusLabel, reviewMessageId, reviewDelivery, currentResult, returnedDelivery, returnedResult,
@@ -202,14 +216,26 @@ export function TaskWorkPage({
     version !== undefined;
   const isOpen = (id: string) => {
     if (section[id] !== undefined) return section[id];
-    if (id === "materials") return materialsOpen;
+    if (id === "materials") return materialsOpen || kind === "research";
     if (id === "plan") return !canWork && !completed;
     return id === "work" && state?.phase === "running" && !completed;
   };
   const toggle = (id: string) =>
     setSection((value) => ({ ...value, [id]: !isOpen(id) }));
+  const focusModule = (id: string) => {
+    const restore = focusedModule === id;
+    if (!restore) {
+      scrollBeforeFocus.current = page.current?.scrollTop || 0;
+      setSection(value => ({ ...value, [id]: true }));
+    }
+    setFocusedModule(restore ? undefined : id);
+    window.requestAnimationFrame(() => page.current?.scrollTo({ top: restore ? scrollBeforeFocus.current : 0 }));
+  };
+  const focusProps = (id: string) => kind === "research" ? { moduleId: id,
+    focused: focusedModule === id, onFocus: () => focusModule(id) } : {};
   // Opening a section from the next-step button should also bring it into view.
   const reveal = (id: "materials" | "plan") => {
+    if (focusedModule && focusedModule !== id) setFocusedModule(id);
     setSection((value) => ({ ...value, [id]: true }));
     window.requestAnimationFrame(() =>
       (id === "materials" ? materialsRef : planRef).current?.scrollIntoView({
@@ -584,7 +610,31 @@ export function TaskWorkPage({
     ? memberNames?.get(returnedDelivery.review.reviewerId)
     : task && "owner" in task ? task.owner.displayName : undefined;
 
-  if (task && version !== undefined && currentResult && !showTaskDetails) {
+  if (teamTask && reviewDelivery && !showTaskDetails) {
+    return (
+      <section className="task-work-page team-task-work-page" aria-label="版本验收">
+        <header className="task-work-heading">
+          <div>
+            {reviewContext && <p className="team-task-context">{reviewContext}</p>}
+            <div className="task-work-title-row"><h2>{teamTask.title}</h2><span className="workspace-status">{statusLabel}</span></div>
+          </div>
+          <Button onClick={() => setShowTaskDetails(true)}>任务工作页</Button>
+        </header>
+        {commandError}
+        <div className="team-task-work-grid">
+          <TeamTaskVersionComparison target={target} delivery={reviewDelivery} deliveries={deliveries} memberNames={memberNames} artifacts={detail.data?.artifacts} />
+          <aside className="team-task-work-corner">
+            <TaskResultReview key={`${taskId}:${teamTask.version}:${reviewDelivery.id}:${reviewDelivery.version}:${reviewDelivery.revision}`}
+              target={target} taskVersion={teamTask.version} delivery={reviewDelivery} criteria={teamTask.acceptanceCriteria}
+              onChanged={async () => { detail.invalidate(true); await detail.refresh(); await onChanged(); }} />
+            <TeamTaskHandoffs deliveries={deliveries} memberNames={memberNames} />
+            {executionRecords}
+          </aside>
+        </div>
+      </section>
+    );
+  }
+  if (kind === "personal" && task && version !== undefined && currentResult && !showTaskDetails) {
     const sources = currentResult.sources || [];
     const submittedAt = reviewDelivery?.submittedAt;
     return (
@@ -632,7 +682,7 @@ export function TaskWorkPage({
           taskVersion={version}
           messageId={reviewMessageId}
           delivery={reviewDelivery}
-          supportsComment={kind === "research" || Boolean(
+          supportsComment={Boolean(
             "fileDeliverySupported" in task && task.fileDeliverySupported,
           )}
           onChanged={async () => {
@@ -645,7 +695,7 @@ export function TaskWorkPage({
       </section>
     );
   }
-  if (task && returnedResult && canWork && !showTaskDetails) {
+  if (kind === "personal" && task && returnedResult && canWork && !showTaskDetails) {
     const sources = returnedResult.sources || [];
     const date = returnedDelivery?.review?.at;
     const feedback = returnedDelivery?.review?.comment || personalResult?.reviewComment;
@@ -696,9 +746,10 @@ export function TaskWorkPage({
     );
   }
   return (
-    <section className="task-work-page" aria-label="任务工作页">
+    <section ref={page} className={`task-work-page${kind === "research" ? " team-task-work-page" : ""}`} aria-label="任务工作页">
       <header className="task-work-heading">
         <div>
+          {kind === "research" && reviewContext && <p className="team-task-context">{reviewContext}</p>}
           <div className="task-work-title-row">
             <h2>{task?.title || "正在读取任务…"}</h2>
             {(workbenchJob || statusLabel) && (
@@ -723,7 +774,7 @@ export function TaskWorkPage({
           <span>{connectionError ? "本机进度待核对" : phases[state!.phase]}</span>
         )}
       </header>
-      {returnedResult && canWork && (
+      {kind === "personal" && returnedResult && canWork && (
         <div className="task-work-handoff">
           {bridge?.taskAttachContext && <NativeWorkbenchTaskButton target={target} primary revision />}
           <Button onClick={() => setShowTaskDetails(false)}>查看修改意见</Button>
@@ -759,7 +810,17 @@ export function TaskWorkPage({
         />
       )}
       {notice && <Alert type="success" message={notice} />}
-      <section className="task-work-delivery" aria-label="交付成果">
+      <div className={kind === "research" ? "team-task-work-grid" : "task-work-legacy-layout"}>
+      <div data-focused={focusedModule} className={kind === "research" ? "team-task-work-main" : "task-work-legacy-layout"}>
+      <section data-module="delivery" className="task-work-delivery" aria-label="交付成果">
+        {kind === "research" && <div className="task-work-module-header"><h3 className="team-task-module-title">本轮交付</h3><button className="team-task-focus-button" type="button" onClick={() => focusModule("delivery")}>{focusedModule === "delivery" ? "还原布局" : "放大"}</button></div>}
+        {kind === "research" && returnedDelivery?.review && (
+          <div className="team-task-feedback">
+            <strong>{feedbackBy || "审阅人"} · v{returnedDelivery.revision} 退回意见</strong>
+            <SafeMessageMarkdown text={returnedDelivery.review.comment} />
+            {bridge?.taskAttachContext && canWork && <NativeWorkbenchTaskButton target={target} primary revision />}
+          </div>
+        )}
         {personalResult && (
           <div className="task-work-submitted">
             <div className="task-work-result-heading">
@@ -799,7 +860,7 @@ export function TaskWorkPage({
             ]
               .filter((item): item is NonNullable<typeof item> => Boolean(item))
               .map((delivery, index) => (
-                <details key={delivery.id} open={index === 0}>
+                <details key={delivery.id} open={index === 0 && !(kind === "research" && delivery.id === returnedDelivery?.id)}>
                   <summary>
                     第 {delivery.revision} 版 ·{" "}
                     {delivery.review?.decision === "accepted"
@@ -844,6 +905,24 @@ export function TaskWorkPage({
               onChange={(event) => setNoteText(event.target.value)}
             />
           </label>
+        )}
+        {kind === "research" && actions.includes("submit") && (
+          <details className="task-work-more" open={!bridge?.taskStageDelivery || undefined}>
+            <summary>提交文字成果（外部工作）</summary>
+          <div className="team-task-external-delivery">
+            <Input.TextArea aria-label="交付摘要" value={noteText} rows={3} maxLength={8000} disabled={busy}
+              placeholder="记录在外部完成的成果、核对结果或本轮修改情况"
+              onChange={(event) => setNoteText(event.target.value)} />
+            <Button type="primary" disabled={busy || !noteText.trim()} loading={busy} onClick={() => {
+              const { isCurrent } = operation.capture();
+              modal.confirm({ title: `提交 v${(latestDelivery?.revision || 0) + 1} 验收？`, content: noteText, okText: "提交验收", cancelText: "取消",
+                onOk: () => isCurrent() && command(async () => {
+                  await researchApi("submit", { params: { id: taskId }, body: { expectedVersion: currentVersion(), summary: noteText.trim(), artifactRefs: [], sources: [] } });
+                  if (isCurrent()) { setNoteText(""); setShowTaskDetails(false); }
+                }, true) });
+            }}>提交 v{(latestDelivery?.revision || 0) + 1} 验收</Button>
+          </div>
+          </details>
         )}
         {(actions.includes("submit") ||
           state?.binding.delivery?.status === "pending" ||
@@ -955,6 +1034,7 @@ export function TaskWorkPage({
       {awaitingReview && <TaskExecutionStatus target={target} />}
       {task && "goal" in task && task.goal && (
         <TaskBrief
+          team={kind === "research"}
           goal={task.goal}
           accepted={
             serviceStatus === "completed" &&
@@ -963,9 +1043,10 @@ export function TaskWorkPage({
           acceptance={"acceptanceCriteria" in task ? task.acceptanceCriteria : ""}
         />
       )}
-      {executionRecords}
+      {kind === "personal" && executionRecords}
       <Section
         title="工作"
+        {...focusProps("work")}
         hint={directoryHint}
         hintTitle={directory}
         open={isOpen("work")}
@@ -1148,12 +1229,14 @@ export function TaskWorkPage({
         )}
       </Section>
       <Section
-        title="资料与归档"
+        {...focusProps("materials")}
+        title={kind === "research" ? "授权资料" : "资料与归档"}
         hint="取用共享资料，或归档本机产出"
         open={isOpen("materials")}
         onToggle={() => toggle("materials")}
         nodeRef={materialsRef}
       >
+        {kind === "research" && detail.data?.artifacts.map((artifact) => <TaskArtifactDownload key={artifact.id} artifact={artifact} />)}
         {(state?.binding.localMaterials ?? []).map(material => material.paper ? (
           <div className="task-work-file" key={material.localName}>
             <div>
@@ -1257,6 +1340,7 @@ export function TaskWorkPage({
         </details>
       </Section>
       <Section
+        {...focusProps("plan")}
         title="安排"
         hint="负责人、时间与承接"
         open={isOpen("plan")}
@@ -1270,6 +1354,7 @@ export function TaskWorkPage({
         })}
       </Section>
       <Section
+        {...focusProps("knowledge")}
         title="规则与记忆"
         hint="本轮使用哪些规则、记忆和方法"
         open={isOpen("knowledge")}
@@ -1284,6 +1369,43 @@ export function TaskWorkPage({
           command={command}
         />
       </Section>
+      </div>
+      {kind === "research" && (
+        <aside className="team-task-work-corner">
+          <section className="team-task-current" aria-label="当前任务">
+            <h3 className="team-task-module-title"><ProfileOutlined /> 当前任务</h3>
+            <dl>
+              {teamTask && <>
+                <div><dt>负责人</dt><dd>{teamTask.leadId ? memberNames?.get(teamTask.leadId) || "成员姓名暂不可读" : "未指定"}</dd></div>
+                <div><dt>验收人</dt><dd>{memberNames?.get(teamTask.reviewerId) || "成员姓名暂不可读"}</dd></div>
+                <div><dt><CalendarOutlined /> 截止</dt><dd>{planDate(teamTask.schedule.hardDeadline) || "未设置"}{teamTask.schedule.hardDeadline && !teamTask.schedule.hardDeadline.confirmed ? "（待确认）" : ""}</dd></div>
+              </>}
+              <div><dt>状态</dt><dd>{statusLabel || "正在读取"}</dd></div>
+            </dl>
+            {executionRecords}
+          </section>
+          {teamTask && (
+            <section className="team-task-progress">
+              {detail.data?.progressEntries ? <TaskProgressTimeline key={operation.scope}
+                heading="记进展" showAuthor entries={detail.data.progressEntries} busy={busy}
+                onCreate={detail.data.canRecordProgress && detail.data.progressEntries.length < 200 ? (input) => command(async () => {
+                  await researchApi("createTeamTaskProgress", { params: { id: taskId }, body: input });
+                  detail.invalidate();
+                }, true) : undefined}
+                onUpdate={(entry: TaskProgressEntry, input) => command(async () => {
+                  await researchApi("updateTeamTaskProgress", { params: { id: taskId, entryId: entry.id }, body: { ...input, expectedVersion: entry.version } });
+                  detail.invalidate();
+                }, true)}
+                onDelete={(entry: TaskProgressEntry) => command(async () => {
+                  await researchApi("deleteTeamTaskProgress", { params: { id: taskId, entryId: entry.id }, body: { expectedVersion: entry.version } });
+                  detail.invalidate();
+                }, true)} /> : <><h3 className="team-task-module-title">记进展</h3><p className="task-work-muted">当前服务未提供进展记录。</p></>}
+              {(detail.data?.progressEntries?.length || 0) >= 200 && <p className="task-work-muted">已达到 200 条进展上限。</p>}
+            </section>
+          )}
+        </aside>
+      )}
+      </div>
       <LocalLibraryPicker
         key={operation.scope}
         open={Boolean(librarySource)}

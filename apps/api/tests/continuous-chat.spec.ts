@@ -77,6 +77,55 @@ function captureChatLogs() {
 }
 
 describe('semantic owner routing', {timeout: 20000}, () => {
+ it('uses semantic selection of a distant private memory and reacquires read evidence on an elliptical follow-up',async()=>{
+  const s=await setup({ownerPrompt:true})
+  const saved=await s.call('createPersonalMemory',{topic:'饮食禁忌',content:'对甲壳类过敏 ARCHIVED_FACT',scope:'topic'})
+  const memory=saved.value.data
+  expect(saved.status).toBe(201)
+  await s.call('createPersonalMemory',{topic:'住所',content:'UNRELATED_BODY',scope:'topic'})
+  await s.call('createPersonalMemory',{topic:'饮食禁忌',content:'FOREIGN_BODY',scope:'topic'},undefined,1)
+  const first=await s.send('晚上餐厅有波士顿龙虾，适合我吗？')
+  const route:ModelCall=async input=>{
+   const prompt=JSON.parse(input.prompt)
+   expect(prompt.personalMemories).toContainEqual(expect.objectContaining({id:memory.id,topic:'饮食禁忌'}))
+   expect(input.prompt).not.toMatch(/ARCHIVED_FACT|UNRELATED_BODY|FOREIGN_BODY/)
+   return result(JSON.stringify({kind:'read',query:'甲壳类',relevantMemoryIds:[memory.id],relevantDialogueIds:[],useActiveTopic:false}))
+  }
+  let calls=0
+  const answer:ModelCall=async input=>{
+   expect(input.prompt).not.toMatch(/UNRELATED_BODY|FOREIGN_BODY/)
+   if(++calls===1)return result(JSON.stringify({kind:'read',request:{kind:'search_memories',query:'甲壳类',ids:[memory.id]}}),{finishReason:'tool-calls'})
+   expect(input.prompt).toContain('ARCHIVED_FACT')
+   return result('你有相关过敏记录，不建议点这道菜。')
+  }
+  expect(await new ChatWorker(s.db,s.config,answer,undefined,()=>Date.now()+10000,undefined,route).tick()).toBe(true)
+  expect(await s.turn(first.turn.id)).toMatchObject({status:'succeeded'})
+  const next=await s.send('那改点螃蟹呢？')
+  calls=0
+  const follow:ModelCall=async input=>{
+   const prompt=JSON.parse(input.prompt)
+   expect(prompt.previousReadScope).toContainEqual({kind:'search_memories',query:'甲壳类',ids:[memory.id]})
+   expect(input.prompt).not.toContain('你有相关过敏记录')
+   return result(JSON.stringify({kind:'read',query:'甲壳类',relevantMemoryIds:[memory.id],relevantDialogueIds:[first.message.id],useActiveTopic:false,usePreviousReadScope:true}))
+  }
+  const followAnswer:ModelCall=async(input,signal,credential)=>{
+   expect(JSON.parse(input.prompt).previousReadScope).toContainEqual({kind:'search_memories',query:'甲壳类',ids:[memory.id]})
+   return answer(input,signal,credential)
+  }
+  expect(await new ChatWorker(s.db,s.config,followAnswer,undefined,()=>Date.now()+10000,undefined,follow).tick()).toBe(true)
+  expect(await s.turn(next.turn.id)).toMatchObject({status:'succeeded'})
+  expect(calls).toBe(2)
+  const metadata=JSON.parse(String(s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(next.turn.id)!.request_json))
+  expect(metadata.ownerReadReceipts).toEqual([expect.objectContaining({sources:[expect.objectContaining({id:memory.id,version:memory.version})]})])
+  const switched=await s.send('换个话题，解释一下数据去重。')
+  const chat:ModelCall=async input=>{
+   expect(input.prompt).not.toMatch(/ARCHIVED_FACT|UNRELATED_BODY|FOREIGN_BODY|甲壳类|龙虾|螃蟹/)
+   return result('数据去重是根据一定匹配规则合并重复数据。')
+  }
+  const switchRoute:ModelCall=async()=>result(JSON.stringify({kind:'chat',relevantDialogueIds:[],relevantMemoryIds:[],useActiveTopic:false}))
+  expect(await new ChatWorker(s.db,s.config,chat,undefined,()=>Date.now()+10000,undefined,switchRoute).tick()).toBe(true)
+  expect(await s.turn(switched.turn.id)).toMatchObject({status:'succeeded'})
+ })
  it('requires an identifying query before marking a task read specific',()=>{
   expect(parseOwnerSemanticRoute(result(JSON.stringify({kind:'read',taskSearchScope:'specific'})),[])).toEqual({kind:'read'})
   expect(parseOwnerSemanticRoute(result(JSON.stringify({kind:'read',query:'  合成文档  ',taskSearchScope:'specific'})),[])).toEqual({kind:'read',query:'合成文档',taskSearchScope:'specific'})
@@ -125,7 +174,7 @@ describe('semantic owner routing', {timeout: 20000}, () => {
    expect(prompt.taskSearchScope).toBe('specific')
    expect(input.prompt).not.toContain('UNRELATED_ACTIVE_TASK_CANARY')
    if(++calls===1)return result(JSON.stringify({kind:'read',request:{kind:'search_tasks',query:'短视频插件'}}),{finishReason:'tool-calls'})
-   expect(prompt.readResults).toEqual([{request:{kind:'search_tasks',query:'短视频插件'},data:{state:'available',records:[],limited:false}}])
+   expect(prompt.readResults).toEqual([{request:{kind:'search_tasks',query:'短视频插件'},data:{state:'available',records:[],limited:false,totalCount:0,returnedCount:0,offset:0,nextOffset:null,exactMatchCount:0,approximateMatchCount:0}}])
    if(calls===2)return result(JSON.stringify({kind:'read',request:{kind:'search_tasks',query:''}}),{finishReason:'tool-calls'})
    expect(input.ownerReadSchema).toBeUndefined()
    expect(input.system).toContain('The empty task search is outside the specific task request and was not executed')
@@ -224,10 +273,11 @@ describe('semantic owner routing', {timeout: 20000}, () => {
   const s = await setup({ownerPrompt:true})
   const requested = await s.send('给我记一个待办，明天检查数据。')
   const answer=vi.fn<ModelCall>(async()=>result('must not dispatch'))
-  const route:ModelCall=async()=>result(JSON.stringify({kind:'todo',extra:'arbitrary operation'}))
+  const route=vi.fn<ModelCall>(async()=>result(JSON.stringify({kind:'todo',extra:'arbitrary operation'})))
   expect(await new ChatWorker(s.db,s.config,answer,undefined,()=>Date.now()+10000,undefined,route).tick()).toBe(true)
+  expect(route).toHaveBeenCalledTimes(2)
   expect(answer).not.toHaveBeenCalled()
-  expect(await s.turn(requested.turn.id)).toMatchObject({status:'failed',failure:'INVALID_MODEL_OUTPUT',usage:{inputTokens:100,outputTokens:100}})
+  expect(await s.turn(requested.turn.id)).toMatchObject({status:'failed',failure:'INVALID_MODEL_OUTPUT',usage:{inputTokens:200,outputTokens:200}})
   expect(s.count('personal_work_tasks')).toBe(0)
  })
 

@@ -1,0 +1,52 @@
+.task-progress-timeline {
+  display: grid;
+  gap: 12px;
+  color: #142c42;
+  h3 { margin: 0; font-size: 19px; font-weight: 700; }
+}
+.task-progress-empty { margin: 0; color: #6b7c90; font-size: 13px; }
+.task-progress-entries {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 0 10px;
+  > li {
+    position: relative;
+    border-left: 1px solid #c5d7ea;
+    padding: 0 4px 15px 22px;
+    &::before {
+      content: "";
+      position: absolute;
+      left: -5px;
+      top: 8px;
+      height: 9px;
+      width: 9px;
+      border-radius: 50%;
+      background: #0879e9;
+      box-shadow: 0 0 0 3px #fff;
+    }
+    &:last-child { border-color: transparent; padding-bottom: 0; }
+    > p { margin: 2px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.6; }
+  }
+}
+.task-progress-entry-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-height: 25px;
+  gap: 8px;
+  color: #586c80;
+  font-size: 12px;
+}
+.task-progress-entry-actions { margin-inline-start: auto; display: flex; gap: 3px; color: #52677b; }
+.task-progress-entry-links { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; overflow-wrap: anywhere; }
+.task-progress-composer { min-width: 0; }
+.task-progress-composer textarea { border-color: #c5d6e9; border-radius: 9px; }
+.task-progress-composer-footer {
+  display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px; margin-top: 6px;
+  > div:first-child { min-width: 0; flex: 1; }
+  > div:last-child { display: flex; gap: 6px; }
+  > div:last-child > .ant-btn:not(.ant-btn-text) { color: #0968c8; border-color: #a4caff; background: #f3f8ff; }
+}
+.task-progress-reference { display: flex; align-items: center; gap: 6px; overflow-wrap: anywhere; }
+.task-progress-reference-form { display: grid; grid-template-columns: 1fr auto auto; gap: 5px; }
+.task-progress-reference-form .ant-input:first-child { grid-column: 1 / -1; }

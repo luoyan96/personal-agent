@@ -71,7 +71,9 @@ test("rules are summarised instead of asking for more input", async () => {
 
 async function loadTaskWorkDependencies(ts, vm, dependencies) {
   dependencies["./SafeMessageMarkdown"] = { default: "Markdown" };
-  for (const [name, file] of [["./task-work-state", "task-work-state.ts"], ["./TaskWorkSections", "TaskWorkSections.tsx"]]) {
+  dependencies["./TaskDeliveryDownload"] = { TaskDeliveryDownload: "TaskDeliveryDownload" };
+  dependencies["@ant-design/icons"] = new Proxy({}, { get: (_, key) => String(key) });
+  for (const [name, file] of [["./task-work-state", "task-work-state.ts"], ["./TaskWorkSections", "TaskWorkSections.tsx"], ["./TeamTaskVersionComparison", "TeamTaskVersionComparison.tsx"]]) {
     const module = { exports: {} };
     const source = await read("../src/research/" + file);
     vm.runInNewContext(ts.transpileModule(source, {
@@ -87,7 +89,7 @@ async function workPageHost({ kind = "research", status = "completed", deliverie
   const ts = (await import("typescript")).default;
   const vm = await import("node:vm");
   const source = await read("../src/research/TaskWorkPage.tsx");
-  const task = { id: "synthetic_task", title: "Synthetic report", goal: "Compare the evidence", acceptanceCriteria: "Show source limitations", version: 3, status, allowedActions, ...(kind === "personal" ? { result, conversationId, sourceConversationId } : {}), ...(todo ? { personalTodo: true, fileDeliverySupported: false, sourceMessageId: "synthetic_source", conversationId: null, dueDate, notes } : {}) };
+  const task = { id: "synthetic_task", title: "Synthetic report", goal: "Compare the evidence", acceptanceCriteria: "Show source limitations", version: 3, status, allowedActions, ...(kind === "research" ? {schedule: {}, leadId: "lead", reviewerId: "reviewer" } : {}), ...(kind === "personal" ? { result, conversationId, sourceConversationId } : {}), ...(todo ? { personalTodo: true, fileDeliverySupported: false, sourceMessageId: "synthetic_source", conversationId: null, dueDate, notes } : {}) };
   const jsx = (type, props) => typeof type === "function" ? type(props) : { type, props };
   let hook = 0;
   const state = [];
@@ -113,7 +115,8 @@ async function workPageHost({ kind = "research", status = "completed", deliverie
         task.allowedActions = [];
       }
     } },
-    "./useResearchRead": { useResearchRead: (_read, key, enabled) => ({ data: key.startsWith("work-page:") ? { task, artifacts: [], deliverables: deliveries } : key.startsWith("todo-source:") && enabled && todoSourceDetails ? { data: todoSourceDetails } : undefined, refresh: async () => cancellation?.refresh?.(), invalidate: () => cancellation?.invalidate?.() }) },
+    "./useResearchRead": { useResearchRead: (_read, key, enabled) => ({ data: key.startsWith("work-page:") ? { task, artifacts: [], deliverables: deliveries, teamTask: kind === "research" ? task : undefined } : key.startsWith("todo-source:") && enabled && todoSourceDetails ? { data: todoSourceDetails } : undefined, refresh: async () => cancellation?.refresh?.(), invalidate: () => cancellation?.invalidate?.() }) },
+    "./task-planning": { planDate: () => undefined },
     "./usePersonalOperation": { usePersonalOperation: () => ({ scope: "synthetic", capture: () => ({ isCurrent: () => cancellation?.isCurrent?.() ?? true }) }) },
     "./task-dsh-events": { taskEventRows: () => [] },
     "./workspace-labels": workspaceLabels,
@@ -301,7 +304,7 @@ test("a task materials link opens the persisted PDF with its source path and che
   const tree = await renderWorkPage({ localState: state, materialsOpen: true });
   assert.match(renderText(tree).replace(/\s+/g, " "), /papers\/demo\.pdf · bbbbbbbb · SHA256 aaaaaaaaaaaa/);
 });
-const delivery = (revision, decision) => ({ id: `delivery_${revision}`, revision, summary: `Report revision ${revision}`, artifactRefs: [], sources: [{ label: `report-v${revision}.pdf`, locator: "synthetic" }], review: { decision, comment: `Review ${revision}` } });
+const delivery = (revision, decision) => ({ id: `delivery_${revision}`, revision, version: 1, submittedBy: "lead", submittedAt: "2026-12-22T08:00:00.000Z", summary: `Report revision ${revision}`, artifactRefs: [], sources: [{ label: `report-v${revision}.pdf`, locator: "synthetic" }], review: { decision, comment: `Review ${revision}`, reviewerId: "reviewer", at: "2026-12-22T09:00:00.000Z" } });
 test("a completed task shows its reviewed delivery and keeps an empty work area collapsed", async () => {
   const text = renderText(await renderWorkPage({ deliveries: [delivery(1, "accepted")] }));
   assert.match(text, /已验收第\s+1\s+版\s+· report-v1.pdf/);
@@ -336,7 +339,9 @@ test("the current delivery opens a focused review and details keep historical fi
   const review = ordered.findIndex(node => node.type === "TaskResultReview" && node.props.delivery === latest);
   assert.ok(currentSource >= 0 && currentSource < review);
   assert.equal(ordered.some(node => node.type === "TaskDeliveryPanel"), false);
-  ordered.find(node => node.props?.className === "task-review-breadcrumb").props.children[0].props.onClick();
+  assert.ok(ordered.some(node => node.type === "TaskDeliveryDownload" && node.props.label === "report-v1.pdf" && node.props.appearance === "version"));
+  assert.equal(ordered[review].props.criteria, "Show source limitations");
+  ordered.find(node => node.type === "Button" && node.props.children === "任务工作页").props.onClick();
   const detail = nodes(render());
   assert.ok(detail.some(node => node.type === "TaskDeliveryDownload" && node.props.label === "report-v1.pdf"));
   assert.ok(detail.some(node => node.type === "TaskDeliveryPanel"));
@@ -354,6 +359,15 @@ test("the document can scroll independently while the exact review action remain
   assert.ok(fullText >= 0 && fullText < review);
   assert.equal(tree.props.children[0].props.className, "task-review-document");
   assert.equal(tree.props.children[1].type, "TaskResultReview");
+});
+
+test("a team delivery containing artifact references never claims that it has no files or offers a guessed version", async () => {
+  const receipt = { ...delivery(1), review: null, sources: [], artifactRefs: ["artifact_from_receipt"] };
+  const tree = await renderWorkPage({ status: "in_review", deliveries: [receipt], allowedActions: ["review"] });
+  assert.match(renderText(tree), /artifact_from_receipt/);
+  assert.match(renderText(tree), /未提供可验证的材料版本/);
+  assert.doesNotMatch(renderText(tree), /此版未附交付文件/);
+  assert.equal(nodes(tree).some(node => node.type === "TaskDeliveryDownload"), false);
 });
 
 test("a confirmed personal result returns to its exact source conversation", async () => {
@@ -507,9 +521,11 @@ test("local task materials copy from the explicitly selected personal or shared 
       taskImportLibrary: async (_target, rels) => { calls.push(["shared", ...rels]); },
     },
   });
-  const openSection = (title) => nodes(render())
-    .find(node => node.type === "section" && node.props["aria-label"] === title)
-    .props.children[0].props.onClick();
+  const openSection = (title) => {
+    const section = nodes(render()).find(node => node.type === "section" && node.props["aria-label"] === title);
+    const heading = nodes(section).find(node => node.type === "button" && node.props.className === "task-work-section-head");
+    if (!heading.props["aria-expanded"]) heading.props.onClick();
+  };
   const click = (label) => nodes(render())
     .find(node => node.type === "Button" && node.props.children === label)
     .props.onClick();
@@ -523,7 +539,7 @@ test("local task materials copy from the explicitly selected personal or shared 
   click("从我的资料取用");
   pick("personal", "personal.md");
   await new Promise(setImmediate);
-  openSection("资料与归档");
+  openSection("授权资料");
   click("从课题组本机目录取用");
   pick("shared", "group.md");
   await new Promise(setImmediate);

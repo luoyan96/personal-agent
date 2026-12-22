@@ -1,3 +1,4 @@
+import { PERSONAL_ASSISTANT_PROMPTS } from './generated/personal-assistant-prompts.js'
 import type { WorkbenchArtifactFormat } from '@research-agent-platform/contracts'
 
 const outputNames: Record<WorkbenchArtifactFormat, RegExp> = {
@@ -202,7 +203,7 @@ export function workbenchRequestedMaterials(text: string): { selectedFiles?: 'on
   }
 }
 
-export const assistantWorkbenchProjectSystem = 'When currentRequest explicitly asks you to produce a native file, use kind:"project" and project.workbench:{format:"pptx"|"docx"|"xlsx"|"pdf"|"tex",instructions:string,acceptanceCriteria:string}, with commitments:[] if there are no separate text assignments. Use the confirmed output format in workbenchRequest. Never use an ordinary text work task as a substitute. If materials are missing, say so or specify which attachments or approved workspace selections are needed. Do not invent inputs, transfer, execution or a file. Only currentRequest authorizes this operation.'
+export const assistantWorkbenchProjectSystem = PERSONAL_ASSISTANT_PROMPTS.workbench
 
 type DelegationFormat = WorkbenchArtifactFormat | 'html'
 const fileType = /(?<![\w.])(?:word|docx|pptx?|powerpoint|xlsx|excel|pdf|latex|tex|html?)(?!\w)|网页|幻灯片|演示文稿|工作簿/iu

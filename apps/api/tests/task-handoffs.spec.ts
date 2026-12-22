@@ -26,7 +26,7 @@ async function setup(){
   expect(login.statusCode,login.body).toBe(200);const cookie=String(login.headers['set-cookie']).split(';')[0]!
   const session=await app.inject({url:'/api/v1/auth/session',headers:{cookie}});people.push({cookie,csrf:session.json().data.csrfToken})
  }
- const call=(path:string,body?:unknown,actor=0,key=randomUUID(),modern=true)=>app.inject({method:body===undefined?'GET':'POST',url:'/api/v1/'+path,headers:{origin:config.origin,cookie:people[actor]!.cookie,'x-csrf-token':people[actor]!.csrf,'idempotency-key':key,...(modern?{'x-acceptcat-task-workflow':'handoff-v1'}:{})},...(body===undefined?{}:{payload:body as any})})
+ const call=(path:string,body?:unknown,actor=0,key=randomUUID(),modern=true)=>app.inject({method:body===undefined?'GET':'POST',url:'/api/v1/'+path,headers:{origin:config.origin,cookie:people[actor]!.cookie,'x-csrf-token':people[actor]!.csrf,'idempotency-key':key,...(modern?{'x-acceptcat-task-workflow':'handoff-v1','x-acceptcat-task-progress':'progress-v1','x-acceptcat-personal-todo':'todo-v1','x-acceptcat-personal-todo-editing':'todo-v2'}:{})},...(body===undefined?{}:{payload:body as any})})
  const ok=async(path:string,body?:unknown,actor=0,key=randomUUID())=>{const response=await call(path,body,actor,key);expect(response.statusCode,response.body).toBeLessThan(300);return response.json().data}
  const task=async(id:string,actor=0)=>(await ok('tasks/'+id,undefined,actor)).task
  const create=async(invited=false)=>{
@@ -42,6 +42,80 @@ async function setup(){
 }
 
 describe('reviewed handoff integration',{timeout:30000},()=>{
+ it('persists private to-do notes independently of task status and supports upgraded historical rows',async()=>{
+  const s=await setup(),todo=await s.ok('work/todos',{title:'Synthetic personal plan'}),path='work/tasks/'+todo.id
+  // Simulate a populated 058 database before 059, and prove task facts survive upgrade.
+  const before=s.db.prepare('SELECT * FROM personal_work_tasks WHERE id=?').get(todo.id)
+  s.db.exec('DROP TABLE task_progress_entries; DELETE FROM schema_migrations WHERE version=59')
+  migrate(s.db);migrate(s.db)
+  expect(s.db.prepare('SELECT * FROM personal_work_tasks WHERE id=?').get(todo.id)).toEqual(before)
+  expect(s.db.prepare('SELECT max(version) n FROM schema_migrations').get()!.n).toBe(59)
+  expect(s.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+  const reference={label:'Synthetic source',url:'https://example.invalid/source'}
+  const planItems=[{id:'milestone_1',text:'Review sample',completed:true,dueDate:null}]
+  const changed=await s.ok(path+'/todo',{expectedVersion:todo.version,title:todo.title,notes:'',dueDate:null,planItems,references:[reference]})
+  expect(changed).toMatchObject({status:'ready',result:null,planItems,references:[reference],progressEntries:[]})
+  const key=randomUUID(),input={text:'PRIVATE_PROGRESS',references:[reference]}
+  const recorded=await s.ok(path+'/todo/progress',input,0,key)
+  expect(recorded).toMatchObject({version:changed.version,status:'ready',result:null})
+  const entry=recorded.progressEntries[0]
+  expect(entry).toMatchObject({text:input.text,version:1,canEdit:true,references:[reference]})
+  expect((await s.ok(path+'/todo/progress',input,0,key)).progressEntries).toHaveLength(1)
+  expect((await s.call(path+'/todo/progress',{text:'Other'},0,key)).json().error.code).toBe('IDEMPOTENCY_CONFLICT')
+  expect((await s.call(path,undefined,1)).statusCode).toBe(404)
+  expect((await s.call(path+'/todo/progress',input,1,key)).statusCode).toBe(404)
+  expect((await s.call(path+'/todo/progress/'+entry.id,{expectedVersion:1,text:'Cannot edit'},1)).statusCode).toBe(404)
+  expect((await s.call(path+'/todo/progress',{text:'Bad URL',references:[{label:'Bad',url:'https://a:b@example.invalid'}]})).statusCode).toBe(400)
+  const edit=await s.ok(path+'/todo/progress/'+entry.id,{expectedVersion:1,text:'Updated'})
+  expect(edit.progressEntries[0]).toMatchObject({version:2,text:'Updated',references:[reference]})
+  expect((await s.call(path+'/todo/progress/'+entry.id+'/delete',{expectedVersion:1})).json().error.code).toBe('VERSION_CONFLICT')
+  const old=await s.call(path,undefined,0,randomUUID(),false)
+  expect(old.json().data).not.toHaveProperty('progressEntries');expect(old.json().data).not.toHaveProperty('planItems');expect(old.json().data).not.toHaveProperty('references')
+  expect((await s.ok('me/workbench')).find((card:any)=>card.taskId===todo.id)).not.toHaveProperty('progressEntries')
+  const deleted=await s.ok(path+'/todo/progress/'+entry.id+'/delete',{expectedVersion:2})
+  expect(deleted.progressEntries).toEqual([])
+  const receipts=s.db.prepare("SELECT response_json FROM idempotency_results WHERE command LIKE '%PersonalTodo%' ORDER BY command").all()
+  expect(receipts.length).toBeGreaterThan(3)
+  expect(receipts.every(row=>JSON.stringify(JSON.parse(String(row.response_json)))===JSON.stringify({data:{id:todo.id}}))).toBe(true)
+  expect((await s.ok(path+'/todo/progress',input,0,key)).progressEntries).toEqual([])
+  expect((await s.ok(path+'/complete',{expectedVersion:changed.version})).status).toBe('completed')
+  expect((await s.call(path+'/todo/progress',input)).json().error.code).toBe('INVALID_STATE')
+ })
+ it('allows only current team participants to view progress, and edits/deletes only the author entry',async()=>{
+  const s=await setup(),id=await s.create(true),path='tasks/'+id,key=randomUUID(),input={text:'Synthetic interim status'}
+  expect((await s.call(path,undefined,1)).json().data).not.toHaveProperty('progressEntries')
+  expect((await s.call(path+'/progress',input,1)).statusCode).toBe(403)
+  await s.decide(id,1);const task=await s.task(id,1)
+  const saved=await s.ok(path+'/progress',input,1,key),entry=saved.progressEntries[0]
+  expect(saved).toMatchObject({canRecordProgress:true,progressEntries:[{authorId:'member_B',text:input.text,canEdit:true,version:1}]})
+  expect((await s.task(id,1)).version).toBe(task.version)
+  expect((await s.ok(path)).deliverables).toEqual([])
+  expect((await s.ok(path,undefined)).progressEntries[0].canEdit).toBe(false)
+  expect((await s.call(path+'/progress/'+entry.id,{expectedVersion:1,text:'Another member'})).statusCode).toBe(403)
+  expect((await s.call(path+'/progress/'+entry.id+'/delete',{expectedVersion:1})).statusCode).toBe(403)
+  expect((await s.call(path,undefined,2)).statusCode).toBe(404)
+  expect((await s.call(path,undefined,0,randomUUID(),false)).json().data).not.toHaveProperty('progressEntries')
+  const edit=await s.ok(path+'/progress/'+entry.id,{expectedVersion:1,text:'Updated progress'},1)
+  expect(edit.progressEntries[0].version).toBe(2)
+  expect((await s.call(path+'/progress/'+entry.id+'/delete',{expectedVersion:1},1)).json().error.code).toBe('VERSION_CONFLICT')
+  const other=await s.create(false)
+  expect((await s.call('tasks/'+other+'/progress/'+entry.id+'/delete',{expectedVersion:2})).statusCode).toBe(404)
+  expect((await s.ok(path+'/progress',input,1,key)).progressEntries[0].text).toBe('Updated progress')
+  const receipts=s.db.prepare("SELECT response_json FROM idempotency_results WHERE command LIKE '%TeamTaskProgress'").all()
+  expect(receipts).toHaveLength(2)
+  expect(receipts.every(row=>JSON.stringify(JSON.parse(String(row.response_json)))===JSON.stringify({data:{id}}))).toBe(true)
+  // Replays must recheck the removed participant's current ACL, never restore cached content.
+  await s.transfer(id,1,'member_C');await s.decide(id,2)
+  expect((await s.call(path+'/progress',input,1,key)).statusCode).toBe(404)
+  const successor=await s.ok(path,undefined,2)
+  expect(successor.progressEntries[0]).toMatchObject({text:'Updated progress',canEdit:false})
+  const successorKey=randomUUID(),ownInput={text:'Successor progress'},ownEntry=(await s.ok(path+'/progress',ownInput,2,successorKey)).progressEntries.find((value:any)=>value.authorId==='member_C')
+  expect(ownEntry.canEdit).toBe(true)
+  const deleteKey=randomUUID(),deleteBody={expectedVersion:1}
+  expect((await s.ok(path+'/progress/'+ownEntry.id+'/delete',deleteBody,2,deleteKey)).progressEntries.map((value:any)=>value.id)).toEqual([entry.id])
+  expect((await s.ok(path+'/progress/'+ownEntry.id+'/delete',deleteBody,2,deleteKey)).progressEntries).toHaveLength(1)
+  expect((await s.ok(path+'/progress',ownInput,2,successorKey)).progressEntries).toHaveLength(1)
+ })
  it('a non-initiating lead cancels the exact offer, restores the running state/scope and replays once',async()=>{
   const s=await setup(),id=await s.create(true);await s.decide(id,1)
   await s.ok('tasks/'+id+'/start',{expectedVersion:(await s.task(id,1)).version},1)

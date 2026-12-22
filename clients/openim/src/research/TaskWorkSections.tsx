@@ -9,6 +9,9 @@ export function Section({
   onToggle,
   nodeRef,
   children,
+  moduleId,
+  focused,
+  onFocus,
 }: {
   title: string;
   hint?: string;
@@ -17,9 +20,13 @@ export function Section({
   onToggle: () => void;
   nodeRef?: RefObject<HTMLElement>;
   children: ReactNode;
+  moduleId?: string;
+  focused?: boolean;
+  onFocus?: () => void;
 }) {
   return (
-    <section className="task-work-section" aria-label={title} ref={nodeRef}>
+    <section className="task-work-section" data-module={moduleId} aria-label={title} ref={nodeRef}>
+      <div className="task-work-module-header">
       <button
         type="button"
         className="task-work-section-head"
@@ -36,6 +43,8 @@ export function Section({
           {open ? "收起" : "展开"}
         </span>
       </button>
+      {onFocus && <button className="team-task-focus-button" type="button" onClick={onFocus}>{focused ? "还原布局" : "放大"}</button>}
+      </div>
       {open && <div className="task-work-section-body">{children}</div>}
     </section>
   );
@@ -95,13 +104,16 @@ export function TaskBrief({
   goal,
   acceptance,
   accepted,
+  team,
 }: {
   goal: string;
   acceptance: string;
   accepted: boolean;
+  team?: boolean;
 }) {
   return (
     <section className="task-work-brief" aria-label="目标与验收">
+      {team && <h3 className="team-task-module-title">交付要求</h3>}
       {goal.trim() && (
         <div className="task-work-goal">
           <h3>目标</h3>

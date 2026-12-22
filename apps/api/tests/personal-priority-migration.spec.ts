@@ -51,7 +51,7 @@ it('upgrades populated 057 priorities with a migration-time progress clock and p
     expect(progress()).toEqual(seeded)
     expect(jobs()).toEqual(enrolled)
     expect(priorities()).toEqual(before)
-    expect(db.prepare('SELECT max(version) version FROM schema_migrations').get()!.version).toBe(58)
+    expect(db.prepare('SELECT max(version) version FROM schema_migrations').get()!.version).toBe(59)
     expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
   } finally { db.close() }
 })

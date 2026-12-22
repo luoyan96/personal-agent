@@ -33,10 +33,11 @@ function RecordContent({ taskId, scope, memberNames }: {
   );
 }
 
-export function TaskExecutionRecords({ taskId, scope, memberNames }: {
+export function TaskExecutionRecords({ taskId, scope, memberNames, label = "执行记录" }: {
   taskId: string;
   scope: TaskChainScope;
   memberNames?: Map<string, string>;
+  label?: string;
 }) {
   const generation = useResearchStore(state => state.generation);
   const identity = `${generation}:${scope}:${taskId}`;
@@ -45,7 +46,7 @@ export function TaskExecutionRecords({ taskId, scope, memberNames }: {
   return (
     <section aria-label="执行记录" className="task-execution-records">
       <button type="button" className="task-execution-records-toggle" aria-expanded={open} onClick={() => setOpenIdentity(open ? undefined : identity)}>
-        <strong>执行记录</strong><span>{open ? "收起" : "展开"}</span>
+        <strong>{label}</strong><span>{open ? "收起" : "展开"}</span>
       </button>
       {open && <div className="task-execution-records-body"><RecordContent key={identity} taskId={taskId} scope={scope} memberNames={memberNames} /></div>}
     </section>
