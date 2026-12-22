@@ -6,9 +6,11 @@ import {libraryHistoryCurrent} from './research-chat-context.js'
 import { findPersonalPreference, personalPreferencesFingerprint, preferenceSourceCurrent, readPersonalPreferences } from './personal-preferences.js'
 import { relationshipSourceSuppressed, relationshipDerivedContextCurrent, type RelationshipSource } from './assistant-relationship-memory.js'
 import { scopedMemoryReferencesCurrent, type ScopedMemoryRef } from './scoped-memory-context.js'
+import { isMessageRetracted } from './chat-message-actions.js'
+import { ApiError } from './errors.js'
 
-// Derived only from durable, currently readable messages. There is no second
-// permanent copy of private dialogue and no extra model/embedding API call.
+// Derived only from durable, currently readable messages. The owner semantic
+// classifier can select bounded candidates without a second permanent copy.
 export type DialogueMessage=Pick<ChatMessage,'id'|'sequence'|'origin'|'text'|'senderContactId'|'mentions'|'resources'>
 export type DialogueQuote={messageId:string;sequence:number;origin:ChatMessage['origin'];senderContactId:string|null;kind:'decision'|'open_question'|'request'|'discussion';text:string;partial:boolean}
 export type DialogueNotes={method:'source_quotes';scope:'current_conversation';summary:DialogueQuote[];recalled:DialogueQuote[]}
@@ -30,8 +32,30 @@ export function relatedScore(text:string,query:string){
 export function legacyOwnerReadFallback(message:Pick<ChatMessage,'origin'|'text'>){
  return message.origin==='model'&&message.text==='这次查询没有完成。请补充你想查的具体记录或范围。'
 }
+function dialogueMemorySourcesCurrent(s:ChatService,input:DialogueSelection&{personalMemoryFingerprint?:string},ownerId:unknown){
+ let effectivePersonal:ReturnType<typeof readPersonalPreferences>['effective']|undefined
+ for(const source of input.memoryContextSources??[]){
+  if(source.kind==='personal'||source.kind==='assistant_personal'){
+   effectivePersonal??=readPersonalPreferences(s.db,s.c.actor.id).effective
+   if(!effectivePersonal.some(value=>value.id===source.id&&value.store===source.kind&&value.version===source.version&&value.status==='confirmed'&&preferenceSourceCurrent(s,value)))return false
+   continue
+  }
+  const r=source.kind==='assistant'
+   ?s.db.prepare("SELECT status,version,subject_id FROM assistant_memories WHERE id=? AND owner_id=? AND scope='agent'").get(source.id,s.c.actor.id)
+   :s.db.prepare('SELECT status,version FROM chat_memories WHERE id=?').get(source.id)
+  if(!r||r.version!==source.version||r.status!==(source.kind==='agent'?'active':'confirmed'))return false
+  if(source.kind==='assistant')s.directory.memoryScope('private_agent',String(r.subject_id))
+ }
+ // Legacy replies did not record individual dependencies.
+ if(!input.memoryContextSources&&input.personalMemoryFingerprint&&ownerId===s.c.actor.id){
+  const settings=s.db.prepare('SELECT version FROM personal_memory_settings WHERE member_id=?').get(s.c.actor.id)
+  return personalPreferencesFingerprint(s.db,s.c.actor.id,Number(settings?.version??1),s)===input.personalMemoryFingerprint
+ }
+ return true
+}
 export function readableDialogueMessage(s:ChatService,id:string,fileMessageId?:string):DialogueMessage|null{
  try{
+  if(isMessageRetracted(s,id))return null
   const m=s.projectedMessage(id)
   if(legacyOwnerReadFallback(m)||relationshipSourceSuppressed(s,id))return null
   // Memory management/candidate receipts must never teach a revoked, corrected,
@@ -51,25 +75,7 @@ export function readableDialogueMessage(s:ChatService,id:string,fileMessageId?:s
     if(input.ownerReadReceipts?.length)return null
     if(!relationshipDerivedContextCurrent(s,input))return null
     if(input.scopedMemoryRefs?.length&&!scopedMemoryReferencesCurrent(s,input.scopedMemoryRefs))return null
-    let effectivePersonal:ReturnType<typeof readPersonalPreferences>['effective']|undefined
-    for(const source of (input.memoryContextSources??[]) as NonNullable<DialogueSelection['memoryContextSources']>){
-     if(source.kind==='personal'||source.kind==='assistant_personal'){
-      effectivePersonal??=readPersonalPreferences(s.db,s.c.actor.id).effective
-      if(!effectivePersonal.some(value=>value.id===source.id&&value.store===source.kind&&value.version===source.version&&value.status==='confirmed'&&preferenceSourceCurrent(s,value)))return null
-      continue
-     }
-     const r=source.kind==='assistant'
-      ?s.db.prepare("SELECT status,version,subject_id FROM assistant_memories WHERE id=? AND owner_id=? AND scope='agent'").get(source.id,s.c.actor.id)
-      :s.db.prepare('SELECT status,version FROM chat_memories WHERE id=?').get(source.id)
-     if(!r||r.version!==source.version||r.status!==(source.kind==='agent'?'active':'confirmed'))return null
-     if(source.kind==='assistant')s.directory.memoryScope('private_agent',String(r.subject_id))
-    }
-    // Legacy replies did not record individual dependencies. Invalidate their
-    // personal-memory-derived content conservatively after any memory change.
-    if(!input.memoryContextSources&&input.personalMemoryFingerprint&&receipt.owner_id===s.c.actor.id){
-     const settings=s.db.prepare('SELECT version FROM personal_memory_settings WHERE member_id=?').get(s.c.actor.id)
-     if(personalPreferencesFingerprint(s.db,s.c.actor.id,Number(settings?.version??1),s)!==input.personalMemoryFingerprint)return null
-    }
+    if(!dialogueMemorySourcesCurrent(s,input,receipt.owner_id))return null
    }
   }
   if(!m.text||m.origin==='service')return null
@@ -85,6 +91,42 @@ export function recentDialogue(s:ChatService,conversationId:string,through:numbe
   const m=s.projectedMessage(id)
   return m.conversationId===conversationId&&m.sequence<=through?[{id:m.id,sequence:m.sequence,origin:m.origin,text:m.text,senderContactId:m.senderContactId,mentions:m.mentions,resources:m.resources}]:[]
  }).sort((a,b)=>a.sequence-b.sequence)
+}
+
+/** Provide both lexical archive hits and nonlexical candidates for the owner
+ * semantic classifier. They are candidates, not assumed related history. */
+export function ownerRecallCandidates(s:ChatService,conversationId:string,through:number,currentIds:string[],query:string):DialogueMessage[]{
+ const group=s.conversation(conversationId,false)
+ if(group.kind!=='personal'||group.ownerMemberId!==s.c.actor.id)return []
+ const human=s.human().id,senders=new Set(group.members.filter(member=>member.status==='joined').map(member=>member.contactId))
+ const required=new Set(currentIds),seen=new Set<string>()
+ const load=(rows:Record<string,unknown>[])=>rows.flatMap(row=>{
+  const id=String(row.id)
+  if(required.has(id)||seen.has(id))return []
+  seen.add(id)
+  const receipt=s.db.prepare(`SELECT t.request_json FROM chat_messages m JOIN chat_turns t ON t.id=json_extract(m.document,'$.turnId') WHERE m.id=?`).get(id)
+  if(receipt){
+   const input=JSON.parse(String(receipt.request_json))
+   if(input.pageContext||input.fileSource||input.fileDocument||input.context?.length||input.skill||input.purpose||input.workTaskId||input.scheduledFollowupId||input.externalAgent||input.externalConsent||input.delegatedByTurnId||input.projectExecution||input.assistantReceipt||input.assistantMode||input.pendingFileDelegation)return []
+  }
+  const message=readableDialogueMessage(s,id)
+  if(!message?.text||message.resources.length||!message.senderContactId||!senders.has(message.senderContactId)||
+    (message.origin==='human'?message.senderContactId!==human:message.origin!=='model'))return []
+  return [message]
+ })
+ const archive=`SELECT id,document,sequence FROM chat_messages WHERE conversation_id=? AND sequence<=? ORDER BY sequence DESC LIMIT 320`
+ const terms=contextTerms(query).slice(0,24)
+ const rank=terms.map(term=>`CASE WHEN instr(lower(json_extract(document,'$.text')),?)>0 THEN ${term.length>2?3:1} ELSE 0 END`).join('+')
+ const recent=s.db.prepare(`SELECT id FROM (${archive}) ORDER BY sequence DESC LIMIT 8`).all(conversationId,through)
+ const hits=terms.length?s.db.prepare(`SELECT id,(${rank}) relevance FROM (${archive}) WHERE relevance>0 ORDER BY relevance DESC,sequence DESC LIMIT 8`).all(...terms,conversationId,through):[]
+ const explicit=s.db.prepare(`SELECT DISTINCT m.id,m.sequence FROM chat_message_relations relation JOIN chat_messages m ON m.id=relation.reply_to_id
+  WHERE relation.message_id IN (SELECT value FROM json_each(?)) AND m.conversation_id=? AND m.sequence<? ORDER BY m.sequence DESC LIMIT 8`).all(JSON.stringify(currentIds),conversationId,through)
+ const archiveIds=s.db.prepare(`SELECT id FROM (${archive}) ORDER BY sequence DESC LIMIT 160`).all(conversationId,through)
+ // Reserve room for continuations and semantic paraphrases whose words have
+ // no overlap with archive facts. Explicit history reads can search beyond
+ // this small preflight window.
+ const samples=[8,12,20,32,48,80,120,159].flatMap(index=>archiveIds[index]?[archiveIds[index]!]:[])
+ return withDialogueFingerprintCache(s,()=>load([...explicit,...recent,...hits,...samples.slice(0,8-explicit.length)]))
 }
 function quote(m:DialogueMessage,query:string,limit=420):DialogueQuote{
  const value=m.text!,terms=contextTerms(query)
@@ -115,19 +157,38 @@ export function olderDialogue(s:ChatService,conversationId:string,through:number
  const summary=archive.filter(q=>!recalledIds.has(q.messageId)).sort((a,b)=>categoryWeight[b.kind]-categoryWeight[a.kind]||b.sequence-a.sequence).slice(0,8).sort((a,b)=>a.sequence-b.sequence)
  return {method:'source_quotes',scope:'current_conversation',summary,recalled}
 }
-export function dialogueSources(s:ChatService,ids:string[]):DialogueSource[]{
- return [...new Set(ids)].map(id=>({id,fingerprint:sourceFingerprint(s,id)}))
+// Derived replies can refer to overlapping earlier messages. Memoize only
+// during one synchronous source validation, never across transactions or turns.
+const fingerprintCaches=new WeakMap<ChatService,Map<string,string|null>>()
+function withDialogueFingerprintCache<T>(s:ChatService,check:()=>T):T{
+ if(fingerprintCaches.has(s))return check()
+ fingerprintCaches.set(s,new Map())
+ try{return check()}finally{fingerprintCaches.delete(s)}
 }
-function sourceFingerprint(s:ChatService,id:string){
+export function dialogueSources(s:ChatService,ids:string[]):DialogueSource[]{
+ return withDialogueFingerprintCache(s,()=>[...new Set(ids)].map(id=>({id,fingerprint:sourceFingerprint(s,id)})))
+}
+function sourceFingerprint(s:ChatService,id:string):string{
+ const cache=fingerprintCaches.get(s)
+ const known=cache?.get(id)
+ if(known===null)throw new ApiError('VERSION_CONFLICT')
+ if(known!==undefined)return known
+ cache?.set(id,null)
+ const fingerprint=computeSourceFingerprint(s,id)
+ cache?.set(id,fingerprint)
+ return fingerprint
+}
+function computeSourceFingerprint(s:ChatService,id:string){
  const m=s.projectedMessage(id)
- const receipt=m.turnId?s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(m.turnId):null
+ const receipt=m.turnId?s.db.prepare('SELECT owner_id,request_json FROM chat_turns WHERE id=?').get(m.turnId):null
  const libraryCurrent=receipt?libraryHistoryCurrent(s,JSON.parse(String(receipt.request_json))):true
  const relationshipCurrent=!relationshipSourceSuppressed(s,id) && (m.origin!=='model'||!receipt||relationshipDerivedContextCurrent(s,JSON.parse(String(receipt.request_json))))
  const refs=receipt&&m.origin==='model'?(JSON.parse(String(receipt.request_json)) as DialogueSelection).scopedMemoryRefs:undefined
  const scopeCurrent=!refs?.length||scopedMemoryReferencesCurrent(s,refs)
- return hash(JSON.stringify({id:m.id,conversationId:m.conversationId,sequence:m.sequence,origin:m.origin,senderContactId:m.senderContactId,text:m.text,mentions:m.mentions,resources:m.resources,...(!libraryCurrent?{libraryCurrent:false}:{}),...(!relationshipCurrent?{relationshipCurrent:false}:{}),...(!scopeCurrent?{scopeCurrent:false}:{})}))
+ const memoryCurrent=m.origin!=='model'||!receipt||dialogueMemorySourcesCurrent(s,JSON.parse(String(receipt.request_json)),receipt.owner_id)
+ return hash(JSON.stringify({id:m.id,conversationId:m.conversationId,sequence:m.sequence,origin:m.origin,senderContactId:m.senderContactId,text:m.text,mentions:m.mentions,resources:m.resources,...(!libraryCurrent?{libraryCurrent:false}:{}),...(!relationshipCurrent?{relationshipCurrent:false}:{}),...(!scopeCurrent?{scopeCurrent:false}:{}),...(!memoryCurrent?{memoryCurrent:false}:{})}))
 }
-export function dialogueSourcesCurrent(s:ChatService,sources:DialogueSource[]){return sources.every(source=>sourceFingerprint(s,source.id)===source.fingerprint)}
+export function dialogueSourcesCurrent(s:ChatService,sources:DialogueSource[]){return withDialogueFingerprintCache(s,()=>sources.every(source=>sourceFingerprint(s,source.id)===source.fingerprint))}
 
 export function dialogueTaskState(s:ChatService,group:Conversation,query:string){
  const rows=group.kind==='personal'&&group.ownerMemberId===s.c.actor.id?

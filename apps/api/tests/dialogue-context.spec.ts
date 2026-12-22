@@ -12,6 +12,7 @@ import {ChatService} from '../src/chat.js'
 import {serviceFor,type ModelCall,type ModelResult} from '../src/execution-worker.js'
 import {chatInputTokenBound} from '../src/chat-model-input.js'
 import {defaultAgentRole} from '../src/agent-roles.js'
+import {dialogueSources,dialogueSourcesCurrent,ownerRecallCandidates} from '../src/dialogue-context.js'
 
 const clean:(()=>unknown|Promise<unknown>)[]=[]
 afterEach(async()=>{for(const f of clean.splice(0).reverse())await f()})
@@ -134,10 +135,15 @@ describe('layered dialogue context: actual HTTP/durable SQLite, synthetic provid
   const id=saved.turn.memoryReceipt.memoryId
   const first=await s.send('茶叶有哪些比较适合我？')
   await s.tick(async input=>{expect(JSON.parse(input.prompt).personalMemories).toContainEqual(expect.objectContaining({id,topic:'茶叶品牌',content:'OLD_PRIVATE_PREFERENCE'}));return model('你之前确认过OLD_PRIVATE_PREFERENCE。')})
+  const replyId=(await s.turn(first.turn.id)).outputMessageId
+  const replySource=dialogueSources(s.chat(),[replyId])
+  expect(dialogueSourcesCurrent(s.chat(),replySource)).toBe(true)
   expect(s.input(first.turn.id).memoryContextSources).toContainEqual({id,kind:'assistant_personal',version:1})
   let memory=await s.ok('personalMemory',null,id)
   await s.ok('updatePersonalMemory',{topic:'茶叶品牌',content:'NEW_CONFIRMED_PREFERENCE',scope:'topic',expectedVersion:memory.version},id)
+  expect(dialogueSourcesCurrent(s.chat(),replySource)).toBe(false)
   const corrected=await s.send('茶叶现在选什么？')
+  expect(ownerRecallCandidates(s.chat(),s.own.conversation.id,corrected.message.sequence,[corrected.message.id],corrected.message.text!).map(message=>message.id)).not.toContain(replyId)
   await s.tick(async input=>{expect(input.prompt).not.toContain('OLD_PRIVATE_PREFERENCE');expect(input.prompt).toContain('NEW_CONFIRMED_PREFERENCE');return model('按你最新确认的偏好讨论。')})
   expect((await s.turn(corrected.turn.id)).status).toBe('succeeded')
   memory=await s.ok('personalMemory',null,id);await s.ok('decidePersonalMemory',{expectedVersion:memory.version,decision:'revoke'},id)

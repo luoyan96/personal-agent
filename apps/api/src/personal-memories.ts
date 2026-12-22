@@ -51,12 +51,35 @@ export function handleMemory(s:ChatService,name:string,req:ChatRequest):unknown{
 export function ownLocalMemoryScope(s:ChatService,agent:Contact,group:Conversation){return ['personal','direct'].includes(group.kind)&&agent.identity.kind==='personal_agent'&&agent.identity.ownerMemberId===s.c.actor.id&&!agent.agentRuntime}
 /** 单次注入的条数上限。与字节预算分开管：条数上限防止长尾条目淹没上下文。 */
 export const memoryRecordLimit = 12
-export function personalMemoryContext(s:ChatService,agent:Contact,group:Conversation,text:string){
+const behavioralPreference=(value:{topic:string})=>['交流与工作习惯','回复方式','称呼','语言'].includes(preferenceTopicKey(value.topic))
+const isAddress=(value:{topic:string})=>preferenceTopicKey(value.topic)==='称呼'
+
+function confirmedPersonalCandidates(s:ChatService,text:string){
+ return readPersonalPreferences(s.db,s.c.actor.id).effective.filter(v=>v.status==='confirmed'&&!v.conflict&&preferenceSourceCurrent(s,v))
+  .sort((a,b)=>Number(isAddress(b))-Number(isAddress(a))||Number(behavioralPreference(b))-Number(behavioralPreference(a))||relatedScore(b.topic+' '+b.content,text)-relatedScore(a.topic+' '+a.content,text)||b.updatedAt.localeCompare(a.updatedAt)||a.id.localeCompare(b.id))
+}
+const memoryRecord=(v:ReturnType<typeof confirmedPersonalCandidates>[number])=>({id:v.id,topic:v.topic,content:v.content,scope:v.scope,origin:v.origin})
+
+/** A bounded set for the classifier to judge by meaning. Topic preferences
+ * can be proposed even without lexical overlap. Source authority is checked
+ * before their content is shown to the model. */
+export function personalMemoryCandidates(s:ChatService,agent:Contact,group:Conversation,text:string){
+ if(!ownLocalMemoryScope(s,agent,group))return []
+ const candidates=confirmedPersonalCandidates(s,text)
+ const lexical=candidates.filter(v=>behavioralPreference(v)||relatedScore(v.topic+' '+v.content,text)>0)
+ const hits=new Set(lexical.map(v=>v.id)),nonlexical=candidates.filter(v=>!hits.has(v.id))
+ return [...lexical.slice(0,4),...nonlexical.slice(0,4),...lexical.slice(4,12),...nonlexical.slice(4,12),...lexical.slice(12),...nonlexical.slice(12)].slice(0,24).map(memoryRecord)
+}
+
+export function personalMemoryContext(s:ChatService,agent:Contact,group:Conversation,text:string,selectedMemoryIds?:readonly string[]){
  if(!ownLocalMemoryScope(s,agent,group))return {fingerprint:null,records:[],omitted:false,addressPreferenceOmitted:false}
  const settings=memorySettings(s),fingerprint=personalPreferencesFingerprint(s.db,s.c.actor.id,settings.version,s)
  const match=(topic:string)=>{const target=(text+' '+agent.displayName+' '+agent.profile.capabilityDescription).normalize('NFKC').toLocaleLowerCase();return contextTerms(topic).some(term=>target.includes(term))}
- const isAddress = (value: {topic:string}) => preferenceTopicKey(value.topic)==='称呼'
- const candidates=readPersonalPreferences(s.db,s.c.actor.id).effective.filter(v=>v.status==='confirmed'&&preferenceSourceCurrent(s,v)&&(v.scope==='general'||match(v.topic))).sort((a,b)=>Number(isAddress(b))-Number(isAddress(a))||Number(['交流与工作习惯','回复方式','称呼','语言'].includes(b.topic))-Number(['交流与工作习惯','回复方式','称呼','语言'].includes(a.topic))||relatedScore(b.topic+' '+b.content,text)-relatedScore(a.topic+' '+a.content,text)||b.updatedAt.localeCompare(a.updatedAt)||a.id.localeCompare(b.id)).map(v=>({id:v.id,topic:v.topic,content:v.content,scope:v.scope,origin:v.origin}))
+ const selected=selectedMemoryIds===undefined?undefined:new Set(selectedMemoryIds)
+ // Keep standing conversational preferences even when the classifier selects
+ // no topical history. With an explicit selection, unrelated general facts
+ // and lexically similar topic preferences are not automatically injected.
+ const candidates=confirmedPersonalCandidates(s,text).filter(v=>selected?((behavioralPreference(v)&&v.scope==='general')||selected.has(v.id)):v.scope==='general'||match(v.topic)).map(memoryRecord)
  const records:typeof candidates=[];let bytes=0
  for(const record of candidates){const size=Buffer.byteLength(JSON.stringify(record),'utf8');if(records.length>=memoryRecordLimit||bytes+size>memoryBudget)continue;records.push(record);bytes+=size}
  return {fingerprint,records,omitted:records.length<candidates.length,addressPreferenceOmitted:candidates.some(isAddress)&&!records.some(isAddress)}

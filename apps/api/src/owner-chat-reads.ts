@@ -3,7 +3,7 @@ import { z } from 'zod'
 import type { ChatService, TurnInput } from './chat.js'
 import { hash } from './auth.js'
 import { ApiError, fail } from './errors.js'
-import { contextTerms, legacyOwnerReadFallback, relatedScore } from './dialogue-context.js'
+import { contextTerms, legacyOwnerReadFallback, readableDialogueMessage, relatedScore } from './dialogue-context.js'
 import { assistantPreferenceView, listPersonalPreferences, preferenceSourceCurrent } from './personal-preferences.js'
 import { relationshipSourceSuppressed, topicRelationshipSourcesCurrent } from './assistant-relationship-memory.js'
 import { handleAssistantMemory } from './assistant-memories.js'
@@ -88,13 +88,19 @@ function fitRecords<T>(values: readonly T[], maxBytes: number, maxItems: number)
   return selected
 }
 function ranked(records: RecordRead[], query: string, scanOmitted = false, semantic = false): ReadData {
-  const scored = records.map(record => ({ record, score: query ? relatedScore(JSON.stringify(record.source.kind === 'personal_task' || record.source.kind === 'lab_task' ? taskStatusMeaning(record.value) : record.value), query) : 1 }))
+  const scored = records.map(record => {
+    const value = record.value as { topic?: string; summary?: string; detail?: string; payload?: unknown; title?: string; text?: string }
+    const text = record.source.kind === 'memory' ? [value.topic, value.summary, value.detail, JSON.stringify(value.payload)].join(' ') :
+      record.source.kind === 'topic' ? [value.title, value.summary].join(' ') :
+      record.source.kind === 'message' ? value.text ?? '' : JSON.stringify(record.value)
+    return { record, score: query ? relatedScore(text, query) : 1 }
+  })
   const matches = scored.filter(match => match.score > 0).sort((a, b) => b.score - a.score)
   // Keep a few nonlexical candidates even when the query contains generic words
   // that happen to match other records. The answer model screens all candidates
   // for semantic relevance, using the actual request and surrounding dialogue.
   const unrelated = semantic ? scored.filter(match => match.score === 0) : []
-  const lexicalLimit = itemLimit - Math.min(3, unrelated.length)
+  const lexicalLimit = itemLimit - Math.min(4, unrelated.length)
   const candidates = [...matches.slice(0, lexicalLimit), ...unrelated, ...matches.slice(lexicalLimit)].map(match => match.record)
   return boundedRecords(candidates, scanOmitted, semantic && !!query)
 }
@@ -152,17 +158,20 @@ function memory(s: ChatService, id: string) {
 
 function memories(s: ChatService, query: string): ReadData {
   const confirmed = listPersonalPreferences(s, 'confirmed').map(assistantPreferenceView)
-  const rows = s.db.prepare(`SELECT id FROM assistant_memories WHERE owner_id=? AND scope='personal' AND type!='preference'
-    AND status='confirmed' ORDER BY updated_at DESC,id DESC LIMIT ?`).all(s.c.actor.id, scanLimit + 1)
-  for (const row of rows.slice(0, scanLimit)) {
-    const value = visible(() => AssistantMemory.parse((handleAssistantMemory(s, 'assistantMemory', { params: { id: String(row.id) }, query: {}, headers: {}, body: null }) as { data: unknown }).data))
+  const eligible = `FROM assistant_memories WHERE owner_id=? AND scope='personal' AND type!='preference' AND status='confirmed'`
+  const rows = s.db.prepare(`SELECT id ${eligible} ORDER BY updated_at DESC,id DESC LIMIT ?`).all(s.c.actor.id, scanLimit + 1)
+  const hits = query ? s.db.prepare(`SELECT id ${eligible} AND EXISTS(SELECT 1 FROM json_each(?) term WHERE instr(lower(topic||' '||summary||' '||coalesce(detail,'')||' '||payload_json),term.value)>0)
+    ORDER BY updated_at DESC,id DESC LIMIT ?`).all(s.c.actor.id, queryTerms(query), scanLimit + 1) : []
+  const ids = new Set([...rows.slice(0, scanLimit), ...hits.slice(0, scanLimit)].map(row => String(row.id)))
+  for (const id of ids) {
+    const value = visible(() => AssistantMemory.parse((handleAssistantMemory(s, 'assistantMemory', { params: { id }, query: {}, headers: {}, body: null }) as { data: unknown }).data))
     if (value) confirmed.push(value)
   }
-  const records = confirmed.filter(value => memoryCurrent(s, value)).map(value => ({
+  const records = confirmed.filter(value => memoryCurrent(s, value)).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt)||a.id.localeCompare(b.id)).map(value => ({
     value: memoryValue(s, value),
     source: source('memory', value),
   }))
-  return ranked(records, query, rows.length > scanLimit, true)
+  return ranked(records, query, rows.length > scanLimit || hits.length > scanLimit, true)
 }
 
 function topicCurrent(s: ChatService, assistantId: string, id: string) {
@@ -237,6 +246,7 @@ function history(s: ChatService, turn: AgentTurn, input: TurnInput, query: strin
 function historyMessage(s: ChatService, turn: AgentTurn, input: TurnInput, id: string) {
   if ((input.continuous?.messageIds ?? [turn.inputMessageId]).includes(id)) return undefined
   if (!messageCurrent(s, id)) return undefined
+  if (!readableDialogueMessage(s, id)) return undefined
   const message = s.projectedMessage(id)
   if (message.conversationId !== turn.conversationId || message.sequence >= input.inputSequence || message.origin !== 'human' || message.senderContactId !== s.human().id || !message.text) return undefined
   return { id, sequence: message.sequence, createdAt: message.createdAt, text: clip(message.text, 900) }
@@ -301,6 +311,14 @@ function labTask(s: ChatService, id: string, detail = false, search = false, min
 function mineLabTask(s: ChatService, id: string) {
   const mine = s.c.visible('mine')
   return !!s.db.prepare(`SELECT t.id ${mine.sql} AND t.id=?`).get(...mine.values, id)
+}
+
+function readTask(s: ChatService, id: string, scope: 'personal' | 'lab', withActions = true): ReadData {
+  const value = scope === 'personal' ? personalTask(s, id, true, withActions) : labTask(s, id, true, withActions)
+  if (!value) return unavailable()
+  const ref = source(scope === 'personal' ? 'personal_task' : 'lab_task', value)
+  if (withActions) ref.projection = 'task_search_v2'
+  return one(value, ref)
 }
 
 function rankTasks(records: RecordRead[], query: string, limited: boolean): ReadData {
@@ -435,10 +453,7 @@ function read(s: ChatService, turn: AgentTurn, input: TurnInput, request: OwnerR
     case 'search_library': return librarySearch(s, turn, request.query)
     case 'read_topic': return topic(s, turn.agentContactId, request.id)
     case 'search_tasks': return tasks(s, request.query)
-    case 'read_task': {
-      const value = request.scope === 'personal' ? personalTask(s, request.id, true) : labTask(s, request.id, true)
-      return value ? one(value, source(request.scope === 'personal' ? 'personal_task' : 'lab_task', value)) : unavailable()
-    }
+    case 'read_task': return readTask(s, request.id, request.scope)
     case 'read_plan': return plan(s, request.id)
     case 'search_task_chains': return chains(s, request.query)
     case 'read_task_chain': return chain(s, request.id, request.beforeSeq)
@@ -509,6 +524,12 @@ export function revalidateOwnerRead(s: ChatService, turn: AgentTurn, input: Turn
         const value = selectedSource(s, turn, input, ref)
         return value !== undefined && hash(JSON.stringify(value)) === ref.fingerprint
       })
+    }
+    // Old read_task receipts predate myActions. Continue checking their exact
+    // original projection through the same canonical source authorities.
+    if (receipt.request.kind === 'read_task' && receipt.sources.length && !receipt.sources[0]!.projection) {
+      const { data, sources } = readTask(s, receipt.request.id, receipt.request.scope, false)
+      return hash(JSON.stringify({ data, sources })) === receipt.fingerprint && JSON.stringify(sources) === JSON.stringify(receipt.sources)
     }
     const current = executeOwnerRead(s, turn, input, receipt.request)
     return current.fingerprint === receipt.fingerprint && JSON.stringify(current.sources) === JSON.stringify(receipt.sources)
