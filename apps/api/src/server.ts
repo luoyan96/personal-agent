@@ -28,7 +28,7 @@ import { z } from 'zod'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { AgentFileUploadMediaType, contractVersion, data, Health, ErrorResponse, errorStatus, routes } from '@research-agent-platform/contracts'
-import { openDatabase, checkDatabase, transaction } from './database.js'
+import { openDatabase, checkDatabase, transaction, waitForReplyTransaction } from './database.js'
 import { checkStorage } from './storage.js'
 import type { Config } from './config.js'
 import { authenticate, cookieToken, csrfToken, hash, login, requireCsrf, signingKey } from './auth.js'
@@ -326,7 +326,7 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         }
       }
       let collaboration: Collaboration | undefined
-      try { return transaction(connection, () => {
+      const execute = () => {
         const actor = authenticate(connection, token)
         if (route.method !== 'GET') requireCsrf(actor, request.headers['x-csrf-token'])
         if (name === 'confirmTeamTaskTree') return confirmTeamTree(new Collaboration(connection, actor, config.blobRoot), parsed.data as RequestFor<'confirmTeamTaskTree'>)
@@ -424,7 +424,22 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         reconcileChat(connection,config)
         if(name==='content') {const file=collaboration.coordination.artifact((parsed.data.params as {id:string}).id).model;reply.header('Content-Type',file.mediaType);reply.header('Content-Disposition',`attachment; filename="download"; filename*=UTF-8''${encodeURIComponent(file.filename)}`);return Buffer.from(result as Uint8Array)}
         return taskWorkflowProjection(name,result,request.headers['x-acceptcat-task-workflow']==='handoff-v1')
-      }) } catch(error) {if(collaboration) cleanBlobs(collaboration.createdBlobs);throw error}
+      }
+      try {
+        if (name === 'chatTurn' || name === 'chatTurnProgress') {
+          const controller = new AbortController()
+          const abort = () => controller.abort()
+          request.raw.once('aborted', abort)
+          reply.raw.once('close', abort)
+          if (request.raw.aborted || reply.raw.destroyed) abort()
+          try { return await waitForReplyTransaction(connection, execute, controller.signal) }
+          finally {
+            request.raw.off('aborted', abort)
+            reply.raw.off('close', abort)
+          }
+        }
+        return transaction(connection, execute)
+      } catch(error) {if(collaboration) cleanBlobs(collaboration.createdBlobs);throw error}
     } })
   }
   app.setNotFoundHandler((request, reply) => reply.code(404).send(error('NOT_FOUND', request.id)))

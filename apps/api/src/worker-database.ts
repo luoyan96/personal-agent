@@ -1,13 +1,7 @@
 import { performance } from 'node:perf_hooks'
 import { setTimeout as delay } from 'node:timers/promises'
-
-// node:sqlite reports BUSY through ERR_SQLITE_ERROR plus the SQLite result code.
-// Do not treat arbitrary errors (or LOCKED/schema/corruption errors) as retryable.
-export function isDatabaseBusy(error: unknown): boolean {
-  const value = error as { code?: unknown; errcode?: unknown } | null
-  return value?.code === 'ERR_SQLITE_ERROR' && typeof value.errcode === 'number' &&
-    (value.errcode & 0xff) === 5
-}
+import { isDatabaseBusy } from './database.js'
+export { isDatabaseBusy } from './database.js'
 
 // The caller must supply a transaction or a read, never a model/network call.
 // Each failed transaction has rolled back before this yields to lease timers.

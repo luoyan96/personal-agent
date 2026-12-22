@@ -369,6 +369,63 @@ describe('assistant paper recommendations',{timeout:20000},()=>{
 })
 
 describe('continuous local chat: actual HTTP/SQLite, synthetic ModelCall only',{timeout:20000},()=>{
+ it('reads reply status and detail through short competing writes without blocking the release timer',async()=>{
+  const s=await setup(),sent=await s.send('合成回复状态读取检查')
+  const writer=openDatabase(s.config.databasePath)
+  writer.exec('BEGIN IMMEDIATE')
+  const unlock=setTimeout(()=>writer.exec('ROLLBACK'),350)
+  try {
+   const [detail,progress]=await Promise.all([
+    s.call('chatTurn',null,sent.turn.id),
+    s.call('chatTurnProgress',null,sent.turn.id),
+   ])
+   expect([detail.status,progress.status]).toEqual([200,200])
+   expect(detail.value.data).toMatchObject({id:sent.turn.id,status:'queued'})
+   expect(progress.value.data).toMatchObject({turnId:sent.turn.id,phase:'queued',text:''})
+   expect((await s.call('chatTurn',null,sent.turn.id,1)).status).toBe(404)
+   expect((await s.call('chatTurnProgress',null,sent.turn.id,1)).status).toBe(404)
+  } finally {clearTimeout(unlock);writer.close()}
+ })
+
+ it('returns unavailable during sustained competing writes and reads the same turn after release',async()=>{
+  const s=await setup(),sent=await s.send('合成持续写锁检查')
+  const writer=openDatabase(s.config.databasePath)
+  writer.exec('BEGIN IMMEDIATE')
+  try {
+   const [detail,progress]=await Promise.all([
+    s.call('chatTurn',null,sent.turn.id),
+    s.call('chatTurnProgress',null,sent.turn.id),
+   ])
+   for(const response of [detail,progress]){
+    expect(response.status).toBe(503)
+    expect(response.value.error.code).toBe('SERVICE_UNAVAILABLE')
+   }
+  } finally {writer.close()}
+  expect(await s.turn(sent.turn.id)).toMatchObject({status:'queued'})
+  expect(await s.progress(sent.turn.id)).toMatchObject({phase:'queued',text:''})
+ })
+
+ it('rechecks the current session after waiting for a competing writer',async()=>{
+  const s=await setup(),sent=await s.send('合成授权撤销检查')
+  expect(await s.tick(async()=>result('PRIVATE_REPLY_CANARY'))).toBe(true)
+  expect(await s.progress(sent.turn.id)).toMatchObject({phase:'final',text:'PRIVATE_REPLY_CANARY'})
+  const writer=openDatabase(s.config.databasePath)
+  writer.exec('BEGIN IMMEDIATE')
+  writer.prepare('UPDATE sessions SET revoked_at=? WHERE member_id=?').run(new Date().toISOString(),s.actors[0]!.id)
+  const unlock=setTimeout(()=>writer.exec('COMMIT'),350)
+  try {
+   const [detail,progress]=await Promise.all([
+    s.call('chatTurn',null,sent.turn.id),
+    s.call('chatTurnProgress',null,sent.turn.id),
+   ])
+   for(const response of [detail,progress]){
+    expect(response.status).toBe(401)
+    expect(response.value.error.code).toBe('UNAUTHENTICATED')
+    expect(JSON.stringify(response.value)).not.toContain('PRIVATE_REPLY_CANARY')
+   }
+  } finally {clearTimeout(unlock);writer.close()}
+ })
+
  it('reads the discovered topic within the same owner turn and publishes only one answer',async()=>{
   const s=await setup({ownerPrompt:true,desktopFiles:true})
   const created=await s.call('createAssistantTopic',{assistantId:s.own.agent.id,title:'合成查询记录',summary:'合成查询摘要',context:'先核对项目输入。',add:[{section:'decision',text:'READ_CANARY_2026'}]})
