@@ -336,3 +336,12 @@
 - 本地 pnpm run ci 复跑通过，122 个测试文件共 1676 项通过，1 项跳过。默认 Harness 检查覆盖无凭证边界。[跨平台检查](https://github.com/luoyan96/personal-agent/actions/runs/50969326298)和 [Windows 构建](https://github.com/luoyan96/personal-agent/actions/runs/50969326193)通过。未签名安装包已验证隔离启动和从 1.0.40 差分还原，启动有重复初始化日志组件的非阻断警告。
 - 广州候选 138 项通过。切换前备份，155 张表行数一致，完整性和外键检查正常。上线复核 API 健康、worker 运行、重启数为零，内外网各 29 项受保护请求匿名返回 401，就绪返回 200。云助手回执为 RELEASE_1_0_41_VERIFIED 和 SITE141_OK。
 - 发布资产见 GitHub Release 的 SHA256SUMS.txt。官网重载期间首次探测出现 404，重试通过。公网兼容入口首次请求失败，复核两个入口首页及安装包各四段、旧版和 Android 下载均通过。下一步用实际账号复测连续追问、断线续读及跨端同步。
+
+## 2026-12-22 · DeepChat 1.0.42 已发布，广州已部署
+
+[#417](https://github.com/luoyan96/personal-agent/pull/417) 整合上述任务工作页、进展记录与个人助理修复及语义处理候选。[#418](https://github.com/luoyan96/personal-agent/pull/418) 更新版本并合入主线 `ed34229b841ca7d2b6fc037d1bc22dbbec593ce9`，源码树 `861246b95334149a3bbc6f95068d0a6c593415cb`。广州 API、worker 与 Windows 安装包对应同一源码树，契约 0.72.0、迁移 059。
+
+- [基础 CI](https://github.com/luoyan96/personal-agent/actions/runs/51074558303) 的 Ubuntu Node 22.19.0、Ubuntu Node 24、Windows Node 24 三项及 [Windows 构建](https://github.com/luoyan96/personal-agent/actions/runs/51074558149) 通过。默认 Harness 检查覆盖固定适配器构建、类型和无凭证边界。Windows 安装包未签名，隔离启动及差分重构通过。
+- 广州候选 git 拉取超时，按固定公开源码归档核验后构建。候选检查 34 个测试文件、719 项通过、1 项跳过，36 项探针。首次切换命令因云助手 60 秒时限在源码复核阶段超时，确认未切换、旧版 API 和 worker 仍运行且数据库为 058 后，按 1600 秒时限重试。正式停写备份与恢复副本迁移演练后应用迁移 059，核对 154 张旧业务表数据行保全及前 58 条迁移记录，总表数从 155 增至 156。最终 API 与 worker 同一镜像 `sha256:45ad6420921fc5ff80540e17a7f7543376c07857c07d435df940e2770a9886ed`，API healthy、worker running，重启数为零，本人私聊规则已启用。内外网就绪 200，受保护接口匿名 401。部署证据为广州云助手的首次超时、旧版状态复核及重试成功回执。
+- [GitHub Release v1.0.42](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.42) 已作为 Latest 公开，核验标签、四份资产、更新及校验清单通过。安装包 425287107 字节，SHA-256 `36eec7be49b42b58153ffac7693dd085b9678470778354eb499cb4c5cac8a8a5`，完整摘要见 Release 的 SHA256SUMS.txt。官网切换时遇到一次 curl 404，随后重试成功，云助手回执 SITE142_OK。两个公网入口首页 SHA-256 均为 `ca4e8470ed5c128276118e8b38bcca1ee9e9c2e4a715dc01dbb091a054637054`，新版安装包各四段匹配，历史 1.0.41 至 1.0.30 及 Android 预览下载均返回 200。
+- 尚待覆盖安装、自动更新全过程、真实 DeepSeek 对话及生产双账号交付、退回、重交和验收联调。
