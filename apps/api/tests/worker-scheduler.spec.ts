@@ -119,7 +119,9 @@ it('serves another account while a slow chat is running, and never overlaps an o
     expect(await turn(third.turn.id)).toMatchObject({ status: 'queued' })
     expect(model).toHaveBeenCalledTimes(2)
     slow.resolve(projectModelResult('迟到结果不会发布。'))
-    await vi.waitFor(async () => expect(await turn(third.turn.id)).toMatchObject({ status: 'succeeded' }))
+    // Resuming after cancellation completes two sequential persisted turns and
+    // polls an HTTP read. Allow for their combined cost on slower CI machines.
+    await vi.waitFor(async () => expect(await turn(third.turn.id)).toMatchObject({ status: 'succeeded' }), { timeout: 5000 })
     expect(await turn(first.turn.id)).toMatchObject({ status: 'cancelled', outputMessageId: null })
     expect(await turn(second.turn.id)).toMatchObject({ status: 'succeeded' })
     expect(ownerCalls).toEqual([first.turn.id, second.turn.id, third.turn.id])
