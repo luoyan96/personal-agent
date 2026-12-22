@@ -116,3 +116,126 @@ it('does not dispatch with a personal memory revoked during semantic classificat
   expect(dispatched).toBe(false)
   expect((await s.call('chatTurn',null,{id:sent.turn.id})).value.data).toMatchObject({status:'cancelled',failure:'INPUT_CHANGED'})
 })
+
+it.each([1800,2600])('preserves the original request and read protocol with %s characters of background',async length=>{
+  const s=await setupAssistantProject()
+  const text='背景：'+'研'.repeat(length)+'。请问我目前有哪些待办？'
+  const sent=await s.send(text)
+  let classifiers=0,answers=0
+  const classify=async(input:{prompt:string})=>{
+    classifiers++
+    expect(JSON.parse(input.prompt).currentRequest).toBe(text)
+    return projectModelResult('{"kind":"read","taskSearchScope":"inventory"}')
+  }
+  const answer=async(input:{prompt:string;ownerReadSchema?:Record<string,unknown>})=>{
+    const prompt=JSON.parse(input.prompt)
+    expect(prompt.messages.some((message:unknown[])=>message.includes(text))).toBe(true)
+    if (++answers===1){
+      expect(input.ownerReadSchema).toBeDefined()
+      return projectModelResult('{"kind":"read","request":{"kind":"search_tasks","query":""}}')
+    }
+    expect(prompt.readResults).toHaveLength(1)
+    return projectModelResult('已查询当前待办。')
+  }
+  expect(await new ChatWorker(s.db,s.config,answer,undefined,Date.now,undefined,classify).tick()).toBe(true)
+  const turn=(await s.call('chatTurn',null,{id:sent.turn.id})).value.data
+  expect(classifiers).toBe(1)
+  expect(answers,JSON.stringify(JSON.parse(String(s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(sent.turn.id)?.request_json)).modelInputDiagnostic)).toBe(2)
+  expect(turn.status).toBe('succeeded')
+})
+
+it('retries malformed classification once without admitting unclassified output',async()=>{
+  const s=await setupAssistantProject(),text='请帮我检查一下当前待办。',sent=await s.send(text)
+  let classifiers=0,answers=0
+  const classify=async(input:{prompt:string})=>{
+    expect(JSON.parse(input.prompt).currentRequest).toBe(text)
+    classifiers++
+    return projectModelResult('格式错误')
+  }
+  expect(await new ChatWorker(s.db,s.config,async()=>{
+    answers++
+    return projectModelResult('你没有待办。')
+  },undefined,Date.now,undefined,classify).tick()).toBe(true)
+  const turn=(await s.call('chatTurn',null,{id:sent.turn.id})).value.data
+  expect(classifiers).toBe(2)
+  expect(answers).toBe(0)
+  expect(turn).toMatchObject({status:'failed',failure:'INVALID_MODEL_OUTPUT',outputMessageId:null,usage:{inputTokens:200,outputTokens:200}})
+})
+
+it('recovers a valid classification only after one bounded format correction',async()=>{
+  const s=await setupAssistantProject(),sent=await s.send('天空为什么是蓝色的？')
+  let classifiers=0,answers=0
+  const classify=async(input:{system:string;prompt:string})=>{
+    expect(JSON.parse(input.prompt).currentRequest).toBe('天空为什么是蓝色的？')
+    if (++classifiers===1) return projectModelResult('格式错误')
+    expect(input.system).toContain('The previous classification was invalid')
+    return projectModelResult('{"kind":"chat"}')
+  }
+  expect(await new ChatWorker(s.db,s.config,async()=>{
+    answers++
+    return projectModelResult('由于大气对短波长光的散射。')
+  },undefined,Date.now,undefined,classify).tick()).toBe(true)
+  expect(classifiers).toBe(2)
+  expect(answers).toBe(1)
+  expect((await s.call('chatTurn',null,{id:sent.turn.id})).value.data).toMatchObject({status:'succeeded',usage:{inputTokens:300,outputTokens:300}})
+})
+
+it('fails an eligible request before calling a model when its original text cannot fit the classifier budget',async()=>{
+  const s=await setupAssistantProject(),sent=await s.send('请问我有哪些待办？')
+  s.db.prepare("UPDATE chat_turns SET request_json=json_set(request_json,'$.budget.maxTokens',1000) WHERE id=?").run(sent.turn.id)
+  let calls=0
+  const model=async()=>{calls++;return projectModelResult('你没有待办。')}
+  expect(await new ChatWorker(s.db,s.config,model,undefined,Date.now,undefined,model).tick()).toBe(true)
+  expect(calls).toBe(0)
+  expect((await s.call('chatTurn',null,{id:sent.turn.id})).value.data).toMatchObject({status:'failed',failure:'BUDGET_EXCEEDED',outputMessageId:null})
+})
+
+it('sends only memory labels to classification, and projects authorized content after selection',async()=>{
+  const s=await setupAssistantProject()
+  const unrelated=(await s.call('createPersonalMemory',{topic:'午饭习惯',content:'UNRELATED_MEAL_CANARY',scope:'topic'})).value.data
+  const relevant=(await s.call('createPersonalMemory',{topic:'写作规范',content:'RELATED_WRITING_CANARY',scope:'topic'})).value.data
+  const sent=await s.send('我应该怎样准备论文的写作格式？')
+  const classify=async(input:{prompt:string})=>{
+    expect(input.prompt).not.toMatch(/UNRELATED_MEAL_CANARY|RELATED_WRITING_CANARY/)
+    expect(JSON.parse(input.prompt).personalMemories).toEqual(expect.arrayContaining([
+      {id:unrelated.id,topic:'午饭习惯',scope:'topic'}, {id:relevant.id,topic:'写作规范',scope:'topic'},
+    ]))
+    return projectModelResult(JSON.stringify({kind:'chat',relevantMemoryIds:[relevant.id]}))
+  }
+  const answer=async(input:{prompt:string})=>{
+    expect(input.prompt).not.toContain('UNRELATED_MEAL_CANARY')
+    expect(input.prompt).toContain('RELATED_WRITING_CANARY')
+    return projectModelResult('按相关规范准备。')
+  }
+  expect(await new ChatWorker(s.db,s.config,answer,undefined,Date.now,undefined,classify).tick()).toBe(true)
+  expect((await s.call('chatTurn',null,{id:sent.turn.id})).value.data.status).toBe('succeeded')
+})
+
+it('keeps automatic fact titles and prior memory commands out of unrelated classification',async()=>{
+  const s=await setupAssistantProject(),short='SHORT_MEMORY_BODY_CANARY',long='LONG_MEMORY_BODY_CANARY_'.repeat(4)
+  const first=await s.send(`记住：${short}`),second=await s.send(`记住：${long}`)
+  const oldTitle=(await s.call('personalMemory',null,{id:first.turn.memoryReceipt.memoryId})).value.data
+  const edited=await s.call('updatePersonalMemory',{topic:oldTitle.topic,scope:'general',content:'EDITED_MEMORY_BODY_CANARY',expectedVersion:oldTitle.version},{id:oldTitle.id})
+  expect(edited.status).toBe(200)
+  expect(second.turn.memoryReceipt.operation).toBe('saved')
+  await s.send('调整你的交流方式：STYLE_MEMORY_BODY_CANARY')
+  const sky=await s.send('天空为什么是蓝色的？')
+  const classify=async(input:{prompt:string})=>{
+    expect(input.prompt).not.toMatch(/SHORT_MEMORY_BODY_CANARY|LONG_MEMORY_BODY_CANARY|EDITED_MEMORY_BODY_CANARY|STYLE_MEMORY_BODY_CANARY/)
+    const ids=JSON.parse(input.prompt).personalMemories.map((candidate:{id:string})=>candidate.id)
+    expect(ids).not.toContain(oldTitle.id)
+    expect(ids).not.toContain(second.turn.memoryReceipt.memoryId)
+    return projectModelResult('{"kind":"chat"}')
+  }
+  expect(await new ChatWorker(s.db,s.config,async()=>projectModelResult('短波散射。'),undefined,Date.now,undefined,classify).tick()).toBe(true)
+  expect((await s.call('chatTurn',null,{id:sky.turn.id})).value.data.status).toBe('succeeded')
+  const specific=await s.send(`查一下原来记的 ${short}`)
+  const mention=async(input:{prompt:string})=>{
+    const candidates=JSON.parse(input.prompt).personalMemories
+    expect(candidates).toContainEqual({id:oldTitle.id,topic:'当前请求提及的个人事实',scope:'general'})
+    expect(JSON.stringify(candidates)).not.toMatch(/SHORT_MEMORY_BODY_CANARY|LONG_MEMORY_BODY_CANARY|EDITED_MEMORY_BODY_CANARY/)
+    return projectModelResult('{"kind":"chat"}')
+  }
+  expect(await new ChatWorker(s.db,s.config,async()=>projectModelResult('收到。'),undefined,Date.now,undefined,mention).tick()).toBe(true)
+  expect((await s.call('chatTurn',null,{id:specific.turn.id})).value.data.status).toBe('succeeded')
+})

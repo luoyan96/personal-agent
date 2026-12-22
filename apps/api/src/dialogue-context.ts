@@ -1,4 +1,4 @@
-import type {ChatMessage,Conversation} from '@research-agent-platform/contracts'
+import {agentStyleInstruction,type ChatMessage,type Conversation} from '@research-agent-platform/contracts'
 import type {ChatService} from './chat.js'
 import {hash} from './auth.js'
 import {personalWork} from './workspace.js'
@@ -99,6 +99,8 @@ export function ownerRecallCandidates(s:ChatService,conversationId:string,throug
  const group=s.conversation(conversationId,false)
  if(group.kind!=='personal'||group.ownerMemberId!==s.c.actor.id)return []
  const human=s.human().id,senders=new Set(group.members.filter(member=>member.status==='joined').map(member=>member.contactId))
+ const {legacy,assistant}=readPersonalPreferences(s.db,s.c.actor.id)
+ const memorySources=new Set([...legacy,...assistant].flatMap(value=>value.source.kind==='message'&&value.source.id?[value.source.id]:[]))
  const required=new Set(currentIds),seen=new Set<string>()
  const load=(rows:Record<string,unknown>[])=>rows.flatMap(row=>{
   const id=String(row.id)
@@ -112,6 +114,10 @@ export function ownerRecallCandidates(s:ChatService,conversationId:string,throug
   const message=readableDialogueMessage(s,id)
   if(!message?.text||message.resources.length||!message.senderContactId||!senders.has(message.senderContactId)||
     (message.origin==='human'?message.senderContactId!==human:message.origin!=='model'))return []
+  // Personal preference bodies already have a source-fenced read path. A
+  // management message (including separate agent style commands without a
+  // personal memory receipt) must not indirectly restore it to preflight.
+  if(message.origin==='human'&&(memorySources.has(message.id)||agentStyleInstruction(message.text)))return []
   return [message]
  })
  const archive=`SELECT id,document,sequence FROM chat_messages WHERE conversation_id=? AND sequence<=? ORDER BY sequence DESC LIMIT 320`

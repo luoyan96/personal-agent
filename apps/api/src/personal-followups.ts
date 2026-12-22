@@ -7,8 +7,9 @@ import { serviceFor } from './execution-worker.js'
 import { transaction } from './database.js'
 import { fail } from './errors.js'
 import type { Config } from './config.js'
-import { reminderRequest,displayReminderTime } from './personal-time.js'
+import { displayReminderTime } from './personal-time.js'
 import { nextRecurring,scheduledRequest,recurrenceLabel } from './recurring-time.js'
+import { followupWriteRefused } from './personal-command-intent.js'
 import { abortChatCall } from './continuous-chat.js'
 import { requireActiveAgent } from './agent-lifecycle.js'
 
@@ -110,14 +111,20 @@ export function handleFollowup(s:ChatService,name:string,req:ChatRequest):unknow
 }
 export function followupCommand(s:ChatService,text:string,message:ChatMessage){
  const value=text.trim()
- if(!/^(?:(?:请)?(?:提醒我|帮我提醒|跟进)|(?:请(?:你)?|帮我)?\s*(?:在\s*)?(?:今天|明天|后天|每天|每个?工作日|每周|每星期|\d{4}(?:年|-)))/.test(value)||/[?？]$/.test(value)||/[，,。;；]\s*(?:但|不过)?\s*(?:不要提醒|只是引用|只是举例)/.test(value))return null
- const settings=memorySettings(s),scheduled=scheduledRequest(value,settings.timeZone),matched=scheduled??(value.includes('提醒')||value.startsWith('跟进')?reminderRequest(value,settings.timeZone):null)
+ if(!/^(?:(?:请(?:你)?)?\s*(?:提醒我|帮我提醒|跟进)|(?:请(?:你)?|帮我)?\s*(?:在\s*)?(?:今天|明天|后天|每天|每个?工作日|每周|每星期|\d{4}(?:年|-)))/.test(value))return null
+ const settings=memorySettings(s)
+ if(followupWriteRefused(value)){
+  if(!/提醒|跟进|定时|周期|^每/u.test(value))return null
+  const question='本次没有创建提醒或定时任务。需要安排时，请明确未来的时间和要执行的事项。'
+  return {receipt:{operation:'clarify' as const,followupId:null,dueAt:null,timeZone:settings.timeZone,question},text:question}
+ }
+ const matched=scheduledRequest(value,settings.timeZone)
  // A date plus ordinary ongoing-work language is not a failed reminder. Let
  // the personal assistant interpret it instead of swallowing the request.
  if(!matched){if(!/提醒|^每/.test(value))return null;const question=`这次还没识别出完整的安排。可以用一句话写，例如“明天上午九点提醒我交材料”（${settings.timeZone}），也可以在“定时任务”里设置。`;return {receipt:{operation:'clarify' as const,followupId:null,dueAt:null,timeZone:settings.timeZone,question},text:'这次提醒还没设好，原消息保留在对话中。'}}
  const {due,body}=matched;if(due<=Date.now())return {receipt:{operation:'clarify' as const,followupId:null,dueAt:null,timeZone:settings.timeZone,question:'这个时间已经过去了。换一个未来时间、连同事项重新发送，就能安排。'},text:'这个时间已经过去，提醒还没有创建。'}
  const group=s.conversation(message.conversationId,false),agent=group.members.find(m=>m.status==='joined'&&s.contact(m.contactId).identity.kind==='personal_agent')!
- const recurrence=scheduled?.recurrence??null,execution=scheduled?.execute?{kind:'agent' as const,contactId:agent.contactId,budget:{maxTokens:4000,maxSeconds:90}}:null
+ const recurrence=matched.recurrence,execution=matched.execute?{kind:'agent' as const,contactId:agent.contactId,budget:{maxTokens:4000,maxSeconds:90}}:null
  const saved=createFollowup(s,{title:body.slice(0,200),body,dueAt:new Date(due).toISOString(),timeZone:settings.timeZone,quietHours:settings.quietHours,task:null,recurrence,execution},message.conversationId)
  return {receipt:{operation:'created' as const,followupId:saved.id,dueAt:saved.dueAt,timeZone:saved.timeZone,question:null},text:`已安排${recurrenceLabel(recurrence)}${execution?'任务':'提醒'}“${saved.title}”。首次时间 ${displayReminderTime(saved.dueAt,saved.timeZone)}（${saved.timeZone}），${execution?'到时由当前 Agent 执行并把结果发回聊天。每次最多4000 Token / 90秒，可在定时任务中暂停。':'到时发回这段聊天。'}`}
 }

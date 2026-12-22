@@ -11,6 +11,7 @@ import { dialogueSourcesCurrent, legacyOwnerReadFallback, relatedScore } from '.
 import { ApiError, fail } from './errors.js'
 import { assistantProactiveSettings } from './assistant-greetings.js'
 import { topicReplyEntriesCurrent } from './assistant-topics.js'
+import { declinedPersonalManagement } from './personal-command-intent.js'
 
 type Kind = z.infer<typeof AssistantRelationshipMemoryKind>
 type Row = {
@@ -206,9 +207,9 @@ export function safeRelationshipText(text: string) {
   return !/```|https?:\/\/|(?:^|\s)[a-z]:[\\/]|(?:^|\s)\/(?:home|users|tmp)\/|\b(?:api[_ -]?key|password|access[_ -]?token|bearer\s+|secret[_ -]?key)\b|(?:不要|别)(?:记住|保存|记录)|仅供|只是(?:举例|引用)|(?:密钥|令牌|密码)[：:=]|\b(?:do not|don['’]t|never)\s+(?:save|remember|store|record)\b|\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{12,}|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})\b/i.test(text)
 }
 
-export function privateRelationshipMessage(s: ChatService, message: ChatMessage, { excludePageContext = false } = {}) {
+export function privateRelationshipMessage(s: ChatService, message: ChatMessage, { excludePageContext = false, completionOnly = false } = {}) {
   if (legacyOwnerReadFallback(message) || !message.text || message.resources.length || message.mentions.length ||
-    !safeRelationshipText(message.text) || sensitiveFact.test(message.text) || relationshipSourceSuppressed(s, message.id)) return false
+    !safeRelationshipText(message.text) || declinedPersonalManagement(message.text, completionOnly) || sensitiveFact.test(message.text) || relationshipSourceSuppressed(s, message.id)) return false
   if (message.turnId) {
     const receipt = s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(message.turnId)
     if (receipt) {
@@ -328,7 +329,7 @@ function adjacentDecisionSource(s: ChatService, message: ChatMessage, assistantI
 export function recordRelationshipCompletion(s: ChatService, conversation: Conversation, assistantId: string, message: ChatMessage) {
   if (!message.text || !completion.test(message.text) && !stopFollowing.test(message.text) ||
     !privateAssistant(s, conversation, assistantId) || message.conversationId !== conversation.id ||
-    message.origin !== 'human' || message.senderContactId !== s.human().id || !privateRelationshipMessage(s, message)) return
+    message.origin !== 'human' || message.senderContactId !== s.human().id || !privateRelationshipMessage(s, message, { completionOnly: true })) return
   const now = s.clock(), reference = completionReference(s, message.id)
   const contextual = contextualCompletion(message.text)
   const adjacent = !reference && contextual ? adjacentDecisionSource(s, message, assistantId, now) : undefined
@@ -368,7 +369,7 @@ function completedAfter(s: ChatService, conversationId: string, messageId: strin
     ORDER BY message.sequence DESC LIMIT 80`).all(messageId, conversationId, s.human().id, subject)
   return subsequent.some(row => {
     const message = s.projectedMessage(String(row.id))
-    return !!message.text && privateRelationshipMessage(s, message) &&
+    return !!message.text && privateRelationshipMessage(s, message, { completionOnly: true }) &&
       completionOf(message.text, subject, completionReference(s, message.id)?.reply_id === messageId)
   })
 }
@@ -402,7 +403,7 @@ export function applyRelationshipCuration(s: ChatService, conversation: Conversa
   }
   for (const proposal of parsed.data.remember) {
     const source = messages.get(proposal.messageId)
-    if (!source?.includes(proposal.quote) || !proposal.quote.includes(proposal.subject) || !key(proposal.subject)) continue
+    if (!source?.includes(proposal.quote) || declinedPersonalManagement(source) || !proposal.quote.includes(proposal.subject) || !key(proposal.subject)) continue
     if (proposal.kind === 'personal_fact' && (factCount >= personalFactLimit || !durableFact(source, proposal.quote))) continue
     const isDecision = (proposal.kind === 'research_decision' || proposal.kind === 'open_thread') &&
       !unreliableFactSource.test(source) && !reportedDecision.test(source) && groundedDecision(proposal.quote, proposal.subject)

@@ -1,3 +1,5 @@
+import { declinedPersonalManagement } from './personal-command-intent.js'
+
 // An explicit limit to the current task/turn must not become a lasting habit,
 // even when the reflection model returns syntactically valid evidence.
 const temporaryScope = /这(?:一)?次|本(?:次|轮|条|回)|这(?:轮|回)|临时|一次性|(?:上线|发布|部署|发版)前(?:的)?(?:测试|检查|验收)|\b(?:this (?:time|reply|response|turn|message|task|test)|for now|one[- ]off|(?:pre[- ]?flight|smoke)[ -]?test)\b/iu
@@ -21,7 +23,7 @@ const scopeBoundary = /[，,](?=\s*(?:(?:但|不过|另外|而且|but|and)\s*)?(
 export function reusablePreferenceFeedback(text: string): string {
   // An excerpt may span several sentences; do not reclassify its later
   // sentences as the author's own feedback after removing its opening label.
-  if (quotedSource.test(text)) return ''
+  if (quotedSource.test(text) || declinedPersonalManagement(text)) return ''
   const sentences = text.split(sentenceBoundary)
   const eligible: string[] = []
   let excluded = false

@@ -54,7 +54,7 @@ import { applyTodoOutput, explicitTodoDestination, isTodoProposalConfirmation, P
 import { fitScopedChatMemory, scopedMemoryMessageRefs, scopedMemoryReferencesCurrent } from './scoped-memory-context.js'
 import { currentResumedTopic, resumedTopicSystem, semanticAssistantContinuation } from './assistant-continuation.js'
 import { chatServiceForTurn as service, reconcileChat } from './chat-reconciliation.js'
-import { ownerReadLoopFits, ownerReadProtocolOverhead, runOwnerReadLoop, wantsOwnerRead } from './owner-chat-loop.js'
+import { ownerReadLoopFits, ownerReadProtocolOverhead, runOwnerReadLoop, wantsOwnerRead, wantsOwnerTaskRead } from './owner-chat-loop.js'
 import { executeOwnerRead } from './owner-chat-reads.js'
 import { teamTreeRequest } from './assistant-team-tree-intent.js'
 import { teamTreeContext, teamTreeSystem, makeTeamTreePreview } from './team-tree-proposal.js'
@@ -188,6 +188,13 @@ function ordinaryOwnerPrompt(s: ChatService, group: Conversation, turn: AgentTur
     system = legacySystem
     mode = 'owner_legacy'
   }
+  if (readOverhead && !fits(serialize())) {
+    // Preserve the owner's request and the complete read protocol before
+    // allocating optional descriptive persona context in a constrained turn.
+    for (const key of Object.keys(requestedAgent.profile)) {
+      if (key !== 'role') delete requestedAgent.profile[key]
+    }
+  }
   // A saved form of address takes precedence over extra persona examples.
   // If it cannot fit intact, retain the omission signal instead of reverting
   // to a contradictory default address.
@@ -255,8 +262,9 @@ type LiteratureJob = {
   translation?: ReturnType<typeof arxivTranslation>
 }
 
-type SemanticRouteJob = NonNullable<ReturnType<typeof ownerSemanticRouteInput>> & {
+type SemanticRouteJob = Extract<NonNullable<ReturnType<typeof ownerSemanticRouteInput>>, {modelInput:ModelInput}> & {
   kind: 'semantic_route'; id: string; ownerId: string; fence: number; continuous: boolean; credential: { apiKey: string }
+  budget: TurnInput['budget']
 }
 type Usage = z.infer<typeof ModelUsage>
 function modelUsage(result: ModelResult): Usage {
@@ -376,6 +384,8 @@ export class ChatWorker {
       const result = await Promise.race([this.semanticCall!(job.modelInput, controller.signal, job.credential), expired])
       if (!ModelUsage.safeParse({inputTokens:result.inputTokens,outputTokens:result.outputTokens,elapsedMs:result.elapsedMs,cost:null,currency:null}).success)
         return { text: '', failure: 'MODEL_FAILED', inputTokens: null, outputTokens: null, elapsedMs: Date.now() - started }
+      if (result.outputTokens !== null && result.outputTokens > job.modelInput.maxTokens)
+        return { ...result, text: '', failure: 'OUTPUT_LIMIT', elapsedMs: Math.max(result.elapsedMs, Date.now() - started) }
       return { ...result, elapsedMs: Math.max(result.elapsedMs, Date.now() - started) }
     } catch { return { text: '', failure: 'MODEL_FAILED', inputTokens: null, outputTokens: null, elapsedMs: Date.now() - started } }
     finally { unregister(); clearInterval(lease); if (timeout) clearTimeout(timeout) }
@@ -437,6 +447,13 @@ export class ChatWorker {
       if (!routePhase && this.semanticCall) {
         const selected = personalModelRuntime(this.db, s.c.actor, this.config)
         const routing = selected.enabled && selected.provider === 'deepseek' ? ownerSemanticRouteInput(s, turn, group, input, selected.model) : undefined
+        if (routing?.failure) {
+          input.ownerSemanticRouteDiagnostic = { status: 'failed', inputTokens: 0, outputTokens: 0, elapsedMs: 0 }
+          this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input), turn.id)
+          turn.status = 'failed'; turn.failure = routing.failure; turn.version++; turn.updatedAt = instant(); s.saveTurn(turn)
+          finishedLocally = true
+          return null
+        }
         if (routing) {
           let credential: { apiKey: string }
           try { credential = { apiKey: personalModelKey(this.db, s.c.actor, this.config) } }
@@ -451,7 +468,7 @@ export class ChatWorker {
           turn.status = 'running'; turn.version++; turn.updatedAt = instant(); s.saveTurn(turn)
           this.db.prepare('UPDATE chat_turns SET fence=?,lease_owner=?,lease_until=? WHERE id=?').run(fence, this.owner, Date.now() + 15000, turn.id)
           this.db.prepare('INSERT INTO chat_attempts VALUES (?,?,?,NULL)').run(turn.id, row.root_id!, instant())
-          return { ...routing, kind: 'semantic_route' as const, id: turn.id, ownerId: String(row.owner_id), fence, continuous: !!input.continuous, credential }
+          return { ...routing, kind: 'semantic_route' as const, id: turn.id, ownerId: String(row.owner_id), fence, continuous: !!input.continuous, credential, budget: input.budget }
         }
       }
       const originalBudget = input.budget
@@ -459,8 +476,9 @@ export class ChatWorker {
       try {
       if (routePhase) {
         const { result, usage, valid, route } = routePhase
+        if (valid && route.kind === 'chat' && wantsOwnerTaskRead(currentTurnText(s,turn.id))) route.kind = 'read'
         const usedTokens = usage.inputTokens === null || usage.outputTokens === null ? null : usage.inputTokens + usage.outputTokens
-        const failed = !!result.failure || usedTokens === null || result.outputTokens! > routePhase.job.modelInput.maxTokens
+        const failed = !!result.failure || usedTokens === null
         input.ownerSemanticRouteDiagnostic = { status: failed ? 'failed' : valid ? 'routed' : 'invalid', kind: route.kind, ...(route.taskSearchScope?{taskSearchScope:route.taskSearchScope}:{}),
           inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, elapsedMs: usage.elapsedMs }
         this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input), turn.id)
@@ -978,6 +996,7 @@ export class ChatWorker {
         }
       }
       const readEligible=!!ordinary&&(semanticRoute ? ['read','library'].includes(semanticRoute.kind) : !!conversationRules?.text&&wantsOwnerRead(currentTurnText(s,turn.id)))
+      const requiresTaskRead=readEligible&&wantsOwnerTaskRead(currentTurnText(s,turn.id))
       const inputTokenBound=chatInputTokenBound(system,prompt)+(readEligible?ownerReadProtocolOverhead(selected):0),remainingOutput=input.budget.maxTokens-inputTokenBound
       const missingTodoProtocol=todoProtocolRequired&&!input.personalTodos
       const admitted=!missingTodoProtocol && prompt.length <= (input.skill?256000:100000) && remainingOutput>=(readEligible?128:input.intakeOutputLimitRecovery?1024:64)
@@ -998,7 +1017,7 @@ export class ChatWorker {
       input.modelInputDiagnostic={budgetMaxTokens:input.budget.maxTokens,inputTokenBound,maxOutputTokens:admitted?Math.min(4096,remainingOutput):0,admitted}
       this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input),turn.id)
       if (!admitted) {
-        turn.status = 'failed'; turn.failure = 'BUDGET_EXCEEDED'; turn.version++; turn.updatedAt = instant(); s.saveTurn(turn); return null
+        turn.status = 'failed'; turn.failure = 'BUDGET_EXCEEDED'; if(routePhase) turn.usage = routePhase.usage; turn.version++; turn.updatedAt = instant(); s.saveTurn(turn); return null
       }
       let apiKey: string
       try {
@@ -1015,7 +1034,7 @@ export class ChatWorker {
       // Bounded file/project text work needs visible output: provider-default
       // reasoning can otherwise consume the entire 4096-token output cap.
       dispatched = true
-      return { kind: 'model' as const, id: turn.id, conversationId: group.id, ownerId: String(row.owner_id), fence, input,semanticRoute,readEligible,assistantStickers,workbenchRequest,shownTeamAgentIds,todoOnly,treeContext,promptMode:todoOnly?'owner_legacy' as const:promptMode,ownerFallback:todoOnly?'todo':ownerFallback,externalEndpoint:external?.endpoint, modelInput: { provider:selected.provider,...(selected.provider==='deepseek'&&input.dailyChat&&(input.fileSource||input.projectExecution||input.intakeOutputLimitRecovery||workbenchRequest||todoOnly||treeContext||semanticRoute&&['todo','file','tree','collaborate'].includes(semanticRoute.kind))?{reasoningEffort:'off' as const}:{}),system, prompt, model:external?.model??selected.model, maxTokens: Math.min(4096,remainingOutput), timeoutMs: input.budget.maxSeconds * 1000 }, credential: { apiKey } }
+      return { kind: 'model' as const, id: turn.id, conversationId: group.id, ownerId: String(row.owner_id), fence, input,semanticRoute,readEligible,requiresTaskRead,assistantStickers,workbenchRequest,shownTeamAgentIds,todoOnly,treeContext,promptMode:todoOnly?'owner_legacy' as const:promptMode,ownerFallback:todoOnly?'todo':ownerFallback,externalEndpoint:external?.endpoint, modelInput: { provider:selected.provider,...(selected.provider==='deepseek'&&input.dailyChat&&(input.fileSource||input.projectExecution||input.intakeOutputLimitRecovery||workbenchRequest||todoOnly||treeContext||semanticRoute&&['todo','file','tree','collaborate'].includes(semanticRoute.kind))?{reasoningEffort:'off' as const}:{}),system, prompt, model:external?.model??selected.model, maxTokens: Math.min(4096,remainingOutput), timeoutMs: input.budget.maxSeconds * 1000 }, credential: { apiKey } }
       } finally {
         if (routePhase) {
           this.db.prepare("UPDATE chat_turns SET request_json=json_set(request_json,'$.budget',json(?)) WHERE id=?").run(JSON.stringify(originalBudget), turn.id)
@@ -1032,8 +1051,36 @@ export class ChatWorker {
     })
     if (!job) return finishedLocally
     if (job.kind === 'semantic_route') {
-      const result = await this.classifyOwnerRoute(job)
-      const proposed = parseOwnerSemanticRoute(result, job.agentIds, job.dialogueIds, job.memoryIds, !!job.activeTopicSnapshot)
+      const routingJob = job
+      let result = await this.classifyOwnerRoute(routingJob)
+      let usage = modelUsage(result)
+      const parse = (value: ModelResult) => value.failure ? undefined : parseOwnerSemanticRoute(value, routingJob.agentIds, routingJob.dialogueIds, routingJob.memoryIds, !!routingJob.activeTopicSnapshot)
+      let proposed = parse(result)
+      // A malformed classification receives one retry with the same lossless
+      // current request and candidate set. Never retry an uncertain model
+      // call, or spend budget reserved for the answer on a format correction.
+      if (!proposed && !result.failure && usage.inputTokens !== null && usage.outputTokens !== null) {
+        const system = routingJob.modelInput.system + '\nThe previous classification was invalid. Return only a single JSON object matching the schema above.'
+        const remaining = routingJob.budget.maxTokens - usage.inputTokens - usage.outputTokens
+        const timeoutMs = Math.min(routingJob.modelInput.timeoutMs, routingJob.budget.maxSeconds * 1000 - usage.elapsedMs - 5000)
+        if (timeoutMs > 0 && remaining >= chatInputTokenBound(system, routingJob.modelInput.prompt) + routingJob.modelInput.maxTokens + 1200) {
+          const authorized = await waitForWorkerDatabase(() => transaction(this.db, () => {
+            this.db.prepare('UPDATE chat_attempts SET usage_json=? WHERE turn_id=?').run(JSON.stringify(usage), routingJob.id)
+            reconcileChat(this.db, this.config)
+            const row = this.db.prepare("SELECT * FROM chat_turns WHERE id=? AND status='running' AND fence=? AND lease_owner=?").get(routingJob.id,routingJob.fence,this.owner)
+            if (!row) return false
+            try { service(this.db,routingJob.ownerId,this.config,routingJob.id).checkTurnInputRow(row) }
+            catch (error) { if (error instanceof ApiError) return false; throw error }
+            this.db.prepare('UPDATE chat_attempts SET usage_json=NULL WHERE turn_id=?').run(routingJob.id)
+            return true
+          }))
+          if (authorized) {
+            result = await this.classifyOwnerRoute({ ...routingJob, modelInput: { ...routingJob.modelInput, system, timeoutMs } })
+            usage = combinedUsage(usage, modelUsage(result))
+            proposed = parse(result)
+          }
+        }
+      }
       if (proposed && ['chat','read','library','continue','stop'].includes(proposed.kind)) {
         // Older classifier responses may omit the new selection fields. A
         // plain answer/read then receives only current input and standing
@@ -1042,7 +1089,7 @@ export class ChatWorker {
         proposed.relevantMemoryIds ??= []
         proposed.useActiveTopic ??= false
       }
-      routePhase = { job, result, usage: modelUsage(result), route: proposed ?? { kind: 'chat' }, valid: !!proposed }
+      routePhase = { job, result, usage, route: proposed ?? { kind: 'chat' }, valid: !!proposed }
       try { job = await waitForWorkerDatabase(claim) }
       catch (error) {
         // Claim preparation may fail before dispatch; the completed classifier
@@ -1098,7 +1145,7 @@ export class ChatWorker {
     const activity = (input: TurnInput, activity:AgentTurnActivity) => {
       input.ownerReadProgress={activity,revision:(input.ownerReadProgress?.revision??0)+1,updatedAt:instant()}
     }
-    const multiRead = () => !ownerReadLoopFits(job.modelInput,job.input.budget) ? Promise.resolve<ModelResult>({ text:'',failure:'OUTPUT_LIMIT',inputTokens:0,outputTokens:0,elapsedMs:0,ownerReadOutcome:{status:'incomplete',reads:0,reason:'budget'} }) : runOwnerReadLoop({initial:job.modelInput,budget:job.input.budget,credential:job.credential,call:this.call,signal:controller.signal,taskSearchScope:job.semanticRoute?.kind==='read'?job.semanticRoute.taskSearchScope:undefined,
+    const multiRead = () => !ownerReadLoopFits(job.modelInput,job.input.budget) ? Promise.resolve<ModelResult>({ text:'',failure:'OUTPUT_LIMIT',inputTokens:0,outputTokens:0,elapsedMs:0,ownerReadOutcome:{status:'incomplete',reads:0,reason:'budget'} }) : runOwnerReadLoop({initial:job.modelInput,budget:job.input.budget,credential:job.credential,call:this.call,signal:controller.signal,taskSearchScope:job.semanticRoute?.kind==='read'?job.semanticRoute.taskSearchScope:undefined,requiredTaskRead:job.requiresTaskRead,
       authorize:()=>ownerReadTransaction(()=>{liveOwnerRead()}),
       activity:value=>ownerReadTransaction(()=>{const {input}=liveOwnerRead();activity(input,value);this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input),job.id)}),
       read:(request,value)=>ownerReadTransaction(()=>{
@@ -1151,7 +1198,7 @@ export class ChatWorker {
         const reason=result.ownerReadOutcome.reason
         turn.status='failed'
         turn.failure=reason==='budget'||result.failure==='OUTPUT_LIMIT'?'BUDGET_EXCEEDED':
-          reason==='repeated_read'||reason==='read_limit'||reason==='invalid_output'?'INVALID_MODEL_OUTPUT':
+          reason==='repeated_read'||reason==='read_limit'||reason==='invalid_output'||reason==='missing_task_read'?'INVALID_MODEL_OUTPUT':
           reason==='authorization_failure'?'AUTHORITY_CHANGED':'MODEL_FAILED'
         diagnostic('owner_read_incomplete')
       }

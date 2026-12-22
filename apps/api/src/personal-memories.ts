@@ -6,6 +6,7 @@ import type { ChatService,ChatRequest } from './chat.js'
 import {contextTerms,relatedScore} from './dialogue-context.js'
 import { findPersonalPreference, listPersonalPreferences, personalMemoryView, personalPreferencesFingerprint, preferenceSourceCurrent, preferenceTopicKey, readPersonalPreferences, revokePersonalPreference, writePersonalPreference } from './personal-preferences.js'
 import { assistantProactiveSettings, rescheduleAssistantGreeting, updateAssistantProactiveSettings } from './assistant-greetings.js'
+import { managementQuestion, memoryWriteRefused } from './personal-command-intent.js'
 export const personalCommands=Object.keys(personalAssistantRoutes)
 export function memorySettings(s:ChatService){
  if(!s.client.readOnly)s.db.prepare('INSERT INTO personal_memory_settings(member_id) VALUES(?) ON CONFLICT DO NOTHING').run(s.c.actor.id)
@@ -64,15 +65,33 @@ function confirmedPersonalCandidates(s:ChatService,text:string){
 }
 const memoryRecord=(v:ReturnType<typeof confirmedPersonalCandidates>[number])=>({id:v.id,topic:v.topic,content:v.content,scope:v.scope,origin:v.origin})
 
-/** A bounded set for the classifier to judge by meaning. Topic preferences
- * can be proposed even without lexical overlap. Source authority is checked
- * before their content is shown to the model. */
+function generatedMemoryTopic(s:ChatService,value:ReturnType<typeof confirmedPersonalCandidates>[number]){
+ // Unlabelled facts use either the whole content or a truncated content
+ // prefix plus a digest as their stored title. An edit can retain that title
+ // even after changing the body, so inspect the owner's prior revisions too.
+ if(value.topic===value.content||/…[0-9a-f]{8}$/u.test(value.topic))return true
+ if(value.version===1)return false
+ const table=value.store==='personal'?'personal_memory_revisions':'assistant_memory_revisions'
+ const path=value.store==='personal'?'$.content':'$.payload.value'
+ return !!s.db.prepare(`SELECT 1 FROM ${table} WHERE memory_id=? AND json_extract(document,'$.topic')=? AND json_extract(document,?)=? LIMIT 1`)
+  .get(value.id,value.topic,path,value.topic)
+}
+
+/** A bounded index for semantic selection. Full preference bodies are only
+ * projected after selection, when the answer is prepared and authority is
+ * checked again. Topic labels also support selection without lexical overlap. */
 export function personalMemoryCandidates(s:ChatService,agent:Contact,group:Conversation,text:string){
  if(!ownLocalMemoryScope(s,agent,group))return []
- const candidates=confirmedPersonalCandidates(s,text)
+ const normalize=(value:string)=>value.normalize('NFKC').toLocaleLowerCase()
+ const request=normalize(text)
+ const candidates=confirmedPersonalCandidates(s,text).flatMap(v=>{
+  if(!generatedMemoryTopic(s,v))return [v]
+  if(!request.includes(normalize(v.topic))&&!request.includes(normalize(v.content)))return []
+  return [{...v,topic:'当前请求提及的个人事实'}]
+ })
  const lexical=candidates.filter(v=>behavioralPreference(v)||relatedScore(v.topic+' '+v.content,text)>0)
  const hits=new Set(lexical.map(v=>v.id)),nonlexical=candidates.filter(v=>!hits.has(v.id))
- return [...lexical.slice(0,4),...nonlexical.slice(0,4),...lexical.slice(4,12),...nonlexical.slice(4,12),...lexical.slice(12),...nonlexical.slice(12)].slice(0,24).map(memoryRecord)
+ return [...lexical.slice(0,4),...nonlexical.slice(0,4),...lexical.slice(4,12),...nonlexical.slice(4,12),...lexical.slice(12),...nonlexical.slice(12)].slice(0,24).map(v=>({id:v.id,topic:v.topic,scope:v.scope}))
 }
 
 export function personalMemoryContext(s:ChatService,agent:Contact,group:Conversation,text:string,selectedMemoryIds?:readonly string[]){
@@ -97,15 +116,30 @@ function memoryTopic(content:string){
  return null
 }
 export function directlyStatedReplyStyle(value:string) { return /^(?:我(?:更)?(?:喜欢|希望)你|我习惯你)(?:以后|平时)?(?:回复|回答|说话)(?:时)?[，, ]*(?:先说结论|先给结论|直接一点|简短一点|短一点|详细一点|口语一点|自然一点|别列清单)[。！!]?$/u.test(value) }
+const normalizedMemoryText=(text:string)=>text.normalize('NFKC').trim().replace(/[。.!！]+$/u,'').trim()
+const addressName=(text:string)=>/^(?:以后|今后)?\s*(?:请)?(?:称呼我(?:为)?|叫我)\s*(.+?)(?:的(?:要求|偏好|记忆))?$/u.exec(normalizedMemoryText(text))?.[1]?.trim()
+function forgetsPreference(target:string,value:{topic:string;content:string}) {
+ const normalized=normalizedMemoryText(target)
+ if(preferenceTopicKey(normalized)===preferenceTopicKey(value.topic)||normalized===normalizedMemoryText(value.content))return true
+ const name=addressName(normalized)
+ return preferenceTopicKey(value.topic)==='称呼'&&name!==undefined&&name===addressName(value.content)
+}
 export function memoryCommand(s:ChatService,text:string,message:ChatMessage,personalAssistant=false){
- const value=text.trim(),first=value.split(/[，,。;；\n]/)[0]!
- if(/[?？]$/.test(first)||/[，,。;；]\s*(?:但|不过|其实)?\s*(?:只是引用|只是举例|不要保存|别保存|不要记住|别记住|不是真的)/.test(value))return null
+ const value=text.trim()
+ if(memoryWriteRefused(value)){
+  // A question remains normal conversation. An apparent management command
+  // with a conflicting limit must instead return an explicit no-write receipt.
+  if(managementQuestion.test(value)||!/^(?:请)?(?:记住|忘记|删除记忆|(?:纠正|更正)(?:我的)?(?:偏好|记忆)|以后(?:请)?(?:回答|回复|称呼我|叫我|写作|分析|处理材料))/u.test(value))return null
+  const question='这条消息包含临时、引用或不保存／不修改的要求。需要改动长期记忆时，请单独明确要保存或撤回的内容。'
+  return {receipt:{operation:'clarify' as const,memoryId:null,topic:null,status:null,version:0,question},text:'这次没有改动任何长期记忆。'}
+ }
  const forget=/^(?:请)?(?:忘记|删除记忆)\s*[:：]?\s*(.+?)\s*[。.]?$/.exec(value)
  if(forget){
-  const target=forget[1]!.trim(),direct=findPersonalPreference(s.db,s.c.actor.id,target)
-  const topic=preferenceTopicKey(memoryTopic(target)??target)
-  const matches=direct&&direct.status!=='revoked'&&preferenceSourceCurrent(s,direct)?[direct]:
-   listPersonalPreferences(s,'all').filter(v=>v.status!=='revoked'&&preferenceTopicKey(v.topic)===topic)
+  const reference=forget[1]!.trim(),versioned=/^(.+?)[，,\s]+(?:第)?(\d+)(?:个)?版本$|^(.+?)[，,\s]+版本\s*(\d+)$/u.exec(reference)
+  const target=(versioned?.[1]??versioned?.[3]??reference).trim(),expectedVersion=versioned?Number(versioned[2]??versioned[4]):undefined
+  const direct=findPersonalPreference(s.db,s.c.actor.id,target)
+  const matches=(direct?[direct]:listPersonalPreferences(s,'all').filter(v=>forgetsPreference(target,v)))
+   .filter(v=>v.status!=='revoked'&&preferenceSourceCurrent(s,v)&&(expectedVersion===undefined||expectedVersion===v.version))
   if(matches.length!==1)return {receipt:{operation:'clarify' as const,memoryId:null,topic:null,status:null,version:0,question:'请明确要忘记的记忆主题或编号。'},text:'请明确要忘记的记忆主题或编号；尚未修改。'}
   const saved=revokeMemory(s,matches[0]!.id)
   return {receipt:{operation:'forgotten' as const,memoryId:saved.id,topic:saved.topic,status:saved.status,version:saved.version,question:null},text:`已撤回本人记忆“${saved.topic}”。`}
