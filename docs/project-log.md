@@ -299,7 +299,6 @@
 - 未部署或打包，未使用真实模型复测候选。下一步在实际网络下核对七问、登录切换与多端正式消息到达顺序。
 - 首轮 `pnpm run ci` 在 Vitest 的 CHAT1 接口数量断言停止，1666 通过、1 失败、1 跳过。核实新增 GET 路径后补上路由断言并更新总数，契约测试 6 文件 349 项全部通过，后续 OpenIM 生产检查、B0 进程冒烟与 Web 生产检查分段通过。默认 Harness 检查覆盖无凭证边界。日志保存在本机临时目录 deepchat-live-review-eca6b773。
 
-## 2026-12-22 · 个人助理语义上下文候选（1.0.41）
 
 在 #414 合入版本 5de7272d 上整合 81512ea6。模型从当前用户可读的有限候选中选择对话、话题和记忆，显式引用优先。追问可沿用已确认的范围，换话题时减少无关上下文。任务读取保留具名查询范围和旧回执校验，权限、写入确认和调用预算仍由服务端控制。未引入向量索引或数据库迁移。部署与真实模型效果待验证。
 
@@ -329,3 +328,11 @@
 - 初测发现模拟模型错误地把否定和能力咨询当作 Word 委托，旧版续接及长上下文查询也出现回归。补充当前指令复核、客户端能力判断和读取提示压缩。隔离复测两条误判均未建任务，明确请求创建一条。未读待办时拒绝无依据回答，2600 字背景下若模型跳过读取且预算耗尽会明确失败。
 - 复验见 apps/api/tests 下的 semantic-owner-execution.spec.ts、owner-semantic-dialogue.spec.ts、assistant-continuation.spec.ts、continuous-chat.spec.ts 和 owner-chat-reads.spec.ts。覆盖原件关联、专员委派、话题切换、授权复核及记忆分页。pnpm run ci 通过，123 个测试文件、1728 项通过、1 项跳过。含构建、契约、类型、OpenIM 生产检查、B0 进程与 Web 生产检查。桌面端类型检查及服务、工作台、发送恢复、代理和传输专项 40 项通过。
 - 使用隔离数据与模拟模型。默认 Harness 校验覆盖适配器和缺少凭证的边界。候选采样仍有限，保留权限和写入保护。上线前需用真实 DeepSeek 和新版桌面端复核多种说法、文件交付与长对话预算。
+
+## 2026-12-22 · DeepChat 1.0.41 已发布
+
+[#414](https://github.com/luoyan96/personal-agent/pull/414) 和 [#415](https://github.com/luoyan96/personal-agent/pull/415) 已合入。广州 API、worker 和 [Windows 正式版](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.41) 对应同一源码树，发布提交为 `89d2b088`。两个官网下载入口已切换。当前契约 0.71.0，数据库沿用迁移 058。真实模型对话及用户设备上的升级安装未在本次发布中验证。
+
+- 本地 pnpm run ci 复跑通过，122 个测试文件共 1676 项通过，1 项跳过。默认 Harness 检查覆盖无凭证边界。[跨平台检查](https://github.com/luoyan96/personal-agent/actions/runs/50969326298)和 [Windows 构建](https://github.com/luoyan96/personal-agent/actions/runs/50969326193)通过。未签名安装包已验证隔离启动和从 1.0.40 差分还原，启动有重复初始化日志组件的非阻断警告。
+- 广州候选 138 项通过。切换前备份，155 张表行数一致，完整性和外键检查正常。上线复核 API 健康、worker 运行、重启数为零，内外网各 29 项受保护请求匿名返回 401，就绪返回 200。云助手回执为 RELEASE_1_0_41_VERIFIED 和 SITE141_OK。
+- 发布资产见 GitHub Release 的 SHA256SUMS.txt。官网重载期间首次探测出现 404，重试通过。公网兼容入口首次请求失败，复核两个入口首页及安装包各四段、旧版和 Android 下载均通过。下一步用实际账号复测连续追问、断线续读及跨端同步。
