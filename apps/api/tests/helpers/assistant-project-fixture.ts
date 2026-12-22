@@ -16,7 +16,7 @@ import type { ProjectActionContext, ProjectCommitmentContext } from '../../src/a
 const cleanup:(()=>unknown|Promise<unknown>)[]=[]
 afterEach(async()=>{for(const fn of cleanup.splice(0).reverse())await fn()})
 export const projectModelResult=(text:string):ModelResult=>({text,failure:null,inputTokens:100,outputTokens:100,elapsedMs:10})
-export async function setupAssistantProject(){
+export async function setupAssistantProject(clientHeaders:Record<string,string>={}){
  const dir=mkdtempSync(join(tmpdir(),'assistant-project-actions-'));cleanup.push(()=>rmSync(dir,{recursive:true,force:true}))
  const master=join(dir,'master.key');writeFileSync(master,randomBytes(32).toString('hex'),{mode:0o600})
  const config=readConfig({NODE_ENV:'test',DATABASE_PATH:join(dir,'platform.sqlite'),BLOB_ROOT:join(dir,'blobs'),APP_ORIGIN:'http://127.0.0.1:4317',B3_AI_ENABLED:'1',LAB_CREDENTIAL_KEY_FILE:master})
@@ -24,7 +24,7 @@ export async function setupAssistantProject(){
  const app=createServer(config),url=await app.listen({host:'127.0.0.1',port:0});cleanup.push(()=>app.close())
  let cookie='',csrf=''
  const call=async(name:RouteName,body:unknown=null,params:Record<string,string>={})=>{
-  const route=routes[name],response=await fetch(url+route.path.replace(/\{(\w+)\}/g,(_,key:string)=>params[key]!),{method:route.method,headers:{origin:config.origin,'content-type':'application/json','idempotency-key':randomUUID(),cookie,'x-csrf-token':csrf},...(route.method==='GET'?{}:{body:JSON.stringify(body)})})
+  const route=routes[name],response=await fetch(url+route.path.replace(/\{(\w+)\}/g,(_,key:string)=>params[key]!),{method:route.method,headers:{origin:config.origin,'content-type':'application/json','idempotency-key':randomUUID(),cookie,'x-csrf-token':csrf,...clientHeaders},...(route.method==='GET'?{}:{body:JSON.stringify(body)})})
   return {status:response.status,value:await response.json() as any,cookie:response.headers.get('set-cookie')?.split(';')[0]??''}
  }
  const username='project_'+randomUUID().slice(0,8),password='12345678'

@@ -303,12 +303,13 @@ function insertCommitment(s:ChatService,projectId:string,input:CommitmentDocumen
  return id
 }
 /** Called inside the successful owner-turn savepoint, never from recalled text. */
-export function createAssistantProject(s:ChatService,raw:unknown,source:{turnId:string;conversationId:string;messageId:string;trackingMandate?:TrackingMandate},now=Date.now()) {
+export function createAssistantProject(s:ChatService,raw:unknown,source:{turnId:string;conversationId:string;messageId:string;trackingMandate?:TrackingMandate;semanticRoute?:import('./owner-semantic-route.js').OwnerSemanticRoute},now=Date.now()) {
  const input=PersonalAssistantProjectInput.parse(raw),at=new Date(now).toISOString()
  const turn=s.db.prepare('SELECT owner_id,conversation_id,document,request_json FROM chat_turns WHERE id=?').get(source.turnId)
  if(!turn||turn.owner_id!==s.c.actor.id||decode<{inputMessageId:string}>(turn.document).inputMessageId!==source.messageId||turn.conversation_id!==source.conversationId)fail('FORBIDDEN')
  const message=s.projectedMessage(source.messageId),group=s.conversation(source.conversationId,false)
- const ownerText=currentTurnText(s,source.turnId),artifactRequest=workbenchArtifactRequest(ownerText)
+ const ownerText=currentTurnText(s,source.turnId),route=source.semanticRoute
+ const artifactRequest=route?((route.kind==='file'||route.kind==='collaborate'&&['create','revise'].includes(route.fileUsage??''))&&route.format?{format:route.format}:undefined):workbenchArtifactRequest(ownerText)
  if(message.origin!=='human'||message.senderContactId!==s.human().id||group.kind!=='personal'||group.ownerMemberId!==s.c.actor.id||isMessageRetracted(s,message.id)||!ownerText.includes(input.authorizationEvidence))fail('FORBIDDEN')
  if(input.workbench?artifactRequest?.format!==input.workbench.format:artifactRequest!==undefined)fail('FORBIDDEN')
  const old=s.db.prepare('SELECT id FROM assistant_projects WHERE source_turn_id=? AND owner_id=?').get(source.turnId,s.c.actor.id)
@@ -336,7 +337,9 @@ export function createAssistantProject(s:ChatService,raw:unknown,source:{turnId:
  for(const commitment of input.commitments)commitment.dueAt=commitment.dueAt?new Date(commitment.dueAt).toISOString():null
  input.commitments=consolidateCommitments(input.commitments,coordinator)
  for(const c of input.commitments)if(c.kind==='agent')requireProjectTextExecutor(s,c.contactId!)
- const document=initializeAssistantWorkbench(s,input,ownerText,batch,{coordinator,reference:turnInput.pageContext?.reference,chatAttachment:turnInput.fileSource?.messageId})
+ const selectedAttachment=turnInput.fileSource?.messageId??turnInput.delegationSelection?.messageId??turnInput.fileDocument?.metadata.messageId
+ if(route?.fileMessageId&&selectedAttachment&&route.fileMessageId!==selectedAttachment)fail('FORBIDDEN')
+ const document=initializeAssistantWorkbench(s,input,ownerText,batch,{coordinator,reference:turnInput.pageContext?.reference,chatAttachment:selectedAttachment??route?.fileMessageId,semanticRoute:route})
  const work=createWork(s,{title:input.title,goal:input.goal,contactIds:[coordinator],agentContactId:coordinator},{turnId:source.turnId,conversationId:source.conversationId,messageId:source.messageId})
  const workRow=s.db.prepare('SELECT document FROM personal_work_tasks WHERE id=?').get(work.id)!
  const workDoc=decode<Record<string,unknown>>(workRow.document)

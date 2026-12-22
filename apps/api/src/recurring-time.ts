@@ -1,5 +1,6 @@
 import type { FollowupRecurrence } from '@research-agent-platform/contracts'
-import { localInstant,parts,reminderRequest } from './personal-time.js'
+import { localInstant,parts,parseFollowupTime } from './personal-time.js'
+import { followupWriteRefused } from './personal-command-intent.js'
 
 // Calendar iteration preserves the owner's local time across offset changes.
 // A DST gap or overlap is skipped, never silently shifted or fired twice.
@@ -16,8 +17,8 @@ export function nextRecurring(at:number,timeZone:string,recurrence:FollowupRecur
 }
 
 export function scheduledRequest(text:string,timeZone:string,now=Date.now()) {
- const value=text.trim().replace(/^(?:请(?:你)?|帮我)\s*/,'').replace(/^在\s*/,'')
- if(/[?？]$/.test(value)||/[，,。;；]\s*(?:但|不过)?\s*(?:不要|只是引用|只是举例|别做)/.test(value))return null
+ if(followupWriteRefused(text))return null
+ const value=text.trim().replace(/^(?:请(?:你)?|帮我)\s*(?=(?:在\s*)?(?:每天|每个?工作日|每周|每星期|今天|明天|后天|\d{4}(?:年|-)))/u,'').replace(/^在\s*/,'')
  const prefix=/^(每天|每个?工作日|每(?:周|星期)([一二三四五六日天1-7]))\s*/.exec(value)
  let recurrence:FollowupRecurrence|null=null
  if(prefix){
@@ -25,18 +26,18 @@ export function scheduledRequest(text:string,timeZone:string,now=Date.now()) {
   recurrence=prefix[1]==='每天'?{frequency:'daily'}:/工作日/.test(prefix[1]!)?{frequency:'weekly',weekdays:[1,2,3,4,5]}:{frequency:'weekly',weekdays:[day]}
  }
  const rest=prefix?value.slice(prefix[0].length):value
- const matched=reminderRequest(prefix?'今天'+rest:rest,timeZone,now)
+ const matched=parseFollowupTime(prefix?'今天'+rest:rest,timeZone,now)
  if(!matched)return null
- const action=rest.replace(/^(?:今天|明天|后天|\d{4}-\d{1,2}-\d{1,2}|\d{4}年\d{1,2}月\d{1,2}日)\s*/,'').replace(/^(?:凌晨|早上|上午|中午|下午|晚上)?\s*(?:\d{1,2}|[零一二两三四五六七八九十]{1,3})(?::\d{2}|点(?:半|(?:\d{1,2}|[零一二三四五六七八九十]{1,3})分)?)\s*/,'')
- if(/^(?:不要|别|不用|停止|取消)/.test(action))return null
- const isReminder=/^(?:请)?(?:提醒我|帮我提醒|跟进)/.test(action)
- const execute=!isReminder&&/^(?:帮我|请(?:你)?|自动|执行|整理|总结|分析|写|生成|阅读|制定|比较|复盘|检查)/.test(matched.body)
- if(!isReminder&&!execute)return null
+ const action=matched.body.replace(/^(?:(?:请(?:你)?|帮我)\s*){1,3}/u,'')
+ // A polite prefix alone does not authorize executing a denial or cancellation.
+ if(!matched.remind&&/^(?:先|暂时|暂且|暂且先)?\s*(?:不|别|无需|取消|停止|暂停|中止|终止)/u.test(action))return null
+ const execute=!matched.remind&&/^(?:帮我|请(?:你)?|自动|执行|整理|总结|分析|写|生成|阅读|制定|比较|复盘|检查)/.test(matched.body)
+ if(!matched.remind&&!execute)return null
  let due=matched.due
  if(recurrence){const weekday=new Date(Date.UTC(parts(due,timeZone).year,parts(due,timeZone).month-1,parts(due,timeZone).day)).getUTCDay()||7
   if(due<=now||recurrence.frequency==='weekly'&&!recurrence.weekdays.includes(weekday))due=nextRecurring(due,timeZone,recurrence,now)
  }
- return {...matched,due,recurrence,execute}
+ return {due,body:matched.body,recurrence,execute}
 }
 
 export function recurrenceLabel(recurrence:FollowupRecurrence|null){return !recurrence?'一次性':recurrence.frequency==='daily'?'每天':`每周${recurrence.weekdays.map(n=>'一二三四五六日'[n-1]).join('、')}`}

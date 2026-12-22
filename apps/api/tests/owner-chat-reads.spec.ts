@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { routes, type AgentTurn, type RouteName } from '@research-agent-platform/contracts'
 import { readConfig } from '../src/config.js'
 import { openDatabase, migrate, seed, transaction } from '../src/database.js'
@@ -101,7 +101,7 @@ it('offers bounded private dialogue and topic preferences for semantic selection
   const allergy = f.call(f.owner, 'createPersonalMemory', { topic: '饮食禁忌', content: '对甲壳类过敏', scope: 'topic' })
   const unrelated = f.call(f.owner, 'createPersonalMemory', { topic: '旧行程', content: '旅行计划 CANARY_UNRELATED', scope: 'general' })
   const address = f.call(f.owner, 'createPersonalMemory', { topic: '称呼', content: '请叫我老师', scope: 'general' })
-  f.call(f.other, 'createPersonalMemory', { topic: '饮食禁忌', content: 'CANARY_FOREIGN', scope: 'topic' })
+  const foreign = f.call(f.other, 'createPersonalMemory', { topic: '饮食禁忌', content: 'CANARY_FOREIGN', scope: 'topic' })
   const past = (chat: ChatService, conversation: string, text: string) => chat.message(conversation, { senderContactId: chat.human().id, origin: 'human', text, mentions: [], resources: [], actionIds: [], turnId: null })
   const earlier = transaction(f.db, () => past(f.owner, f.own.conversation.id, '在饭店要避开甲壳类。'))
   const withdrawn = transaction(f.db, () => past(f.owner, f.own.conversation.id, 'CANARY_WITHDRAWN'))
@@ -124,13 +124,40 @@ it('offers bounded private dialogue and topic preferences for semantic selection
   expect(replyCandidates.length).toBeLessThanOrEqual(24)
   const candidates = personalMemoryCandidates(f.owner, f.own.agent, f.own.conversation, current.text!)
   expect(candidates.map(record=>record.id)).toContain(allergy.id)
-  expect(JSON.stringify(candidates)).not.toContain('CANARY_FOREIGN')
+  expect(candidates.map(record=>record.id)).not.toContain(foreign.id)
+  expect(JSON.stringify(candidates)).not.toMatch(/CANARY_FOREIGN|CANARY_UNRELATED|对甲壳类过敏|请叫我老师/)
   const selected = personalMemoryContext(f.owner, f.own.agent, f.own.conversation, current.text!, [allergy.id])
   expect(selected.records.map(record=>record.id)).toEqual([address.id, allergy.id])
   expect(selected.records.map(record=>record.id)).not.toContain(unrelated.id)
   f.call(f.owner, 'decidePersonalMemory', { expectedVersion: allergy.version, decision: 'revoke' }, allergy.id)
   expect(personalMemoryContext(f.owner, f.own.agent, f.own.conversation, current.text!, [allergy.id]).records.map(record=>record.id)).toEqual([address.id])
   expect(personalMemoryCandidates(f.owner, f.own.agent, f.own.conversation, current.text!).map(record=>record.id)).not.toContain(allergy.id)
+})
+
+it('keeps distant nonlexical memories discoverable and reads selected current IDs without unrelated bodies', async () => {
+  const f=await fixture()
+  const memory=f.call(f.owner,'createPersonalMemory',{topic:'饮食禁忌',content:'对甲壳类过敏 ARCHIVED_FACT',scope:'topic'})
+  f.db.prepare('UPDATE personal_memories SET updated_at=? WHERE id=?').run('2020-01-01T00:00:00.000Z',memory.id)
+  for(let n=0;n<40;n++)f.call(f.owner,'createPersonalMemory',{topic:`旧设备偏好 ${n}`,content:`UNRELATED_BODY_${n}`,scope:'topic'})
+  const foreign=f.call(f.other,'createPersonalMemory',{topic:'饮食禁忌',content:'FOREIGN_BODY',scope:'topic'})
+  const query='晚上要不要吃龙虾？'
+  const candidates=personalMemoryCandidates(f.owner,f.own.agent,f.own.conversation,query)
+  expect(candidates.map(candidate=>candidate.id)).toContain(memory.id)
+  expect(JSON.stringify(candidates)).not.toMatch(/ARCHIVED_FACT|UNRELATED_BODY|FOREIGN_BODY/)
+  const selection=personalMemoryContext(f.owner,f.own.agent,f.own.conversation,query,[memory.id])
+  expect(selection.records.map(record=>record.id)).toEqual([memory.id])
+  const search=f.own.read({kind:'search_memories',query})
+  expect(search.sources.map(source=>source.id)).toContain(memory.id)
+  expect(search.data).toMatchObject({nextOffset:expect.any(Number),limited:true})
+  const next=f.own.read({kind:'search_memories',query,offset:(search.data as {nextOffset:number}).nextOffset})
+  expect(next.sources.every(source=>!search.sources.some(prior=>prior.id===source.id))).toBe(true)
+  const chosen=f.own.read({kind:'search_memories',query,ids:[memory.id,foreign.id]})
+  expect(chosen.sources.map(source=>source.id)).toEqual([memory.id])
+  expect(JSON.stringify(chosen.data)).not.toMatch(/UNRELATED_BODY|FOREIGN_BODY/)
+  expect(f.own.current(chosen)).toBe(true)
+  f.call(f.owner,'decidePersonalMemory',{expectedVersion:memory.version,decision:'revoke'},memory.id)
+  expect(f.own.current(chosen)).toBe(false)
+  expect(f.own.read({kind:'search_memories',query,ids:[memory.id]}).sources).toHaveLength(0)
 })
 
 it('supplies bound library candidates for paraphrases and fences withdrawn or unbound passages', async () => {
@@ -176,6 +203,44 @@ it('reports a ready personal to-do as pending execution until the owner complete
   expect(f.own.current(result)).toBe(false)
   expect(f.own.read(read).data).toMatchObject({ record: { status: 'completed', statusMeaning: '已完成' } })
   expect(f.own.read(read).data).not.toHaveProperty('record.pendingExecution')
+})
+
+it('counts the full current owner inventory, orders by quadrant and deadline, and retrieves every page', async () => {
+  const f = await fixture()
+  const first = f.call(f.owner, 'createPersonalTodo', {title:'早期重要且紧急事项',quadrant:'urgent_important'})
+  const second = f.call(f.owner, 'createPersonalTodo', {title:'稍晚重要且紧急事项',quadrant:'urgent_important'})
+  f.call(f.owner, 'updatePersonalTodo', {expectedVersion:first.version,title:first.title,dueDate:'2030-01-01',notes:''},first.id)
+  f.call(f.owner, 'updatePersonalTodo', {expectedVersion:second.version,title:second.title,dueDate:'2030-01-02',notes:''},second.id)
+  for (let n=0;n<10;n++) f.call(f.owner, 'createPersonalTodo', {title:`普通待办${n}`,quadrant:'neither'})
+  f.call(f.other,'createPersonalTodo',{title:'其他账号高优待办',quadrant:'urgent_important'})
+  const result = f.own.read({kind:'search_tasks',query:''})
+  expect(result.data).toMatchObject({state:'available',scope:'my_current_tasks',totalCount:12,returnedCount:8,offset:0,nextOffset:8,limited:true})
+  expect(result.sources.slice(0,2).map(record=>record.id)).toEqual([first.id,second.id])
+  expect(result.data).toMatchObject({records:expect.arrayContaining([expect.objectContaining({id:first.id,quadrant:'urgent_important',priorityDueDate:'2030-01-01'})])})
+  const page2 = f.own.read({kind:'search_tasks',query:'',offset:8})
+  expect(page2.data).toMatchObject({totalCount:12,returnedCount:4,nextOffset:null,limited:true})
+  expect(new Set([...result.sources,...page2.sources].map(record=>record.id)).size).toBe(12)
+  expect(f.own.current(result)).toBe(true)
+  expect(f.own.current(page2)).toBe(true)
+  f.call(f.owner, 'createPersonalTodo', {title:'后来新增的待办'})
+  expect(f.own.current(result)).toBe(false)
+  f.own.turn.status = 'succeeded'
+  expect(f.own.current(result)).toBe(true)
+  const firstCurrent = f.call(f.owner, 'personalWorkTask', null, first.id)
+  f.call(f.owner, 'completePersonalTodo', {expectedVersion:firstCurrent.version}, first.id)
+  expect(f.own.current(result)).toBe(false)
+})
+
+it('labels a shared lexical fragment as an approximate named task match', async () => {
+  const f = await fixture()
+  const candidate = f.call(f.owner, 'createPersonalTodo', {title:'浏览器插件归档'})
+  const near = f.own.read({kind:'search_tasks',query:'短视频插件'})
+  expect(near.data).toMatchObject({totalCount:1,exactMatchCount:0,approximateMatchCount:1,records:[expect.objectContaining({id:candidate.id,match:'approximate'})]})
+  const matching = f.call(f.owner, 'createPersonalTodo', {title:'开发短视频插件'})
+  expect(f.own.read({kind:'search_tasks',query:'短视频插件'}).data).toMatchObject({
+    totalCount:2,exactMatchCount:1,approximateMatchCount:1,
+    records:[expect.objectContaining({id:matching.id,match:'exact'}),expect.objectContaining({id:candidate.id,match:'approximate'})],
+  })
 })
 
 it('keeps previously saved task-search receipts current only while their original source remains readable and unchanged', async () => {
@@ -287,6 +352,10 @@ it('uses task, plan, chain and delivery authorities with summary and revocation 
     labId: 'lab_synthetic', goal: 'Lab delivery plan', unresolvedQuestions: [], proposedItems: [{ id: 'delivery_item', title: 'Lab delivery task', goal: 'Deliver report', deliverable: 'Report', acceptanceCriteria: 'Review result', allocation: { kind: 'self' }, dependencies: [], schedule, inputArtifactIds: [], budget: null }],
   })
   f.call(f.owner, 'confirmPlan', { expectedVersion: selfPlan.version }, selfPlan.id)
+  const planProjection = vi.spyOn(f.owner.c,'plan')
+  expect(f.own.read({kind:'search_tasks',query:'Private Raman'}).sources.some(source=>source.id===draft.id)).toBe(true)
+  expect(planProjection.mock.calls.map(([id])=>id)).not.toContain(selfPlan.id)
+  planProjection.mockRestore()
   const labTask = f.db.prepare('SELECT id,version FROM tasks WHERE plan_id=?').get(selfPlan.id)!
   const started = f.call(f.owner, 'start', { expectedVersion: labTask.version }, String(labTask.id))
   const labDelivery = f.call(f.owner, 'submit', { expectedVersion: started.version, summary: 'LAB_DELIVERY_CANARY', artifactRefs: [], sources: [] }, started.id)

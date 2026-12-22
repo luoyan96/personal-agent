@@ -23,15 +23,15 @@ import { assistantPageEvidence, assistantPageProjectSystem, assistantPageSystem 
 import { chatModelSystem, chatInputTokenBound, chatReplyTokenReserve, dailyChatSystem, ownerAssistantChatSystem, ownerReadCompactChatSystem } from './chat-model-input.js'
 import { queueTopicCuration, topicIndexWanted } from './topic-curator-queue.js'
 import { fitTopicIndex, topicReference, topicIndexReceipt, topicReceipt, topicSystem } from './topic-context.js'
-import { fileChatSystem,fileReadMetadata,selectFileExcerpts } from './agent-files.js'
+import { fileChatSystem,fileReadMetadata,selectFileExcerpts,pageNumbersFromQuestion } from './agent-files.js'
 import { AgentCreationOutput, agentCreationSystem, applyAgentCreation, legacyTurnDocument } from './agent-creation.js'
 import { externalForChat } from './agent-connections.js'
 import { callExternalAgent, externalAgentSystem, type ExternalAgentCall } from './external-agent-client.js'
 import { currentTurnText,registerChatCall,saveChatDelta } from './continuous-chat.js'
 import { personalMemoryContext } from './personal-memories.js'
 import { preferenceTopicKey } from './personal-preferences.js'
-import { personalAssistantSystem,PersonalAssistantOutput,assistantPeople,assistantTeamAgents,rankedAssistantCandidates,assistantComplexRequest,personalWorkRequest,delegateWork,AssistantBudgetError,assistantProjectSystem,assistantProjectCompactSystem,assistantProjectDecisionSystem,assistantProjectEntrySources,minimalProjectEntrySources,admitProjectEntrySources } from './personal-assistant.js'
-import { assistantTeamProposalSystem, legacyProjectMandate, ownerIntakeEvidence, projectAssignmentLines } from './assistant-intake.js'
+import { personalAssistantSystem,PersonalAssistantOutput,assistantPeople,assistantTeamAgents,assistantCandidates,rankedAssistantCandidates,assistantComplexRequest,personalWorkRequest,delegateWork,AssistantBudgetError,assistantProjectSystem,assistantProjectCompactSystem,assistantProjectDecisionSystem,assistantProjectEntrySources,minimalProjectEntrySources,admitProjectEntrySources } from './personal-assistant.js'
+import { assistantTeamProposalSystem, legacyProjectMandate, ownerIntakeEvidence, ownerSemanticCommissionEvidence, projectAssignmentLines } from './assistant-intake.js'
 import { ownerAssistantSystem } from './personal-assistant-prompt.js'
 import {createAssistantProject,resolveAssistantProjectDecision} from './assistant-projects.js'
 import {ProjectCapabilityError,projectExecutionInput,projectExecutionSystem} from './assistant-project-actions.js'
@@ -49,17 +49,19 @@ import { arxivDirections, arxivTranslation, needsArxivTranslation } from './arxi
 import { recordLiteratureRecommendations, resolveLiteratureDirections } from './assistant-literature.js'
 import { assistantAttachmentDelegation, assistantWorkbenchProjectSystem, permitsFileDelegationProposal, unquotedOwnerText, usesFileCollaborationPath, workbenchArtifactRequest } from './assistant-workbench-intent.js'
 import { assistantFileDelegationChat, FileDelegationProposal, fileDelegationSystem } from './assistant-file-delegation.js'
+import { assistantWorkspaceChat } from './assistant-workspace-setup.js'
 import { isMessageRetracted, linkMessageReply } from './chat-message-actions.js'
 import { applyTodoOutput, explicitTodoDestination, isTodoProposalConfirmation, PersonalTodoOutput, personalTodoCompactSystem, personalTodoSystem, prioritizeTodoInventory, todoInventory } from './assistant-todos.js'
 import { fitScopedChatMemory, scopedMemoryMessageRefs, scopedMemoryReferencesCurrent } from './scoped-memory-context.js'
 import { currentResumedTopic, resumedTopicSystem, semanticAssistantContinuation } from './assistant-continuation.js'
 import { chatServiceForTurn as service, reconcileChat } from './chat-reconciliation.js'
 import { ownerReadLoopFits, ownerReadProtocolOverhead, runOwnerReadLoop, wantsOwnerRead } from './owner-chat-loop.js'
-import { executeOwnerRead } from './owner-chat-reads.js'
+import { executeOwnerRead, ownerPreviousReadScope } from './owner-chat-reads.js'
 import { teamTreeRequest } from './assistant-team-tree-intent.js'
 import { teamTreeContext, teamTreeSystem, makeTeamTreePreview } from './team-tree-proposal.js'
 import type { AgentTurnActivity } from '@research-agent-platform/contracts'
-import { ownerSemanticRouteInput, parseOwnerSemanticRoute, type OwnerSemanticRoute } from './owner-semantic-route.js'
+import { ownerSemanticRouteInput, parseOwnerSemanticRoute, resolveOwnerReadIntent, ownerReadScopeFingerprint, ownerRouteUsesIntake, ownerRouteUsesRead, type OwnerSemanticRoute } from './owner-semantic-route.js'
+import { PERSONAL_ASSISTANT_PROMPTS } from './generated/personal-assistant-prompts.js'
 export { reconcileChat } from './chat-reconciliation.js'
 
 // Local model protocol: validated JSON, no model-side tools or business authority.
@@ -163,18 +165,20 @@ function ordinaryOwnerPrompt(s: ChatService, group: Conversation, turn: AgentTur
   const query = currentTurnText(s, turn.id)
   const personal = personalMemoryContext(s, agent, group, query, semanticRoute?.relevantMemoryIds)
   const preferences: Array<(typeof personal.records)[number]> = []
+  let previousReadScope = semanticRoute?.usePreviousReadScope && ownerRouteUsesRead(semanticRoute) ? ownerPreviousReadScope(s,group,turn,input) : []
   const addressPreference = personal.records.find(record => preferenceTopicKey(record.topic) === '称呼')
   let addressPreferenceOmitted = personal.addressPreferenceOmitted || !!addressPreference
   const senderIds = [s.human().id, agent.id]
-  const readOverhead = (semanticRoute ? ['read', 'library'].includes(semanticRoute.kind) : rules && wantsOwnerRead(query)) ? ownerReadProtocolOverhead({provider}) : 0
+  const readOverhead = (semanticRoute ? ownerRouteUsesRead(semanticRoute) : rules && wantsOwnerRead(query)) ? ownerReadProtocolOverhead({provider}) : 0
   const legacySystem = (readOverhead ? ownerReadCompactChatSystem : dailyChatSystem) + '\n' + conversationDialoguePolicy.owner + (rules ? '\n' + rules : '')
   let system = rules ? ownerAssistantSystem(rules) : legacySystem
   let mode: 'owner_v1' | 'owner_legacy' = rules ? 'owner_v1' : 'owner_legacy'
   const activeSystem = () => system + (mode === 'owner_legacy' && addressPreferenceOmitted ? neutralAddressSystem : '')
   const serialize = () => JSON.stringify({
     currentRequest: { messageIds: currentIds }, requestedAgent, senderIds,
-    ...(semanticRoute?.query && ['read','library'].includes(semanticRoute.kind) ? { suggestedSearchQuery: semanticRoute.query } : {}),
+    ...(semanticRoute?.query && ownerRouteUsesRead(semanticRoute) ? { suggestedSearchQuery: semanticRoute.query } : {}),
     ...(semanticRoute?.kind==='read'&&semanticRoute.taskSearchScope ? { taskSearchScope: semanticRoute.taskSearchScope } : {}),
+    ...(previousReadScope.length?{previousReadScope}:{}),
     messageColumns: ['id', 'origin', 'sender', 'text'],
     messages: messages.map(message => [required.has(message.id) ? message.id : null, message.origin,
       message.senderContactId ? senderIds.indexOf(message.senderContactId) : null, message.text]),
@@ -188,6 +192,16 @@ function ordinaryOwnerPrompt(s: ChatService, group: Conversation, turn: AgentTur
     system = legacySystem
     mode = 'owner_legacy'
   }
+  if (readOverhead && !fits(serialize())) {
+    // Preserve the owner's request and the complete read protocol before
+    // allocating optional descriptive persona context in a constrained turn.
+    for (const key of Object.keys(requestedAgent.profile)) {
+      if (key !== 'role') delete requestedAgent.profile[key]
+    }
+  }
+  // Previous read IDs and query are hints subject to the same budget as
+  // optional context. A fresh read is still needed for current authority.
+  if (previousReadScope.length && !fits(serialize())) previousReadScope = []
   // A saved form of address takes precedence over extra persona examples.
   // If it cannot fit intact, retain the omission signal instead of reverting
   // to a contradictory default address.
@@ -255,8 +269,9 @@ type LiteratureJob = {
   translation?: ReturnType<typeof arxivTranslation>
 }
 
-type SemanticRouteJob = NonNullable<ReturnType<typeof ownerSemanticRouteInput>> & {
+type SemanticRouteJob = Extract<NonNullable<ReturnType<typeof ownerSemanticRouteInput>>, {modelInput:ModelInput}> & {
   kind: 'semantic_route'; id: string; ownerId: string; fence: number; continuous: boolean; credential: { apiKey: string }
+  budget: TurnInput['budget']
 }
 type Usage = z.infer<typeof ModelUsage>
 function modelUsage(result: ModelResult): Usage {
@@ -376,6 +391,8 @@ export class ChatWorker {
       const result = await Promise.race([this.semanticCall!(job.modelInput, controller.signal, job.credential), expired])
       if (!ModelUsage.safeParse({inputTokens:result.inputTokens,outputTokens:result.outputTokens,elapsedMs:result.elapsedMs,cost:null,currency:null}).success)
         return { text: '', failure: 'MODEL_FAILED', inputTokens: null, outputTokens: null, elapsedMs: Date.now() - started }
+      if (result.outputTokens !== null && result.outputTokens > job.modelInput.maxTokens)
+        return { ...result, text: '', failure: 'OUTPUT_LIMIT', elapsedMs: Math.max(result.elapsedMs, Date.now() - started) }
       return { ...result, elapsedMs: Math.max(result.elapsedMs, Date.now() - started) }
     } catch { return { text: '', failure: 'MODEL_FAILED', inputTokens: null, outputTokens: null, elapsedMs: Date.now() - started } }
     finally { unregister(); clearInterval(lease); if (timeout) clearTimeout(timeout) }
@@ -437,6 +454,13 @@ export class ChatWorker {
       if (!routePhase && this.semanticCall) {
         const selected = personalModelRuntime(this.db, s.c.actor, this.config)
         const routing = selected.enabled && selected.provider === 'deepseek' ? ownerSemanticRouteInput(s, turn, group, input, selected.model) : undefined
+        if (routing?.failure) {
+          input.ownerSemanticRouteDiagnostic = { status: 'failed', inputTokens: 0, outputTokens: 0, elapsedMs: 0 }
+          this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input), turn.id)
+          turn.status = 'failed'; turn.failure = routing.failure; turn.version++; turn.updatedAt = instant(); s.saveTurn(turn)
+          finishedLocally = true
+          return null
+        }
         if (routing) {
           let credential: { apiKey: string }
           try { credential = { apiKey: personalModelKey(this.db, s.c.actor, this.config) } }
@@ -451,16 +475,26 @@ export class ChatWorker {
           turn.status = 'running'; turn.version++; turn.updatedAt = instant(); s.saveTurn(turn)
           this.db.prepare('UPDATE chat_turns SET fence=?,lease_owner=?,lease_until=? WHERE id=?').run(fence, this.owner, Date.now() + 15000, turn.id)
           this.db.prepare('INSERT INTO chat_attempts VALUES (?,?,?,NULL)').run(turn.id, row.root_id!, instant())
-          return { ...routing, kind: 'semantic_route' as const, id: turn.id, ownerId: String(row.owner_id), fence, continuous: !!input.continuous, credential }
+          return { ...routing, kind: 'semantic_route' as const, id: turn.id, ownerId: String(row.owner_id), fence, continuous: !!input.continuous, credential, budget: input.budget }
         }
       }
       const originalBudget = input.budget
+      // Classifier metadata is already limited to currently authorized files.
+      // The execution path reauthorizes the selected original before reading.
+      const selectedFileId=routePhase&&input.semanticFileDelegation&&(input.fileDocument?.metadata.messageId??input.delegationSelection?.messageId??routePhase.route.fileMessageId)
+      const authorizedFileRead=!!(selectedFileId&&routePhase?.job.fileIds.includes(selectedFileId))
+      const requiresOwnerTaskRead = !!(routePhase?.valid && resolveOwnerReadIntent(routePhase.route, workbenchText, authorizedFileRead))
       let dispatched = false
       try {
       if (routePhase) {
         const { result, usage, valid, route } = routePhase
+        if (routePhase.job.previousReadScopeFingerprint &&
+            routePhase.job.previousReadScopeFingerprint !== ownerReadScopeFingerprint(ownerPreviousReadScope(s,group,turn,input))) {
+          turn.status='failed';turn.failure='INPUT_CHANGED';turn.usage=usage;turn.version++;turn.updatedAt=instant();s.saveTurn(turn)
+          return null
+        }
         const usedTokens = usage.inputTokens === null || usage.outputTokens === null ? null : usage.inputTokens + usage.outputTokens
-        const failed = !!result.failure || usedTokens === null || result.outputTokens! > routePhase.job.modelInput.maxTokens
+        const failed = !!result.failure || usedTokens === null
         input.ownerSemanticRouteDiagnostic = { status: failed ? 'failed' : valid ? 'routed' : 'invalid', kind: route.kind, ...(route.taskSearchScope?{taskSearchScope:route.taskSearchScope}:{}),
           inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, elapsedMs: usage.elapsedMs }
         this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input), turn.id)
@@ -489,11 +523,64 @@ export class ChatWorker {
       }
       const consultation = input.consultationVersion !== undefined
       const semanticRoute = routePhase?.route
+      if(input.semanticFileDelegation && semanticRoute){
+        const original=s.projectedMessage(turn.inputMessageId)
+        const explicitFile=input.fileDocument?.metadata.messageId??input.delegationSelection?.messageId
+        const chosenFile=explicitFile??semanticRoute.fileMessageId
+        const replyTo=this.db.prepare('SELECT reply_to_id FROM chat_message_relations WHERE message_id=?').get(original.id)?.reply_to_id
+        const selectedDialogue=semanticRoute.fileSource==='prior_reply'&&semanticRoute.relevantDialogueIds?.length===1?semanticRoute.relevantDialogueIds[0]:undefined
+        const replyId=typeof replyTo==='string'?replyTo:selectedDialogue
+        const selectedFile=chosenFile&&s.fileDocumentForMessage(chosenFile,group.id)?chosenFile:undefined
+        const selectedPages=input.delegationSelection?.messageId===selectedFile?input.delegationSelection?.pageNumbers:undefined
+        if(explicitFile&&semanticRoute.fileMessageId&&explicitFile!==semanticRoute.fileMessageId){
+          turn.status='failed';turn.failure='INVALID_MODEL_OUTPUT';turn.usage=routePhase!.usage;turn.version++;turn.updatedAt=instant();s.saveTurn(turn)
+          return null
+        }
+        if(chosenFile&&!selectedFile){
+          turn.status='failed';turn.failure='INPUT_CHANGED';turn.usage=routePhase!.usage;turn.version++;turn.updatedAt=instant();s.saveTurn(turn)
+          return null
+        }
+        if(semanticRoute.sourceName && !workbenchText.toLocaleLowerCase().includes(semanticRoute.sourceName.toLocaleLowerCase()) &&
+          (!selectedFile||s.fileDocument(selectedFile,group.id).metadata.filename.normalize('NFC').toLowerCase()!==semanticRoute.sourceName.normalize('NFC').toLowerCase())){
+          turn.status='failed';turn.failure='INVALID_MODEL_OUTPUT';turn.usage=routePhase!.usage;turn.version++;turn.updatedAt=instant();s.saveTurn(turn)
+          return null
+        }
+        if(semanticRoute.kind==='file' && semanticRoute.fileUsage!=='read'){
+          if(!semanticRoute.evidence || !ownerSemanticCommissionEvidence(s,group,turn,input,semanticRoute.evidence)){
+            turn.status='failed';turn.failure='INVALID_MODEL_OUTPUT';turn.usage=routePhase!.usage;turn.version++;turn.updatedAt=instant();s.saveTurn(turn)
+            return null
+          }
+          const attachment=input.fileDocument?.metadata
+          const answer=semanticRoute.fileUsage==='workspace'
+            ? assistantWorkspaceChat(s,original,turn.agentContactId,replyId,selectedFile,()=>turn,false,semanticRoute.workspaceKind??'document')
+            : assistantFileDelegationChat(s,original,turn.agentContactId,{semanticIntent:semanticRoute,semanticAuthorityMessageIds:input.continuous?.messageIds??[original.id],selectedFile,selectedPages,
+                ...(replyId?{replyTo:replyId}:{}),...(attachment?{attached:{filename:attachment.filename,withoutText:false}}:{})},()=>turn)
+          if(answer?.taskId)turn.assistantReceipt={kind:'work_task',taskId:answer.taskId,conversationId:group.id,status:'ready'}
+          const message=s.message(group.id,{senderContactId:turn.agentContactId,origin:'service',text:answer?.response??'请明确要处理的文件和交付要求。',mentions:[],resources:[],actionIds:[],turnId:turn.id})
+          turn.status='succeeded';turn.failure=null;turn.outputMessageId=message.id;turn.usage=routePhase!.usage;turn.version++;turn.updatedAt=instant();s.saveTurn(turn)
+          return null
+        }
+        if(semanticRoute.fileUsage==='read'&&!selectedFile){
+          const message=s.message(group.id,{senderContactId:turn.agentContactId,origin:'service',text:'这次要阅读哪份文件？请发来或引用你要用的原件。',mentions:[],resources:[],actionIds:[],turnId:turn.id})
+          turn.status='succeeded';turn.failure=null;turn.outputMessageId=message.id;turn.usage=routePhase!.usage;turn.version++;turn.updatedAt=instant();s.saveTurn(turn)
+          return null
+        }
+        if((semanticRoute.fileUsage==='read' || semanticRoute.kind==='collaborate' && semanticRoute.fileSource==='attachment') && selectedFile){
+          const document=s.fileDocument(selectedFile,group.id)
+          const requested=selectedPages??pageNumbersFromQuestion(workbenchText)
+          if(requested.some(n=>!document.pages.some(page=>page.pageNumber===n)))throw new ApiError('FILE_PAGE_UNAVAILABLE')
+          input.fileSource={messageId:selectedFile,...(requested.length?{pageNumbers:[...new Set(requested)]}:{})}
+          input.fileRead=fileReadMetadata(document)
+          input.workbenchReviewSource=selectedFile
+        }else{
+          delete input.fileSource;delete input.fileRead;delete input.workbenchReviewSource
+        }
+      }
       if (semanticRoute && ['continue', 'stop'].includes(semanticRoute.kind)) {
         const continuation = semanticAssistantContinuation(s, group, turn, input, semanticRoute)
-        if (continuation) {
+        if (continuation || semanticRoute.continuationIds) {
           this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input), turn.id)
-          const message = s.message(group.id, { senderContactId: turn.agentContactId, origin: 'service', text: continuation.text, mentions: [], resources: [], actionIds: [], turnId: turn.id })
+          const message = s.message(group.id, { senderContactId: turn.agentContactId, origin: 'service', text: continuation?.text ?? '这次没有定位到可确认的原记录。可以补充名称或引用原来的消息。', mentions: [], resources: [], actionIds: [], turnId: turn.id })
           turn.status = 'succeeded'; turn.failure = null; turn.outputMessageId = message.id; turn.usage = routePhase!.usage; turn.version++; turn.updatedAt = instant(); s.saveTurn(turn)
           return null
         }
@@ -503,8 +590,10 @@ export class ChatWorker {
         delete input.assistantMode
         delete input.personalAssistant
       }
-      const workbenchRequest = workbenchText && (semanticRoute ? semanticRoute.kind === 'file' : !explicitTodoDestination(workbenchText)) && (!input.personalFileDelegation || usesFileCollaborationPath(workbenchText))
-        ? workbenchArtifactRequest(workbenchText) : undefined
+      const workbenchRequest = semanticRoute ? (semanticRoute.kind==='file' && !input.personalFileDelegation || semanticRoute.kind==='collaborate' && !!semanticRoute.format && ['create','revise'].includes(semanticRoute.fileUsage??''))
+        ? {format:semanticRoute.format==='html'?null:semanticRoute.format??null} : undefined
+        : workbenchText && !explicitTodoDestination(workbenchText) && (!input.personalFileDelegation || usesFileCollaborationPath(workbenchText))
+          ? workbenchArtifactRequest(workbenchText) : undefined
       const treeAgent = input.assistantProjectEntry && (semanticRoute ? semanticRoute.kind === 'tree' : teamTreeRequest(workbenchText)) ? s.joinedAgent(group, turn.agentContactId) : undefined
       const treeRequest = !!(treeAgent && group.kind === 'personal' && group.ownerMemberId === s.c.actor.id &&
         treeAgent.identity.kind === 'personal_agent' && treeAgent.identity.ownerMemberId === s.c.actor.id &&
@@ -561,10 +650,9 @@ export class ChatWorker {
       let ownerLibrary: AgentResearchContext | undefined
       if (ownerDialogue) {
         const current = workbenchText || currentTurnText(s, turn.id)
-        const requestsSticker = /(?:发|来|给)(?:我|个|张|一张|一个|一枚)*[^。！？\n]{0,10}(?:表情包?|贴纸)|\b(?:send|show)\b[^.!?\n]{0,30}\bsticker\b/iu.test(current)
+        const requestsSticker = !semanticRoute && /(?:发|来|给)(?:我|个|张|一张|一个|一枚)*[^。！？\n]{0,10}(?:表情包?|贴纸)|\b(?:send|show)\b[^.!?\n]{0,30}\bsticker\b/iu.test(current)
         if (input.pageContext || workbenchRequest || input.pendingHtmlEdit || input.pendingFileDelegation) ownerFallback = 'legacy_context'
-        else if (semanticRoute?.kind === 'todo' || semanticRoute?.kind === 'file' || semanticRoute?.kind === 'collaborate') ownerFallback = 'legacy_intake'
-        else if (semanticRoute?.kind === 'chat' && requestsSticker) ownerFallback = 'legacy_intake'
+        else if (semanticRoute && ownerRouteUsesIntake(semanticRoute)) ownerFallback = 'legacy_intake'
         else if (input.ordinaryOwnerPrompt || semanticRoute) {
           ordinary = ordinaryOwnerPrompt(s, group, turn, input, conversationRules?.text, this.clock(),selected.provider,semanticRoute)
           if (ordinary.mode === 'owner_legacy') ownerFallback = conversationRules?.text ? 'budget' : 'rules_disabled'
@@ -586,7 +674,8 @@ export class ChatWorker {
           }
         }
       }
-      const allProjectSources=!treeContext&&!ordinary&&input.assistantProjectEntry?assistantProjectEntrySources(s,turn,input):undefined
+      const projectIntake = !semanticRoute || coordinateMode || !!workbenchRequest
+      const allProjectSources=!treeContext&&!ordinary&&input.assistantProjectEntry&&projectIntake?assistantProjectEntrySources(s,turn,input,semanticRoute?semanticRoute.agentIds??[]:undefined):undefined
       if(allProjectSources && semanticRoute?.relevantDialogueIds){
         const allowed = new Set([...(input.continuous?.messageIds??[turn.inputMessageId]),...semanticRoute.relevantDialogueIds])
         allProjectSources.messages = allProjectSources.messages.filter(message=>allowed.has(message.id))
@@ -662,22 +751,19 @@ export class ChatWorker {
         let layers:DialogueLayers={messages:[],notes:{method:'source_quotes',scope:'current_conversation',summary:[],recalled:[]},tasks:[]}
         system=personalAssistantSystem+'\n'+conversationDialoguePolicy.owner+(personal.addressPreferenceOmitted?neutralAddressSystem:'')
         if(input.assistantProjectEntry)system+='\n'+assistantProjectCompactSystem+(complex?'\n'+assistantTeamProposalSystem:'')
+        if(workbenchRequest) system+='\n'+assistantWorkbenchProjectSystem
         system+=rulesSuffix
         const baseSystem=system,contextSystem=(selection:DialogueLayers)=>baseSystem+projectDecisionSuffix()+(selection.notes.summary.length||selection.notes.recalled.length||selection.tasks.length?'\n'+dialogueContextSystem:'')
         system=contextSystem(layers)
-        const candidates=rankedAssistantCandidates(s,current),shown:typeof candidates=[]
-        if (semanticRoute?.agentIds?.length) {
-          const preferred = new Set(semanticRoute.agentIds)
-          candidates.sort((left,right)=>Number(preferred.has(right.id))-Number(preferred.has(left.id)))
-        }
-        const collaboratingAgents=complex?assistantTeamAgents(s):[]
+        const candidates=semanticRoute?assistantCandidates(s).filter(candidate=>semanticRoute.agentIds?.includes(candidate.id)):rankedAssistantCandidates(s,current),shown:typeof candidates=[]
+        const collaboratingAgents=complex?assistantTeamAgents(s).filter(candidate=>!semanticRoute||semanticRoute.agentIds?.includes(candidate.id)):[]
         shownTeamAgentIds=collaboratingAgents.map(agent=>agent.id)
         const profile=modelAgentProfile(agentContext.agent,true)
         // Preference applicability and provenance are already checked by the
         // service; the compact route needs their full wording, topics and IDs.
         const preferences=personal.records.map(({id,topic,content})=>({id,topic,content}))
         const compactSources=()=>projectSources&&Object.fromEntries(Object.entries(projectSources).filter(([key,value])=>key==='messages'||!Array.isArray(value)||value.length))
-        const serialize=(selection=layers)=>JSON.stringify({currentRequest:current,...(input.assistantProjectEntry?{projectEntrySources:compactSources()}:{}),requestedAgent:{id:agentContext.agent.id,displayName:agentContext.agent.displayName,profile:Object.fromEntries(Object.entries(profile).filter(([key,value])=>key!=='version'&&value!==''))},...(preferences.length?{personalMemories:preferences}:{}),...(personal.omitted?{personalMemoriesOmitted:true}:{}),...(personal.addressPreferenceOmitted?{addressPreferenceOmitted:true}:{}),...(agentContext.memories.length?{memories:agentContext.memories}:{}),localSpecialists:shown,...(shown.length<candidates.length?{specialistsOmitted:true}:{}),...(complex?{labId:s.c.actor.labId,collaboratingHumans:assistantPeople(s),collaboratingAgents}:{}),...(selection.messages.some(m=>!required.has(m.id))?{recentDialogue:selection.messages.filter(m=>!required.has(m.id))}:{}),...(selection.notes.summary.length||selection.notes.recalled.length?{dialogueContext:selection.notes}:{}),...(selection.tasks.length?{taskState:selection.tasks.map(t=>t.value)}:{})})
+        const serialize=(selection=layers)=>JSON.stringify({currentRequest:current,...(workbenchRequest?{workbenchRequest}:{}),...(input.assistantProjectEntry?{projectEntrySources:compactSources()}:{}),requestedAgent:{id:agentContext.agent.id,displayName:agentContext.agent.displayName,profile:Object.fromEntries(Object.entries(profile).filter(([key,value])=>key!=='version'&&value!==''))},...(preferences.length?{personalMemories:preferences}:{}),...(personal.omitted?{personalMemoriesOmitted:true}:{}),...(personal.addressPreferenceOmitted?{addressPreferenceOmitted:true}:{}),...(agentContext.memories.length?{memories:agentContext.memories}:{}),localSpecialists:shown,...(shown.length<candidates.length?{specialistsOmitted:true}:{}),...(complex?{labId:s.c.actor.labId,collaboratingHumans:assistantPeople(s),collaboratingAgents}:{}),...(selection.messages.some(m=>!required.has(m.id))?{recentDialogue:selection.messages.filter(m=>!required.has(m.id))}:{}),...(selection.notes.summary.length||selection.notes.recalled.length?{dialogueContext:selection.notes}:{}),...(selection.tasks.length?{taskState:selection.tasks.map(t=>t.value)}:{})})
         prompt=serialize()
         const replyReserve=chatReplyTokenReserve(system,prompt,input.budget.maxTokens)
         for(const candidate of candidates){if(shown.length>=3)break;shown.push(candidate);const trial=serialize();if(input.budget.maxTokens-chatInputTokenBound(system,trial)>=replyReserve)prompt=trial;else shown.pop()}
@@ -742,7 +828,7 @@ export class ChatWorker {
       // Per-turn capabilities are confined to the corresponding legacy route.
       system=''
       if(input.scheduledFollowupId)system+='\nThe latest service message is an explicitly owner-authorized scheduled instruction. Execute that instruction within the provided conversation text only, and return the result conversationally. It does not grant web browsing, tools, filesystem access, business mutations, contact creation, or further scheduling. State any missing inputs/access plainly; never claim to have performed actions outside this scope.'
-      if(input.assistantProjectEntry)system+='\n'+(input.fileSource?assistantProjectCompactSystem:assistantProjectSystem)+'\n'+assistantTeamProposalSystem
+      if(input.assistantProjectEntry&&projectIntake)system+='\n'+(input.fileSource?assistantProjectCompactSystem:assistantProjectSystem)+(!semanticRoute?'\n'+assistantTeamProposalSystem:'')
       if(input.personalFileDelegation&&!input.continuous?.structuredSuppressed&&!workbenchRequest&&(!semanticRoute||semanticRoute.kind==='file'))system+='\n'+fileDelegationSystem
       if (semanticRoute?.kind === 'file' && semanticRoute.format && !workbenchRequest)
         system += `\nEarlier interpretation suggested ${semanticRoute.format.toUpperCase()} as the requested file format. Verify against the current quoted owner instruction. If unclear, return null for format.`
@@ -753,8 +839,8 @@ export class ChatWorker {
       const page = input.pageContext
       // File jobs take reacquired references. Their planner never sees page snippets.
       const pageEvidence = page && !workbenchRequest ? assistantPageEvidence(s, page, question) : []
-      const library = pageEvidence.length || workbenchRequest ? undefined : ownerLibrary ?? retrieveResearchContext(s, input, question)
-      assistantStickers=Boolean(input.assistantProjectEntry&&input.dailyChat&&!input.workTaskId&&!input.scheduledFollowupId&&!input.fileSource&&!input.context.length&&!library&&!page&&!workbenchRequest)
+      const library = pageEvidence.length || workbenchRequest || semanticRoute && semanticRoute.kind!=='library' ? undefined : ownerLibrary ?? retrieveResearchContext(s, input, question)
+      assistantStickers=Boolean(input.assistantProjectEntry&&input.dailyChat&&!input.workTaskId&&!input.scheduledFollowupId&&!input.fileSource&&!input.context.length&&!library&&!page&&!workbenchRequest&&(!semanticRoute||semanticRoute.kind==='sticker'))
       let libraryExcerpts:AgentResearchContext['excerpts']=[]
       if(library)system+='\n'+researchLibrarySystem
       let pageExcerpts: ReturnType<typeof assistantPageEvidence> = []
@@ -977,7 +1063,8 @@ export class ChatWorker {
           if(input.projectEntryInventory)input.projectEntryInventory.expandedRoleProfile=true
         }
       }
-      const readEligible=!!ordinary&&(semanticRoute ? ['read','library'].includes(semanticRoute.kind) : !!conversationRules?.text&&wantsOwnerRead(currentTurnText(s,turn.id)))
+      const readEligible=!!ordinary&&(semanticRoute ? ownerRouteUsesRead(semanticRoute) : !!conversationRules?.text&&wantsOwnerRead(currentTurnText(s,turn.id)))
+      const requiresTaskRead=readEligible&&(semanticRoute?requiresOwnerTaskRead:resolveOwnerReadIntent(undefined,currentTurnText(s,turn.id)))
       const inputTokenBound=chatInputTokenBound(system,prompt)+(readEligible?ownerReadProtocolOverhead(selected):0),remainingOutput=input.budget.maxTokens-inputTokenBound
       const missingTodoProtocol=todoProtocolRequired&&!input.personalTodos
       const admitted=!missingTodoProtocol && prompt.length <= (input.skill?256000:100000) && remainingOutput>=(readEligible?128:input.intakeOutputLimitRecovery?1024:64)
@@ -998,7 +1085,7 @@ export class ChatWorker {
       input.modelInputDiagnostic={budgetMaxTokens:input.budget.maxTokens,inputTokenBound,maxOutputTokens:admitted?Math.min(4096,remainingOutput):0,admitted}
       this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input),turn.id)
       if (!admitted) {
-        turn.status = 'failed'; turn.failure = 'BUDGET_EXCEEDED'; turn.version++; turn.updatedAt = instant(); s.saveTurn(turn); return null
+        turn.status = 'failed'; turn.failure = 'BUDGET_EXCEEDED'; if(routePhase) turn.usage = routePhase.usage; turn.version++; turn.updatedAt = instant(); s.saveTurn(turn); return null
       }
       let apiKey: string
       try {
@@ -1015,7 +1102,7 @@ export class ChatWorker {
       // Bounded file/project text work needs visible output: provider-default
       // reasoning can otherwise consume the entire 4096-token output cap.
       dispatched = true
-      return { kind: 'model' as const, id: turn.id, conversationId: group.id, ownerId: String(row.owner_id), fence, input,semanticRoute,readEligible,assistantStickers,workbenchRequest,shownTeamAgentIds,todoOnly,treeContext,promptMode:todoOnly?'owner_legacy' as const:promptMode,ownerFallback:todoOnly?'todo':ownerFallback,externalEndpoint:external?.endpoint, modelInput: { provider:selected.provider,...(selected.provider==='deepseek'&&input.dailyChat&&(input.fileSource||input.projectExecution||input.intakeOutputLimitRecovery||workbenchRequest||todoOnly||treeContext||semanticRoute&&['todo','file','tree','collaborate'].includes(semanticRoute.kind))?{reasoningEffort:'off' as const}:{}),system, prompt, model:external?.model??selected.model, maxTokens: Math.min(4096,remainingOutput), timeoutMs: input.budget.maxSeconds * 1000 }, credential: { apiKey } }
+      return { kind: 'model' as const, id: turn.id, conversationId: group.id, ownerId: String(row.owner_id), fence, input,semanticRoute,readEligible,requiresTaskRead,assistantStickers,workbenchRequest,shownTeamAgentIds,todoOnly,treeContext,promptMode:todoOnly?'owner_legacy' as const:promptMode,ownerFallback:todoOnly?'todo':ownerFallback,externalEndpoint:external?.endpoint, modelInput: { provider:selected.provider,...(selected.provider==='deepseek'&&input.dailyChat&&(input.fileSource||input.projectExecution||input.intakeOutputLimitRecovery||workbenchRequest||todoOnly||treeContext||semanticRoute&&['todo','file','tree','collaborate'].includes(semanticRoute.kind))?{reasoningEffort:'off' as const}:{}),system, prompt, model:external?.model??selected.model, maxTokens: Math.min(4096,remainingOutput), timeoutMs: input.budget.maxSeconds * 1000 }, credential: { apiKey } }
       } finally {
         if (routePhase) {
           this.db.prepare("UPDATE chat_turns SET request_json=json_set(request_json,'$.budget',json(?)) WHERE id=?").run(JSON.stringify(originalBudget), turn.id)
@@ -1032,8 +1119,39 @@ export class ChatWorker {
     })
     if (!job) return finishedLocally
     if (job.kind === 'semantic_route') {
-      const result = await this.classifyOwnerRoute(job)
-      const proposed = parseOwnerSemanticRoute(result, job.agentIds, job.dialogueIds, job.memoryIds, !!job.activeTopicSnapshot)
+      const routingJob = job
+      let result = await this.classifyOwnerRoute(routingJob)
+      let usage = modelUsage(result)
+      const parse = (value: ModelResult) => value.failure ? undefined : parseOwnerSemanticRoute(value, routingJob.agentIds, routingJob.dialogueIds, routingJob.memoryIds, !!routingJob.activeTopicSnapshot, routingJob.fileIds, routingJob.continuationIds, !!routingJob.previousReadScopeFingerprint)
+      let proposed = parse(result)
+      // A malformed classification receives one retry with the same lossless
+      // current request and candidate set. Never retry an uncertain model
+      // call, or spend budget reserved for the answer on a format correction.
+      if (!proposed && !result.failure && usage.inputTokens !== null && usage.outputTokens !== null) {
+        const system = routingJob.modelInput.system + '\n' + PERSONAL_ASSISTANT_PROMPTS.routeRetry
+        const remaining = routingJob.budget.maxTokens - usage.inputTokens - usage.outputTokens
+        const timeoutMs = Math.min(routingJob.modelInput.timeoutMs, routingJob.budget.maxSeconds * 1000 - usage.elapsedMs - 5000)
+        if (timeoutMs > 0 && remaining >= chatInputTokenBound(system, routingJob.modelInput.prompt) + routingJob.modelInput.maxTokens + 1200) {
+          const authorized = await waitForWorkerDatabase(() => transaction(this.db, () => {
+            this.db.prepare('UPDATE chat_attempts SET usage_json=? WHERE turn_id=?').run(JSON.stringify(usage), routingJob.id)
+            reconcileChat(this.db, this.config)
+            const row = this.db.prepare("SELECT * FROM chat_turns WHERE id=? AND status='running' AND fence=? AND lease_owner=?").get(routingJob.id,routingJob.fence,this.owner)
+            if (!row) return false
+            try {
+              const s=service(this.db,routingJob.ownerId,this.config,routingJob.id), {group,turn,input}=s.checkTurnInputRow(row)
+              if(routingJob.previousReadScopeFingerprint && routingJob.previousReadScopeFingerprint!==ownerReadScopeFingerprint(ownerPreviousReadScope(s,group,turn,input)))return false
+            }
+            catch (error) { if (error instanceof ApiError) return false; throw error }
+            this.db.prepare('UPDATE chat_attempts SET usage_json=NULL WHERE turn_id=?').run(routingJob.id)
+            return true
+          }))
+          if (authorized) {
+            result = await this.classifyOwnerRoute({ ...routingJob, modelInput: { ...routingJob.modelInput, system, timeoutMs } })
+            usage = combinedUsage(usage, modelUsage(result))
+            proposed = parse(result)
+          }
+        }
+      }
       if (proposed && ['chat','read','library','continue','stop'].includes(proposed.kind)) {
         // Older classifier responses may omit the new selection fields. A
         // plain answer/read then receives only current input and standing
@@ -1042,7 +1160,7 @@ export class ChatWorker {
         proposed.relevantMemoryIds ??= []
         proposed.useActiveTopic ??= false
       }
-      routePhase = { job, result, usage: modelUsage(result), route: proposed ?? { kind: 'chat' }, valid: !!proposed }
+      routePhase = { job, result, usage, route: proposed ?? { kind: 'chat' }, valid: !!proposed }
       try { job = await waitForWorkerDatabase(claim) }
       catch (error) {
         // Claim preparation may fail before dispatch; the completed classifier
@@ -1098,7 +1216,7 @@ export class ChatWorker {
     const activity = (input: TurnInput, activity:AgentTurnActivity) => {
       input.ownerReadProgress={activity,revision:(input.ownerReadProgress?.revision??0)+1,updatedAt:instant()}
     }
-    const multiRead = () => !ownerReadLoopFits(job.modelInput,job.input.budget) ? Promise.resolve<ModelResult>({ text:'',failure:'OUTPUT_LIMIT',inputTokens:0,outputTokens:0,elapsedMs:0,ownerReadOutcome:{status:'incomplete',reads:0,reason:'budget'} }) : runOwnerReadLoop({initial:job.modelInput,budget:job.input.budget,credential:job.credential,call:this.call,signal:controller.signal,taskSearchScope:job.semanticRoute?.kind==='read'?job.semanticRoute.taskSearchScope:undefined,
+    const multiRead = () => !ownerReadLoopFits(job.modelInput,job.input.budget) ? Promise.resolve<ModelResult>({ text:'',failure:'OUTPUT_LIMIT',inputTokens:0,outputTokens:0,elapsedMs:0,ownerReadOutcome:{status:'incomplete',reads:0,reason:'budget'} }) : runOwnerReadLoop({initial:job.modelInput,budget:job.input.budget,credential:job.credential,call:this.call,signal:controller.signal,taskSearchScope:job.semanticRoute?.kind==='read'?job.semanticRoute.taskSearchScope:undefined,requiredTaskRead:job.requiresTaskRead,
       authorize:()=>ownerReadTransaction(()=>{liveOwnerRead()}),
       activity:value=>ownerReadTransaction(()=>{const {input}=liveOwnerRead();activity(input,value);this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input),job.id)}),
       read:(request,value)=>ownerReadTransaction(()=>{
@@ -1151,7 +1269,7 @@ export class ChatWorker {
         const reason=result.ownerReadOutcome.reason
         turn.status='failed'
         turn.failure=reason==='budget'||result.failure==='OUTPUT_LIMIT'?'BUDGET_EXCEEDED':
-          reason==='repeated_read'||reason==='read_limit'||reason==='invalid_output'?'INVALID_MODEL_OUTPUT':
+          reason==='repeated_read'||reason==='read_limit'||reason==='invalid_output'||reason==='missing_task_read'?'INVALID_MODEL_OUTPUT':
           reason==='authorization_failure'?'AUTHORITY_CHANGED':'MODEL_FAILED'
         diagnostic('owner_read_incomplete')
       }
@@ -1218,6 +1336,7 @@ export class ChatWorker {
           const todoProposal = projectOutput?.kind === 'personal_todo'
           const coordinated=!fileProposal&&!todoProposal&&(['project','project_decision','reply','team','collaborate','delegate'].includes(projectOutput?.kind??'')||job.input.assistantMode==='coordinate'&&!job.todoOnly||job.semanticRoute?.kind==='collaborate')?PersonalAssistantOutput.parse(JSON.parse(result.text)):null
           const authorizes=(evidence:string,provenanceOnly=false)=>!job.todoOnly&&ownerIntakeEvidence(s,group,turn,job.input,evidence,provenanceOnly)
+          const semanticCommission=()=>!!job.semanticRoute?.evidence&&ownerSemanticCommissionEvidence(s,group,turn,job.input,job.semanticRoute.evidence)
           const ownerText=()=>currentTurnText(s,turn.id)
           const legacyTeam=()=>!job.semanticRoute&&job.input.assistantMode==='coordinate'&&assistantComplexRequest(ownerText())&&authorizes(ownerText())
           const delegationAuthority=(evidence?:string)=>evidence ? authorizes(evidence) :
@@ -1230,6 +1349,7 @@ export class ChatWorker {
           if (job.semanticRoute?.kind === 'todo' && coordinated && coordinated.kind!=='reply') throw new Error('INVALID_MODEL_OUTPUT')
           if (job.semanticRoute?.kind === 'file' && coordinated && coordinated.kind!=='reply' && !artifact) throw new Error('INVALID_MODEL_OUTPUT')
           if (job.semanticRoute && !['todo','file','collaborate'].includes(job.semanticRoute.kind) && coordinated && coordinated.kind!=='reply') throw new Error('INVALID_MODEL_OUTPUT')
+          if(job.semanticRoute&&['file','collaborate'].includes(job.semanticRoute.kind)&&coordinated&&coordinated.kind!=='reply'&&!semanticCommission())throw new Error('INVALID_MODEL_OUTPUT')
           if (todoProposal && job.input.personalTodos) {
             const output = PersonalTodoOutput.parse(projectOutput)
             outputStage = 'persistence'
@@ -1252,7 +1372,7 @@ export class ChatWorker {
             const attached = job.input.fileDocument?.metadata
             const explicitProposal = proposal.success && permitsFileDelegationProposal(ownerText, proposal.data.evidence,
               proposal.data.source !== 'none' && !!(selected || attached || typeof replyTo === 'string' && s.fileDocumentForMessage(replyTo, group.id)))
-            const semanticProposal = proposal.success && job.semanticRoute?.kind === 'file' &&
+            const semanticProposal = proposal.success && job.semanticRoute?.kind === 'file' && semanticCommission() &&
               (proposal.data.evidence === ownerText.trim() || proposal.data.evidence === unquotedOwnerText(ownerText,true)) &&
               authorizes(proposal.data.evidence,true)
             const proposedFile = proposal.success && !explicitProposal && semanticProposal && job.semanticRoute?.format
@@ -1260,7 +1380,7 @@ export class ChatWorker {
               : proposal.success ? proposal.data : undefined
             const answer = proposal.success && original.origin === 'human' && original.senderContactId === s.human().id &&
               agent.identity.kind === 'personal_agent' && agent.identity.ownerMemberId === s.c.actor.id && agent.profile.role === 'coordinator' &&
-              !agent.agentRuntime && !isMessageRetracted(s, original.id) && (explicitProposal || semanticProposal)
+              !agent.agentRuntime && !isMessageRetracted(s, original.id) && (!job.semanticRoute||semanticCommission()) && (explicitProposal || semanticProposal)
               ? assistantFileDelegationChat(s, original, turn.agentContactId, { proposal: proposedFile,
                 confirmProposal:!explicitProposal,
                 selectedFile: selected?.messageId, selectedPages: selected?.pageNumbers,
@@ -1305,6 +1425,7 @@ export class ChatWorker {
             if(p.commitments.some(c=>c.contactId&&c.contactId!==turn.agentContactId&&!(c.kind==='agent'?sources.specialistIds:sources.humanIds).includes(c.contactId)))throw new Error('INVALID_MODEL_OUTPUT')
             outputStage='persistence'
             const project=createAssistantProject(s,p,{turnId:turn.id,conversationId:group.id,messageId:turn.inputMessageId,
+              ...(job.semanticRoute?{semanticRoute:job.semanticRoute}:{}),
               ...(validMandate&&mandate.kind==='continuing_ownership'?{trackingMandate:mandate}:{})})
             turn.assistantReceipt={kind:'work_task',taskId:project.workTaskId,conversationId:group.id,status:'ready'}
             const assignments=projectAssignmentLines(project.commitments,turn.agentContactId,id=>s.contact(id).displayName)
@@ -1329,11 +1450,15 @@ export class ChatWorker {
             const message=s.message(group.id,{senderContactId:turn.agentContactId,origin:'service',text:`已保存“${work.title}”协作任务建议。确认后才会创建群并直接加入所选成员；任务承接仍需各自接受，尚未执行或完成。`,mentions:[],resources:[],actionIds:[],turnId:turn.id})
             turn.status='succeeded';turn.outputMessageId=message.id;turn.failure=null
           }else if(coordinated?.kind==='delegate'){
-            const semanticDelegation = job.semanticRoute?.kind==='collaborate' && !!coordinated.contactId &&
-              !!job.input.projectEntryInventory?.specialistIds.includes(coordinated.contactId) &&
+            if(job.semanticRoute?.kind==='collaborate'&&job.input.fileSource){
+              saveIntakeReply('本次委托还需要使用附件。请确认由谁在有权读取这份材料的任务中处理。')
+            }else{
+            const semanticDelegation = job.semanticRoute?.kind==='collaborate' &&
+              (!!coordinated.contactId && !!job.semanticRoute.agentIds?.includes(coordinated.contactId) && !!job.input.projectEntryInventory?.specialistIds.includes(coordinated.contactId) ||
+                !!coordinated.profile && !job.semanticRoute.agentIds?.length) &&
               !!job.semanticRoute.evidence && authorizes(job.semanticRoute.evidence) &&
               !!coordinated.authorizationEvidence && authorizes(coordinated.authorizationEvidence)
-            if((job.input.assistantMode!=='coordinate'&&!semanticDelegation)||!delegationAuthority(coordinated.authorizationEvidence))throw new Error('INVALID_MODEL_OUTPUT')
+            if((job.semanticRoute?!semanticDelegation:job.input.assistantMode!=='coordinate')||!delegationAuthority(coordinated.authorizationEvidence))throw new Error('INVALID_MODEL_OUTPUT')
             if(coordinated.requiredCapability&&coordinated.requiredCapability!=='text'){
               saveIntakeReply('这项委托需要当前专属助理没有的工具或访问权限。你可以补充可用资料，我可以处理其中能在聊天里完成的部分。')
             }else{
@@ -1343,6 +1468,7 @@ export class ChatWorker {
             planDelegatedAssistantRelay(s,receipt.turnId)
             const message=s.message(group.id,{senderContactId:turn.agentContactId,origin:'service',text:`已将本条需求提交到你的“${receipt.displayName}”专属聊天。${receipt.status==='queued'?'请求已排队，实际回复和交付尚未完成。':'当前模型不可用，可打开同一聊天查看状态。'}`,mentions:[],resources:[],actionIds:[],turnId:turn.id})
             turn.outputMessageId=message.id;turn.failure=null
+            }
             }
           }else{
           const delegated=job.input.delegatedByTurnId?delegatedAssistantResponse(result.text):undefined

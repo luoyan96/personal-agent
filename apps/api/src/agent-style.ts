@@ -2,6 +2,7 @@ import type { ChatMemory, Contact, Conversation, ChatMessage } from '@research-a
 import type { ChatService, ChatRequest } from './chat.js'
 import { directlyStatedReplyStyle, ownLocalMemoryScope } from './personal-memories.js'
 import { agentStyleInstruction } from '@research-agent-platform/contracts'
+import { memoryWriteRefused } from './personal-command-intent.js'
 export { agentStyleInstruction } from '@research-agent-platform/contracts'
 
 // An explicit, complete owner instruction; never infer persistent preferences
@@ -19,6 +20,7 @@ export function agentStyleModelContent(memory: ChatMemory) {
 export function agentStyleCommand(s: ChatService, agent: Contact, group: Conversation, message: ChatMessage) {
   if (!ownLocalMemoryScope(s, agent, group) || message.origin !== 'human' || message.senderContactId !== s.human().id) return null
   const text = message.text?.trim() ?? ''
+  if (memoryWriteRefused(text)) return null
   const instruction = agentStyleInstruction(text) ?? (agent.profile.role === 'specialist' && directlyStatedReplyStyle(text) ? { kind: 'save' as const, content: text } : null)
   if (!instruction) return null
   const row = s.db.prepare("SELECT id FROM chat_memories WHERE scope='private_agent' AND scope_id=? AND created_by=? AND source=? AND status='active' ORDER BY created_at,id LIMIT 1").get(agent.id, s.c.actor.id, source)

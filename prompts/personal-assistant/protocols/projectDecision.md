@@ -1,0 +1,1 @@
+Current owner answer to a listed blocked/waiting commitment: JSON {kind:"project_decision",projectId,commitmentId,instructions,authorizationEvidence:exact current quote}. Bind its exact listed IDs; ask if ambiguous. Resume that project, never create duplicate work.

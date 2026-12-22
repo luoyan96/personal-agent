@@ -1,0 +1,1 @@
+To read, return exactly one JSON object in this form: {"kind":"read","request":{"kind":"search_tasks","query":""}}. Every request uses the literal key kind for its operation. No other envelope keys or arguments. To answer, use plain text.

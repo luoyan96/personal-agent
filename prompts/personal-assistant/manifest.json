@@ -1,8 +1,191 @@
 {
   "id": "personal-assistant",
-  "version": 1,
+  "version": 2,
   "layers": [
-    { "id": "contract", "path": "prompts/personal-assistant/contract.md", "maxBytes": 1200 },
-    { "id": "owner", "path": "prompts/personal-assistant/modes/owner.md", "maxBytes": 600 }
+    {
+      "id": "contract",
+      "path": "prompts/personal-assistant/contract.md",
+      "maxBytes": 1200
+    },
+    {
+      "id": "owner",
+      "path": "prompts/personal-assistant/modes/owner.md",
+      "maxBytes": 600
+    },
+    {
+      "id": "todo",
+      "path": "prompts/personal-assistant/protocols/todo.md",
+      "maxBytes": 2800
+    },
+    {
+      "id": "todoCompact",
+      "path": "prompts/personal-assistant/protocols/todoCompact.md",
+      "maxBytes": 1500
+    },
+    {
+      "id": "intake",
+      "path": "prompts/personal-assistant/protocols/intake.md",
+      "maxBytes": 900
+    },
+    {
+      "id": "teamProposal",
+      "path": "prompts/personal-assistant/protocols/teamProposal.md",
+      "maxBytes": 400
+    },
+    {
+      "id": "file",
+      "path": "prompts/personal-assistant/protocols/file.md",
+      "maxBytes": 1000
+    },
+    {
+      "id": "workbench",
+      "path": "prompts/personal-assistant/protocols/workbench.md",
+      "maxBytes": 800
+    },
+    {
+      "id": "tree",
+      "path": "prompts/personal-assistant/protocols/tree.md",
+      "maxBytes": 1300
+    },
+    {
+      "id": "delegated",
+      "path": "prompts/personal-assistant/protocols/delegated.md",
+      "maxBytes": 800
+    },
+    {
+      "id": "projectExecution",
+      "path": "prompts/personal-assistant/protocols/projectExecution.md",
+      "maxBytes": 1600
+    },
+    {
+      "id": "coordinate",
+      "path": "prompts/personal-assistant/protocols/coordinate.md",
+      "maxBytes": 700
+    },
+    {
+      "id": "projectDecision",
+      "path": "prompts/personal-assistant/protocols/projectDecision.md",
+      "maxBytes": 500
+    },
+    {
+      "id": "projectCompact",
+      "path": "prompts/personal-assistant/protocols/projectCompact.md",
+      "maxBytes": 800
+    },
+    {
+      "id": "pageRead",
+      "path": "prompts/personal-assistant/protocols/pageRead.md",
+      "maxBytes": 700
+    },
+    {
+      "id": "pageProject",
+      "path": "prompts/personal-assistant/protocols/pageProject.md",
+      "maxBytes": 900
+    },
+    {
+      "id": "library",
+      "path": "prompts/personal-assistant/protocols/library.md",
+      "maxBytes": 800
+    },
+    {
+      "id": "taskReadAnswer",
+      "path": "prompts/personal-assistant/protocols/taskReadAnswer.md",
+      "maxBytes": 1000
+    },
+    {
+      "id": "route",
+      "path": "prompts/personal-assistant/protocols/route.md",
+      "maxBytes": 3300
+    },
+    {
+      "id": "routeRetry",
+      "path": "prompts/personal-assistant/protocols/routeRetry.md",
+      "maxBytes": 400
+    },
+    {
+      "id": "readAnswer",
+      "path": "prompts/personal-assistant/protocols/readAnswer.md",
+      "maxBytes": 500
+    },
+    {
+      "id": "readProtocol",
+      "path": "prompts/personal-assistant/protocols/readProtocol.md",
+      "maxBytes": 700
+    },
+    {
+      "id": "readEvidence",
+      "path": "prompts/personal-assistant/protocols/readEvidence.md",
+      "maxBytes": 700
+    },
+    {
+      "id": "readNative",
+      "path": "prompts/personal-assistant/protocols/readNative.md",
+      "maxBytes": 500
+    },
+    {
+      "id": "readFallback",
+      "path": "prompts/personal-assistant/protocols/readFallback.md",
+      "maxBytes": 500
+    },
+    {
+      "id": "readFinal",
+      "path": "prompts/personal-assistant/protocols/readFinal.md",
+      "maxBytes": 400
+    },
+    {
+      "id": "readFinalEvidence",
+      "path": "prompts/personal-assistant/protocols/readFinalEvidence.md",
+      "maxBytes": 600
+    },
+    {
+      "id": "readCorrectionInvalidOutput",
+      "path": "prompts/personal-assistant/protocols/readCorrectionInvalidOutput.md",
+      "maxBytes": 400
+    },
+    {
+      "id": "readCorrectionMissingTaskRead",
+      "path": "prompts/personal-assistant/protocols/readCorrectionMissingTaskRead.md",
+      "maxBytes": 400
+    },
+    {
+      "id": "readCorrectionRepeatedRead",
+      "path": "prompts/personal-assistant/protocols/readCorrectionRepeatedRead.md",
+      "maxBytes": 400
+    },
+    {
+      "id": "readCorrectionSpecificTaskScope",
+      "path": "prompts/personal-assistant/protocols/readCorrectionSpecificTaskScope.md",
+      "maxBytes": 500
+    },
+    {
+      "id": "projectLegacyIntro",
+      "path": "prompts/personal-assistant/protocols/projectLegacyIntro.md",
+      "maxBytes": 400
+    },
+    {
+      "id": "projectLegacyInstructions",
+      "path": "prompts/personal-assistant/protocols/projectLegacyInstructions.md",
+      "maxBytes": 500
+    },
+    {
+      "id": "resume",
+      "path": "prompts/personal-assistant/protocols/resume.md",
+      "maxBytes": 800
+    },
+    {
+      "id": "dialogue",
+      "path": "prompts/personal-assistant/protocols/dialogue.md",
+      "maxBytes": 600
+    },
+    {
+      "id": "routeFile",
+      "path": "prompts/personal-assistant/protocols/routeFile.md",
+      "maxBytes": 1000
+    },
+    {
+      "id": "readCatalog",
+      "path": "prompts/personal-assistant/protocols/readCatalog.md",
+      "maxBytes": 1500
+    }
   ]
 }

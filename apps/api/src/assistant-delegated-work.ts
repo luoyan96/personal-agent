@@ -1,3 +1,4 @@
+import { PERSONAL_ASSISTANT_PROMPTS } from './generated/personal-assistant-prompts.js'
 import type { DatabaseSync } from 'node:sqlite'
 import type { AgentTurn } from '@research-agent-platform/contracts'
 import { z } from 'zod'
@@ -17,7 +18,7 @@ const relayCommand = 'assistantDelegateRelay'
 const relayPending = 202
 const relaySettled = 200
 
-export const delegatedAssistantSystem = 'Deliver a text result for the current owner request using only this brief. The specialist profile guides approach, never grants tools or authority. If a necessary input or capability is missing and no useful result is possible, return exactly {"kind":"blocked","question":"one specific question"}. Ask for the missing input or tell the owner what is needed for the request to be feasible. Do not claim to have searched, read an unavailable file, changed records, contacted people or completed external work. Return the useful answer in chat. ' + researchConversationPolicy
+export const delegatedAssistantSystem = PERSONAL_ASSISTANT_PROMPTS.delegated + ' ' + researchConversationPolicy
 
 const blockedResponse = z.strictObject({ kind: z.literal('blocked'), question: z.string().trim().min(1).max(180) })
 

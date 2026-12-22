@@ -1,5 +1,5 @@
 import { describe,it,expect,vi } from 'vitest'
-import { ownerReadLoopFits,ownerReadProtocolOverhead,runOwnerReadLoop,wantsOwnerRead } from '../src/owner-chat-loop.js'
+import { ownerReadLoopFits,ownerReadProtocolOverhead,runOwnerReadLoop,wantsOwnerRead,wantsOwnerTaskRead } from '../src/owner-chat-loop.js'
 import type { ModelCall, ModelInput, ModelResult } from '../src/execution-worker.js'
 import { hash } from '../src/auth.js'
 import { chatInputTokenBound } from '../src/chat-model-input.js'
@@ -18,6 +18,62 @@ function run(call:ModelCall,maxTokens=16000,signal=new AbortController().signal,
 describe('bounded owner read protocol',()=>{
  it.each(['上次定的标题是啥','昨天我们聊了啥','我的计划到哪一步了','查一下我的待办','Which tasks are pending?'])('recognizes natural recall and status questions: %s',text=>expect(wantsOwnerRead(text)).toBe(true))
  it.each(['你好','这组数据能说明因果吗？','你能读我所有记忆吗？','帮我记下这个待办'])('keeps other conversation routes eligible for their existing handlers: %s',text=>expect(wantsOwnerRead(text)).toBe(false))
+ it.each(['查一下我的待办','我还有几条待办？','列出待验收事项','Which tasks are pending?','我目前有什么需要执行的任务','我目前有什么需要执行的个人任务'])('recognizes requests needing actual task data: %s',text=>expect(wantsOwnerTaskRead(text)).toBe(true))
+ it.each(['帮我记下这个待办','为什么天空是蓝色的？','任务管理方法怎么使用？','如何查看任务列表？','我该如何查看任务？','任务有哪些管理方法？','What is a task?','How should I view my tasks?'])('does not require task data for general or write requests: %s',text=>expect(wantsOwnerTaskRead(text)).toBe(false))
+ it.each(['none','unrelated','unavailable'] as const)('rejects an ungrounded task answer after bounded correction (%s)',async mode=>{
+  const read=vi.fn((request:OwnerReadRequest):OwnerReadResult=>({request,data:mode==='unavailable'?{state:'unavailable'}:{state:'available',records:[]},sources:[],fingerprint:hash('synthetic')}))
+  const call=vi.fn<ModelCall>(async input=>{
+   if(mode!=='none'&&call.mock.calls.length===1)return output(mode==='unrelated'?JSON.stringify({kind:'read',request:{kind:'search_memories',query:''}}):request(''))
+   return output('你目前没有待办。')
+  })
+  const result=await runOwnerReadLoop({initial,budget:{maxTokens:16000,maxSeconds:90},call,signal:new AbortController().signal,
+   credential:{apiKey:'synthetic'},authorize:()=>{},read,activity:()=>{},taskSearchScope:'inventory'})
+  expect(result).toMatchObject({failure:'OWNER_READ_INCOMPLETE',text:'',ownerReadOutcome:{status:'incomplete',reads:mode==='none'?0:1,reason:'missing_task_read'}})
+ })
+ it('can recover a premature zero-read answer using authoritative inventory data',async()=>{
+  const read=vi.fn((request:OwnerReadRequest):OwnerReadResult=>({request,data:{state:'available',records:[{id:'todo',title:'核对封面色样'}]},sources:[],fingerprint:hash('synthetic')}))
+  const call=vi.fn<ModelCall>().mockResolvedValueOnce(output('你目前没有待办。')).mockResolvedValueOnce(output(request(''))).mockResolvedValueOnce(output('你有一项待办：核对封面色样。'))
+  const result=await runOwnerReadLoop({initial,budget:{maxTokens:16000,maxSeconds:90},call,signal:new AbortController().signal,
+   credential:{apiKey:'synthetic'},authorize:()=>{},read,activity:()=>{},taskSearchScope:'inventory'})
+  expect(result).toMatchObject({failure:null,text:'你有一项待办：核对封面色样。',ownerReadOutcome:{status:'answered',reads:1}})
+  expect(read).toHaveBeenCalledExactlyOnceWith({kind:'search_tasks',query:''},'tasks')
+ })
+ it('uses the full inventory count when a model incorrectly counts a truncated page',async()=>{
+  const records=Array.from({length:8},(_,index)=>({id:`todo-${index}`,title:`待办${index}`,statusMeaning:'未完成',quadrant:'urgent_important',priorityDueDate:null}))
+  const read=vi.fn((request:OwnerReadRequest):OwnerReadResult=>({request,data:{state:'available',totalCount:12,limited:true,records},sources:[],fingerprint:hash('synthetic'),taskPageVersion:1}))
+  const call=vi.fn<ModelCall>().mockResolvedValueOnce(output(request(''))).mockResolvedValueOnce(output('共八条。'))
+  const result=await runOwnerReadLoop({initial,budget:{maxTokens:16000,maxSeconds:90},call,signal:new AbortController().signal,
+   credential:{apiKey:'synthetic'},authorize:()=>{},read,activity:()=>{},taskSearchScope:'inventory'})
+  expect(result.text).toContain('共有 12 项')
+  expect(result.text).toContain('还有 4 项未展开')
+  expect(result.text).not.toContain('共八条')
+  expect(result.ownerReadOutcome).toEqual({status:'answered',reads:1})
+ })
+ it('does not accept an empty named search as evidence for the full current inventory',async()=>{
+  const read=vi.fn((request:OwnerReadRequest):OwnerReadResult=>({request,data:{state:'available',records:[]},sources:[],fingerprint:hash('empty')}))
+  const call=vi.fn<ModelCall>().mockResolvedValueOnce(output(request('无关任务'))).mockResolvedValue(output('没有待办。'))
+  const result=await runOwnerReadLoop({initial,budget:{maxTokens:16000,maxSeconds:90},call,signal:new AbortController().signal,
+   credential:{apiKey:'synthetic'},authorize:()=>{},read,activity:()=>{},taskSearchScope:'inventory'})
+  expect(result).toMatchObject({failure:'OWNER_READ_INCOMPLETE',text:'',ownerReadOutcome:{status:'incomplete',reads:1,reason:'missing_task_read'}})
+ })
+ it.each(['我目前有什么需要执行的任务','我目前有什么需要执行的个人任务'])('requires a real inventory lookup even without a classified task scope: %s',async currentRequest=>{
+  const read=vi.fn((request:OwnerReadRequest):OwnerReadResult=>({request,data:{state:'available',records:[]},sources:[],fingerprint:hash('empty')}))
+  const call=vi.fn<ModelCall>().mockResolvedValueOnce(output('你目前没有待办。')).mockResolvedValueOnce(output(request('无关任务'))).mockResolvedValue(output('你目前没有待办。'))
+  const result=await runOwnerReadLoop({initial:{...initial,prompt:JSON.stringify({currentRequest})},budget:{maxTokens:16000,maxSeconds:90},call,signal:new AbortController().signal,
+   credential:{apiKey:'synthetic'},authorize:()=>{},read,activity:()=>{},requiredTaskRead:wantsOwnerTaskRead(currentRequest)})
+  expect(result).toMatchObject({failure:'OWNER_READ_INCOMPLETE',text:'',ownerReadOutcome:{status:'incomplete',reads:1,reason:'missing_task_read'}})
+  expect(call).toHaveBeenCalledTimes(3)
+ })
+ it('keeps approximate task matches explicitly unconfirmed even when the model asserts a match',async()=>{
+  const records=[{id:'todo',title:'浏览器插件归档',match:'approximate'}]
+  const read=vi.fn((request:OwnerReadRequest):OwnerReadResult=>({request,data:{state:'available',exactMatchCount:0,approximateMatchCount:1,records},sources:[],fingerprint:hash('synthetic'),taskPageVersion:1}))
+  const call=vi.fn<ModelCall>().mockResolvedValueOnce(output(request('短视频插件'))).mockResolvedValueOnce(output('找到了短视频插件，已经归档。'))
+  const result=await runOwnerReadLoop({initial,budget:{maxTokens:16000,maxSeconds:90},call,signal:new AbortController().signal,
+   credential:{apiKey:'synthetic'},authorize:()=>{},read,activity:()=>{},taskSearchScope:'specific'})
+  expect(result.text).toContain('没有查到与“短视频插件”完全匹配')
+  expect(result.text).toContain('可能相关的候选：浏览器插件归档')
+  expect(result.text).not.toContain('已经归档')
+ })
  it('limits four provider calls and three distinct reads even when the model keeps requesting data',async()=>{
   let calls=0
   const value=run(async()=>output(request(`query ${++calls}`)))
