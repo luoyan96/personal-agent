@@ -2,7 +2,7 @@ import { createContext, useContext, useEffect, useRef } from "react";
 import { create } from "zustand";
 import type { AgentTurn, AgentTurnProgress } from "@research-agent-platform/contracts";
 import { useConversationStore } from "@/store";
-import { researchApi, supportsTranscriptSync } from "./api";
+import { researchApi } from "./api";
 import { useResearchStore } from "./store";
 import SafeMessageMarkdown from "./SafeMessageMarkdown";
 import OIMAvatar from "@/research/ResearchAvatar";
@@ -10,13 +10,13 @@ import DesktopWorkCard from "./DesktopWorkCard";
 import { useGroupChatRoster, groupContactDescription } from "./GroupChatRoster";
 import { useChatOutbox, reconcileAcknowledgedMessages, type ChatSubmission } from "./chat-outbox";
 import { isPendingAgentReply, progressNeedsRead } from "./agent-progress-state";
-import { useResearchRead } from "./useResearchRead";
-import { useChatRecordChanges } from "./useChatRecordChanges";
+import { onChatRecordChange } from "./chat-record-cache";
 import { ResearchTurnStatus } from "./ResearchTurnStatus";
 import { coordinatorChatText } from "./chat-reply";
 import ChatSticker, { getPersonalStickerId } from "./ChatSticker";
 import { progressActivityLabel } from "./agent-turn-timeline";
 import { readReply } from "./reply-read";
+import { transientReadFailure } from "./read-errors";
 
 export type Entry = {
   generation: number;
@@ -30,14 +30,18 @@ export type Entry = {
   displayName?: string;
   inputText?: string;
   progress?: AgentTurnProgress;
+  turn?: AgentTurn;
+  cursor?: string;
   progressRevision?: number;
   error?: string;
+  errorKind?: "connection" | "unavailable" | "invalid";
   canonicalSeen?: string;
   checkedAt?: number;
   validation?: string;
 };
-const useProgress = create<{ entries: Entry[] }>(() => ({ entries: [] }));
+const useProgress = create<{ entries: Entry[]; activeScope?: string }>(() => ({ entries: [] }));
 const progressLimit = 8;
+const concurrentReads = 3;
 function progressMapping(actor: ReturnType<typeof useResearchStore.getState>, imID: string) {
   const mapping = actor.mappings.find(m => m.imConversationID === imID);
   const coordinator = actor.session?.coordinator;
@@ -53,10 +57,14 @@ function recentProgress(entries: Entry[], generation: number, imID: string, conv
     (entry.error || (entry.progress && entry.progress.phase !== "superseded")));
 }
 
-export function useStoppedReplyInTimeline(generation: number, imID: string | undefined, turn: AgentTurn | undefined) {
-  return useProgress(({ entries }) => Boolean(turn && imID &&
-    recentProgress(entries, generation, imID, turn.conversationId).some(entry =>
-      entry.turnId === turn.id && entry.progress?.phase === "stopped")));
+// The current conversation's live reader owns provisional status and controls.
+// History rows may discover turns, then share the live snapshot until the SDK
+// delivers the canonical output.
+export function useTrackedReply(generation: number, imID: string | undefined, turnId: string | null | undefined) {
+  const conversationId = useResearchStore(s => imID ? progressMapping(s, imID)?.researchConversationId : undefined);
+  return useProgress(({ entries, activeScope }) => entries.find(entry =>
+    entry.generation === generation && entry.imID === imID && entry.turnId === turnId &&
+    entry.conversationId === conversationId && activeScope === `${generation}:${imID}:${entry.conversationId}` && !entry.canonicalSeen));
 }
 
 export const AgentProgressHistory = createContext<{
@@ -95,8 +103,9 @@ export function registerAgentProgress(
       if (entry.agentContactId === agentContactId && entry.displayName === displayName && entry.inputText === inputText &&
         entry.inputMessageId === inputMessageId && entry.finalMessageId === finalMessageId && entry.turnVersion === turnVersion) return s;
       const changedInput = entry.inputMessageId && inputMessageId !== entry.inputMessageId;
+      const changedTurn = newerTurn && turnVersion !== entry.turnVersion;
       return { entries: s.entries.map(e => e === entry ? { ...e, agentContactId, displayName, inputText, inputMessageId,
-        turnVersion, finalMessageId, ...(changedInput ? { validation: undefined, progress: undefined, progressRevision: undefined, error: undefined } : {}) } : e) };
+        turnVersion, finalMessageId, ...(changedInput || changedTurn ? { validation: undefined, progress: undefined, progressRevision: undefined, turn: undefined, cursor: undefined, error: undefined, errorKind: undefined, checkedAt: undefined } : {}) } : e) };
     }
     return { entries: [...s.entries, { generation, imID, conversationId: turn.conversationId, turnId: turn.id, agentContactId, displayName, inputText, inputMessageId, turnVersion, finalMessageId }].slice(-100) };
   });
@@ -110,50 +119,29 @@ export function acknowledgeAgentReply(
   useProgress.setState((s) => ({
     entries: s.entries.map((e) =>
       e.generation === generation && e.imID === imID && e.turnId === turnId
-        ? { ...e, canonicalSeen: messageId }
+        ? { ...e, canonicalSeen: messageId, inputMessageId: e.progress?.inputMessageIds.at(-1) || e.inputMessageId,
+          finalMessageId: messageId, progress: undefined, turn: undefined, cursor: undefined, error: undefined }
         : e,
     ),
   }));
 }
 useResearchStore.subscribe((next, previous) => {
-  if (next.generation !== previous.generation) useProgress.setState({ entries: [] });
+  if (next.generation !== previous.generation) useProgress.setState({ entries: [], activeScope: undefined });
 });
 
 function ReplyTurnControls({ entry, active = false, icons = false }: { entry: Entry; active?: boolean; icons?: boolean }) {
   const manager = useResearchStore(s => s.actor?.isLabManager || false);
-  const read = useResearchRead(
-    signal => readReply(async requestSignal => {
-      const actor = useResearchStore.getState();
-      if (actor.generation !== entry.generation ||
-          progressMapping(actor, entry.imID)?.researchConversationId !== entry.conversationId ||
-          useConversationStore.getState().currentConversation?.conversationID !== entry.imID)
-        throw new DOMException("Reply read expired", "AbortError");
-      const result = await researchApi("chatTurn", { params: { id: entry.turnId }, signal: requestSignal });
-      const turn = result.data;
-      if (turn.id !== entry.turnId || turn.conversationId !== entry.conversationId ||
-          (entry.agentContactId && turn.agentContactId !== entry.agentContactId))
-        throw new Error("回复详情与当前会话不一致。");
-      return result;
-    }, signal),
-    `${entry.generation}:${entry.imID}:${entry.conversationId}:${entry.turnId}:${entry.turnVersion ?? ""}`,
-    true,
-    { poll: value => active && !supportsTranscriptSync() && (!value || isPendingAgentReply(value.data.status)) },
-  );
-  useChatRecordChanges(entry.conversationId, "turn", entry.turnId, read.refresh, read.invalidate);
-  useEffect(() => { void read.refresh(); }, [entry.progress?.phase, read.refresh]);
-  const turn = read.data?.data;
-  if (read.error) return <p className="desktop-chat-error" role="alert">回复详情暂时无法读取。<button onClick={() => void read.refresh()}>重新读取</button></p>;
+  const turn = entry.turn;
   if (!turn || turn.version < (entry.turnVersion ?? 0) || turn.id !== entry.turnId || turn.conversationId !== entry.conversationId ||
       (entry.agentContactId && turn.agentContactId !== entry.agentContactId))
     return active ? null : <p role="status" className="text-xs text-slate-500">正在核对回复详情…</p>;
   if (active && entry.progress && !isPendingAgentReply(turn.status)) return null;
-  if (entry.progress?.phase === "stopped" && isPendingAgentReply(turn.status))
+  if (entry.progress?.phase === "stopped" && (isPendingAgentReply(turn.status) || turn.status === "succeeded"))
     return <p role="status" className="text-slate-600">本次回复已停止。</p>;
   const pending = active && isPendingAgentReply(turn.status);
   return <ResearchTurnStatus turn={turn} manager={manager} compact hideLabel={pending} iconActions={icons && pending} onRetried={next => {
     registerAgentProgress(entry.generation, entry.imID, next, { displayName: entry.displayName, inputText: entry.inputText });
     if (next.id !== entry.turnId) useProgress.setState(s => ({ entries: s.entries.map(e => e.turnId === entry.turnId && e.imID === entry.imID && e.generation === entry.generation ? { ...e, progress: e.progress ? { ...e.progress, phase: "superseded", supersededByTurnId: next.id } : e.progress } : e) }));
-    else void read.refresh();
   }} />;
 }
 
@@ -197,98 +185,141 @@ export function useAgentReplyProgress(history: { messageIds: Set<string> }, imID
         useConversationStore.getState().currentConversation?.conversationID === imID;
     };
     let timer: ReturnType<typeof setTimeout>;
-    const read = async () => {
-      if (scopeCurrent() && document.visibilityState === "visible") {
-        const pending = useProgress
-          .getState()
-          .entries.filter(
-            (e) =>
-              e.generation === generation &&
-              e.imID === imID &&
-              e.conversationId === conversationId &&
-              progressNeedsRead(e, token),
-          )
-          .sort((a, b) => (a.checkedAt || 0) - (b.checkedAt || 0))
-          .slice(0, progressLimit);
-        await Promise.all(
-          pending.map(async (entry) => {
-            const sameRead = (e: Entry) => e.turnId === entry.turnId && e.generation === generation &&
-              e.imID === imID && e.conversationId === conversationId && !e.canonicalSeen &&
-              e.turnVersion === entry.turnVersion && e.inputMessageId === entry.inputMessageId &&
-              e.progress === entry.progress && e.error === entry.error &&
-              e.checkedAt === entry.checkedAt && e.validation === entry.validation;
+    const flights = new Map<string, { controller: AbortController; current: (e: Entry) => boolean }>();
+    const lastRead = new Map<string, number>();
+    const legacy = new Set<string>();
+    const live = new Set<string>();
+    const belongs = (e: Entry) => e.generation === generation && e.imID === imID && e.conversationId === conversationId;
+    useProgress.setState({ activeScope: scope });
+    const read = async (entry: Entry, signal: AbortSignal, sameRead: (e: Entry) => boolean) => {
+      const params = { id: entry.turnId };
+      let cursor = entry.validation === token ? entry.cursor : undefined;
+      try {
+        const snapshot = await readReply(async requestSignal => {
+          if (!scopeCurrent() || !useProgress.getState().entries.some(sameRead))
+            throw new DOMException("Reply read expired", "AbortError");
+          if (!legacy.has(entry.turnId)) {
             try {
-              const { data } = await readReply(signal => {
-                if (!scopeCurrent() || !useProgress.getState().entries.some(sameRead))
-                  throw new DOMException("Reply read expired", "AbortError");
-                return researchApi("chatTurnProgress", { params: { id: entry.turnId }, signal });
-              }, abort.signal);
-              if (!scopeCurrent()) return;
-              if (
-                data.turnId !== entry.turnId ||
-                data.conversationId !== entry.conversationId
-              )
-                throw new Error("回复进度与当前会话不一致。");
-              let applied = false;
-              useProgress.setState((s) => ({
-                entries: s.entries.map((e) => {
-                  if (!sameRead(e) || (e.inputMessageId && !data.inputMessageIds.includes(e.inputMessageId)) ||
-                    data.revision < (e.progressRevision ?? 0)) return e;
-                  applied = true;
-                  return { ...e, progress: data, progressRevision: data.revision, error: undefined, checkedAt: Date.now(), validation: token };
-                }),
-              }));
-              if (applied && data.phase === "superseded" && data.supersededByTurnId)
-                registerAgentProgress(generation, imID, {
-                  id: data.supersededByTurnId,
-                  conversationId: data.conversationId,
-                });
-            } catch (error) {
-              if (scopeCurrent())
-                useProgress.setState((s) => ({
-                  entries: s.entries.map((e) =>
-                    sameRead(e)
-                      ? {
-                          ...e,
-                          inputMessageId: e.progress?.inputMessageIds[e.progress.inputMessageIds.length - 1] || e.inputMessageId,
-                          progress: undefined,
-                          error:
-                            error instanceof Error ? error.message : "进度暂无法读取",
-                          checkedAt: Date.now(),
-                          validation: token,
-                        }
-                      : e,
-                  ),
-                }));
+              const requestedCursor = cursor;
+              cursor = undefined; // On transient failure, retry an immediate snapshot.
+              const result = await researchApi("chatTurnLive", { params, query: { cursor: requestedCursor }, signal: requestSignal });
+              live.add(entry.turnId);
+              return result.data;
+            } catch (failure) {
+              const status = (failure as { status?: number })?.status;
+              if (live.has(entry.turnId) || entry.cursor || (status !== 404 && status !== 501)) throw failure;
+              // Older desktop-compatible API installations expose the two legacy reads.
+              legacy.add(entry.turnId);
             }
+          }
+          const { data: progress } = await researchApi("chatTurnProgress", { params, signal: requestSignal });
+          const { data: turn } = await researchApi("chatTurn", { params, signal: requestSignal });
+          return { progress, turn, cursor: undefined };
+        }, signal);
+        if (!scopeCurrent() || signal.aborted) return;
+        const { progress, turn } = snapshot;
+        if (progress.turnId !== entry.turnId || progress.conversationId !== entry.conversationId ||
+          turn.id !== entry.turnId || turn.conversationId !== entry.conversationId ||
+          (entry.agentContactId && turn.agentContactId !== entry.agentContactId) ||
+          !progress.inputMessageIds.includes(turn.inputMessageId) ||
+          (progress.finalMessageId && progress.finalMessageId !== turn.outputMessageId))
+          throw new Error("回复状态与当前会话不一致。");
+        let applied = false;
+        useProgress.setState(s => ({
+          entries: s.entries.map(e => {
+            if (!sameRead(e) || (e.inputMessageId && !progress.inputMessageIds.includes(e.inputMessageId)) ||
+              turn.version < (e.turnVersion ?? 0) ||
+              (turn.version === e.turnVersion && progress.revision < (e.progressRevision ?? 0))) return e;
+            if (snapshot.cursor && snapshot.cursor === e.cursor && e.validation === token && !e.error)
+              return { ...e, checkedAt: Date.now() };
+            applied = true;
+            return { ...e, progress, turn, cursor: snapshot.cursor, progressRevision: progress.revision,
+              turnVersion: turn.version, inputMessageId: turn.inputMessageId, agentContactId: turn.agentContactId,
+              finalMessageId: turn.outputMessageId, error: undefined, errorKind: undefined, checkedAt: Date.now(), validation: token };
           }),
-        );
-      }
-      if (!abort.signal.aborted && epoch.current === current)
-        timer = setTimeout(read, 500);
-    };
-    const resume = () => {
-      if (document.visibilityState === "visible")
-        useProgress.setState((s) => ({
-          entries: s.entries.map((e) =>
-            e.generation === generation &&
-            e.imID === imID &&
-            e.conversationId === conversationId &&
-            !e.canonicalSeen &&
-            e.progress?.phase !== "superseded" &&
-            e.progress?.phase !== "stopped"
-              ? { ...e, validation: undefined, checkedAt: undefined }
-              : e,
-          ),
         }));
+        if (applied && progress.phase === "superseded" && progress.supersededByTurnId)
+          registerAgentProgress(generation, imID, {
+            id: progress.supersededByTurnId,
+            conversationId: progress.conversationId,
+          });
+      } catch (error) {
+        if (scopeCurrent() && !signal.aborted)
+          useProgress.setState(s => ({
+            entries: s.entries.map(e => sameRead(e) ? {
+              ...e, inputMessageId: e.progress?.inputMessageIds.at(-1) || e.inputMessageId,
+              progress: undefined, turn: undefined, cursor: undefined,
+              error: error instanceof Error ? error.message : "进度暂无法读取",
+              errorKind: transientReadFailure(error) ? "connection" :
+                [401, 403, 404].includes((error as { status?: number })?.status || 0) ? "unavailable" : "invalid",
+              checkedAt: Date.now(), validation: token,
+            } : e),
+          }));
+      }
     };
+    const schedule = () => {
+      if (!scopeCurrent()) return;
+      const entries = useProgress.getState().entries;
+      for (const [id, flight] of flights) {
+        if (document.visibilityState !== "visible" || !entries.some(flight.current)) {
+          flight.controller.abort();
+          flights.delete(id);
+        }
+      }
+      if (document.visibilityState === "visible") {
+        const pending = entries.filter(e => belongs(e) && !flights.has(e.turnId) && progressNeedsRead(e, token))
+          .sort((a, b) => (lastRead.get(a.turnId) || 0) - (lastRead.get(b.turnId) || 0))
+          .slice(0, Math.max(0, concurrentReads - flights.size));
+        for (const entry of pending) {
+          const sameRead = (e: Entry) => belongs(e) && e.turnId === entry.turnId && !e.canonicalSeen &&
+            e.turnVersion === entry.turnVersion && e.inputMessageId === entry.inputMessageId &&
+            e.progress === entry.progress && e.error === entry.error && e.cursor === entry.cursor &&
+            e.checkedAt === entry.checkedAt && e.validation === entry.validation;
+          const flight = { controller: new AbortController(), current: sameRead };
+          lastRead.set(entry.turnId, Date.now());
+          flights.set(entry.turnId, flight);
+          void read(entry, flight.controller.signal, sameRead).finally(() => {
+            if (flights.get(entry.turnId) === flight) flights.delete(entry.turnId);
+          });
+        }
+      }
+      timer = setTimeout(schedule, 500);
+    };
+    const reset = (id?: string, clear = false) => {
+      useProgress.setState(s => ({
+        entries: s.entries.map(e => belongs(e) && !e.canonicalSeen && (!id || id === e.turnId)
+          ? { ...e, cursor: undefined, checkedAt: undefined,
+            validation: clear || e.progress?.phase === "stopped" || e.progress?.phase === "superseded" ? undefined : e.validation,
+            ...(clear ? { progress: undefined, turn: undefined, error: undefined } : {}) } : e),
+      }));
+      clearTimeout(timer);
+      schedule();
+    };
+    const resume = () => reset(undefined, true);
+    const online = () => reset();
+    const unsubscribe = onChatRecordChange(change => {
+      if (scopeCurrent() && change.generation === generation && change.conversation === conversationId &&
+        change.kind === "turn" && useProgress.getState().entries.some(e => belongs(e) && e.turnId === change.id))
+        reset(change.id, change.unavailable);
+    });
     document.addEventListener("visibilitychange", resume);
-    void read();
+    window.addEventListener("online", online);
+    schedule();
     return () => {
       epoch.current++;
       abort.abort();
+      for (const flight of flights.values()) flight.controller.abort();
       clearTimeout(timer);
+      unsubscribe();
       document.removeEventListener("visibilitychange", resume);
+      window.removeEventListener("online", online);
+      if (useProgress.getState().activeScope === scope)
+        useProgress.setState(s => ({
+          activeScope: undefined,
+          entries: s.entries.map(e => belongs(e) ? {
+            ...e, progress: undefined, turn: undefined, cursor: undefined, validation: undefined, error: undefined,
+          } : e),
+        }));
     };
   }, [scope, generation, imID, token]);
   const scoped = entries.filter(entry => entry.generation === generation && entry.imID === imID &&
@@ -358,7 +389,7 @@ export function AgentReplyProgress({ visible, receipts, workCard = false, onResi
           {group && inputText && <p className="chat-agent-question" title={inputText}>回复：{inputText}</p>}
           {error ? (
             <div className="text-slate-600" role="status">
-              回复状态暂时无法读取。
+              {entry.errorKind === "connection" ? "正在重新连接，消息无需重发。" : entry.errorKind === "unavailable" ? "当前无法访问这条回复。" : "回复状态暂时无法读取。"}
               <button
                 className="ml-2 text-blue-600"
                 onClick={() =>
@@ -375,7 +406,6 @@ export function AgentReplyProgress({ visible, receipts, workCard = false, onResi
               >
                 重新读取
               </button>
-              {!group && <ReplyTurnControls entry={entry} active icons />}
             </div>
           ) : (
             group ? <>
@@ -391,11 +421,11 @@ export function AgentReplyProgress({ visible, receipts, workCard = false, onResi
               {text && <SafeMessageMarkdown text={text} />}
               {p!.phase === "stopped" && <ReplyTurnControls entry={entry} />}
             </> : <div className={typing ? "desktop-reply-waiting" : undefined}>
-              {p!.phase !== "stopped" && <div role="status" className={typing && activity ? "desktop-streaming-status" : typing ? "desktop-reply-typing" : !text ? "desktop-streaming-status" : "sr-only"}>
+              {p!.phase !== "stopped" && <div role="status" className={typing && activity ? "desktop-streaming-status" : typing ? "desktop-reply-typing" : !text || p!.phase === "final" ? "desktop-streaming-status" : "sr-only"}>
                 {typing ? <>{activity || <><span className="sr-only">{status}</span><span className="desktop-reply-dots" aria-hidden="true"><i /><i /><i /></span></>}</> : status}
               </div>}
               {text && <SafeMessageMarkdown className="desktop-streaming-prose" text={text} />}
-              {(active || p!.phase === "stopped") && <ReplyTurnControls entry={entry} active={active} icons={active} />}
+              {(active || p!.phase === "stopped" || entry.turn?.status === "waiting_input") && <ReplyTurnControls entry={entry} active={active} icons={active} />}
             </div>
           )}
           </div>

@@ -12,6 +12,8 @@ import { createHash, randomUUID } from "node:crypto";
 
 export type DesktopProxyFailure = {
   requestId: string;
+  serverRequestId?: string;
+  operation?: "chatTurn" | "chatTurnProgress" | "chatTurnLive";
   method: string;
   reason: "timeout" | "connection" | "response" | "remote_status";
   elapsedMs: number;
@@ -106,6 +108,10 @@ export async function startDesktopServer(
         delete headers["x-forwarded-for"];
         const started = Date.now(),
           requestId = randomUUID();
+        const turnPath = url.pathname.match(/^\/api\/v1\/chat\/turns\/[^/]+(?:\/(progress|live))?$/);
+        const operation = turnPath && req.method === "GET"
+          ? turnPath[1] === "progress" ? "chatTurnProgress" : turnPath[1] === "live" ? "chatTurnLive" : "chatTurn"
+          : undefined;
         let finished = false,
           response: DesktopResponse | undefined;
         let upstream: Writable | undefined;
@@ -116,9 +122,16 @@ export async function startDesktopServer(
           status?: number,
         ) => {
           // Only transport metadata: never headers, cookies, URLs or message text.
+          const remoteId = response?.headers["x-request-id"];
+          const serverRequestId = typeof remoteId === "string" &&
+            /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(remoteId)
+            ? remoteId
+            : undefined;
           try {
             onFailure?.({
               requestId,
+              ...(operation ? { operation } : {}),
+              ...(serverRequestId ? { serverRequestId } : {}),
               method: req.method || "",
               reason,
               elapsedMs: Date.now() - started,

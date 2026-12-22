@@ -63,35 +63,34 @@ export async function researchApi(name: string, options: any = {}) {
       data: {
         requests: turns
           .filter((t) => t.inputMessageId === options.params.messageId)
-          .map((t) => ({
-            ...t,
-            displayName: roster.find((c) => c.id === t.agentContactId)?.displayName,
+          .map(({ id, agentContactId, status, failure, outputMessageId, updatedAt }) => ({
+            id, agentContactId, status, failure, outputMessageId, updatedAt,
+            displayName: roster.find((c) => c.id === agentContactId)?.displayName,
           })),
       },
     };
   if (name === "chatTurn")
     return { data: turns.find((t) => t.id === options.params.id) };
-  if (name === "chatTurnProgress") {
+  if (name === "chatTurnProgress" || name === "chatTurnLive") {
     const turn = turns.find((t) => t.id === options.params.id);
     if (!turn) throw new Error("no fixture turn");
-    return {
-      data: {
-        turnId: turn.id,
-        conversationId: "group",
-        inputMessageIds: [turn.inputMessageId],
-        revision: turn.version,
-        phase: turn.status === "cancelled" ? "stopped" : "streaming",
-        text:
-          turn.status === "cancelled"
-            ? ""
-            : turn.agentContactId === "agent_mine"
-            ? "我会先比较各篇论文的样本与实验设置。"
-            : "我会检查比较是否控制了相同条件，并列出需要补充的证据。",
-        finalMessageId: null,
-        supersededByTurnId: null,
-        updatedAt: new Date().toISOString(),
-      },
+    const progress = {
+      turnId: turn.id,
+      conversationId: "group",
+      inputMessageIds: [turn.inputMessageId],
+      revision: turn.version,
+      phase: turn.status === "cancelled" ? "stopped" : "streaming",
+      text:
+        turn.status === "cancelled"
+          ? ""
+          : turn.agentContactId === "agent_mine"
+          ? "我会先比较各篇论文的样本与实验设置。"
+          : "我会检查比较是否控制了相同条件，并列出需要补充的证据。",
+      finalMessageId: null,
+      supersededByTurnId: null,
+      updatedAt: new Date().toISOString(),
     };
+    return { data: name === "chatTurnLive" ? { progress, turn: { ...turn }, cursor: String(turn.version) } : progress };
   }
   if (name === "sendChatMessage" || name === "agentChatMessage") {
     const message = {

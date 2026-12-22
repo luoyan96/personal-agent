@@ -94,6 +94,7 @@ function sample(s: JsonShape, key = ''): unknown {
   if (s.format === 'uuid') return '00000000-0000-4000-8000-000000000001'
   if (key === 'timeZone') return 'Asia/Shanghai'
   if (key === 'digest') return 'a'.repeat(64)
+  if (key === 'cursor' && s.pattern?.includes('{64}')) return 'a'.repeat(64)
   if (key === 'sha256') return 'a'.repeat(64)
   if (key === 'contentBase64') return 'eA=='
   if (key === 'mediaType') return 'application/octet-stream'

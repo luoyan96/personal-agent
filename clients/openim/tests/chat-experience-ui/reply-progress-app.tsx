@@ -2,6 +2,7 @@ import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import {
   AgentReplyProgress,
+  acknowledgeAgentReply,
   registerAgentProgress,
   useAgentReplyProgress,
 } from "@/research/agent-progress";
@@ -40,6 +41,7 @@ registerAgentProgress(state.generation, imID, persistedTurn);
 // even when the service advertises support for transcript synchronization.
 window.fixture = {
   notifyTurnChanged: () => saveChatRecord(conversationId, "turn", turnId, { data: persistedTurn }),
+  acknowledge: (id: string) => acknowledgeAgentReply(state.generation, imID, turnId, id),
 };
 
 function App() {

@@ -369,51 +369,155 @@ describe('assistant paper recommendations',{timeout:20000},()=>{
 })
 
 describe('continuous local chat: actual HTTP/SQLite, synthetic ModelCall only',{timeout:20000},()=>{
- it('reads reply status and detail through short competing writes without blocking the release timer',async()=>{
+ it('returns live turn snapshots with authorized deltas, final reply and reconnect cursor',async()=>{
+  const s=await setup(),sent=await s.send('请继续讨论合成结果。')
+  const id=sent.turn.id
+  const live=async(cursor?:string,actor=0)=>s.call('chatTurnLive',null,id,actor,randomUUID(),cursor?new URLSearchParams({cursor}):undefined)
+  const queued=await live()
+  expect(queued.status).toBe(200)
+  expect(queued.value.data).toMatchObject({turn:{id,status:'queued'},progress:{turnId:id,phase:'queued',text:''},cursor:expect.stringMatching(/^[a-f0-9]{64}$/)})
+  expect((await live(queued.value.data.cursor,1)).status).toBe(404)
+  expect((await live('invalid')).status).toBe(400)
+  let release!:(value:ModelResult)=>void,started!:()=>void
+  const ready=new Promise<void>(resolve=>{started=resolve})
+  const waitingForDelta=live(queued.value.data.cursor)
+  const pending=s.tick(async(_input,_signal,_credential,onDelta)=>{
+   onDelta?.('合成结果')
+   started()
+   return new Promise(resolve=>{release=resolve})
+  })
+  try {
+   await Promise.race([ready,pending.then(()=>{throw new Error('Turn did not start')})])
+   const streamed=await waitingForDelta
+   expect(streamed.status).toBe(200)
+   const partial=streamed.value.data.progress.text==='合成结果'?streamed:await live(streamed.value.data.cursor)
+   expect(partial.value.data).toMatchObject({turn:{id,status:'running',outputMessageId:null},progress:{phase:'streaming',text:'合成结果',finalMessageId:null}})
+   expect(partial.value.data.cursor).not.toBe(queued.value.data.cursor)
+   expect(s.count('chat_messages')).toBe(1)
+   const waitingForFinal=live(partial.value.data.cursor)
+   release(result('合成结果有两项限制。'))
+   await pending
+   const final=await waitingForFinal
+   expect(final.status).toBe(200)
+   expect(final.value.data).toMatchObject({turn:{id,status:'succeeded'},progress:{phase:'final',text:'合成结果有两项限制。'}})
+   expect(final.value.data.progress.finalMessageId).toBe(final.value.data.turn.outputMessageId)
+   expect(final.value.data.cursor).not.toBe(partial.value.data.cursor)
+   await s.restart()
+   expect((await live()).value.data).toEqual(final.value.data)
+  }finally{release?.(result('合成结果有两项限制。'));await pending}
+ })
+ it('rechecks ownership/session during live waits and bounds unchanged-cursor requests',async()=>{
+  const s=await setup(),sent=await s.send('讨论合成输入。')
+  const initial=await s.call('chatTurnLive',null,sent.turn.id)
+  expect(initial.status).toBe(200)
+  const query=new URLSearchParams({cursor:initial.value.data.cursor})
+  const started=performance.now()
+  const unchanged=await s.call('chatTurnLive',null,sent.turn.id,0,randomUUID(),query)
+  expect(unchanged.status).toBe(200)
+  expect(unchanged.value.data).toEqual(initial.value.data)
+  expect(performance.now()-started).toBeGreaterThanOrEqual(4500)
+  expect(performance.now()-started).toBeLessThan(9000)
+  const waiting=s.call('chatTurnLive',null,sent.turn.id,0,randomUUID(),query)
+  await new Promise(resolve=>setTimeout(resolve,100))
+  expect((await s.call('logout',{})).status).toBe(200)
+  expect((await waiting).status).toBe(401)
+ })
+ it('clears a live provisional reply when its source is withdrawn during a cursor wait',async()=>{
+  const s=await setup(),sent=await s.send('核对这条合成记录。')
+  let release!:(value:ModelResult)=>void,started!:()=>void
+  const ready=new Promise<void>(resolve=>{started=resolve})
+  const pending=s.tick(async(_input,_signal,_credential,onDelta)=>{
+   onDelta?.('待继续的合成草稿')
+   started()
+   return new Promise(resolve=>{release=resolve})
+  })
+  try{
+   await Promise.race([ready,pending.then(()=>{throw new Error('Turn did not start')})])
+   const initial=await s.call('chatTurnLive',null,sent.turn.id)
+   expect(initial.value.data.progress).toMatchObject({phase:'streaming',text:'待继续的合成草稿'})
+   const waiting=s.call('chatTurnLive',null,sent.turn.id,0,randomUUID(),new URLSearchParams({cursor:initial.value.data.cursor}))
+   const withdrawn=await s.call('withdrawChatMessage',{expectedVersion:1},s.own.conversation.id,0,randomUUID(),undefined,sent.message.id)
+   expect(withdrawn.status).toBe(200)
+   const updated=await waiting
+   expect(updated.status).toBe(200)
+   expect(updated.value.data.progress).toMatchObject({phase:'stopped',text:'',finalMessageId:null})
+   expect(updated.value.data.cursor).not.toBe(initial.value.data.cursor)
+  }finally{release?.(result('失效的草稿'));await pending}
+ })
+ it('reads reply status and detail while a competing WAL writer still holds an uncommitted change',async()=>{
   const s=await setup(),sent=await s.send('合成回复状态读取检查')
+  const before=await s.turn(sent.turn.id)
+  // Cold API startup must also work without acquiring a write lock.
+  await s.restart()
   const writer=openDatabase(s.config.databasePath)
   writer.exec('BEGIN IMMEDIATE')
-  const unlock=setTimeout(()=>writer.exec('ROLLBACK'),350)
   try {
+   writer.prepare("UPDATE chat_turns SET status='running' WHERE id=?").run(sent.turn.id)
    const [detail,progress]=await Promise.all([
     s.call('chatTurn',null,sent.turn.id),
     s.call('chatTurnProgress',null,sent.turn.id),
    ])
+   expect(writer.isTransaction).toBe(true)
    expect([detail.status,progress.status]).toEqual([200,200])
-   expect(detail.value.data).toMatchObject({id:sent.turn.id,status:'queued'})
+   expect(detail.value.data).toEqual(before)
    expect(progress.value.data).toMatchObject({turnId:sent.turn.id,phase:'queued',text:''})
    expect((await s.call('chatTurn',null,sent.turn.id,1)).status).toBe(404)
    expect((await s.call('chatTurnProgress',null,sent.turn.id,1)).status).toBe(404)
-  } finally {clearTimeout(unlock);writer.close()}
- })
-
- it('returns unavailable during sustained competing writes and reads the same turn after release',async()=>{
-  const s=await setup(),sent=await s.send('合成持续写锁检查')
-  const writer=openDatabase(s.config.databasePath)
-  writer.exec('BEGIN IMMEDIATE')
-  try {
-   const [detail,progress]=await Promise.all([
-    s.call('chatTurn',null,sent.turn.id),
-    s.call('chatTurnProgress',null,sent.turn.id),
-   ])
-   for(const response of [detail,progress]){
-    expect(response.status).toBe(503)
-    expect(response.value.error.code).toBe('SERVICE_UNAVAILABLE')
-   }
+   expect((await s.call('chatTurn',null,sent.turn.id,2)).status).toBe(401)
+   expect((await s.call('chatTurnProgress',null,sent.turn.id,2)).status).toBe(401)
   } finally {writer.close()}
-  expect(await s.turn(sent.turn.id)).toMatchObject({status:'queued'})
-  expect(await s.progress(sent.turn.id)).toMatchObject({phase:'queued',text:''})
  })
 
- it('rechecks the current session after waiting for a competing writer',async()=>{
+ it('returns only generated request identifiers and safe route diagnostics on failed reply reads',async()=>{
+  const s=await setup(),sent=await s.send('PRIVATE_MESSAGE_CANARY')
+  const app=createServer({...s.config,databasePath:join(s.config.blobRoot,'PRIVATE_DATABASE_CANARY')})
+  const log=vi.spyOn(console,'error').mockImplementation(()=>{})
+  try {
+   const response=await app.inject({method:'GET',url:routes.chatTurn.path.replace('{id}',sent.turn.id),headers:{cookie:s.actors[0]!.cookie,'request-id':'PRIVATE_HEADER_CANARY'}})
+   expect(response.statusCode).toBe(503)
+   const requestId=response.headers['x-request-id']
+   expect(requestId).toMatch(/^[a-f0-9-]{36}$/i)
+   expect(response.json().error.requestId).toBe(requestId)
+   expect(log).toHaveBeenCalledWith('API_REQUEST_FAILED', {requestId, method:'GET', route:routes.chatTurn.path.replace('{id}',':id'),status:503,code:'SERVICE_UNAVAILABLE'})
+   const diagnostic=JSON.stringify(log.mock.calls)
+   for(const secret of ['PRIVATE_',sent.turn.id,s.actors[0]!.cookie])expect(diagnostic).not.toContain(secret)
+  } finally {log.mockRestore();await app.close()}
+ })
+
+ it('projects missing legacy defaults and skips reconciliation without writing during reply reads',async()=>{
+  const s=await setup(),sent=await s.send('合成旧联系人资料检查')
+  const before=await s.turn(sent.turn.id)
+  const profileRows=s.db.prepare('SELECT contact_id FROM chat_contact_profiles JOIN chat_contacts ON id=contact_id WHERE owner_id=?').all(s.actors[0]!.id)
+  expect(profileRows.length).toBeGreaterThan(0)
+  s.db.prepare('DELETE FROM chat_contact_profiles WHERE contact_id IN (SELECT id FROM chat_contacts WHERE owner_id=?)').run(s.actors[0]!.id)
+  s.db.prepare('DELETE FROM personal_memory_settings WHERE member_id=?').run(s.actors[0]!.id)
+  const changes=()=>s.db.prepare('PRAGMA data_version').get()?.data_version
+  const version=changes()
+  expect(await s.turn(sent.turn.id)).toEqual(before)
+  expect(await s.progress(sent.turn.id)).toMatchObject({phase:'queued',text:''})
+  expect(changes()).toBe(version)
+  expect(s.db.prepare('SELECT contact_id FROM chat_contact_profiles JOIN chat_contacts ON id=contact_id WHERE owner_id=?').all(s.actors[0]!.id)).toEqual([])
+  expect(s.db.prepare('SELECT 1 FROM personal_memory_settings WHERE member_id=?').get(s.actors[0]!.id)).toBeUndefined()
+  // A raw authority change requires the worker to reconcile the persisted turn.
+  // Reads still project the live ACL immediately and never advance its version.
+  s.db.prepare('UPDATE chat_members SET status=\'revoked\' WHERE conversation_id=? AND contact_id=?').run(s.own.conversation.id,s.own.agent.id)
+  const persisted=s.db.prepare('SELECT * FROM chat_turns WHERE id=?').get(sent.turn.id)
+  expect(await s.turn(sent.turn.id)).toMatchObject({status:'queued',allowedActions:[]})
+  expect(await s.progress(sent.turn.id)).toMatchObject({phase:'stopped',text:''})
+  expect(s.db.prepare('SELECT * FROM chat_turns WHERE id=?').get(sent.turn.id)).toEqual(persisted)
+ })
+
+ it('rechecks the session in every committed snapshot after write release',async()=>{
   const s=await setup(),sent=await s.send('合成授权撤销检查')
   expect(await s.tick(async()=>result('PRIVATE_REPLY_CANARY'))).toBe(true)
   expect(await s.progress(sent.turn.id)).toMatchObject({phase:'final',text:'PRIVATE_REPLY_CANARY'})
   const writer=openDatabase(s.config.databasePath)
   writer.exec('BEGIN IMMEDIATE')
   writer.prepare('UPDATE sessions SET revoked_at=? WHERE member_id=?').run(new Date().toISOString(),s.actors[0]!.id)
-  const unlock=setTimeout(()=>writer.exec('COMMIT'),350)
   try {
+   expect((await s.call('chatTurn',null,sent.turn.id)).status).toBe(200)
+   expect(await s.progress(sent.turn.id)).toMatchObject({phase:'final',text:'PRIVATE_REPLY_CANARY'})
+   writer.exec('COMMIT')
    const [detail,progress]=await Promise.all([
     s.call('chatTurn',null,sent.turn.id),
     s.call('chatTurnProgress',null,sent.turn.id),
@@ -423,7 +527,7 @@ describe('continuous local chat: actual HTTP/SQLite, synthetic ModelCall only',{
     expect(response.value.error.code).toBe('UNAUTHENTICATED')
     expect(JSON.stringify(response.value)).not.toContain('PRIVATE_REPLY_CANARY')
    }
-  } finally {clearTimeout(unlock);writer.close()}
+  } finally {writer.close()}
  })
 
  it('reads the discovered topic within the same owner turn and publishes only one answer',async()=>{
@@ -1191,8 +1295,15 @@ describe('continuous local chat: actual HTTP/SQLite, synthetic ModelCall only',{
  it('handles restart/expired leases fail closed without replaying uncertain charges, while a new explicit message remains usable',async()=>{
   const s=await setup(),queued=await s.send('第一条，等待重启。');await s.restart();await s.tick(async()=>result('重启后一次回复。'));expect((await s.turn(queued.turn.id)).status).toBe('succeeded')
   const lost=await s.send('模拟中断期间的新消息。'),row=s.db.prepare('SELECT document FROM chat_turns WHERE id=?').get(lost.turn.id)!,document=JSON.parse(String(row.document));document.status='running'
-  s.db.prepare("UPDATE chat_turns SET status='running',document=?,lease_until=?,fence=1 WHERE id=?").run(JSON.stringify(document),Date.now()-1,lost.turn.id)
+  s.db.prepare("UPDATE chat_turns SET status='running',document=?,lease_until=?,fence=1,request_json=json_set(request_json,'$.continuous.text','STALE_PROVISIONAL_CANARY') WHERE id=?").run(JSON.stringify(document),Date.now()+15000,lost.turn.id)
   s.db.prepare('INSERT INTO chat_attempts VALUES (?,?,?,NULL)').run(lost.turn.id,lost.turn.id,new Date().toISOString())
+  expect(await s.progress(lost.turn.id)).toMatchObject({phase:'streaming',text:'STALE_PROVISIONAL_CANARY'})
+  s.db.prepare('UPDATE chat_turns SET lease_until=? WHERE id=?').run(Date.now()-1,lost.turn.id)
+  const before=s.db.prepare('SELECT * FROM chat_turns WHERE id=?').get(lost.turn.id)
+  expect(await s.turn(lost.turn.id)).toMatchObject({status:'running',outputMessageId:null})
+  expect(await s.progress(lost.turn.id)).toMatchObject({phase:'stopped',text:'',finalMessageId:null})
+  expect((await s.call('chatTurnLive',null,lost.turn.id)).value.data).toMatchObject({turn:{status:'running',outputMessageId:null},progress:{phase:'stopped',text:'',finalMessageId:null}})
+  expect(s.db.prepare('SELECT * FROM chat_turns WHERE id=?').get(lost.turn.id)).toEqual(before)
   reconcileChat(s.db,s.config);expect(await s.turn(lost.turn.id)).toMatchObject({status:'interrupted',failure:'LEASE_EXPIRED_USAGE_UNCERTAIN',remainingBudget:null})
   expect((await s.call('retryChatTurn',{expectedVersion:(await s.turn(lost.turn.id)).version,budget:{maxTokens:4000,maxSeconds:90}},lost.turn.id)).status).toBe(409)
   const next=await s.send('这是我的新一轮明确输入。');await s.tick(async()=>result('新一轮收到。'));expect((await s.turn(next.turn.id)).status).toBe('succeeded');expect(s.count('chat_attempts')).toBe(3)

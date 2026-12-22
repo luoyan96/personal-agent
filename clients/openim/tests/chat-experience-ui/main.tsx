@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import i18next from "i18next";
 import ChatFooter from "@/pages/chat/queryChat/ChatFooter/index";
-import { AgentReplyProgress } from "@/research/agent-progress";
+import { AgentProgressHistory, AgentReplyProgress, useAgentReplyProgress } from "@/research/agent-progress";
 import { GroupMessageStatuses } from "@/research/GroupMessageStatuses";
 import { GroupChatRoster } from "@/research/GroupChatRoster";
 import { selectChatReply } from "@/research/chat-reply";
@@ -54,6 +54,9 @@ if (location.search.includes("toolbar")) {
 }
 function App() {
   const actorId = useResearchStore((s) => s.actor.member.id);
+  const imID = useConversationStore(s => s.currentConversation?.conversationID || "");
+  const history = React.useMemo(() => ({ messageIds: new Set<string>(messages.map(m => m.id)), latestOwnId: messages.at(-1)?.id }), [messages.length, actorId]);
+  const progress = useAgentReplyProgress(history, imID);
   const [tick, setTick] = useState(0);
   React.useEffect(() => {
     const t = setInterval(() => setTick((n) => n + 1), 300);
@@ -61,6 +64,7 @@ function App() {
   }, []);
   return (
     <MemoryRouter>
+      <AgentProgressHistory.Provider value={history}>
       <div className="fixture-banner">
         合成测试环境 · 实际生产组件 · 不连接真实账号或模型
       </div>
@@ -86,7 +90,7 @@ function App() {
               />
             </div>
           ))}
-          <AgentReplyProgress />
+          <AgentReplyProgress visible={progress.visible} receipts={progress.receipts} />
         </section>
         <div className="fixture-actions">
           {location.search.includes("toolbar") && (
@@ -158,6 +162,7 @@ function App() {
           <ChatFooter />
         </div>
       </main>
+      </AgentProgressHistory.Provider>
     </MemoryRouter>
   );
 }
