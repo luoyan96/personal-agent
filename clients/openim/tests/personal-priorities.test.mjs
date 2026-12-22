@@ -147,9 +147,9 @@ function priorityComponentFixture(name, dependencies = {}, viewport = {}) {
     module, module.exports, key => key.endsWith(".png") ? key : imports[key] || {},
     viewport.document || { activeElement: null }, viewport.HTMLElement || class {}, callback => callback(), viewport.window,
   );
-  const render = props => {
+  const render = (props, component = name) => {
     cursor = 0;
-    const view = module.exports[name](props);
+    const view = module.exports[component](props);
     viewport.attachRefs?.(view);
     pending.splice(0).forEach(effect => effect());
     return view;
@@ -254,7 +254,7 @@ test("adjusting selected priority sends only the chosen field and retains the fo
   assert.equal(button("保存"), undefined);
 });
 
-test("selecting a matrix item opens its own inspector and existing details, including a narrow focus-isolated panel", () => {
+test("selecting a matrix item with legacy details retains its inspector and narrow focus-isolated panel", () => {
   let focused, inert = false;
   class TestElement {
     isConnected = true;
@@ -277,13 +277,13 @@ test("selecting a matrix item opens its own inspector and existing details, incl
   const fixture = priorityComponentFixture("PersonalTaskList", {
     "./PersonalPriorityMatrix": { PersonalPriorityMatrix: "Matrix" },
     "./PersonalPriorityInspector": { PersonalPriorityInspector: "Inspector" },
-    "./usePersonalPriorities": { usePersonalPriorities: () => ({ data: { entries: new Map([[personalCard.id, aiPriority]]) } }) },
     "./usePersonalOperation": { usePersonalOperation: () => ({ scope: "member" }) },
     "./api": {},
   }, viewport);
   let selected;
   const props = {
     layout: "matrix", priorityAvailable: true, cards: [personalCard, teamCard], groups: [],
+    priorities: { data: { entries: new Map([[personalCard.id, aiPriority]]) } },
     loaded: true, writable: true, completed: false, loading: false, search: "", sort: "recent",
     deadline: () => undefined, deadlineLabel: () => "今天",
     matches: card => card === selected, memberName: () => "合成成员",
@@ -307,4 +307,33 @@ test("selecting a matrix item opens its own inspector and existing details, incl
   assert.equal(draw().some(node => node.type === "Inspector" || node.type === "TaskDetail"), false);
   assert.equal(inert, false);
   assert.equal(focused, row);
+  // A lightweight record or team work page can be selected without creating a second inspector.
+  view.find(node => node.type === "Matrix").props.onSelect(personalCard);
+  const detached = walkPriority(fixture.render({ ...props, children: undefined }));
+  assert.equal(detached.some(node => node.type === "Inspector" || node.type === "TaskDetail"), false);
+  assert.equal(inert, false);
+});
+
+test("an assigned team task can open and update its private priority inspector from the work page", async () => {
+  const matrix = priorityComponentFixture("PersonalPriorityMatrix");
+  const writes = [];
+  let refreshed = 0, saved = false;
+  const ui = priorityComponentFixture("PersonalPriorityInspector", {
+    "./PersonalPriorityMatrix": matrix.exports,
+    "./api": { researchApi: async (route, options) => { writes.push({ route, options }); } },
+    "./usePersonalOperation": { usePersonalOperation: () => ({ capture: () => ({ isCurrent: () => true }) }) },
+  });
+  const priority = { ...aiPriority, cardId: teamCard.id };
+  const props = { card: teamCard, priority, available: true, onRefresh: async () => { refreshed++; } };
+  const draw = () => walkPriority(ui.render(props, "TaskPriorityDialog"));
+  let view = draw();
+  view.find(node => node.type === "Button" && node.props.children === "个人任务安排").props.onClick();
+  view = draw();
+  const inspector = view.find(node => node.type === ui.exports.PersonalPriorityInspector);
+  assert.equal(inspector.props.card, teamCard);
+  inspector.props.onUpdate(priority, { progressPercent: 60 }, () => { saved = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(writes, [{ route: "updatePersonalPriority", options: { body: { cardId: teamCard.id, expectedVersion: priority.version, progressPercent: 60 } } }]);
+  assert.equal(refreshed, 1);
+  assert.equal(saved, true);
 });

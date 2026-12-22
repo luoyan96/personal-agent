@@ -18,7 +18,7 @@ export function TaskDeliveryDownload({
   target: TaskTarget;
   locator: string;
   label: string;
-  appearance?: "file" | "link" | "attachment" | "receipt";
+  appearance?: "file" | "link" | "attachment" | "receipt" | "version";
 }) {
   const match =
     /^research-library:([A-Za-z0-9_-]+):v([1-9][0-9]*):([a-f0-9]{64})$/.exec(locator);
@@ -54,7 +54,7 @@ export function TaskDeliveryDownload({
     setFailure("");
     setDownloadRequested(false);
     try {
-      if (native && appearance !== "receipt") {
+      if (native && appearance !== "receipt" && appearance !== "version") {
         if (!nativeAllowed) {
           navigate(workbenchTaskPath(target.taskId, target.kind));
           return;
@@ -70,7 +70,8 @@ export function TaskDeliveryDownload({
       if (!version) throw Error("这份交付版本暂不可读取，请联系提交人。");
       // Automatic workbench outputs are bounded to 32 MiB. Their exact
       // versions can be saved directly from the receipt using chunked reads.
-      if (version.byteLength > (appearance === "receipt" ? 32 : 10) * 1048576) {
+      if (version.byteLength > (appearance === "receipt" || appearance === "version" ? 32 : 10) * 1048576) {
+        if (appearance === "version") throw Error(`此文件较大，请在资料页选择 v${version.version} 下载。`);
         if (appearance === "receipt" && native) {
           // The native task action can save only a file from the current result.
           const current = await researchApi("personalWorkTask", { params: { id: target.taskId } });
@@ -107,6 +108,13 @@ export function TaskDeliveryDownload({
       </div>
     );
   }
+  if (appearance === "version") return (
+    <div className="task-delivery-file">
+      <FileOutlined /> <strong>{label}</strong>
+      <Button size="small" icon={<DownloadOutlined />} loading={busy} onClick={() => void download()}>下载此版</Button>
+      {failure && <p role="alert">{failure}</p>}
+    </div>
+  );
   if (appearance === "attachment") {
     const version = metadata.data?.data.versions.find(
       (version) => version.version === Number(match[2]) && version.sha256 === match[3],

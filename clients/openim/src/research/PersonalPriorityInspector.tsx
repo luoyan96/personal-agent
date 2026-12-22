@@ -1,8 +1,56 @@
 import { BarChartOutlined, CalendarOutlined, ClockCircleOutlined, FlagOutlined, StarOutlined } from "@ant-design/icons";
-import { Alert, Button, InputNumber, Select } from "antd";
-import { useState, type CSSProperties } from "react";
+import { Alert, Button, InputNumber, Modal, Select } from "antd";
+import { useRef, useState, type CSSProperties } from "react";
 import type { PersonalPriority, WorkbenchCard } from "@research-agent-platform/contracts";
 import { durationLabel, quadrants, visibleProgress, type PriorityPatch, type PriorityQuadrant } from "./PersonalPriorityMatrix";
+import { researchApi } from "./api";
+import { usePersonalOperation } from "./usePersonalOperation";
+
+export function TaskPriorityDialog({ card, priority, deadline, available, onRefresh }: {
+  card: WorkbenchCard;
+  priority?: PersonalPriority;
+  deadline?: string;
+  available: boolean;
+  onRefresh: () => Promise<void>;
+}) {
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState("");
+  const flight = useRef(false);
+  const operation = usePersonalOperation(open, `task-priority-dialog:${card.id}`);
+  const update = async (current: PersonalPriority, patch: PriorityPatch, done?: () => void) => {
+    const { isCurrent } = operation.capture();
+    if (flight.current || !isCurrent()) return;
+    flight.current = true;
+    setBusy(true);
+    setFailure("");
+    try {
+      await researchApi("updatePersonalPriority", { body: { cardId: current.cardId, expectedVersion: current.version, ...patch } });
+      if (isCurrent()) {
+        done?.();
+        await onRefresh();
+      }
+    } catch (error) {
+      if (isCurrent()) {
+        setFailure(error instanceof Error ? error.message : "暂时无法更新个人安排，请重试。");
+        await onRefresh();
+      }
+    } finally {
+      flight.current = false;
+      if (isCurrent()) setBusy(false);
+    }
+  };
+  return <>
+    <Button icon={<FlagOutlined />} onClick={() => { setFailure(""); setOpen(true); }}>个人任务安排</Button>
+    {open && <Modal open centered title="个人任务安排" className="team-task-priority-dialog" footer={null} maskClosable={!busy} closable={!busy} keyboard={!busy}
+      onCancel={() => { if (!busy) setOpen(false); }}>
+      <div className="personal-task-list matrix-layout">
+        <PersonalPriorityInspector card={card} priority={priority} deadline={deadline} available={available} busy={busy}
+          failure={failure} onUpdate={(current, patch, done) => void update(current, patch, done)} />
+      </div>
+    </Modal>}
+  </>;
+}
 
 /** The priority overlay is private to the member. It never changes the underlying task status. */
 export function PersonalPriorityInspector({ card, priority, deadline, busy, available, failure, onUpdate }: {

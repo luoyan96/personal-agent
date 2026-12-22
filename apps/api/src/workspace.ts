@@ -16,8 +16,9 @@ import {automaticEditJob,automaticEditJobs,recordAutomaticEditOutcome,recordAuto
 import {recordPersonalTaskChainPoint} from './task-chain.js'
 import {initializePersonalPriority,readPersonalPriorities,updatePersonalPriority,readPriorityCard} from './personal-priority.js'
 import {hasLabMembership} from './lab-access.js'
+import {changeProgress,createProgress,personalProgressCommands,readProgress} from './task-progress.js'
 
-export type StoredWork={title:string;goal:string;contactIds:string[];agentContactId:string|null;sourceConversationId:string|null;sourceMessageId:string|null;messageId:string|null;turnId:string|null;resultMessageId:string|null;acceptedMessageId:string|null;personalTodo?:true;dueDate?:string|null;notes?:string;resultSources?:{messageId:string;sources:NonNullable<PersonalWorkTask['result']>['sources']};resultReview?:{messageId:string;comment:string;decision?:'accept'|'request_changes'};workspaceSetup?:AssistantWorkspaceSetup}
+export type StoredWork={title:string;goal:string;contactIds:string[];agentContactId:string|null;sourceConversationId:string|null;sourceMessageId:string|null;messageId:string|null;turnId:string|null;resultMessageId:string|null;acceptedMessageId:string|null;personalTodo?:true;dueDate?:string|null;notes?:string;planItems?:PersonalWorkTask['planItems'];references?:PersonalWorkTask['references'];resultSources?:{messageId:string;sources:NonNullable<PersonalWorkTask['result']>['sources']};resultReview?:{messageId:string;comment:string;decision?:'accept'|'request_changes'};workspaceSetup?:AssistantWorkspaceSetup}
 type ResultSources=NonNullable<PersonalWorkTask['result']>['sources']
 const decode=(value:unknown)=>JSON.parse(String(value))
 const workbenchMediaTypes:Record<WorkbenchArtifactFormat|'html',string[]>={
@@ -146,6 +147,12 @@ export function personalWork(s:ChatService,id:string):PersonalWorkTask{
   personalTodo:true,todoSource:doc.sourceMessageId?'assistant':'manual',dueDate:doc.dueDate??null,notes:doc.notes??''
  }:{}),fileDeliverySupported:!doc.personalTodo,...(workbenchJob?{workbenchJob}:{}),conversationId:full?row.conversation_id:null,sourceConversationId:viewer==='owner'?doc.sourceConversationId:null,sourceMessageId:viewer==='owner'?doc.sourceMessageId:null,agentContactId:full?doc.agentContactId:null,turnId:full?turn?.id??null:null,result,version:row.version,createdAt:row.created_at,updatedAt:[String(row.updated_at),turn?.updatedAt??'',project?String(project.updated_at):''].sort().at(-1)!,allowedActions:actions})
 }
+function todoDetail(s:ChatService,id:string):PersonalWorkTask {
+ const task=personalWork(s,id)
+ if(!task.personalTodo)return task
+ const row=workRow(s,id),doc=decode(row.document) as StoredWork
+ return PersonalWorkTask.parse({...task,planItems:doc.planItems??[],references:doc.references??[],progressEntries:readProgress(s.db,'personal',id,s.c.actor.id,row.status==='active')})
+}
 function recordPersonalTaskChain(s:ChatService,taskId:string,action:string,fromStatus:string|null,toStatus:string|null,detail:string,messageRef?:{id:string;label:string}){
  const row=workRow(s,taskId)
  recordPersonalTaskChainPoint(s.db,{ownerId:String(row.owner_id),actorId:s.c.actor.id,taskId,action,fromStatus,toStatus,sourceKind:'personal_task',sourceId:taskId,sourceVersion:Number(row.version),detail,unitSourceVersion:Number(row.version),messageRef})
@@ -224,7 +231,10 @@ export function publication(s:ChatService,id:string){
 export function workspaceAuthorize(s:ChatService,name:string,req:ChatRequest){
  if(!workspaceCommands.includes(name))return false
  if(name==='capabilityPublication'||name==='withdrawCapability')publication(s,req.params.id!)
- else if(req.params.id)personalWork(s,req.params.id)
+ else if(req.params.id){
+  const task=personalWork(s,req.params.id)
+  if((personalProgressCommands as readonly string[]).includes(name)&&!task.personalTodo)fail('FORBIDDEN')
+ }
  return true
 }
 export function workspaceReplay(s:ChatService,name:string,previous:{data:{id:string}},req:ChatRequest){
@@ -234,7 +244,7 @@ export function workspaceReplay(s:ChatService,name:string,previous:{data:{id:str
  if(name==='blockAssistantWorkbenchJob'){
   const job=automaticEditJob(s,req.params.id!)??assistantWorkbenchJob(s,req.params.id!);if(!job)fail('NOT_FOUND');return {data:job}
  }
- return {data:name==='publishCapability'||name==='withdrawCapability'?publication(s,previous.data.id):personalWork(s,previous.data.id)}
+ return {data:name==='publishCapability'||name==='withdrawCapability'?publication(s,previous.data.id):todoDetail(s,previous.data.id)}
 }
 export function workspaceHandle(s:ChatService,name:string,req:ChatRequest):unknown{
  const id=req.params.id!,body=req.body as Record<string,unknown>
@@ -284,25 +294,34 @@ export function workspaceHandle(s:ChatService,name:string,req:ChatRequest):unkno
   const {title,quadrant}=req.body as RequestFor<'createPersonalTodo'>['body']
   const task=createWork(s,{title,goal:title,contactIds:[],agentContactId:null},{personalTodo:true})
   if(quadrant)initializePersonalPriority(s,task.id,quadrant)
-  return {data:task}
+  return {data:todoDetail(s,task.id)}
  }
  if(name==='createPersonalWorkTask')return {data:createWork(s,req.body as RequestFor<'createPersonalWorkTask'>['body'])}
- if(name==='completePersonalTodo')return {data:completePersonalTodo(s,id,Number(body.expectedVersion))}
- if(name==='reopenPersonalTodo')return {data:reopenPersonalTodo(s,id,Number(body.expectedVersion))}
- if(name==='personalWorkTask')return {data:personalWork(s,id)}
+ if(name==='completePersonalTodo'){completePersonalTodo(s,id,Number(body.expectedVersion));return {data:todoDetail(s,id)}}
+ if(name==='reopenPersonalTodo'){reopenPersonalTodo(s,id,Number(body.expectedVersion));return {data:todoDetail(s,id)}}
+ if(name==='personalWorkTask')return {data:todoDetail(s,id)}
  const row=workRow(s,id),viewer=viewerStatus(s,row),doc=decode(row.document) as StoredWork
  if(name==='socialConversation'){if(!row.conversation_id)fail('NOT_FOUND');return {data:s.conversation(String(row.conversation_id))}}
+ if((personalProgressCommands as readonly string[]).includes(name)){
+  if(viewer!=='owner'||!doc.personalTodo)fail('FORBIDDEN')
+  if(row.status!=='active')fail('INVALID_STATE')
+  if(name==='createPersonalTodoProgress')createProgress(s.db,'personal',id,s.c.actor.id,req.body as RequestFor<'createPersonalTodoProgress'>['body'])
+  else changeProgress(s.db,'personal',id,s.c.actor.id,req.params.entryId!,Number(body.expectedVersion),name==='updatePersonalTodoProgress'?req.body as RequestFor<'updatePersonalTodoProgress'>['body']:undefined)
+  return {data:todoDetail(s,id)}
+ }
  s.c.checkVersion(Number(row.version),Number(body.expectedVersion))
  const owner=viewer==='owner',full=owner||viewer==='accepted'
  if(name==='updatePersonalTodo'){
   if(!owner)fail('FORBIDDEN')
   if(!doc.personalTodo)fail('INVALID_STATE')
   if(row.status!=='active')fail('INVALID_STATE')
-  const {title,dueDate,notes}=req.body as RequestFor<'updatePersonalTodo'>['body']
+  const {title,dueDate,notes,planItems,references}=req.body as RequestFor<'updatePersonalTodo'>['body']
   if(doc.goal===doc.title)doc.goal=title
   Object.assign(doc,{title,dueDate,notes})
+  if(planItems!==undefined)doc.planItems=planItems
+  if(references!==undefined)doc.references=references
   save(s,row,doc)
-  return {data:personalWork(s,id)}
+  return {data:todoDetail(s,id)}
  }
  if(['activatePersonalWorkTask','invitePersonalWorkContact','reviewPersonalWorkResult','cancelPersonalWorkTask'].includes(name)&&!owner)fail('FORBIDDEN')
  const chainNames=['activatePersonalWorkTask','decidePersonalWorkTask','invitePersonalWorkContact','runPersonalWorkTask','submitPersonalWorkResult','reviewPersonalWorkResult','cancelPersonalWorkTask']

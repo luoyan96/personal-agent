@@ -58,8 +58,8 @@ function TaskOrigin({ card, memberName, compact }: { card: WorkbenchCard; member
 export function PersonalTaskList({
   layout,
   priorityAvailable,
+  priorities,
   cards,
-  cardRevision,
   groups,
   deadline,
   deadlineLabel,
@@ -92,8 +92,8 @@ export function PersonalTaskList({
 }: {
   layout: "matrix" | "list";
   priorityAvailable: boolean;
+  priorities: ReturnType<typeof usePersonalPriorities>;
   cards: WorkbenchCard[];
-  cardRevision: string;
   groups: ReturnType<typeof todoDateGroups>;
   deadline: (card: WorkbenchCard) => string | undefined;
   deadlineLabel?: (card: WorkbenchCard) => string | undefined;
@@ -141,7 +141,6 @@ export function PersonalTaskList({
   const inFlight = useRef<symbol>();
   const operation = usePersonalOperation(true, "personal-todo-list");
   const matrix = layout === "matrix";
-  const priorities = usePersonalPriorities(matrix && priorityAvailable, cardRevision);
   const selectedCard = cards.find(matches);
   const selectedPriority = selectedCard && priorities.data?.entries.get(selectedCard.id);
   const unclassifiedCount = cards.filter((card) => !priorities.data?.entries.get(card.id)?.quadrant).length;

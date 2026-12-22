@@ -1,5 +1,6 @@
 /** Use only when simulating a historical schema from a fully migrated fixture. */
 export const rewindPriorityMigrations = `
+  DROP TABLE task_progress_entries;
   DROP TRIGGER priority_review_account_insert;
   DROP TRIGGER priority_review_account_update;
   DROP TRIGGER priority_review_membership_insert;
