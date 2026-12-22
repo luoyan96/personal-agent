@@ -305,3 +305,10 @@
 
 - 本地 API 类型检查、语义与续接 13 项、历史与读取 17 项通过，另测跨 321 条消息的引用与记忆撤回。新增回复过滤与提示词测试。证据见 apps/api/tests/owner-semantic-dialogue.spec.ts、owner-chat-reads.spec.ts 和 dialogue-context.spec.ts。测试采用合成输入，无真实模型调用。#414 的 GitHub 四项检查通过，合并后的完整检查与发布另计。
 - #415 首轮 Ubuntu 两组检查均在 continuous-chat.spec.ts 的 E2–E5 失败。复现发现读取说明挤掉了回顾旧决定需要的话题。压缩说明后首次定向运行有 5 项措辞断言失败，恢复必要说明后原测试 51 项通过。未修改预算或断言。
+
+## 2026-12-22 · 个人助理 P0 / P1 修复核验
+
+- 从 89d2b088 建立候选，f8f572fb 完成个人记忆、提醒、待办读取、分类上下文与回执保护。保留既有写入权限、任务交付验收和旧查询回执兼容。无生产变更。
+- 首轮检查在代码调整期间运行，1686 项通过、24 项失败、1 项跳过。复现并修正了既有跟进被阻止结案、工作台委托被误当作本人查询、自动记忆标题与疑问和举例变体等问题。复验 pnpm run ci 通过，122 个测试文件、1718 项通过、1 项跳过，含构建、类型、契约、OpenIM 生产检查、B0 进程和 Web 生产检查。
+- 可复验用例在 apps/api/tests 下的 personal-assistant.spec.ts、preference-feedback.spec.ts、owner-chat-reads.spec.ts、owner-chat-loop.spec.ts 和 owner-semantic-dialogue.spec.ts。隔离 HTTP 和 SQLite 走真实业务逻辑，模型为模拟输入。12 条待办首批返回 8 条和总数，重要且紧急的早期事项排首位。1800 和 2600 字背景均验证成功读路径，跳过读取且预算不足时不会发出无依据结论。
+- 默认 Harness 检查仅验证适配器及无凭证边界。未调用真实 DeepSeek，未复测生产多端或负载。上线前仍需通过实际客户端和模型复核。
