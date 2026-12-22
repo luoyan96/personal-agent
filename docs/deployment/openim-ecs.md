@@ -2,7 +2,7 @@
 
 ## 当前生产基线
 
-2026-12-21 最近核验的广州 `research-api` 与 `research-worker` 均为 `0cc24408`，契约 `0.71.0`，现有 SQLite 已应用迁移 `058`，规则已启用。内外网 `/api/v1/health/ready` 返回 200，匿名访问受保护接口返回 401，worker 正在运行。Windows `1.0.39` 的发布提交为 `0cc24408`。本次服务契约与数据库结构沿用 1.0.38。本次验证范围及剩余实机事项见[当前状态](../current-state.md)和[项目日志](../project-log.md)。
+2026-12-22 最近核验的广州 `research-api` 与 `research-worker` 均为 `eca6b773`，契约 `0.71.0`，现有 SQLite 已应用迁移 `058`，规则已启用。内外网 `/api/v1/health/ready` 返回 200，匿名访问受保护接口返回 401，worker 正在运行。Windows `1.0.40` 的发布提交为 `eca6b773`。本次服务契约与数据库结构沿用 1.0.39。本次验证范围及剩余实机事项见[当前状态](../current-state.md)和[项目日志](../project-log.md)。
 
 ## 既有服务的升级与回退
 
