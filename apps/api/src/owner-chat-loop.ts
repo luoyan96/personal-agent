@@ -17,6 +17,8 @@ const minimumOutput = 128
 const synthesisReserve = 1200
 const readOutput = z.strictObject({ kind: z.literal('read'), request: OwnerReadRequest })
 const answerOutput = z.strictObject({ kind: z.literal('answer'), answer: Text })
+const callNames = ['owner_read', ...OwnerReadRequest.options.map(option => option.shape.kind.value)]
+const rawReadCall = new RegExp(`\\b(?:${callNames.join('|')})\\s*\\(\\s*(?:[{'\"]|(?:kind|id|query|scope)\\s*[=:])`, 'iu')
 
 // Routing only. A question needs an identifiable record domain and a request
 // for recall, status or details. Existing write/delivery routes take precedence.
@@ -52,6 +54,7 @@ function validAnswer(answer: string) {
   // published as assistant text when surrounded by a preamble or code fence.
   return answer.length > 0 && answer.length <= 8000 &&
     !/^\s*```/u.test(answer) &&
+    !rawReadCall.test(answer) &&
     !/[{[]\s*["'](?:kind|request|actions|tool_calls|arguments|name|type|tool|method|(?:search|read)_[a-z_]+)["']\s*:/iu.test(answer)
 }
 

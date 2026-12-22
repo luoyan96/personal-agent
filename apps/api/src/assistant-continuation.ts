@@ -342,8 +342,11 @@ export function semanticAssistantContinuation(s: ChatService, group: Conversatio
     if (date !== undefined && !item.at.some(value => localDay(Date.parse(value), zone) === date)) return false
     return route.kind !== 'stop' || !['completed', 'cancelled'].includes(item.status)
   }).map(item => ({ item, score: query ? titleMatch(query, item) * 10 + relatedScore([item.title, ...(item.aliases ?? [])].join(' '), query) : 0 }))
-  const relevant = scored.filter(({ item, score }) => score > 0 || item.kind !== 'research' &&
-    (date !== undefined || replyTo || item.at.some(value => Date.parse(value) >= now - 14 * day && Date.parse(value) <= now)))
+  // A resolved, named query must not expand to unrelated recent work when
+  // no title matches. A reply, an explicit date or an unnamed request about
+  // recent work can supply bounded clarification options.
+  const relevant = scored.filter(({ item, score }) => replyTo || score > 0 || !query && item.kind !== 'research' &&
+    (date !== undefined || item.at.some(value => Date.parse(value) >= now - 14 * day && Date.parse(value) <= now)))
   const latest = (item: Candidate) => [...item.at].sort().at(-1) ?? ''
   const options = relevant.sort((a, b) => b.score - a.score || latest(b.item).localeCompare(latest(a.item))).slice(0, 8).map(({item}) => reference(item))
   if (!options.length) return
@@ -597,6 +600,9 @@ export function assistantContinuation(s: ChatService, group: Conversation, messa
     if (!matches.length) {
       // A conversational quote can be followed up without inventing an old task.
       if (replyTo && !historical && !fileRevision && action !== 'stop' && !workReply) return
+      // An unmatched, unquoted historical question may refer to ordinary
+      // dialogue. Let the model read and interpret that conversation.
+      if (!replyTo && !explicitName && !fileRevision && action === 'status') return
       return { turn: start(), response: replyTo ? unavailable : absent }
     }
     if (matches.length > 1) {

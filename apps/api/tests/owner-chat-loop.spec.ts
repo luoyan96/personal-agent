@@ -103,6 +103,22 @@ describe('bounded owner read protocol',()=>{
   expect(await value.result).toMatchObject({failure:null,text:answer,ownerReadOutcome:{status:'answered',reads:1}})
   expect(value.read).toHaveBeenCalledExactlyOnceWith({kind:'search_tasks',query:'短视频插件'},'tasks')
  })
+ it('lets the model choose another distinguishing term or source when a specific search misses',async()=>{
+  const read=vi.fn((request:OwnerReadRequest):OwnerReadResult=>({request,data:{state:'available',records:[],limited:false},sources:[],fingerprint:hash('empty')}))
+  let calls=0
+  const call:ModelCall=async input=>{
+   expect(input.system).toContain('suggestedSearchQuery is a hint')
+   expect(input.system).toContain('alternate distinguishing terms or a different record domain')
+   if(++calls===1)return output(request('短视频插件'))
+   if(calls===2)return output(request('影片剪辑'))
+   return output('暂时没有查到对应的任务。')
+  }
+  const result=await runOwnerReadLoop({initial,budget:{maxTokens:16000,maxSeconds:90},call,signal:new AbortController().signal,
+   credential:{apiKey:'synthetic'},authorize:()=>{},read,activity:()=>{},taskSearchScope:'specific'})
+  expect(result).toMatchObject({failure:null,text:'暂时没有查到对应的任务。',ownerReadOutcome:{status:'answered',reads:2}})
+  expect(read).toHaveBeenNthCalledWith(1,{kind:'search_tasks',query:'短视频插件'},'tasks')
+  expect(read).toHaveBeenNthCalledWith(2,{kind:'search_tasks',query:'影片剪辑'},'tasks')
+ })
  it.each(['inventory','mixed',undefined] as const)('allows broad recovery from a non-empty task search for scope %s',async taskSearchScope=>{
   const current={id:'todo',title:'当前待办',myTask:true,status:'ready',myActions:['complete']}
   const read=vi.fn((request:OwnerReadRequest):OwnerReadResult=>({request,
@@ -146,6 +162,13 @@ describe('bounded owner read protocol',()=>{
  it.each(['{"kind":"read","request":{"kind":"delete_task","id":"1"}}','{"kind":"read","request":','{"kind":"read","request":{"kind":"search_tasks","query":"x","ownerId":"someone"}}','{"kind":"answer","answer":"{\\"kind\\":\\"read\\"}"}'])('does not treat malformed or unlisted protocol as a read or final text: %s',async(text)=>{
   const call=vi.fn<ModelCall>(async()=>output(text)),value=run(call)
   expect(await value.result).toMatchObject({failure:'OWNER_READ_INCOMPLETE',text:'',ownerReadOutcome:{status:'incomplete',reads:0,reason:'invalid_output'}})
+  expect(call).toHaveBeenCalledTimes(2)
+  expect(value.read).not.toHaveBeenCalled()
+ })
+ it.each(["我正在用 owner_read(kind='search_tasks')。", "已调用 search_tasks('合成任务')。"])('corrects accidentally printed tool calls without displaying or executing them: %s',async text=>{
+  const call=vi.fn<ModelCall>().mockResolvedValueOnce(output(text)).mockResolvedValueOnce(output('可以帮你查询，需要具体任务名称。'))
+  const value=run(call)
+  expect(await value.result).toMatchObject({failure:null,text:'可以帮你查询，需要具体任务名称。',ownerReadOutcome:{status:'answered',reads:0}})
   expect(call).toHaveBeenCalledTimes(2)
   expect(value.read).not.toHaveBeenCalled()
  })
