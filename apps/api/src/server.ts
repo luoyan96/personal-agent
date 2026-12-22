@@ -278,7 +278,8 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         const input=parsed.data as RequestFor<'agentFileMessage'>
         const automaticWorkbenchEdit=request.headers['x-acceptcat-workbench-edit']==='html-v1'
         const personalFileDelegation=request.headers['x-acceptcat-file-delegation']==='files-v1'
-        const authorized=()=>{const actor=authenticate(connection,token);requireCsrf(actor,request.headers['x-csrf-token']);const runtime=labAiRuntime(connection,actor.labId,config);return new ChatService(new Collaboration(connection,actor,config.blobRoot,runtime),config,Date.now,{automaticWorkbenchEdit,personalFileDelegation})}
+        const semanticFileDelegation=personalFileDelegation&&request.headers['x-acceptcat-owner-file-routing']==='semantic-v1'
+        const authorized=()=>{const actor=authenticate(connection,token);requireCsrf(actor,request.headers['x-csrf-token']);const runtime=labAiRuntime(connection,actor.labId,config);return new ChatService(new Collaboration(connection,actor,config.blobRoot,runtime),config,Date.now,{automaticWorkbenchEdit,personalFileDelegation,semanticFileDelegation})}
         const initial=transaction(connection,()=>{const chat=authorized();return {cached:chat.run('agentFileMessage',input,undefined,true)}})
         const treePreview=request.headers['x-acceptcat-team-tree']==='preview-v1'
         if(initial.cached)return teamTreeReceiptProjection(name,routes.agentFileMessage.response.parse(initial.cached),treePreview)
@@ -453,7 +454,8 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
           const automaticWorkbenchEdit=request.headers['x-acceptcat-workbench-edit']==='html-v1'
           const personalFileDelegation=request.headers['x-acceptcat-file-delegation']==='files-v1'
           const agentProgressActivity=request.headers['x-acceptcat-agent-progress']==='activity-v1'
-          const result=new ChatService(collaboration,config,Date.now,{automaticWorkbenchEdit,personalFileDelegation,agentProgressActivity}).run(name as ChatCommand,parsed.data as RequestFor<ChatCommand>)
+          const semanticFileDelegation=personalFileDelegation&&request.headers['x-acceptcat-owner-file-routing']==='semantic-v1'
+          const result=new ChatService(collaboration,config,Date.now,{automaticWorkbenchEdit,personalFileDelegation,semanticFileDelegation,agentProgressActivity}).run(name as ChatCommand,parsed.data as RequestFor<ChatCommand>)
           reconcileChat(connection,config)
           const personalTodos = request.headers['x-acceptcat-personal-todo'] === 'todo-v1'
           const todoEditing = personalTodos && request.headers['x-acceptcat-personal-todo-editing'] === 'todo-v2'

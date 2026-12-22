@@ -15,6 +15,29 @@ it('accepts only context IDs presented to the classifier and keeps the valid int
   expect(parseOwnerSemanticRoute(projectModelResult('{"kind":"todo"}'),[])).toEqual({kind:'read'})
 })
 
+it('requires an authoritative task read when the file-capable classifier mistakes a task question for attachment reading', async () => {
+  const s=await setupAssistantProject({'x-acceptcat-file-delegation':'files-v1','x-acceptcat-owner-file-routing':'semantic-v1'})
+  const task=await s.call('createPersonalTodo',{title:'合成测试：核对试验数据'})
+  expect(task.status).toBe(201)
+  const sent=await s.send('我目前有哪些待办？')
+  let calls=0
+  const classify=async(input:{prompt:string})=>{
+    expect(JSON.parse(input.prompt).files).toEqual([])
+    return projectModelResult('{"kind":"chat","fileUsage":"read"}')
+  }
+  const answer=async(input:{prompt:string;ownerReadSchema?:Record<string,unknown>})=>{
+    if(++calls===1){
+      expect(input.ownerReadSchema).toBeDefined()
+      return projectModelResult('{"kind":"read","request":{"kind":"search_tasks","query":""}}')
+    }
+    expect(JSON.parse(input.prompt).readResults[0].data.records).toEqual(expect.arrayContaining([expect.objectContaining({title:'合成测试：核对试验数据'})]))
+    return projectModelResult('当前需要核对试验数据。')
+  }
+  expect(await new ChatWorker(s.db,s.config,answer,undefined,Date.now,undefined,classify).tick()).toBe(true)
+  expect(calls).toBe(2)
+  expect((await s.call('chatTurn',null,{id:sent.turn.id})).value.data.status).toBe('succeeded')
+})
+
 it('uses selected speaker history across a correction and excludes it on a topic shift', async () => {
   const s = await setupAssistantProject()
   const old = await s.send('UNRELATED_DIALOGUE_CANARY：上周说过的数据。')

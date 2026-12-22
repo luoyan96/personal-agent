@@ -14,12 +14,15 @@ type ProjectDocument = PersonalAssistantProjectInput & {workbenchRun?:WorkbenchR
 
 const decode = <T>(value:unknown):T => JSON.parse(String(value)) as T
 
-export function initializeAssistantWorkbench(s:ChatService, input:PersonalAssistantProjectInput, ownerText:string, authorityMessageIds:string[], source:{coordinator:string;reference?:AssistantPagePromptContext['reference'];chatAttachment?:string}):ProjectDocument {
+export function initializeAssistantWorkbench(s:ChatService, input:PersonalAssistantProjectInput, ownerText:string, authorityMessageIds:string[], source:{coordinator:string;reference?:AssistantPagePromptContext['reference'];chatAttachment?:string;semanticRoute?:import('./owner-semantic-route.js').OwnerSemanticRoute}):ProjectDocument {
  if(!input.workbench)return input
  const workbenchRun:WorkbenchRun={requestId:randomUUID(),authorityMessageIds}
  // Resolve a selected authorized file, or a unique exact basename among this
  // owner's active assistant bindings. Never interpret input paths or excerpts.
- const material=workbenchRequestedMaterials(ownerText),{coordinator,reference,chatAttachment}=source
+ const {coordinator,reference,chatAttachment,semanticRoute}=source
+ const material=semanticRoute?{groupTemplate:semanticRoute.needsGroupTemplate,includesInputPath:/(?:[a-z]:[\\/]|\\\\)[^\s]/iu.test(ownerText),
+  selectedFiles:semanticRoute.needsMultipleSources?'multiple':semanticRoute.sourceName||['attachment','prior_reply'].includes(semanticRoute.fileSource??'')?'one':undefined,
+  namedFiles:semanticRoute.sourceName?[semanticRoute.sourceName]:undefined}:workbenchRequestedMaterials(ownerText)
  const hasChatAttachment=Boolean(chatAttachment||input.sourceFileMessageIds.length)
  const requiresSource=Boolean(material.selectedFiles||material.groupTemplate||material.includesInputPath||hasChatAttachment)
  if(!material.groupTemplate&&!material.includesInputPath&&material.selectedFiles==='one'&&!hasChatAttachment){

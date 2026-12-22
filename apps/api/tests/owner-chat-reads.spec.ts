@@ -134,6 +134,32 @@ it('offers bounded private dialogue and topic preferences for semantic selection
   expect(personalMemoryCandidates(f.owner, f.own.agent, f.own.conversation, current.text!).map(record=>record.id)).not.toContain(allergy.id)
 })
 
+it('keeps distant nonlexical memories discoverable and reads selected current IDs without unrelated bodies', async () => {
+  const f=await fixture()
+  const memory=f.call(f.owner,'createPersonalMemory',{topic:'饮食禁忌',content:'对甲壳类过敏 ARCHIVED_FACT',scope:'topic'})
+  f.db.prepare('UPDATE personal_memories SET updated_at=? WHERE id=?').run('2020-01-01T00:00:00.000Z',memory.id)
+  for(let n=0;n<40;n++)f.call(f.owner,'createPersonalMemory',{topic:`旧设备偏好 ${n}`,content:`UNRELATED_BODY_${n}`,scope:'topic'})
+  const foreign=f.call(f.other,'createPersonalMemory',{topic:'饮食禁忌',content:'FOREIGN_BODY',scope:'topic'})
+  const query='晚上要不要吃龙虾？'
+  const candidates=personalMemoryCandidates(f.owner,f.own.agent,f.own.conversation,query)
+  expect(candidates.map(candidate=>candidate.id)).toContain(memory.id)
+  expect(JSON.stringify(candidates)).not.toMatch(/ARCHIVED_FACT|UNRELATED_BODY|FOREIGN_BODY/)
+  const selection=personalMemoryContext(f.owner,f.own.agent,f.own.conversation,query,[memory.id])
+  expect(selection.records.map(record=>record.id)).toEqual([memory.id])
+  const search=f.own.read({kind:'search_memories',query})
+  expect(search.sources.map(source=>source.id)).toContain(memory.id)
+  expect(search.data).toMatchObject({nextOffset:expect.any(Number),limited:true})
+  const next=f.own.read({kind:'search_memories',query,offset:(search.data as {nextOffset:number}).nextOffset})
+  expect(next.sources.every(source=>!search.sources.some(prior=>prior.id===source.id))).toBe(true)
+  const chosen=f.own.read({kind:'search_memories',query,ids:[memory.id,foreign.id]})
+  expect(chosen.sources.map(source=>source.id)).toEqual([memory.id])
+  expect(JSON.stringify(chosen.data)).not.toMatch(/UNRELATED_BODY|FOREIGN_BODY/)
+  expect(f.own.current(chosen)).toBe(true)
+  f.call(f.owner,'decidePersonalMemory',{expectedVersion:memory.version,decision:'revoke'},memory.id)
+  expect(f.own.current(chosen)).toBe(false)
+  expect(f.own.read({kind:'search_memories',query,ids:[memory.id]}).sources).toHaveLength(0)
+})
+
 it('supplies bound library candidates for paraphrases and fences withdrawn or unbound passages', async () => {
   const f = await fixture()
   const library = new ResearchLibraryService(f.db, f.owner.c.actor, f.owner.config.blobRoot)

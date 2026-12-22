@@ -116,6 +116,7 @@ async function requestResearchApi<K extends RouteName>(
   if (typeof window !== 'undefined' && window.electronAPI?.localDsh?.runPendingAssistantWorkbenchJobs) {
     headers['X-AcceptCat-Workbench-Edit'] = 'html-v1';
     headers['X-AcceptCat-File-Delegation'] = 'files-v1';
+    headers['X-AcceptCat-Owner-File-Routing'] = 'semantic-v1';
   }
   if (name === "imSession") headers["X-AcceptCat-Time-Zone"] = currentTimeZone();
   if (route.method !== "GET") headers["Content-Type"] = "application/json";

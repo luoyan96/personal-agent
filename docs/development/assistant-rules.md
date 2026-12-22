@@ -24,8 +24,16 @@
 | 默认角色与共同交流规则 | [角色目录](../../agents/roles/README.md)使用 `meta.json`、`persona.md`、`work.md`、`SKILL.md` 与注册清单。[角色构建](../../scripts/build-agent-roles.mjs)生成共同目录，由 [API 档案](../../apps/api/src/agent-roles.ts)与[桌面档案编译和导入](../../clients/openim/src/research/agent-role-documents.ts)共同消费。普通本人私聊将适合预算的档案作为 JSON，访客咨询、群聊及其它本地模型路径由[会话策略](../../apps/api/src/conversation-policy.ts)装配相应交流说明。默认档案升级须保留用户编辑和历史模板的精确匹配。 |
 | 科研方法与已安装 Skill | [科研方法源](../../agents/skills)由 [research-skills 构建](../../scripts/copy-skills.mjs)复制，生成[桌面内置方法选择器](../../clients/openim/src/research/BuiltinMethodPicker.tsx)动态加载的目录。[聊天 Skill 入口](../../apps/api/src/skills.ts)核对已明确选用的 Skill、修订、绑定和参考文件，其正文供模型参考。[Harness 适配](../../integrations/deepseek-harness/src/index.ts)另用 `loadResearchSkills()` 注册内置方法。角色推荐方法不会自动安装或选择。 |
 | 任务拆解 | [任务拆解 SKILL.md](../../agents/skills/task-decomposition/SKILL.md)仍可从[桌面内置方法选择器](../../clients/openim/src/research/BuiltinMethodPicker.tsx)预览和安装，聊天按已明确选用的 Skill 取用。方法按可独立交付的最少项数建议计划，缺信息时给粗骨架，创建及分工由用户核对。现行[工作台](../../clients/openim/src/research/DesktopWorkbench.tsx)提供单项任务创建和[计划记录](../../clients/openim/src/research/PlanningHistory.tsx)，旧计划编辑器的 `?raw` 注入入口已退出。 |
-| 本人普通私聊提示词 | [提示词源](../../prompts/personal-assistant/manifest.json)登记契约和本人模式，由 [build-assistant-prompts.mjs](../../scripts/build-assistant-prompts.mjs)生成 TypeScript 常量，`pnpm check:prompts` 核对。运行时 [ownerAssistantSystem](../../apps/api/src/personal-assistant-prompt.ts)按规则、普通文本契约、本人模式拼装。 |
+| 本人私聊提示词 | [清单](../../prompts/personal-assistant/manifest.json)登记普通对话、意图分类、只读查询、任务、文件与委托等规则。编辑对应的 Markdown 源文件后运行 `node scripts/build-assistant-prompts.mjs`，再用 `pnpm check:prompts` 核对生成结果。运行时按场景装配，用户的人格设置仍单独生效。 |
 | 个人偏好、话题与来源 | [个人偏好服务](../../apps/api/src/personal-preferences.ts)统一新旧记录的版本及裁决，[话题选择](../../apps/api/src/topic-context.ts)按关系、新鲜度、延续和回顾条件提供上下文。偏好、话题、历史和工具回执随请求作参考，服务端执行权限以当前身份、请求及来源为准。 |
+
+### 个人助理如何选择上下文和操作
+
+符合条件的 DeepSeek 私聊由[语义分类器](../../apps/api/src/owner-semantic-route.ts)读取本轮原话，从可用记录中选择对话、记忆、文件、续接对象和助理。候选兼顾近期记录、词面相关记录与较早的样本。模型可以按语义选择和排序，候选数量和调用预算仍有限，无法保证每次都覆盖所有历史记录。
+
+追问可以沿用上次查询的范围。服务端复核来源并重新读取，避免把旧答案当成当前事实。涉及实际执行的委托还要校验用户本轮授权、目标、原件和操作条件。明确的管理命令、待确认选项以及旧客户端的兼容路径继续保留。
+
+支持本地工作台的桌面端保留 `X-AcceptCat-File-Delegation: files-v1`，并以 `X-AcceptCat-Owner-File-Routing: semantic-v1` 声明新能力。文件选择阶段仅提供候选标识、文件名和来源关系。读取正文或创建委托时，服务端按当前账号和会话复核。协议标识本身不授予文件访问权。
 
 [任务拆解随包 README](../../agents/skills/task-decomposition/README.md)记录了旧编辑器、依赖图和当时的后端迁移设想。现行方法正文以 `SKILL.md` 为准。[规划 worker](../../apps/api/src/execution-worker.ts)继续消费规划请求中的提示词并装配业务规则。README 随 Skill 复制到 `dist/skills`，参与内置方法摘要计算，并作为导入时可预览的参考文字。本批保留该随包内容，修订时需核对构建与导入路径。
 
@@ -52,11 +60,11 @@
 
 ## 本人私聊按需查询
 
-开发分支的[对话执行器](../../apps/api/src/chat-worker.ts)在符合条件的 DeepSeek 本人私聊中，先用一次[模型分类](../../apps/api/src/owner-semantic-route.ts)区分聊天、查询、资料、个人待办、团队任务树、文件、继续、停止和协作。分类只建议处理路径，共用当轮时间和 token 预算。页面上下文、已有结构化交互、部分直接命令和预算不足的回合保留原有处理路径。分类失败时不会猜测写操作。
+[对话执行器](../../apps/api/src/chat-worker.ts)在符合条件的 DeepSeek 本人私聊中，先用[模型分类](../../apps/api/src/owner-semantic-route.ts)区分聊天、查询、资料、个人待办、团队任务树、文件、继续、停止、协作和表情。分类与后续回答共用当轮时间和 token 预算。格式无效且预算允许时可再纠正一次，预算不足或分类仍失败时明确报告失败。页面上下文、已有结构化交互和部分直接命令保留专用路径。
 
 待办操作校验本人消息、目标和版本。弱引用可先展示具体待办并请求确认，重新打开需确认。任务树先生成预览。协作人选限定在可用成员中。文件沿用原有委托和交付流程。分类不会授予工具、资料或验收权限。
 
-进入[只读循环](../../apps/api/src/owner-chat-loop.ts)后，模型可先查任务，再按任务读取交付和评审。循环内最多执行三次读取、四次模型调用，预算紧张时提前收束回答。查询不能确认验收或启动工作台。记忆和历史检索在词面匹配之外提供有限的近期候选，由模型判断相关性。资料查询限定在当前绑定且有权读取的资料中。
+进入[只读循环](../../apps/api/src/owner-chat-loop.ts)后，模型可先查任务，再按任务读取交付和评审。循环内最多执行三次读取、四次模型调用，预算紧张时提前收束回答。查询不能确认验收或启动工作台。记忆可按选中的标识读取或分页查找，资料查询限定在当前绑定且有权读取的资料中。
 
 查询当前待办时，模型可用空查询调用 `search_tasks`，优先读取本人参与的当前事项，并依据 `myActions` 区分待本人验收和等待他人处理。按名称或状态查询时可查历史记录。结果仍受条数、大小和可见范围限制。SQLite 短暂写锁只触发本地事务重试，每次重试仍复核执行归属和来源权限，不重复请求模型。
 

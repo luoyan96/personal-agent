@@ -91,7 +91,11 @@ export function personalMemoryCandidates(s:ChatService,agent:Contact,group:Conve
  })
  const lexical=candidates.filter(v=>behavioralPreference(v)||relatedScore(v.topic+' '+v.content,text)>0)
  const hits=new Set(lexical.map(v=>v.id)),nonlexical=candidates.filter(v=>!hits.has(v.id))
- return [...lexical.slice(0,4),...nonlexical.slice(0,4),...lexical.slice(4,12),...nonlexical.slice(4,12),...lexical.slice(12),...nonlexical.slice(12)].slice(0,24).map(v=>({id:v.id,topic:v.topic,scope:v.scope}))
+ // Include old records across the full effective preference history even when
+ // newer unrelated facts contain more words from the owner's query.
+ const historical=[nonlexical[Math.floor(nonlexical.length/2)],nonlexical.at(-1),nonlexical[Math.floor(nonlexical.length/4)],nonlexical[Math.floor(nonlexical.length*3/4)]]
+ const ordered=[...lexical.slice(0,4),...nonlexical.slice(0,4),...historical,...lexical.slice(4,12),...nonlexical,...lexical.slice(12)]
+ return [...new Map(ordered.filter(v=>v!==undefined).map(v=>[v.id,v])).values()].slice(0,24).map(v=>({id:v.id,topic:v.topic,scope:v.scope}))
 }
 
 export function personalMemoryContext(s:ChatService,agent:Contact,group:Conversation,text:string,selectedMemoryIds?:readonly string[]){
@@ -102,7 +106,11 @@ export function personalMemoryContext(s:ChatService,agent:Contact,group:Conversa
  // Keep standing conversational preferences even when the classifier selects
  // no topical history. With an explicit selection, unrelated general facts
  // and lexically similar topic preferences are not automatically injected.
- const candidates=confirmedPersonalCandidates(s,text).filter(v=>selected?((behavioralPreference(v)&&v.scope==='general')||selected.has(v.id)):v.scope==='general'||match(v.topic)).map(memoryRecord)
+ const eligible=confirmedPersonalCandidates(s,text).filter(v=>selected?((behavioralPreference(v)&&v.scope==='general')||selected.has(v.id)):v.scope==='general'||match(v.topic))
+ // Model-ranked preferences precede incidental lexical ordering. Standing
+ // behavioral preferences remain mandatory and retain their existing priority.
+ if(selectedMemoryIds)eligible.sort((a,b)=>Number(behavioralPreference(b)&&b.scope==='general')-Number(behavioralPreference(a)&&a.scope==='general')||selectedMemoryIds.indexOf(a.id)-selectedMemoryIds.indexOf(b.id))
+ const candidates=eligible.map(memoryRecord)
  const records:typeof candidates=[];let bytes=0
  for(const record of candidates){const size=Buffer.byteLength(JSON.stringify(record),'utf8');if(records.length>=memoryRecordLimit||bytes+size>memoryBudget)continue;records.push(record);bytes+=size}
  return {fingerprint,records,omitted:records.length<candidates.length,addressPreferenceOmitted:candidates.some(isAddress)&&!records.some(isAddress)}

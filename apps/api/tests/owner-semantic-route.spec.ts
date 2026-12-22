@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { parseOwnerSemanticRoute } from '../src/owner-semantic-route.js'
+import { parseOwnerSemanticRoute, resolveOwnerReadIntent, ownerRouteUsesIntake, ownerRouteUsesRead, type OwnerSemanticRoute } from '../src/owner-semantic-route.js'
 import type { ModelResult } from '../src/execution-worker.js'
 
 function classify(value: object) {
@@ -13,5 +13,30 @@ describe('semantic personal checklist routes', () => {
     expect(classify({kind:'todo',query:'光谱仪',evidence:'把光谱仪检查添加到我的待办'}))
       .toEqual({kind:'todo',evidence:'把光谱仪检查添加到我的待办'})
     expect(classify({kind:'todo',evidence:'确认添加'})).toEqual({kind:'todo',evidence:'确认添加'})
+  })
+
+  it('preserves the task evidence safeguard even when the model suggests an unavailable attachment', () => {
+    const route: OwnerSemanticRoute = {kind:'chat',fileUsage:'read'}
+    expect(resolveOwnerReadIntent(route,'我目前有哪些待办？')).toBe(true)
+    expect(route).toEqual({kind:'read'})
+    expect(ownerRouteUsesRead(route)).toBe(true)
+    const attachmentRoute: OwnerSemanticRoute = {kind:'chat',fileUsage:'read',fileMessageId:'offered-file'}
+    expect(resolveOwnerReadIntent(attachmentRoute,'这份附件里的待办有哪些？',true)).toBe(false)
+    expect(attachmentRoute.kind).toBe('chat')
+    const todo: OwnerSemanticRoute = {kind:'todo',evidence:'把光谱仪检查记入我的待办'}
+    expect(resolveOwnerReadIntent(todo,'把光谱仪检查记入我的待办')).toBe(false)
+    expect(ownerRouteUsesIntake(todo)).toBe(true)
+  })
+
+  it('accepts only file, specialist and continuation identifiers actually offered to the classifier', () => {
+    const parse = (value: object) => parseOwnerSemanticRoute({text:JSON.stringify(value),failure:null,inputTokens:100,outputTokens:20,elapsedMs:10},
+      ['specialist'],[],[],false,['offered-file'],['project:1'],true)
+    expect(parse({kind:'file',fileMessageId:'unknown'})).toBeUndefined()
+    expect(parse({kind:'collaborate',agentIds:['other-account']})).toBeUndefined()
+    expect(parse({kind:'continue',continuationIds:['project:2']})).toBeUndefined()
+    expect(parse({kind:'file',fileUsage:'revise',format:'docx',fileMessageId:'offered-file'})).toMatchObject({kind:'file',fileMessageId:'offered-file'})
+    expect(parse({kind:'continue',continuationIds:['project:1','project:1']})).toEqual({kind:'continue',continuationIds:['project:1']})
+    expect(parse({kind:'read',usePreviousReadScope:true})).toEqual({kind:'read',usePreviousReadScope:true})
+    expect(classify({kind:'read',usePreviousReadScope:true})).toEqual({kind:'read',usePreviousReadScope:false})
   })
 })
