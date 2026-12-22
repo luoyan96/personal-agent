@@ -27,6 +27,7 @@ export class ContactDirectory {
       // Older contacts may predate their first profile read. Keep lazy role
       // initialization and preserve a profile created by another connection.
       const role = row.kind === 'human' ? 'human' : row.kind === 'public_agent' ? 'public_capability' : row.principal === row.owner_id ? 'coordinator' : 'specialist'
+      if (this.chat.client.readOnly) return { ...ContactProfile.parse({ role, introduction: '', capabilityDescription: '', personality: '', version: 1 }), displayName: null }
       this.db.prepare('INSERT INTO chat_contact_profiles(contact_id,role) VALUES (?,?) ON CONFLICT(contact_id) DO NOTHING').run(id, role)
       p = this.db.prepare('SELECT * FROM chat_contact_profiles WHERE contact_id=?').get(id)!
     }

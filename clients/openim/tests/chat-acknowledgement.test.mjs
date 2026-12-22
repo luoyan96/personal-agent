@@ -349,17 +349,24 @@ async function progressFixture() {
   const globals = {
     AbortController, DOMException, Error, Date: { now: () => clock }, crypto,
     document: { visibilityState: "visible", addEventListener() {}, removeEventListener() {} },
+    window: { addEventListener() {}, removeEventListener() {} },
     setTimeout: (callback, ms) => { const id = ++nextTimer; timers.set(id, { callback, at: clock + ms }); return id; },
     clearTimeout: id => timers.delete(id),
   };
   const progress = { turnId: turn.id, conversationId: turn.conversationId, inputMessageIds: [turn.inputMessageId], revision: 3, phase: "streaming", text: "已读取的回复", finalMessageId: null, supersededByTurnId: null, updatedAt: stamp };
-  const f = { actor, conversation, progress, read: async () => ({ data: progress }), calls: 0 };
+  const f = { actor, conversation, progress, read: async () => ({ data: progress }), calls: 0, queries: [] };
   const imports = {
     react, "react/jsx-runtime": {}, zustand: { create: createStore }, "@/store": { useConversationStore: conversation },
-    "./store": { useResearchStore: actor }, "./api": { researchApi: (...args) => { f.calls++; return f.read(...args); } },
+    "./store": { useResearchStore: actor }, "./api": { researchApi: async (name, options) => {
+      f.calls++; f.queries.push({ name, ...options });
+      const value = await f.read(name, options);
+      if (name !== "chatTurnLive" || value.data.progress) return value;
+      const progress = value.data;
+      return { data: { turn: { ...turn, id: options.params.id, status: "running" }, progress, cursor: String(progress.revision) } };
+    } },
     "./SafeMessageMarkdown": {}, "@/research/ResearchAvatar": {}, "./DesktopWorkCard": {}, "./GroupChatRoster": {},
     "./chat-outbox": { useChatOutbox: () => [], reconcileAcknowledgedMessages() {} },
-    "./useResearchRead": {}, "./useChatRecordChanges": {}, "./ResearchTurnStatus": {}, "./chat-reply": {}, "./ChatSticker": {},
+    "./chat-record-cache": { onChatRecordChange: () => () => {} }, "./ResearchTurnStatus": {}, "./chat-reply": {}, "./ChatSticker": {},
     "./agent-turn-timeline": {}, "./agent-progress-state": await compiled("../src/research/agent-progress-state.ts", {}, globals),
   };
   imports["./request-deadline"] = await compiled("../src/research/request-deadline.ts", {}, globals);
@@ -480,4 +487,45 @@ test("leaving a conversation before retry does not poll it again or publish a la
   await f.advance(500);
   assert.equal(f.calls, before);
   assert.equal(f.result.entries[0].error, undefined);
+});
+
+test("live refresh uses the prior cursor, updates a single snapshot, and clears on missing reply", async t => {
+  const f = await progressFixture(); t.after(f.close);
+  assert.equal(f.queries[0].name, "chatTurnLive");
+  assert.equal(f.queries[0].query.cursor, undefined);
+  f.read = async () => ({ data: { ...f.progress, revision: 4, text: "新回复片段" } });
+  await f.advance(500);
+  assert.equal(f.queries.at(-1).query.cursor, "3");
+  assert.equal(f.result.visible[0].progress.text, "新回复片段");
+  assert.equal(f.result.visible[0].turn.id, turn.id);
+  f.read = async () => { throw Object.assign(Error("missing"), { status: 404 }); };
+  await f.advance(500);
+  assert.equal(f.queries.at(-1).query.cursor, "4");
+  assert.equal(f.result.visible[0].progress, undefined);
+  assert.equal(f.result.visible[0].turn, undefined);
+  const calls = f.calls;
+  await f.advance(5000);
+  assert.equal(f.calls, calls);
+});
+
+test("a waiting cursor on one turn does not block another turn and can be cancelled by acknowledgement", async t => {
+  const f = await progressFixture(); t.after(f.close);
+  let waiting;
+  f.read = (name, options) => {
+    if (options.params.id === turn.id) {
+      waiting = options.signal;
+      return new Promise(() => {});
+    }
+    return Promise.resolve({ data: { ...f.progress, turnId: options.params.id, text: "并行回复" } });
+  };
+  await f.advance(500);
+  assert.equal(waiting.aborted, false);
+  f.register({ ...turn, id: "parallel_turn" });
+  await f.advance(500);
+  assert.equal(f.result.visible.find(entry => entry.turnId === "parallel_turn").progress.text, "并行回复");
+  assert.equal(waiting.aborted, false);
+  f.acknowledge("canonical_message");
+  await f.advance(500);
+  assert.equal(waiting.aborted, true);
+  assert.equal(f.result.visible.some(entry => entry.turnId === turn.id), false);
 });

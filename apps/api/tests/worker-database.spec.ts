@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it, expect, vi } from 'vitest'
-import { transaction, waitForReplyTransaction } from '../src/database.js'
+import { transaction, readTransaction, openDatabase, openReadDatabase, migrate } from '../src/database.js'
 import { isDatabaseBusy, waitForWorkerDatabase, workerStep } from '../src/worker-database.js'
 
 describe('worker database contention', () => {
@@ -39,47 +39,29 @@ describe('worker database contention', () => {
   })
 })
 
-describe('reply read transaction acquisition', () => {
-  it('restores the shared busy timeout during waits, and never executes an aborted or expired request', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'rap-reply-lock-'))
-    const db = new DatabaseSync(join(dir, 'db')), other = new DatabaseSync(join(dir, 'db'))
+describe('reply read-only snapshots', () => {
+  it('reads committed WAL state during a competing write and rejects attempted writes', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rap-reply-snapshot-'))
+    const path = join(dir, 'db'), writer = openDatabase(path, true)
+    let db: DatabaseSync | undefined
     try {
-      db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=137; CREATE TABLE receipts(id TEXT PRIMARY KEY)')
-      const timeout = () => db.prepare('PRAGMA busy_timeout').get()?.timeout
-      const operation = vi.fn(() => db.prepare('INSERT INTO receipts VALUES (?)').run('one'))
-      other.exec('BEGIN IMMEDIATE')
-      const controller = new AbortController()
-      const cancelled = waitForReplyTransaction(db, operation, controller.signal)
-      expect(timeout()).toBe(137)
-      controller.abort()
-      await expect(cancelled).rejects.toMatchObject({ name: 'AbortError' })
-      expect(timeout()).toBe(137)
-      const expired = waitForReplyTransaction(db, operation, new AbortController().signal, 75)
-      expect(timeout()).toBe(137)
-      await expect(expired).rejects.toMatchObject({ code: 'ERR_SQLITE_ERROR', errcode: 5 })
-      expect(timeout()).toBe(137)
-      other.exec('ROLLBACK')
-      expect(operation).not.toHaveBeenCalled()
-      await waitForReplyTransaction(db, operation, new AbortController().signal)
-      expect(operation).toHaveBeenCalledTimes(1)
-      expect(timeout()).toBe(137)
-      expect(db.prepare('SELECT count(*) n FROM receipts').get()?.n).toBe(1)
-    } finally { other.close(); db.close(); rmSync(dir, { recursive: true, force: true }) }
-  })
-
-  it('rolls back and propagates a busy error in the transaction without retrying its body', async () => {
-    const db = new DatabaseSync(':memory:')
-    try {
-      db.exec('PRAGMA busy_timeout=137; CREATE TABLE receipts(id TEXT PRIMARY KEY)')
-      const busy = Object.assign(new Error('database is busy'), { code: 'ERR_SQLITE_ERROR', errcode: 5 })
-      const operation = vi.fn(() => {
-        db.prepare('INSERT INTO receipts VALUES (?)').run('one')
-        throw busy
-      })
-      await expect(waitForReplyTransaction(db, operation, new AbortController().signal)).rejects.toBe(busy)
-      expect(operation).toHaveBeenCalledTimes(1)
-      expect(db.prepare('SELECT count(*) n FROM receipts').get()?.n).toBe(0)
-      expect(db.prepare('PRAGMA busy_timeout').get()?.timeout).toBe(137)
-    } finally { db.close() }
+      migrate(writer)
+      writer.exec("CREATE TABLE receipts(id TEXT PRIMARY KEY); BEGIN IMMEDIATE; INSERT INTO receipts VALUES ('one')")
+      db = openReadDatabase(path)
+      const count = () => db!.prepare('SELECT count(*) n FROM receipts').get()?.n
+      expect(readTransaction(db, () => {
+        expect(count()).toBe(0)
+        writer.exec('COMMIT')
+        return count()
+      })).toBe(0)
+      expect(db.isTransaction).toBe(false)
+      expect(readTransaction(db, count)).toBe(1)
+      expect(() => readTransaction(db!, () => db!.exec("INSERT INTO receipts VALUES ('two')"))).toThrow(/readonly/i)
+      expect(db.isTransaction).toBe(false)
+      const failure = new Error('synthetic failure')
+      expect(() => readTransaction(db!, () => { throw failure })).toThrow(failure)
+      expect(db.isTransaction).toBe(false)
+      expect(readTransaction(db, count)).toBe(1)
+    } finally { db?.close(); writer.close(); rmSync(dir, { recursive: true, force: true }) }
   })
 })

@@ -77,6 +77,7 @@ export const useUserStore = create(() => ({
   selfInfo: { userID: "im_me", nickname: "测试老师" },
   appSettings: { locale: "zh-CN" },
 }));
+export const useContactStore = create(() => ({ friendList: [] }));
 export const useResearchStore = create(() => ({
   generation: 1,
   actor: { member: { id: "me" }, isLabManager: false },

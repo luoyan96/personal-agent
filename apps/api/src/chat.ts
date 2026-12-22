@@ -87,7 +87,7 @@ const decode = (value: unknown) => JSON.parse(String(value))
 const encode = JSON.stringify
 export class ChatService {
   constructor(readonly c: Collaboration, readonly config: Config,readonly clock:()=>number=Date.now,
-    readonly client: { automaticWorkbenchEdit?: boolean; personalFileDelegation?: boolean; agentProgressActivity?: boolean } = {}) {}
+    readonly client: { automaticWorkbenchEdit?: boolean; personalFileDelegation?: boolean; agentProgressActivity?: boolean; readOnly?: boolean } = {}) {}
   get db() { return this.c.db }
   get directory() { return new ContactDirectory(this) }
   get ai() { const r = labAiRuntime(this.db, this.c.actor.labId, this.config); return new AiService(this.c, r.enabled, r.model) }
@@ -128,7 +128,7 @@ export class ChatService {
         WHERE r.decider_id=? AND r.status='accepted'`).all(this.c.actor.id,this.c.actor.id,this.c.actor.id).map(row=>String(row.id??row.target_contact_id))
   }
   human(memberId = this.c.actor.id) {
-    this.ensureMemberContacts(memberId)
+    if (!this.client.readOnly) this.ensureMemberContacts(memberId)
     const row = this.db.prepare("SELECT c.id FROM chat_contacts c JOIN members m ON m.id=c.principal AND m.lab_id=c.lab_id WHERE c.kind='human' AND c.principal=?").get(memberId)
     if (!row) fail('NOT_FOUND'); return this.contact(String(row.id))
   }

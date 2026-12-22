@@ -22,7 +22,7 @@ import {
   registerAgentProgress,
   acknowledgeAgentReply,
   AgentProgressHistory,
-  useStoppedReplyInTimeline,
+  useTrackedReply,
 } from "./agent-progress";
 import { isPendingAgentReply, recentUnseenReply } from "./agent-progress-state";
 import type { AgentTurn } from "@research-agent-platform/contracts";
@@ -183,15 +183,15 @@ export default function ResearchMessageRender({
     onReplyAgent,
   ]);
   const turnId = currentRetry?.id || read.data?.fact.turnId;
+  const trackedReply = useTrackedReply(actorGeneration, imID, turnId);
   const turn = useResearchRead(
     () => readChatTurn(pointer!.conversationId, turnId || ''),
     `${imID}:${turnId || ""}`,
-    !!turnId,
+    !!turnId && !trackedReply,
     { poll: value => !supportsTranscriptSync() && activeChatTurn(value), keepDataOnError: true },
   );
   useChatRecordChanges(pointer?.conversationId, 'turn', turnId ?? undefined, turn.refresh, turn.invalidate);
-  const currentTurn = turn.data?.data || currentRetry;
-  const stoppedReplyInTimeline = useStoppedReplyInTimeline(actorGeneration, imID, currentTurn);
+  const currentTurn = trackedReply ? trackedReply.turn : turn.data?.data || currentRetry;
   const ownReceipt = currentTurn && currentTurn.outputMessageId === read.data?.fact.id
     ? currentTurn : undefined;
   const hasTaskReceipt = ownReceipt?.assistantReceipt?.kind === "work_task";
@@ -466,7 +466,7 @@ export default function ResearchMessageRender({
       {!isGroup &&
         currentTurn &&
         currentTurn.status !== "succeeded" &&
-        !stoppedReplyInTimeline &&
+        !trackedReply &&
         !isPendingAgentReply(currentTurn.status) && (
           <ResearchTurnStatus
             turn={currentTurn}
@@ -488,7 +488,7 @@ export default function ResearchMessageRender({
             }
           />
         )}
-      {!isGroup && turn.error && (
+      {!isGroup && !trackedReply && turn.error && (
         <p className="text-xs text-red-700">AI 请求状态暂时无法读取：{turn.error}</p>
       )}
       {isGroup && imID && read.data?.fact.origin === "human" && !read.data.details?.withdrawn && (

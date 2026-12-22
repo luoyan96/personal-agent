@@ -41,9 +41,12 @@ export function supersedeTurn(s:ChatService,id:string,replacement?:string){
   s.db.prepare('UPDATE chat_turns SET fence=fence+1,lease_owner=NULL,lease_until=NULL WHERE id=?').run(id)
   abortChatCall(id)
 }
-export function turnProgress(s:ChatService,id:string,includeActivity=false){
-  const turn=s.turn(id),row=s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(id)!,input=JSON.parse(String(row.request_json)) as TurnInput,c=input.continuous
+export function turnProgress(s:ChatService,id:string,includeActivity=false,turn=s.turn(id)){
+  const row=s.db.prepare('SELECT request_json,lease_until FROM chat_turns WHERE id=?').get(id)!,input=JSON.parse(String(row.request_json)) as TurnInput,c=input.continuous
   let phase:'queued'|'streaming'|'final'|'superseded'|'stopped'=turn.status==='succeeded'||turn.status==='waiting_input'&&turn.outputMessageId?'final':turn.status==='queued'?'queued':turn.status==='running'?'streaming':'stopped'
+  // Match reconciliation's lease fence. Hide provisional output when the
+  // worker has lost its lease, even if it has not yet persisted interruption.
+  if(phase==='streaming'&&Number(row.lease_until)<=Date.now())phase='stopped'
   if(c?.supersededBy)phase='superseded'
   let authorized=true
   try{s.checkTurnInput(id);currentTurnText(s,id)}catch{authorized=false;if(phase!=='superseded')phase='stopped'}

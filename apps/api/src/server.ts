@@ -28,7 +28,7 @@ import { z } from 'zod'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { AgentFileUploadMediaType, contractVersion, data, Health, ErrorResponse, errorStatus, routes } from '@research-agent-platform/contracts'
-import { openDatabase, checkDatabase, transaction, waitForReplyTransaction } from './database.js'
+import { openDatabase, openReadDatabase, readTransaction, checkDatabase, transaction } from './database.js'
 import { checkStorage } from './storage.js'
 import type { Config } from './config.js'
 import { authenticate, cookieToken, csrfToken, hash, login, requireCsrf, signingKey } from './auth.js'
@@ -65,6 +65,8 @@ import { readScopedMemory, writeScopedMemory } from './scoped-memory-context.js'
 import { previewTeamTree } from './team-tree-model.js'
 import { confirmTeamTree } from './team-tree-proposal.js'
 import { teamTreeReceiptProjection } from './team-tree-compat.js'
+import { turnProgress } from './continuous-chat.js'
+import { readLiveTurn, waitForLiveTurn } from './live-chat-turn.js'
 
 export function createServer(config: Config, options:{imClient?:OpenImClient;externalCall?:ExternalAgentCall;feishuTransport?:FeishuTransport;dshTransport?:DshTransport;literatureSearch?:ArxivSearch;literatureModel?:ModelCall;priorityModel?:ModelCall;teamTreeModel?:ModelCall}={}) {
   if(options.dshTransport&&config.mode!=='test')throw new Error('Injected DSH transport is test-only')
@@ -75,8 +77,9 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
   if(options.priorityModel&&config.mode!=='test')throw new Error('Injected priority provider is test-only')
   if(options.teamTreeModel&&config.mode!=='test')throw new Error('Injected team tree model is test-only')
   const imClient=options.imClient??new OpenImClient(config)
-  const app = Fastify({ logger: false, bodyLimit: 1048576, genReqId: () => randomUUID(), requestTimeout: 10000 })
+  const app = Fastify({ logger: false, bodyLimit: 1048576, requestIdHeader: false, genReqId: () => randomUUID(), requestTimeout: 10000 })
   let db: ReturnType<typeof openDatabase> | undefined
+  let readDb: ReturnType<typeof openReadDatabase> | undefined
   function database() {
     try {
       if (!db) {
@@ -87,7 +90,16 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
       return db
     } catch { db?.close(); db = undefined; fail('SERVICE_UNAVAILABLE') }
   }
-  app.addHook('onClose', async () => { db?.close() })
+  function readDatabase() {
+    try {
+      if (!readDb) {
+        readDb = openReadDatabase(config.databasePath)
+        signingKey(readDb)
+      }
+      return readDb
+    } catch { readDb?.close(); readDb = undefined; fail('SERVICE_UNAVAILABLE') }
+  }
+  app.addHook('onClose', async () => { readDb?.close(); db?.close() })
   registerLocalDsh(app, database, config, options.dshTransport)
   app.addHook('onSend', async (_request, reply) => {
     reply.header('Cache-Control', 'no-store')
@@ -138,7 +150,6 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
     app.route({ method: route.method, url: route.path.replace(/\{(\w+)\}/g, ':$1'), ...((name==='upload'||name==='agentFileMessage'||name==='importResearchFile')?{bodyLimit:14000000}:name==='putResearchUploadPart'?{bodyLimit:1500000}:name==='register'?{bodyLimit:8192}:{}), handler: async (request, reply) => {
       if (!route.implemented && name !== 'planRequest') fail('NOT_IMPLEMENTED')
       if (route.method !== 'GET' && request.headers.origin !== config.origin) fail('FORBIDDEN')
-      const connection = database()
       const token = cookieToken(request.headers.cookie)
       // Reject malformed query numbers instead of accepting 1x, arrays, or coercing null.
       const query = { ...request.query as Record<string, unknown> }
@@ -155,6 +166,40 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         fail('VALIDATION_ERROR',field)
       }
       reply.code(route.status)
+      if (name === 'chatTurn' || name === 'chatTurnProgress' || name === 'chatTurnLive') {
+        const id = (parsed.data.params as {id:string}).id
+        const read = <T,>(project: (chat: ChatService) => T) => {
+          const connection = readDatabase()
+          return readTransaction(connection, () => {
+            const actor = authenticate(connection, token)
+            const labAi = labAiRuntime(connection, teamLabId(actor), config)
+            const chat = new ChatService(new Collaboration(connection, actor, config.blobRoot, labAi), config, Date.now, {readOnly:true})
+            return project(chat)
+          })
+        }
+        if (name === 'chatTurn') return read(chat => teamTreeReceiptProjection(name, routes.chatTurn.response.parse({data:chat.turn(id)}), request.headers['x-acceptcat-team-tree']==='preview-v1'))
+        if (name === 'chatTurnProgress') return read(chat => routes.chatTurnProgress.response.parse({data:turnProgress(chat,id,request.headers['x-acceptcat-agent-progress']==='activity-v1')}))
+        const controller = new AbortController()
+        const abort = () => controller.abort()
+        request.raw.once('aborted', abort)
+        reply.raw.once('close', abort)
+        if (request.raw.aborted || reply.raw.destroyed) abort()
+        try {
+          // A fresh authorization/projection in each short snapshot. Never retain
+          // a SQLite transaction while waiting for the next observable change.
+          return routes.chatTurnLive.response.parse(await waitForLiveTurn(() => read(chat => readLiveTurn(chat,id)), (parsed.data as RequestFor<'chatTurnLive'>).query.cursor, controller.signal))
+        } catch (error) {
+          if (controller.signal.aborted && (request.raw.aborted || reply.raw.destroyed)) {
+            reply.hijack()
+            return reply
+          }
+          throw error
+        } finally {
+          request.raw.off('aborted', abort)
+          reply.raw.off('close', abort)
+        }
+      }
+      const connection = database()
       if (name === 'register') return routes.register.response.parse(await register(connection,parsed.data as RequestFor<'register'>,request.ip))
       if(name==='communityCatalog'||name==='communityCatalogEntry'){
         authenticate(connection,token)
@@ -426,18 +471,6 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         return taskWorkflowProjection(name,result,request.headers['x-acceptcat-task-workflow']==='handoff-v1')
       }
       try {
-        if (name === 'chatTurn' || name === 'chatTurnProgress') {
-          const controller = new AbortController()
-          const abort = () => controller.abort()
-          request.raw.once('aborted', abort)
-          reply.raw.once('close', abort)
-          if (request.raw.aborted || reply.raw.destroyed) abort()
-          try { return await waitForReplyTransaction(connection, execute, controller.signal) }
-          finally {
-            request.raw.off('aborted', abort)
-            reply.raw.off('close', abort)
-          }
-        }
         return transaction(connection, execute)
       } catch(error) {if(collaboration) cleanBlobs(collaboration.createdBlobs);throw error}
     } })
@@ -447,7 +480,13 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
     const status = (err as { statusCode?: number }).statusCode
     const code = err instanceof ApiError ? err.code : status === 413 ? request.url.includes('/agent-files')?'FILE_TOO_LARGE':'PAYLOAD_TOO_LARGE' : status === 400 || status === 415 ? 'VALIDATION_ERROR' : (err as { code?: string }).code === 'ERR_SQLITE_ERROR' && /locked|busy/i.test(String(err)) ? 'SERVICE_UNAVAILABLE' : 'INTERNAL_ERROR'
     if (code === 'RATE_LIMITED') reply.header('Retry-After', '900')
-    reply.code(errorStatus[code]).send(error(code, request.id,err instanceof ApiError?err.validationField:undefined))
+    const httpStatus = errorStatus[code]
+    if (httpStatus >= 500) {
+      reply.header('X-Request-Id', request.id)
+      const sqliteCode = (err as {code?:string;errcode?:number}).code === 'ERR_SQLITE_ERROR' ? (err as {errcode?:number}).errcode : undefined
+      console.error('API_REQUEST_FAILED', {requestId:request.id,method:request.method,route:request.routeOptions.url,status:httpStatus,code,...(typeof sqliteCode==='number'?{sqliteCode}:{})})
+    }
+    reply.code(httpStatus).send(error(code, request.id,err instanceof ApiError?err.validationField:undefined))
   })
   return app
 }
