@@ -305,3 +305,11 @@
 
 - 本地 API 类型检查、语义与续接 13 项、历史与读取 17 项通过，另测跨 321 条消息的引用与记忆撤回。新增回复过滤与提示词测试。证据见 apps/api/tests/owner-semantic-dialogue.spec.ts、owner-chat-reads.spec.ts 和 dialogue-context.spec.ts。测试采用合成输入，无真实模型调用。#414 的 GitHub 四项检查通过，合并后的完整检查与发布另计。
 - #415 首轮 Ubuntu 两组检查均在 continuous-chat.spec.ts 的 E2–E5 失败。复现发现读取说明挤掉了回顾旧决定需要的话题。压缩说明后首次定向运行有 5 项措辞断言失败，恢复必要说明后原测试 51 项通过。未修改预算或断言。
+
+## 2026-12-22 · DeepChat 1.0.41 已发布
+
+[#414](https://github.com/luoyan96/personal-agent/pull/414) 和 [#415](https://github.com/luoyan96/personal-agent/pull/415) 已合入。广州 API、worker 和 [Windows 正式版](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.41) 对应同一源码树，发布提交为 `89d2b088`。两个官网下载入口已切换。当前契约 0.71.0，数据库沿用迁移 058。真实模型对话及用户设备上的升级安装未在本次发布中验证。
+
+- 本地 pnpm run ci 复跑通过，122 个测试文件共 1676 项通过，1 项跳过。默认 Harness 检查覆盖无凭证边界。[跨平台检查](https://github.com/luoyan96/personal-agent/actions/runs/50969326298)和 [Windows 构建](https://github.com/luoyan96/personal-agent/actions/runs/50969326193)通过。未签名安装包已验证隔离启动和从 1.0.40 差分还原，启动有重复初始化日志组件的非阻断警告。
+- 广州候选 138 项通过。切换前备份，155 张表行数一致，完整性和外键检查正常。上线复核 API 健康、worker 运行、重启数为零，内外网各 29 项受保护请求匿名返回 401，就绪返回 200。云助手回执为 RELEASE_1_0_41_VERIFIED 和 SITE141_OK。
+- 发布资产见 GitHub Release 的 SHA256SUMS.txt。官网重载期间首次探测出现 404，重试通过。公网兼容入口首次请求失败，复核两个入口首页及安装包各四段、旧版和 Android 下载均通过。下一步用实际账号复测连续追问、断线续读及跨端同步。
