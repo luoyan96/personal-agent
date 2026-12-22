@@ -20,7 +20,7 @@ import { useResearchContactChat } from "./useResearchContactChat";
 import { CreatedAgentChatButton } from "./CreatedAgentChatButton";
 import { PersonalReceiptCard } from "./PersonalReceiptCard";
 import { peerChatRequest } from "./peer-library-runtime";
-import { registerAgentProgress, useStoppedReplyInTimeline } from "./agent-progress";
+import { registerAgentProgress, useTrackedReply } from "./agent-progress";
 import { isPendingAgentReply } from "./agent-progress-state";
 import { groupMessageBody, type SelectedMention } from "./group-mentions";
 import { useGroupChatRoster, groupContactDescription } from "./GroupChatRoster";
@@ -129,13 +129,13 @@ export function useResearchComposer() {
     turnSnapshot?.generation === actorGeneration && turnSnapshot.imID === imID
       ? turnSnapshot.turn
       : undefined;
+  const trackedReply = useTrackedReply(actorGeneration, imID, turn?.id);
   const turnRead = useResearchRead(
     () => researchApi("chatTurn", { params: { id: turn?.id || "" } }),
     `${imID}:${turn?.id || ""}`,
-    !!turn && turn.conversationId === mapping?.researchConversationId,
+    !trackedReply && !!turn && turn.conversationId === mapping?.researchConversationId,
   );
-  const currentTurn = turnRead.data?.data || turn;
-  const stoppedReplyInTimeline = useStoppedReplyInTimeline(actorGeneration, imID, currentTurn);
+  const currentTurn = trackedReply ? trackedReply.turn : turnRead.data?.data || turn;
   useEffect(() => {
     const fresh = freshCreation.current;
     if (
@@ -557,7 +557,7 @@ export function useResearchComposer() {
         {mapping.kind !== "group" &&
           currentTurn &&
           (advanced || currentTurn.status !== "succeeded") &&
-          !stoppedReplyInTimeline &&
+          (!trackedReply || (advanced && currentTurn.status === "succeeded")) &&
           !isPendingAgentReply(currentTurn.status) &&
           turn?.conversationId === mapping.researchConversationId && (
             <div className="mx-3 mt-1">

@@ -7,7 +7,11 @@ import {contextTerms,relatedScore} from './dialogue-context.js'
 import { findPersonalPreference, listPersonalPreferences, personalMemoryView, personalPreferencesFingerprint, preferenceSourceCurrent, preferenceTopicKey, readPersonalPreferences, revokePersonalPreference, writePersonalPreference } from './personal-preferences.js'
 import { assistantProactiveSettings, rescheduleAssistantGreeting, updateAssistantProactiveSettings } from './assistant-greetings.js'
 export const personalCommands=Object.keys(personalAssistantRoutes)
-export function memorySettings(s:ChatService){s.db.prepare('INSERT INTO personal_memory_settings(member_id) VALUES(?) ON CONFLICT DO NOTHING').run(s.c.actor.id);const r=s.db.prepare('SELECT * FROM personal_memory_settings WHERE member_id=?').get(s.c.actor.id)!;return PersonalMemorySettings.parse({candidateLearning:r.candidate_learning===1,timeZone:r.time_zone,quietHours:r.quiet_hours_json?JSON.parse(String(r.quiet_hours_json)):null,version:r.version})}
+export function memorySettings(s:ChatService){
+ if(!s.client.readOnly)s.db.prepare('INSERT INTO personal_memory_settings(member_id) VALUES(?) ON CONFLICT DO NOTHING').run(s.c.actor.id)
+ const r=s.db.prepare('SELECT * FROM personal_memory_settings WHERE member_id=?').get(s.c.actor.id)
+ return PersonalMemorySettings.parse({candidateLearning:r?.candidate_learning===1,timeZone:r?.time_zone??'Asia/Shanghai',quietHours:r?.quiet_hours_json?JSON.parse(String(r.quiet_hours_json)):null,version:r?.version??1})
+}
 function preference(s:ChatService,id:string) {
  const value=findPersonalPreference(s.db,s.c.actor.id,id)
  if(!value||!preferenceSourceCurrent(s,value))fail('NOT_FOUND')

@@ -36,9 +36,9 @@ async function fixture(t, respond) {
   t.after(() => {
     https.request = original;
   });
-  https.request = (_url, options, callback) => {
+  https.request = (url, options, callback) => {
     const socket = new PassThrough();
-    requests.push({ socket, options });
+    requests.push({ socket, options, url });
     socket.resume();
     socket.once("finish", () => respond(socket, callback));
     return socket;
@@ -114,6 +114,37 @@ test("remote service failures retain their status and body, with metadata-only d
   ]);
 });
 
+test("live turn proxy preserves the cursor query and correlates failures with only validated metadata", async (t) => {
+  const requestId = "00000000-0000-4000-8000-000000000001";
+  let requestsSeen = 0;
+  const { server, reports, requests } = await fixture(t, (_socket, callback) => {
+    const response = new PassThrough();
+    response.statusCode = 503;
+    response.headers = {
+      "content-type": "application/json",
+      "x-request-id": ++requestsSeen === 1 ? requestId : "synthetic-secret",
+    };
+    callback(response);
+    response.end(JSON.stringify({ error: { message: "Synthetic service busy" } }));
+  });
+  const base = "/api/v1/chat/turns/synthetic-private-id";
+  const cursor = "a".repeat(64);
+  const first = await fetch(server.origin + base + "/live?cursor=" + cursor);
+  assert.equal(first.status, 503);
+  await first.json();
+  assert.equal(requests[0].url.searchParams.get("cursor"), cursor);
+  assert.equal(reports[0].operation, "chatTurnLive");
+  assert.equal(reports[0].serverRequestId, requestId);
+  const second = await fetch(server.origin + base + "/progress");
+  await second.json();
+  assert.equal(reports[1].operation, "chatTurnProgress");
+  assert.equal(reports[1].serverRequestId, undefined);
+  const diagnostic = JSON.stringify(reports);
+  assert.ok(!diagnostic.includes("synthetic-private-id"));
+  assert.ok(!diagnostic.includes("synthetic-secret"));
+  assert.ok(!diagnostic.includes(cursor));
+});
+
 test("caller cancellation destroys the pending upstream and foreign-origin writes remain rejected", async (t) => {
   const { server, requests } = await fixture(t, () => {});
   const rejected = await fetch(server.origin + "/api/v1/chat/test", {
@@ -124,7 +155,7 @@ test("caller cancellation destroys the pending upstream and foreign-origin write
   assert.equal(rejected.status, 403);
   assert.equal(requests.length, 0);
   const controller = new AbortController();
-  const pending = fetch(server.origin + "/api/v1/auth/session", {
+  const pending = fetch(server.origin + "/api/v1/chat/turns/synthetic/live?cursor=" + "a".repeat(64), {
     signal: controller.signal,
   });
   const aborted = assert.rejects(pending, { name: "AbortError" });

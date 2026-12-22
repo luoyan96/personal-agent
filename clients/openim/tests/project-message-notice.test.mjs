@@ -70,7 +70,7 @@ async function renderMessage(projectNotice,messageFact=fact,turn,previousMessage
   }},
   './store':{useResearchStore:selector=>selector(store)},
   '@/store':{useConversationStore:selector=>selector({currentConversation:{conversationID:'im'}})},
-  './agent-progress':{AgentProgressHistory:'History',acknowledgeAgentReply(){},useStoppedReplyInTimeline:()=>stoppedInTimeline,registerAgentProgress:(_generation,_imID,value)=>registered.push(value)},
+  './agent-progress':{AgentProgressHistory:'History',acknowledgeAgentReply(){},useTrackedReply:()=>stoppedInTimeline?{}:undefined,registerAgentProgress:(_generation,_imID,value)=>registered.push(value)},
   './agent-progress-state':agentProgressState,
   './task-notice':taskNotice,
   './project-message-notice':{createProjectNoticeReader,isProjectNoticeCandidate},

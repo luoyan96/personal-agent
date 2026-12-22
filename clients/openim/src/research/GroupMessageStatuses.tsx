@@ -3,7 +3,7 @@ import { useContext, useEffect } from "react";
 import { supportsTranscriptSync } from "./api";
 import { useResearchRead } from "./useResearchRead";
 import { useResearchStore } from "./store";
-import { AgentProgressHistory, registerAgentProgress } from "./agent-progress";
+import { AgentProgressHistory, registerAgentProgress, useTrackedReply } from "./agent-progress";
 import { groupAgentStatusText } from "./group-agent-status";
 import { ResearchTurnStatus } from "./ResearchTurnStatus";
 import type { GroupAgentStatus } from "@research-agent-platform/contracts";
@@ -52,11 +52,14 @@ export function GroupMessageStatuses({ conversationId, messageId, imID, own, inp
 
 function OwnAgentControls({ request, conversationId, imID, refresh }: { request: GroupAgentStatus; conversationId: string; imID: string; refresh: () => Promise<void> }) {
   const generation = useResearchStore(s => s.generation);
-  const detail = useResearchRead(() => readChatTurn(conversationId, request.id), `${imID}:own-group-turn:${request.id}`, true, {poll: value => !supportsTranscriptSync() && activeChatTurn(value), keepDataOnError: true});
+  const trackedReply = useTrackedReply(generation, imID, request.id);
+  const detail = useResearchRead(() => readChatTurn(conversationId, request.id), `${imID}:own-group-turn:${request.id}`, !trackedReply, {poll: value => !supportsTranscriptSync() && activeChatTurn(value), keepDataOnError: true});
   useChatRecordChanges(conversationId, 'turn', request.id, detail.refresh, detail.invalidate);
-  if (detail.error) return <button type="button" className="chat-agent-detail-button" onClick={() => void detail.refresh()}>重新读取操作状态</button>;
-  if (!detail.data || detail.data.data.conversationId !== conversationId || detail.data.data.agentContactId !== request.agentContactId) return null;
-  return <ResearchTurnStatus turn={detail.data.data} compact hideLabel onRetried={next => {
+  if (trackedReply?.progress?.phase === "stopped" || trackedReply?.progress?.phase === "superseded") return null;
+  if (!trackedReply && detail.error) return <button type="button" className="chat-agent-detail-button" onClick={() => void detail.refresh()}>重新读取操作状态</button>;
+  const turn = trackedReply ? trackedReply.turn : detail.data?.data;
+  if (!turn || turn.conversationId !== conversationId || turn.agentContactId !== request.agentContactId) return null;
+  return <ResearchTurnStatus turn={turn} compact hideLabel onRetried={next => {
     registerAgentProgress(generation, imID, next, { displayName: request.displayName });
     void refresh();
   }} />;

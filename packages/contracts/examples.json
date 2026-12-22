@@ -7819,6 +7819,63 @@
         }
       }
     },
+    "chatTurnLive": {
+      "contractVersion": "0.71.0",
+      "synthetic": true,
+      "method": "GET",
+      "path": "/api/v1/chat/turns/{id}/live",
+      "stage": "CHAT1",
+      "status": 200,
+      "request": {
+        "params": {
+          "id": "synthetic"
+        },
+        "query": {},
+        "body": null,
+        "headers": {}
+      },
+      "response": {
+        "data": {
+          "turn": {
+            "id": "synthetic",
+            "conversationId": "synthetic",
+            "inputMessageId": "synthetic",
+            "agentContactId": "synthetic",
+            "status": "queued",
+            "failure": null,
+            "availability": {
+              "status": "available",
+              "reason": null
+            },
+            "outputMessageId": null,
+            "usage": null,
+            "budget": {
+              "maxTokens": 1,
+              "maxSeconds": 1
+            },
+            "remainingBudget": null,
+            "allowedActions": [],
+            "version": 1,
+            "createdAt": "2026-09-21T08:00:00+08:00",
+            "updatedAt": "2026-09-21T08:00:00+08:00"
+          },
+          "progress": {
+            "turnId": "synthetic",
+            "conversationId": "synthetic",
+            "inputMessageIds": [
+              "synthetic"
+            ],
+            "revision": 1,
+            "phase": "queued",
+            "text": "synthetic",
+            "finalMessageId": null,
+            "supersededByTurnId": null,
+            "updatedAt": "2026-09-21T08:00:00+08:00"
+          },
+          "cursor": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
     "cancelChatTurn": {
       "contractVersion": "0.71.0",
       "synthetic": true,

@@ -15,6 +15,9 @@ export type ProgressReadState = {
   canonicalSeen?: string;
   progress?: AgentTurnProgress;
   error?: string;
+  errorKind?: "connection" | "unavailable" | "invalid";
+  turn?: AgentTurn;
+  cursor?: string;
   validation?: string;
   checkedAt?: number;
 };
@@ -23,6 +26,8 @@ export type ProgressReadState = {
 export function progressNeedsRead(entry: ProgressReadState, token: string, now = Date.now()) {
   if (entry.canonicalSeen) return false;
   if (entry.validation !== token) return true;
-  if (!entry.error && (entry.progress?.phase === "superseded" || entry.progress?.phase === "stopped")) return false;
-  return !((entry.error || entry.progress?.phase === "final") && now - (entry.checkedAt || 0) < 5000);
+  if (entry.errorKind === "unavailable" && entry.checkedAt !== undefined) return false;
+  if (!entry.error && (entry.progress?.phase === "superseded" ||
+    (entry.progress?.phase === "stopped" && !isPendingAgentReply(entry.turn?.status)))) return false;
+  return !((entry.error || (entry.progress?.phase === "final" && !entry.cursor) || entry.progress?.phase === "stopped") && now - (entry.checkedAt || 0) < 5000);
 }

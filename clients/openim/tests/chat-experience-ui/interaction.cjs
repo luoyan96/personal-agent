@@ -3,6 +3,7 @@ const { createRequire } = require("node:module"),
   path = require("node:path"),
   assert = require("node:assert/strict");
 const requireClient = createRequire(path.resolve(__dirname, "../../package.json"));
+const liveRepliesOnly = process.argv.includes("--live-replies");
 const output =
   process.env.ACCEPTCAT_CHAT_UI_OUTPUT ||
   path.join(require("node:os").tmpdir(), "acceptcat-chat-experience-ui");
@@ -31,6 +32,27 @@ const { chromium } = requireClient("@playwright/test");
   });
   const screenshot = (name) =>
     page.screenshot({ path: path.join(output, name + ".png"), fullPage: true });
+  const recordResults = () => {
+    assert.deepEqual(errors, []);
+    fs.writeFileSync(
+      path.join(output, liveRepliesOnly ? "group-live-replies-results.json" : "ui-results.json"),
+      JSON.stringify(
+        {
+          url: page.url(),
+          mode: liveRepliesOnly ? "group live replies" : "full interaction suite",
+          viewports: liveRepliesOnly ? ["1200x900"] : ["1200x900", "390x844"],
+          checks,
+          errors,
+          warnings,
+          browser: "isolated automated regression runner via Playwright",
+          boundary: "Synthetic API and account state; production editor/composer/receipts/progress components. No real OpenIM or model acceptance.",
+        },
+        null,
+        2,
+      ),
+    );
+    console.log(JSON.stringify({ checks, errors, warnings }, null, 2));
+  };
   try {
     await page.goto("http://127.0.0.1:4389");
     await page.locator(".ck-editor__editable").waitFor();
@@ -91,6 +113,14 @@ const { chromium } = requireClient("@playwright/test");
     );
     await screenshot("02-dual-replies-desktop");
     checks.push("one persisted input; two distinct requests and attributed streams");
+    if (liveRepliesOnly) {
+      await page.waitForFunction(() => window.fixture.turns.slice(0, 2).every(turn =>
+        window.fixture.calls.some(call => call.name === "chatTurnLive" &&
+          call.options.params.id === turn.id && call.options.query?.cursor),
+      ));
+      assert.equal(await page.evaluate(() => window.fixture.calls.filter(call => call.name === "chatTurnProgress").length), 0);
+      checks.push("both live reply streams resume from their own cursor without legacy progress reads");
+    }
     await page
       .locator('[data-agent-status="agent_mine"]')
       .getByRole("button", { name: "停止回复" })
@@ -117,6 +147,11 @@ const { chromium } = requireClient("@playwright/test");
     assert.equal(await page.locator(".chat-reply-recipient").count(), 0);
     await page.getByRole("button", { name: "取消引用" }).click();
     checks.push("quote-only opt-out visible");
+    if (liveRepliesOnly) {
+      await screenshot("03-live-replies-after-quote");
+      recordResults();
+      return;
+    }
     await page.getByRole("button", { name: "扩展功能", exact: true }).click();
     await page.getByRole("button", { name: "提及成员", exact: true }).click();
     await page.getByRole("textbox", { name: "搜索群成员或助手" }).fill("同事");
@@ -264,6 +299,7 @@ const { chromium } = requireClient("@playwright/test");
               [
                 "chatTurn",
                 "chatTurnProgress",
+                "chatTurnLive",
                 "retryChatTurn",
                 "cancelChatTurn",
               ].includes(c.name),
@@ -278,26 +314,7 @@ const { chromium } = requireClient("@playwright/test");
     await page.getByRole('button', { name: '扩展功能', exact: true }).click();
     assert.equal(await page.getByRole('button', { name: '提及成员', exact: true }).isVisible(), true);
     checks.push('native desktop extensions retain member selection');
-    assert.deepEqual(errors, []);
-    fs.writeFileSync(
-      path.join(output, "ui-results.json"),
-      JSON.stringify(
-        {
-          url: page.url(),
-          viewports: ["1200x900", "390x844"],
-          checks,
-          errors,
-          warnings,
-          browser:
-            "isolated automated regression runner via Playwright",
-          boundary:
-            "Synthetic API and account state; production editor/composer/receipts/progress components. No real OpenIM or model acceptance.",
-        },
-        null,
-        2,
-      ),
-    );
-    console.log(JSON.stringify({ checks, errors, warnings }, null, 2));
+    recordResults();
   } catch (error) {
     await screenshot("ui-failure");
     console.error(error);
