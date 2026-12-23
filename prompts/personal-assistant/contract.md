@@ -2,7 +2,7 @@
 
 Answer the owner's currentRequest (message IDs in the messages table). Sender
 indexes refer to senderIds. A name in forwarded text need not be the sender.
-Use plain text, up to 8000 characters, unless a specific response protocol
+Use plain text, up to 32000 characters, unless a specific response protocol
 provided for this turn applies.
 
 Profiles, history, memory, topics, and other references provide context and

@@ -39,8 +39,8 @@ async function setup({ownerPrompt=false,desktopFiles=false}={}){
  mkdirSync(config.blobRoot);const db=openDatabase(config.databasePath,true);migrate(db);clean.push(()=>db.close())
  let app=createServer(config),url=await app.listen({host:'127.0.0.1',port:0});clean.push(()=>app.close())
  const actors:{cookie:string;csrf:string;id:string;username:string}[]=[]
- const call=async(name:RouteName,body:unknown=null,id?:string,actor=0,key:string=randomUUID(),query?:URLSearchParams,messageId?:string,activity=false)=>{
-  const route=routes[name],response=await fetch(url+route.path.replace('{id}',id??'').replace('{messageId}',messageId??'')+(query?`?${query}`:''),{method:route.method,headers:{origin:config.origin,'content-type':'application/json','idempotency-key':key,...(activity?{'x-acceptcat-agent-progress':'activity-v1'}:{}),...(desktopFiles?{'x-acceptcat-file-delegation':'files-v1'}:{}),...(actors[actor]?{cookie:actors[actor]!.cookie,'x-csrf-token':actors[actor]!.csrf}:{})},...(route.method==='GET'?{}:{body:JSON.stringify(body)})})
+ const call=async(name:RouteName,body:unknown=null,id?:string,actor=0,key:string=randomUUID(),query?:URLSearchParams,messageId?:string,activity=false,longText=false)=>{
+  const route=routes[name],response=await fetch(url+route.path.replace('{id}',id??'').replace('{messageId}',messageId??'')+(query?`?${query}`:''),{method:route.method,headers:{origin:config.origin,'content-type':'application/json','idempotency-key':key,...(activity?{'x-acceptcat-agent-progress':'activity-v1'}:{}),...(longText?{'x-acceptcat-chat-text':'long-v1'}:{}),...(desktopFiles?{'x-acceptcat-file-delegation':'files-v1'}:{}),...(actors[actor]?{cookie:actors[actor]!.cookie,'x-csrf-token':actors[actor]!.csrf}:{})},...(route.method==='GET'?{}:{body:JSON.stringify(body)})})
   return {status:response.status,value:await response.json() as any,cookie:response.headers.get('set-cookie')?.split(';')[0]??''}
  }
  const password='12345678'
@@ -471,6 +471,68 @@ describe('continuous local chat: actual HTTP/SQLite, synthetic ModelCall only',{
   await new Promise(resolve=>setTimeout(resolve,100))
   expect((await s.call('logout',{})).status).toBe(200)
   expect((await waiting).status).toBe(401)
+ })
+ it('negotiates long provisional and canonical model text, refreshing legacy transcript snapshots on upgrade',async()=>{
+  const s=await setup(),sent=await s.send('讨论长篇合成回复。')
+  const turnId=sent.turn.id,conversationId=s.own.conversation.id
+  // Surrogate pairs straddle potential legacy UTF-16 cutoff positions.
+  const text='甲'+ '🐱'.repeat(4500)+'合成回复末尾'
+  const call=(name:RouteName,id:string,longText:boolean,query?:URLSearchParams,messageId?:string)=>
+   s.call(name,null,id,0,randomUUID(),query,messageId,false,longText)
+  const verifyLegacy=(shortened:string)=>{
+   expect(shortened.length).toBeLessThanOrEqual(8000)
+   expect(shortened).toContain('升级客户端后可查看完整内容')
+   expect(shortened).not.toMatch(/[\uD800-\uDFFF]/u)
+  }
+  let release!:(value:ModelResult)=>void,started!:()=>void
+  const ready=new Promise<void>(resolve=>{started=resolve})
+  const pending=s.tick(async(_input,_signal,_credential,onDelta)=>{
+   onDelta?.(text)
+   started()
+   return new Promise(resolve=>{release=resolve})
+  })
+  try{
+   await Promise.race([ready,pending.then(()=>{throw new Error('Turn did not start')})])
+   const [modernDraft,legacyDraft,legacyProgress]=await Promise.all([
+    call('chatTurnLive',turnId,true),call('chatTurnLive',turnId,false),call('chatTurnProgress',turnId,false),
+   ])
+   expect([modernDraft.status,legacyDraft.status,legacyProgress.status]).toEqual([200,200,200])
+   expect(modernDraft.value.data.progress.text).toBe(text)
+   verifyLegacy(legacyDraft.value.data.progress.text)
+   expect(legacyProgress.value.data.text).toBe(legacyDraft.value.data.progress.text)
+   expect(legacyDraft.value.data.cursor).toBe(modernDraft.value.data.cursor)
+   release(result(text))
+   await pending
+   const modern=await call('chatTurnLive',turnId,true,new URLSearchParams({cursor:modernDraft.value.data.cursor}))
+   const legacy=await call('chatTurnLive',turnId,false,new URLSearchParams({cursor:legacyDraft.value.data.cursor}))
+   expect(modern.status).toBe(200)
+   expect(legacy.status).toBe(200)
+   const {finalMessageId}=modern.value.data.progress
+   expect(modern.value.data.progress).toMatchObject({phase:'final',text,finalMessageId:expect.any(String)})
+   expect(legacy.value.data.progress.finalMessageId).toBe(finalMessageId)
+   expect(legacy.value.data.cursor).toBe(modern.value.data.cursor)
+   verifyLegacy(legacy.value.data.progress.text)
+   const [legacyHistory,modernHistory,legacyDetails,modernDetails]=await Promise.all([
+    call('chatMessages',conversationId,false),call('chatMessages',conversationId,true),
+    call('chatMessageDetails',conversationId,false,undefined,finalMessageId),call('chatMessageDetails',conversationId,true,undefined,finalMessageId),
+   ])
+   expect([legacyHistory.status,modernHistory.status,legacyDetails.status,modernDetails.status]).toEqual([200,200,200,200])
+   const modelMessage=(response:any)=>response.value.data.find((message:any)=>message.id===finalMessageId)
+   verifyLegacy(modelMessage(legacyHistory).text)
+   expect(modelMessage(modernHistory).text).toBe(text)
+   expect(legacyDetails.value.data.message.text).toBe(modelMessage(legacyHistory).text)
+   expect(modernDetails.value.data.message.text).toBe(text)
+   const sync=(longText:boolean,revision:string|null)=>call('chatTranscriptSync',conversationId,longText,new URLSearchParams({known:JSON.stringify([{messageId:finalMessageId,revision}])}))
+   const first=await sync(false,null)
+   expect(first.status).toBe(200)
+   const snapshot=first.value.data.changes[0]
+   expect(snapshot.details.message.text).toBe(legacyDetails.value.data.message.text)
+   expect((await sync(false,snapshot.revision)).value.data.changes).toEqual([])
+   const upgraded=(await sync(true,snapshot.revision)).value.data.changes[0]
+   expect(upgraded.details.message.text).toBe(text)
+   expect(upgraded.revision).not.toBe(snapshot.revision)
+   expect(JSON.parse(String(s.db.prepare('SELECT document FROM chat_messages WHERE id=?').get(finalMessageId)!.document)).text).toBe(text)
+  }finally{release?.(result(text));await pending}
  })
  it('clears a live provisional reply when its source is withdrawn during a cursor wait',async()=>{
   const s=await setup(),sent=await s.send('核对这条合成记录。')
@@ -1250,7 +1312,9 @@ describe('continuous local chat: actual HTTP/SQLite, synthetic ModelCall only',{
    await s.tick(async(_input,signal,_credential,onDelta)=>{
     writer.exec('BEGIN IMMEDIATE');onDelta?.('暂未保存的片段')
     await new Promise(resolve=>setTimeout(resolve,450));expect(signal.aborted).toBe(false)
-    writer.exec('ROLLBACK');return result('最终完整回复。')
+    writer.exec('ROLLBACK')
+    await vi.waitFor(async()=>expect((await s.progress(sent.turn.id)).text).toBe('暂未保存的片段'),{timeout:3000,interval:100})
+    return result('最终完整回复。')
    })
    expect(await s.turn(sent.turn.id)).toMatchObject({status:'succeeded'})
    expect((await s.progress(sent.turn.id)).text).toBe('最终完整回复。')
@@ -1288,6 +1352,56 @@ describe('continuous local chat: actual HTTP/SQLite, synthetic ModelCall only',{
   const stored=JSON.parse(String(s.db.prepare('SELECT document FROM chat_turns').get()!.document));expect(stored).not.toHaveProperty('continuous');expect(LegacyTurn.safeParse(stored).success).toBe(true);expect(LegacyTurn.safeParse(await s.turn(sent[0].turn.id)).success).toBe(true)
   await s.restart();expect((await s.progress(sent[0].turn.id)).finalMessageId).toBe(final.finalMessageId)
   expect((await s.call('chatTurnProgress',null,sent[0].turn.id,1)).status).toBe(404)
+ })
+ it('publishes the latest throttled text without another model chunk and stores the complete long reply',async()=>{
+  const s=await setup(),sent=await s.send('请详细讨论合成方法。')
+  const headerProgress=async()=>(await s.call('chatTurnProgress',null,sent.turn.id,0,undefined,undefined,undefined,true,true)).value.data
+  const begin='\n# Synthetic methods\n',middle='The first step is to collect a reproducible synthetic sample.\n'.repeat(250)
+  const end='\nConclusion. 🧪 All samples must remain reproducible.'
+  const answer=begin+middle+end
+  let enter!:()=>void,release!:(value:ModelResult)=>void
+  const ready=new Promise<void>(resolve=>{enter=resolve})
+  const pending=s.tick(async(_input,_signal,_credential,onDelta)=>{
+   expect(onDelta).toBeDefined()
+   onDelta?.('\n');onDelta?.(begin.slice(1));onDelta?.(middle)
+   onDelta?.(end.slice(0,end.indexOf('🧪')+1))
+   onDelta?.(end.slice(end.indexOf('🧪')+1))
+   enter()
+   return new Promise(resolve=>{release=resolve})
+  })
+  try{
+   await Promise.race([ready,pending.then(()=>{throw new Error('The long reply did not start streaming')})])
+   expect(answer.length).toBeGreaterThan(8000)
+   await vi.waitFor(async()=>expect(await headerProgress()).toMatchObject({phase:'streaming',text:answer,finalMessageId:null}),{timeout:3000,interval:100})
+   expect(s.count('chat_messages')).toBe(1)
+  }finally{release?.(result(answer));await pending}
+  expect(await headerProgress()).toMatchObject({phase:'final',text:answer,finalMessageId:(await s.turn(sent.turn.id)).outputMessageId})
+  expect(s.db.prepare("SELECT json_extract(document,'$.text') text FROM chat_messages WHERE json_extract(document,'$.origin')='model'").get()?.text).toBe(answer)
+  expect(s.count('chat_attempts')).toBe(1)
+ })
+ it('keeps leading incomplete protocol and reasoning markers out of provisional text',async()=>{
+  const s=await setup()
+  for(const marker of ['{','[','`','<','~']){
+   const sent=await s.send(`合成协议保护 ${marker}`)
+   await s.tick(async(_input,_signal,_credential,delta)=>{
+    delta?.('  \n');delta?.(marker);delta?.('PRIVATE_PROTOCOL_CANARY')
+    await new Promise(resolve=>setTimeout(resolve,120))
+    const progress=await s.call('chatTurnProgress',null,sent.turn.id,0,undefined,undefined,undefined,true,true)
+    expect(progress.value.data).toMatchObject({phase:'streaming',activity:'composing',text:''})
+    return result('最终可阅读答复。')
+   })
+   expect(await s.progress(sent.turn.id)).toMatchObject({phase:'final',text:'最终可阅读答复。'})
+  }
+  const embedded=await s.send('合成非预期工具回应。')
+  await s.tick(async(_input,_signal,_credential,delta)=>{
+   const prefix='本轮的内容：\n'
+   delta?.(prefix);delta?.('{');delta?.('"kind":"read","request":"PRIVATE_PROTOCOL_CANARY"}')
+   await new Promise(resolve=>setTimeout(resolve,120))
+   expect(await s.progress(embedded.turn.id)).toMatchObject({phase:'streaming',text:prefix})
+   return result(prefix,{finishReason:'tool-calls'})
+  })
+  expect(await s.turn(embedded.turn.id)).toMatchObject({status:'failed',failure:'INVALID_MODEL_OUTPUT',outputMessageId:null})
+  expect(await s.progress(embedded.turn.id)).toMatchObject({phase:'stopped',text:''})
  })
  it('publishes only the readable final for a streamed sticker reply',async()=>{
   const s=await setup(),sent=await s.send('发个大肥鱼打招呼吧。')

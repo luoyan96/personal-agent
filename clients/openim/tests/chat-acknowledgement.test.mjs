@@ -493,9 +493,11 @@ test("live refresh uses the prior cursor, updates a single snapshot, and clears 
   const f = await progressFixture(); t.after(f.close);
   assert.equal(f.queries[0].name, "chatTurnLive");
   assert.equal(f.queries[0].query.cursor, undefined);
+  assert.deepEqual(f.queries.map(query => query.query.cursor), [undefined, "3"]);
+  const before = f.calls;
   f.read = async () => ({ data: { ...f.progress, revision: 4, text: "新回复片段" } });
   await f.advance(500);
-  assert.equal(f.queries.at(-1).query.cursor, "3");
+  assert.deepEqual(f.queries.slice(before).map(query => query.query.cursor), ["3", "4"]);
   assert.equal(f.result.visible[0].progress.text, "新回复片段");
   assert.equal(f.result.visible[0].turn.id, turn.id);
   f.read = async () => { throw Object.assign(Error("missing"), { status: 404 }); };
@@ -506,6 +508,28 @@ test("live refresh uses the prior cursor, updates a single snapshot, and clears 
   const calls = f.calls;
   await f.advance(5000);
   assert.equal(f.calls, calls);
+});
+
+test("a held live cursor renews immediately after settling and never overlaps that turn", async t => {
+  const f = await progressFixture(); t.after(f.close);
+  let resolve;
+  const pending = [];
+  f.read = (_name, options) => new Promise(done => {
+    pending.push(options.query.cursor);
+    resolve = done;
+  });
+  await f.advance(500);
+  await f.advance(500);
+  assert.deepEqual(pending, ["3"]);
+  resolve({ data: { ...f.progress, revision: 4, text: "授权的新片段" } });
+  await f.settle();
+  assert.deepEqual(pending, ["3", "4"]);
+  assert.equal(f.result.visible[0].progress.text, "授权的新片段");
+  await f.advance(500);
+  assert.deepEqual(pending, ["3", "4"]);
+  resolve({ data: { ...f.progress, revision: 4, text: "授权的新片段" } });
+  await f.settle();
+  assert.deepEqual(pending, ["3", "4", "4"]);
 });
 
 test("a waiting cursor on one turn does not block another turn and can be cancelled by acknowledgement", async t => {

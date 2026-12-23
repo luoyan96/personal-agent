@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Research Agent Platform B0 contract",
-    "version": "0.73.0"
+    "version": "0.74.0"
   },
   "paths": {
     "/api/v1/library/repository": {
@@ -82244,7 +82244,7 @@
                                           {
                                             "type": "string",
                                             "minLength": 1,
-                                            "maxLength": 8000
+                                            "maxLength": 32000
                                           },
                                           {
                                             "type": "null"
@@ -83712,7 +83712,7 @@
                                 {
                                   "type": "string",
                                   "minLength": 1,
-                                  "maxLength": 8000
+                                  "maxLength": 32000
                                 },
                                 {
                                   "type": "null"
@@ -84571,7 +84571,7 @@
                                 {
                                   "type": "string",
                                   "minLength": 1,
-                                  "maxLength": 8000
+                                  "maxLength": 32000
                                 },
                                 {
                                   "type": "null"
@@ -94718,7 +94718,7 @@
                               {
                                 "type": "string",
                                 "minLength": 1,
-                                "maxLength": 8000
+                                "maxLength": 32000
                               },
                               {
                                 "type": "null"
@@ -95318,7 +95318,7 @@
                                 {
                                   "type": "string",
                                   "minLength": 1,
-                                  "maxLength": 8000
+                                  "maxLength": 32000
                                 },
                                 {
                                   "type": "null"
@@ -97706,7 +97706,7 @@
                                 {
                                   "type": "string",
                                   "minLength": 1,
-                                  "maxLength": 8000
+                                  "maxLength": 32000
                                 },
                                 {
                                   "type": "null"
@@ -99072,7 +99072,7 @@
                                 {
                                   "type": "string",
                                   "minLength": 1,
-                                  "maxLength": 8000
+                                  "maxLength": 32000
                                 },
                                 {
                                   "type": "null"
@@ -101303,7 +101303,7 @@
     "/api/v1/chat/turns/{id}/progress": {
       "get": {
         "operationId": "chatTurnProgress",
-        "description": "Original owner plus live conversation/input/model-context authority. Poll at500ms. Provisional text contains only user-visible provider answer deltas, never thinking/tools/planning JSON; it is not a successful canonical message. Superseded/stopped progress clears text. finalMessageId identifies a validated canonical reply, including a waiting_input clarification; phase final means reply finalized, not business/task completion.",
+        "description": "Original owner plus live conversation/input/model-context authority. Use chatTurnLive for continuous updates. Provisional text contains only user-visible provider answer deltas, never thinking/tools/planning JSON; it is not a successful canonical message. Superseded/stopped progress clears text. finalMessageId identifies a validated canonical reply, including a waiting_input clarification; phase final means reply finalized, not business/task completion.",
         "x-stage": "CHAT1",
         "x-implemented": true,
         "security": [
@@ -101368,7 +101368,7 @@
                         },
                         "text": {
                           "type": "string",
-                          "maxLength": 8000
+                          "maxLength": 32000
                         },
                         "activity": {
                           "type": "string",
@@ -102527,7 +102527,7 @@
                             },
                             "text": {
                               "type": "string",
-                              "maxLength": 8000
+                              "maxLength": 32000
                             },
                             "activity": {
                               "type": "string",
@@ -107689,7 +107689,7 @@
                         },
                         "contractVersion": {
                           "type": "string",
-                          "const": "0.73.0"
+                          "const": "0.74.0"
                         },
                         "checks": {
                           "type": "object",
@@ -107748,7 +107748,7 @@
                 "example": {
                   "data": {
                     "status": "ok",
-                    "contractVersion": "0.73.0",
+                    "contractVersion": "0.74.0",
                     "checks": {
                       "database": "ok",
                       "storage": "ok",
@@ -107922,7 +107922,7 @@
                         },
                         "contractVersion": {
                           "type": "string",
-                          "const": "0.73.0"
+                          "const": "0.74.0"
                         },
                         "checks": {
                           "type": "object",
@@ -107981,7 +107981,7 @@
                 "example": {
                   "data": {
                     "status": "ok",
-                    "contractVersion": "0.73.0",
+                    "contractVersion": "0.74.0",
                     "checks": {
                       "database": "ok",
                       "storage": "ok",
@@ -108133,7 +108133,7 @@
                         },
                         "contractVersion": {
                           "type": "string",
-                          "const": "0.73.0"
+                          "const": "0.74.0"
                         },
                         "checks": {
                           "type": "object",
@@ -108192,7 +108192,7 @@
                 "example": {
                   "data": {
                     "status": "ok",
-                    "contractVersion": "0.73.0",
+                    "contractVersion": "0.74.0",
                     "checks": {
                       "database": "ok",
                       "storage": "ok",

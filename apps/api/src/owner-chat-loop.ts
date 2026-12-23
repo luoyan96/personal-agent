@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { Text } from '@research-agent-platform/contracts'
+import { ModelReplyText, MODEL_REPLY_TEXT_LIMIT } from '@research-agent-platform/contracts'
 import type { AgentTurnActivity } from '@research-agent-platform/contracts'
 import { chatInputTokenBound } from './chat-model-input.js'
 import type { ModelCall, ModelInput, ModelResult } from './execution-worker.js'
@@ -16,7 +16,7 @@ const maxCalls = maxReads + 1
 const minimumOutput = 128
 const synthesisReserve = 1200
 const readOutput = z.strictObject({ kind: z.literal('read'), request: OwnerReadRequest })
-const answerOutput = z.strictObject({ kind: z.literal('answer'), answer: Text })
+const answerOutput = z.strictObject({ kind: z.literal('answer'), answer: ModelReplyText })
 const currentWorkInventory = /我(?:目前|现在|当前)?(?:还)?有(?:什么|哪些)(?:需要(?:执行|处理|完成)的?)?(?:个人)?(?:任务|待办)/u
 const callNames = ['owner_read', ...OwnerReadRequest.options.map(option => option.shape.kind.value)]
 const rawReadCall = new RegExp(`\\b(?:${callNames.join('|')})\\s*\\(\\s*(?:[{'\"]|(?:kind|id|query|scope)\\s*[=:])`, 'iu')
@@ -66,7 +66,7 @@ function parseOutput(text: string) {
 function validAnswer(answer: string) {
   // Protocol envelopes, including common malformed field names, must not be
   // published as assistant text when surrounded by a preamble or code fence.
-  return answer.length > 0 && answer.length <= 8000 &&
+  return answer.length > 0 && answer.length <= MODEL_REPLY_TEXT_LIMIT &&
     !/^\s*```/u.test(answer) &&
     !rawReadCall.test(answer) &&
     !/[{[]\s*["'](?:kind|request|actions|tool_calls|arguments|name|type|tool|method|(?:search|read)_[a-z_]+)["']\s*:/iu.test(answer)

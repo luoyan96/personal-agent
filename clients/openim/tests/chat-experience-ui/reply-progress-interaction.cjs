@@ -114,6 +114,65 @@ const progress = {
     checks.push("A transient live read recovers without error flashes; cursor resumes incremental text, detail controls share the snapshot, final text appears before OpenIM and disappears after exact acknowledgement");
     await page.close();
 
+    const streamModes = await open("stream-bursts", { progressData: { ...progress, text: "", activity: "tasks" } });
+    await expect(page.getByText("正在调取任务信息")).toBeVisible({ timeout });
+    await page.evaluate(() => {
+      window.replySamples = [];
+      window.segmentedLengths = [];
+      const segment = Intl.Segmenter.prototype.segment;
+      Intl.Segmenter.prototype.segment = function(text) {
+        window.segmentedLengths.push(text.length);
+        return segment.call(this, text);
+      };
+      new MutationObserver(() => {
+        const message = document.querySelector(".desktop-streaming-prose");
+        const status = document.querySelector("[data-progress-turn] [role=status]")?.textContent;
+        const paragraph = message?.querySelector("p")?.textContent;
+        if (paragraph && window.replySamples.at(-1)?.paragraph !== paragraph)
+          window.replySamples.push({ paragraph, status, time: performance.now() });
+      }).observe(document.body, { subtree: true, childList: true, characterData: true });
+    });
+    const burst = "文字👩🏽‍🔬e\u0301".repeat(2700);
+    const initialMarkdown = `## 本周计划\n\n${burst}\n\n- 已有记录\n- 待核对`;
+    streamModes.cursor = "2".repeat(64);
+    streamModes.progressData = { ...progress, revision: 2, text: initialMarkdown };
+    await expect(page.locator(".desktop-streaming-prose p")).toHaveText(burst, { timeout });
+    const samples = await page.evaluate(() => window.replySamples);
+    const ends = new Set(Array.from(new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(burst), part => part.index + part.segment.length));
+    const burstSamples = samples.filter(sample => burst.startsWith(sample.paragraph));
+    assert(burstSamples.length >= 3, `Expected incremental rendered paragraphs; got ${burstSamples.length}`);
+    assert(burstSamples.every(sample => ends.has(sample.paragraph.length)), "Every displayed prefix ends on a grapheme boundary");
+    assert(burstSamples.at(-1).time - burstSamples[0].time <= 300, "Displayed bursts stay within the reveal deadline");
+    await expect(page.locator(".desktop-streaming-prose li")).toHaveCount(2);
+    await page.evaluate(() => {
+      window.stableHeading = document.querySelector(".desktop-streaming-prose [role=heading]");
+      window.segmentedLengths = [];
+    });
+    const fullMarkdown = `${initialMarkdown}\n\n\`\`\`text\n代码\n\n保留空行\n\`\`\`\n\n| 标题 | 值 |\n| --- | --- |\n| 数据 | **真实值** |`;
+    streamModes.cursor = "3".repeat(64);
+    streamModes.progressData = { ...progress, revision: 3, text: fullMarkdown };
+    await expect(page.locator(".desktop-streaming-prose td strong")).toHaveText("真实值", { timeout });
+    assert(await page.evaluate(() => document.querySelector(".desktop-streaming-prose [role=heading]") === window.stableHeading));
+    const appendedLengths = await page.evaluate(() => window.segmentedLengths);
+    assert(appendedLengths.length && Math.max(...appendedLengths) <= fullMarkdown.length - initialMarkdown.length + 16,
+      `Appending after a long reply only segments the added text, including one prior grapheme; got ${appendedLengths}`);
+    assert.equal(await page.locator(".desktop-streaming-prose pre code").textContent(), "代码\n\n保留空行");
+    assert.equal(await page.locator(".desktop-streaming-prose li").count(), 2);
+    streamModes.cursor = "4".repeat(64);
+    streamModes.progressData = { ...progress, revision: 4, text: "授权后修订" };
+    await expect(page.locator(".desktop-streaming-prose")).toHaveText("授权后修订", { timeout });
+    assert.equal(await page.locator(".desktop-streaming-prose [role=heading]").count(), 0);
+    const finalText = "正式回复".repeat(80);
+    streamModes.cursor = "5".repeat(64);
+    streamModes.turnData = { ...turn, status: "succeeded", version: 2, outputMessageId: "synthetic_final", allowedActions: [] };
+    streamModes.progressData = { ...progress, revision: 5, phase: "final", text: finalText, finalMessageId: "synthetic_final" };
+    await expect(page.getByText("回复已生成，等待消息同步")).toBeVisible({ timeout });
+    assert.equal(await page.locator(".desktop-streaming-prose").textContent(), finalText);
+    const finalSamples = await page.evaluate(() => window.replySamples.filter(sample => sample.status?.includes("回复已生成")));
+    assert(finalSamples.length && finalSamples.every(sample => sample.paragraph === finalText), "Final state shows complete content at once");
+    checks.push("Rendered streaming bursts progress on grapheme boundaries within 300 ms, preserve completed Markdown DOM, render code and tables safely, replace rewritten text and reveal the full final answer immediately");
+    await page.close();
+
     const progressModes = await open("persistent-live");
     await ready();
     await detailButton().click();
