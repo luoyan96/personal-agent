@@ -14,6 +14,7 @@ import { parts } from './personal-time.js'
 import { resumeTopicContext } from './topic-context.js'
 import { personalWork } from './workspace.js'
 import { relatedScore } from './dialogue-context.js'
+import { ownerIntakeEvidence } from './assistant-intake.js'
 
 type Kind = 'project' | 'file' | 'topic' | 'work' | 'research'
 type Intent = 'continue' | 'status' | 'stop'
@@ -185,15 +186,17 @@ function storedWorkReference(s: ChatService, conversationId: string, replyTo: st
 }
 
 function visibleProject(s: ChatService, id: string, conversationId: string): Candidate | undefined {
-  const row = s.db.prepare('SELECT source_message_id,document FROM assistant_projects WHERE id=? AND owner_id=? AND conversation_id=?')
+  const row = s.db.prepare('SELECT source_message_id,source_turn_id,document FROM assistant_projects WHERE id=? AND owner_id=? AND conversation_id=?')
     .get(id, s.c.actor.id, conversationId)
   if (!row || !ownerSource(s, String(row.source_message_id), conversationId)) return
   assertAssistantProjectSources(s, id)
   const project = assistantProject(s, id)
   const eventMessageIds = s.db.prepare('SELECT message_id FROM assistant_project_events WHERE project_id=? AND message_id IS NOT NULL ORDER BY rowid DESC LIMIT ?')
     .all(id, listLimit).map(event => String(event.message_id))
+  const output = s.db.prepare("SELECT json_extract(document,'$.outputMessageId') id FROM chat_turns WHERE id=? AND owner_id=? AND conversation_id=?")
+    .get(row.source_turn_id!,s.c.actor.id,conversationId)?.id
   return { kind: 'project', id, title: project.title, aliases: [project.workTaskId, ...project.commitments.map(c => c.title)],
-    messageIds: [String(row.source_message_id), ...eventMessageIds], at: [project.createdAt, project.updatedAt],
+    messageIds: [String(row.source_message_id), ...(typeof output==='string'?[output]:[]), ...eventMessageIds], at: [project.createdAt, project.updatedAt],
     status: project.status, workTaskId: project.workTaskId }
 }
 
@@ -272,8 +275,10 @@ function candidateSet(s: ChatService, message: ChatMessage, agentId: string, rep
     }
   }
   const projectIds = s.db.prepare(`SELECT p.id FROM assistant_projects p WHERE p.owner_id=? AND p.conversation_id=?
-    ORDER BY CASE WHEN p.source_message_id=? OR EXISTS(SELECT 1 FROM assistant_project_events e WHERE e.project_id=p.id AND e.message_id=?) THEN 0 ELSE 1 END,
-      p.updated_at DESC,p.id LIMIT ?`).all(s.c.actor.id, message.conversationId, replyTo ?? null, replyTo ?? null, listLimit)
+    ORDER BY CASE WHEN p.source_message_id=? OR EXISTS(SELECT 1 FROM assistant_project_events e WHERE e.project_id=p.id AND e.message_id=?) OR
+      EXISTS(SELECT 1 FROM chat_turns t WHERE t.id=p.source_turn_id AND t.owner_id=p.owner_id AND t.conversation_id=p.conversation_id AND json_extract(t.document,'$.outputMessageId')=?)
+      THEN 0 ELSE 1 END,
+      p.updated_at DESC,p.id LIMIT ?`).all(s.c.actor.id, message.conversationId, replyTo ?? null, replyTo ?? null, replyTo ?? null,listLimit)
   const projects = projectIds.map(row => access(() => visibleProject(s, String(row.id), message.conversationId))).filter(value => value !== undefined)
   if (intent === 'stop') return projects
   const work = s.db.prepare(`SELECT id FROM personal_work_tasks WHERE owner_id=? AND json_extract(document,'$.sourceConversationId')=?
@@ -323,10 +328,8 @@ export function ownerContinuationCandidates(s: ChatService, group: Conversation,
   const reply = s.db.prepare('SELECT reply_to_id FROM chat_message_relations WHERE message_id=?').get(message.id)
   const replyTo = reply ? String(reply.reply_to_id) : undefined
   if (replyTo && isMessageRetracted(s, replyTo)) return []
-  const zone = memorySettings(s).timeZone, date = referencedDay(unquotedOwnerText(currentText), s.clock(), zone)
   const candidates = candidateSet(s, message, turn.agentContactId, replyTo, 'continue', true)
-    .filter(item => (!replyTo || item.messageIds.includes(replyTo)) &&
-      (date === undefined || item.at.some(value => localDay(Date.parse(value), zone) === date)))
+    .filter(item => !replyTo || item.messageIds.includes(replyTo))
   const latest = (item: Candidate) => [...item.at].sort().at(-1) ?? ''
   const ranked = candidates.map(item => ({ item, score: titleMatch(currentText, item) * 10 + relatedScore([item.title, ...(item.aliases ?? [])].join(' '), currentText) }))
     .sort((a,b) => b.score - a.score || latest(b.item).localeCompare(latest(a.item)))
@@ -348,7 +351,7 @@ export function ownerContinuationCandidates(s: ChatService, group: Conversation,
 // bounded clarification only. Selecting an option still follows the existing
 // pending-selection path and rechecks the original owner message and record.
 export function semanticAssistantContinuation(s: ChatService, group: Conversation, turn: AgentTurn, input: TurnInput,
-  route: {kind: string; query?: string; continuationIds?: string[]}): {text: string} | undefined {
+  route: {kind: string; query?: string; continuationIds?: string[]; evidence?: string}): {text: string} | undefined {
   if (route.kind !== 'continue' && route.kind !== 'stop' || group.kind !== 'personal' || group.ownerMemberId !== s.c.actor.id ||
       group.members.filter(member => member.status === 'joined').length !== 2 || group.id !== turn.conversationId || !input.dailyChat ||
       input.externalAgent || input.delegatedByTurnId || input.fileSource || input.fileDocument || input.pageContext || input.assistantTopicResume ||
@@ -357,7 +360,8 @@ export function semanticAssistantContinuation(s: ChatService, group: Conversatio
   if (agent.identity.kind !== 'personal_agent' || agent.identity.ownerMemberId !== s.c.actor.id || agent.profile.role !== 'coordinator' ||
       agent.agentRuntime || connectionRow(s, agent.id)?.configured === 1) return
   const message = ownerSource(s, turn.inputMessageId, group.id)
-  if (!message?.text || message.text.length > 1600 || quotedOrHypothetical.test(message.text) || negatedAction.test(message.text)) return
+  if (!message?.text || quotedOrHypothetical.test(message.text) || negatedAction.test(message.text) ||
+      !route.evidence || !ownerIntakeEvidence(s,group,turn,input,route.evidence,true)) return
   const ownerText = unquotedOwnerText(message.text)
   const query = route.query?.trim() ?? ''
   const reply = s.db.prepare('SELECT reply_to_id FROM chat_message_relations WHERE message_id=?').get(message.id)
@@ -369,9 +373,11 @@ export function semanticAssistantContinuation(s: ChatService, group: Conversatio
   const now = s.clock(), zone = memorySettings(s).timeZone, date = referencedDay(ownerText, now, zone)
   const candidates = candidateSet(s, message, agent.id, replyTo, route.kind, !!query || !!route.continuationIds?.length)
   const scored = candidates.filter(item => {
+    if (route.kind === 'stop' && ['completed', 'cancelled'].includes(item.status)) return false
     if (replyTo) return item.messageIds.includes(replyTo)
-    if (date !== undefined && !item.at.some(value => localDay(Date.parse(value), zone) === date)) return false
-    return route.kind !== 'stop' || !['completed', 'cancelled'].includes(item.status)
+    // Explicit model-selected IDs are made from the offered, visible records.
+    // Only the older query-only format falls back to literal date matching.
+    return !!route.continuationIds || date === undefined || item.at.some(value => localDay(Date.parse(value), zone) === date)
   }).map(item => ({ item, score: query ? titleMatch(query, item) * 10 + relatedScore([item.title, ...(item.aliases ?? [])].join(' '), query) : 0 }))
   // A resolved, named query must not expand to unrelated recent work when
   // no title matches. A reply, an explicit date or an unnamed request about
@@ -404,10 +410,14 @@ function pendingSelection(s: ChatService, message: ChatMessage, agentId: string,
   return { id: String(row.id), pending, original: ownerSource(s, pending.requestMessageId, message.conversationId) }
 }
 
-function selectPending(text: string, options: Reference[]) {
+function selectPending(text: string, options: Reference[], semantic = false) {
   const label = text.split(/[，,。；;\n]/u)[0]!.trim().replace(/^(?:我选|就选|就是|是|选)\s*/u, '').replace(/(?:那一?[个项件份条]|那个)\s*$/u, '')
   const number = optionNumber(label)
   if (number !== undefined) return options[number - 1]
+  if (semantic) {
+    const exact = options.filter(option=>titleMatch(label,option)===4)
+    return exact.length===1 ? exact[0] : undefined
+  }
   const picks = options.filter(option => titleMatch(label, option) >= 3)
   if (picks.length === 1) return picks[0]
   const partial = options.filter(option => titleMatch(label, option) === 1)
@@ -484,7 +494,7 @@ function continueProject(s: ChatService, candidate: Candidate, message: ChatMess
   const supplementalSource = evidence ? (message.text?.includes(evidence) ? message : auth.original.text?.includes(evidence) ? auth.original : undefined) : undefined
   if (target.resume === 'input' && !supplementalSource) {
     const options = [{ ...reference(candidate), commitmentId: target.id }]
-    return { turn: start({ assistantContinuation: { requestMessageId: auth.original.id, intent, options, inputRequired: true } }),
+    return { turn: start({ assistantContinuation: { requestMessageId: auth.original.id, intent, options, inputRequired: true, ...(auth.semantic?{semantic:true}:{}) } }),
       response: `「${clip(project.title)}」上次停在「${clip(target.title)}」。${blocker}`, taskId: project.workTaskId }
   }
   const turn = start()
@@ -559,8 +569,9 @@ export function assistantContinuation(s: ChatService, group: Conversation, messa
   request: { replyTo?: string; replyUnavailable?: boolean; fileClient?: boolean; semanticRouting?: boolean }, start: StartTurn): Outcome | undefined {
   if (group.kind !== 'personal' || group.ownerMemberId !== s.c.actor.id || message.conversationId !== group.id) return
   const text = message.text ?? ''
-  if (!text.trim() || text.length > 1600) return
   const { replyTo, replyUnavailable } = request
+  if (request.semanticRouting && replyUnavailable) return { turn: start(), response: unavailable }
+  if (!text.trim() || text.length > 1600) return
   const picked = pendingSelection(s, message, agentId, replyTo)
   const intent = intentOf(text, !!replyTo || !!replyUnavailable)
   let candidate: Candidate | undefined, action: Intent
@@ -575,7 +586,7 @@ export function assistantContinuation(s: ChatService, group: Conversation, messa
   const selection = picked && validChoice && (picked.pending.inputRequired ?
     ((!intent || intent === 'continue') && (picked.pending.options[0]?.kind === 'file'
       ? fileInputAnswer(text, !!replyTo) : inputAnswer(text, !!replyTo))) ? picked.pending.options[0] : undefined :
-    selectPending(text, picked.pending.options))
+    selectPending(text, picked.pending.options, picked.pending.semantic))
   if (picked && selection) {
     if (!picked.original) return { turn: start(), response: unavailable }
     action = picked.pending.intent
@@ -587,10 +598,9 @@ export function assistantContinuation(s: ChatService, group: Conversation, messa
     if (!candidate) return { turn: start(), response: unavailable }
     if (picked.pending.semantic) s.db.prepare(`UPDATE chat_turns SET request_json=json_set(request_json,'$.assistantContinuation.selected',json(?)) WHERE id=?`).run(JSON.stringify(selection), picked.id)
   } else {
-    // Keep the exact pending-choice/reply paths synchronous. Otherwise, a
-    // model-enabled entry can resolve ambiguous historical paraphrases before
-    // the legacy pattern matcher decides a continuation is absent.
-    if (request.semanticRouting && !replyTo && !replyUnavailable) return undefined
+    // Keep explicit choices and unavailable-target checks synchronous. A reply
+    // to a visible message without a pending selection is a semantic request.
+    if (request.semanticRouting && !replyUnavailable) return undefined
     if (!intent) return replyTo && picked ? { turn: start(), response: '这次没有选中记录。可以回复原问题并填写完整名称或编号。' } : undefined
     action = intent
     if (replyUnavailable) return { turn: start(), response: unavailable }
@@ -661,7 +671,7 @@ export function assistantContinuation(s: ChatService, group: Conversation, messa
         () => start(), allowRevision ? source.text ?? undefined : undefined, source, auth.original)
       if (file.needsInstructions) {
         const state: AssistantContinuationState = { requestMessageId: auth.original.id, intent: action,
-          options: [reference(candidate)], inputRequired: true }
+          options: [reference(candidate)], inputRequired: true, ...(auth.semantic?{semantic:true}:{}) }
         s.db.prepare("UPDATE chat_turns SET request_json=json_set(request_json,'$.assistantContinuation',json(?)) WHERE id=?")
           .run(JSON.stringify(state), file.turn.id)
       }
@@ -673,7 +683,8 @@ export function assistantContinuation(s: ChatService, group: Conversation, messa
   }
 }
 
-export function continuationMayUseUnavailableReply(s: ChatService, conversationId: string, text: string, replyTo?: string) {
+export function continuationMayUseUnavailableReply(s: ChatService, conversationId: string, text: string, replyTo?: string, semanticRouting = false) {
+  if(semanticRouting)return !!replyTo&&storedWorkReference(s,conversationId,replyTo)
   return !!replyTo && intentOf(text, true) !== undefined &&
     (past.test(unquotedOwnerText(text)) || storedWorkReference(s, conversationId, replyTo))
 }

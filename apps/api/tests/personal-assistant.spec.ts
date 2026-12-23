@@ -66,6 +66,46 @@ export async function setup(models=true,{constitutionRules=false}={}){
 }
 
 describe('personal assistant actual HTTP/SQLite; model callbacks are synthetic',{timeout:30000},()=>{
+ it('offers the older active to-do ahead of nine completed items and confirms a semantic alias before writing', async () => {
+  const s = await setup(true, { constitutionRules: true }), { conversation: { id } } = await s.own()
+  const active = (await s.call('createPersonalTodo', { title: '调整招标文档版式' })).value.data
+  s.db.prepare('UPDATE personal_work_tasks SET updated_at=? WHERE id=?').run('2020-01-01T00:00:00.000Z', active.id)
+  const completed: string[] = []
+  for (let index=0; index<9; index++) {
+   const task = (await s.call('createPersonalTodo', { title: `归档合成资料${index}` })).value.data
+   expect((await s.call('completePersonalTodo', {expectedVersion:task.version}, {id:task.id})).status).toBe(200)
+   completed.push(task.id)
+  }
+  const other = (await s.call('createPersonalTodo', {title:'整理标书排版'}, {}, 1)).value.data
+  const command = '把标书排版那条待办标为完成'
+  const sent = await s.send(id, command)
+  await new ChatWorker(s.db,s.config,async input=>{
+   const inventory=JSON.parse(input.prompt).personalTodos.tasks
+   expect(inventory[0]).toMatchObject({id:active.id,status:'active'})
+   expect(inventory.map((task:{id:string})=>task.id)).not.toContain(other.id)
+   return modelResult(JSON.stringify({kind:'personal_todo',action:'complete',taskId:active.id,reference:'named',target:'标书排版',
+    authority:{messageId:sent.message.id,quote:command}}))
+  },undefined,Date.now,undefined,async()=>modelResult(JSON.stringify({kind:'todo',evidence:command}))).tick()
+  expect((await s.call('personalWorkTask',null,{id:active.id})).value.data.status).toBe('ready')
+  const proposed = await s.turn(sent.turn.id)
+  expect((await s.call('chatMessageDetails',null,{id,messageId:proposed.outputMessageId})).value.data.message.text).toContain('调整招标文档版式')
+  expect((await s.call('chatMessageDetails',null,{id,messageId:proposed.outputMessageId})).value.data.message.text).toContain('确认完成')
+  const confirmed = await s.send(id,'确认完成')
+  const unexpected=vi.fn(async()=>modelResult('unexpected'))
+  await new ChatWorker(s.db,s.config,unexpected,undefined,Date.now,undefined,unexpected).tick()
+  expect(unexpected).not.toHaveBeenCalled()
+  expect(await s.turn(confirmed.turn.id)).toMatchObject({status:'succeeded'})
+  expect((await s.call('personalWorkTask',null,{id:active.id})).value.data.status).toBe('completed')
+  expect((await s.call('personalWorkTask',null,{id:other.id},1)).value.data.status).toBe('ready')
+  expect(completed.every(taskId=>s.db.prepare('SELECT status FROM personal_work_tasks WHERE id=?').get(taskId)?.status==='completed')).toBe(true)
+  const repeated = await s.send(id,'确认完成')
+  await new ChatWorker(s.db,s.config,unexpected,undefined,Date.now,undefined,async()=>modelResult(JSON.stringify({kind:'todo',evidence:'确认完成'}))).tick()
+  const repeatedTurn = await s.turn(repeated.turn.id)
+  expect(repeatedTurn.status).toBe('succeeded')
+  expect((await s.call('chatMessageDetails',null,{id,messageId:repeatedTurn.outputMessageId})).value.data.message.text).toContain('这次没有修改待办')
+  expect(unexpected).not.toHaveBeenCalled()
+ })
+
  it('routes a novel checklist instruction and binds explicit confirmation to the proposed item', async () => {
   const s = await setup(true, { constitutionRules: true }), { conversation: { id } } = await s.own()
   const text = 'Put the spectrometer check on my personal agenda.'

@@ -14,7 +14,7 @@ import {recentDialogue} from './dialogue-context.js'
 import {assistantProjectEntryState} from './assistant-projects.js'
 import { assistantPageProjectTask } from './assistant-page-context.js'
 import { requireProjectTextExecutor } from './assistant-project-actions.js'
-import { assistantOwnerIntakeSystem } from './assistant-intake.js'
+export { assistantProjectSystem, assistantProjectCompactSystem, assistantProjectDecisionSystem } from './assistant-project-prompts.js'
 export function assistantProjectEntrySources(s:ChatService,turn:AgentTurn,input:TurnInput,semanticAgentIds?:string[]){
  const ids=input.continuous?.messageIds??[turn.inputMessageId]
  const messages=recentDialogue(s,turn.conversationId,input.inputSequence,ids,input.fileSource?.messageId).slice(-20).map(m=>({id:m.id,text:m.text?.slice(0,300),partial:(m.text?.length??0)>300,file:s.fileDocumentForMessage(m.id,turn.conversationId)?.metadata}))
@@ -63,9 +63,6 @@ export const PersonalAssistantOutput=z.discriminatedUnion('kind',[
  z.strictObject({kind:z.literal('collaborate'),answer:Text,authorizationEvidence:intakeQuote.optional(),group:z.strictObject({title:z.string().min(1).max(200),plan:PlanInput,contactIds:z.array(Id).min(1).max(99),sharedContext:SharedContext})}),
 ])
 export const personalAssistantSystem= PERSONAL_ASSISTANT_PROMPTS.coordinate + ' ' + researchConversationPolicy
-export const assistantProjectDecisionSystem= PERSONAL_ASSISTANT_PROMPTS.projectDecision
-export const assistantProjectCompactSystem= PERSONAL_ASSISTANT_PROMPTS.projectCompact
-export const assistantProjectSystem=[assistantOwnerIntakeSystem, PERSONAL_ASSISTANT_PROMPTS.projectLegacyIntro, assistantProjectCompactSystem, PERSONAL_ASSISTANT_PROMPTS.projectLegacyInstructions, assistantProjectDecisionSystem].join('\n')
 
 export function assistantComplexRequest(text:string){return /合作|协作|团队|组织|安排|一起|分工|邀请|真人|群/.test(text)}
 export function assistantCandidates(s:ChatService){return s.db.prepare("SELECT c.id FROM chat_contacts c JOIN chat_contact_profiles p ON p.contact_id=c.id WHERE c.owner_id=? AND c.kind='personal_agent' AND p.role='specialist' ORDER BY c.id").all(s.c.actor.id).flatMap(row=>{try{const c=s.contact(String(row.id));return !c.agentRuntime&&c.availability.status==='available'?[{id:c.id,displayName:c.displayName,profile:{introduction:c.profile.introduction,capabilityDescription:c.profile.capabilityDescription,personality:c.profile.personality}}]:[]}catch{return []}})}

@@ -6,7 +6,7 @@ import { dialogueSources, ownerRecallCandidates, type DialogueSource } from './d
 import { currentTurnText } from './continuous-chat.js'
 import { relationshipTurn } from './assistant-relationship-memory.js'
 import { assistantTeamAgents } from './personal-assistant.js'
-import { personalMemoryCandidates } from './personal-memories.js'
+import { memorySettings, personalMemoryCandidates } from './personal-memories.js'
 import { topicReference } from './topic-context.js'
 import { chatInputTokenBound } from './chat-model-input.js'
 import { PERSONAL_ASSISTANT_PROMPTS } from './generated/personal-assistant-prompts.js'
@@ -67,7 +67,7 @@ export function ownerRouteUsesIntake(route: OwnerSemanticRoute) {
   return ['todo', 'file', 'collaborate', 'sticker'].includes(route.kind)
 }
 
-export function ownerSemanticRouteInput(s: ChatService, turn: AgentTurn, group: Conversation, input: TurnInput, model: string) {
+export function ownerSemanticRouteInput(s: ChatService, turn: AgentTurn, group: Conversation, input: TurnInput, model: string, provider: NonNullable<ModelInput['provider']> = 'deepseek') {
   const relationshipInput = input.semanticFileDelegation ? { ...input, assistantMode: undefined, fileSource: undefined, fileDocument: undefined } :
     { ...input, assistantMode: undefined }
   if (!input.assistantProjectEntry || !relationshipTurn(s, group, turn.agentContactId, relationshipInput) ||
@@ -111,6 +111,7 @@ export function ownerSemanticRouteInput(s: ChatService, turn: AgentTurn, group: 
   const files: typeof fileCandidates = []
   const continuationCandidates = ownerContinuationCandidates(s,group,turn,input,current)
   const continuations: typeof continuationCandidates = []
+  const ownerCalendar={now:new Date(s.clock()).toISOString(),timeZone:memorySettings(s).timeZone}
   const previousReadCandidates = ownerPreviousReadScope(s,group,turn,input)
   let previousReadScope: typeof previousReadCandidates | undefined
   const agent = s.joinedAgent(group, turn.agentContactId)
@@ -123,7 +124,7 @@ export function ownerSemanticRouteInput(s: ChatService, turn: AgentTurn, group: 
     WHERE conversation_id=? AND owner_id=? AND id<>? AND status='succeeded' ORDER BY rowid DESC LIMIT 1`).get(group.id, s.c.actor.id, turn.id)
   const pendingTodoClarification = lastTurn?.pending === 'object'
   const serialize = () => JSON.stringify({ currentRequest: current, recentOwnerDialogue: [...prior].sort((a,b) => a.sequence-b.sequence), personalMemories: memories, agents, pendingTodoClarification,
-    ...(input.semanticFileDelegation?{files}:{}), ...(continuations.length?{continuationCandidates:continuations}:{}),
+    ...(input.semanticFileDelegation?{files}:{}), ...(continuations.length?{continuationCandidates:continuations,ownerCalendar}:{}),
     ...(previousReadScope?.length?{previousReadScope}:{}),
     ...(prior.some(message=>replyTargets.has(message.id)) ? {replyToMessageIds:prior.filter(message=>replyTargets.has(message.id)).map(message=>message.id)} : {}),
     ...(active?.topic ? {activeTopic:{title:active.topic.title,summary:active.topic.summary}} : {}) })
@@ -142,6 +143,12 @@ export function ownerSemanticRouteInput(s: ChatService, turn: AgentTurn, group: 
     files.push(file)
     if(!fits())files.pop()
   }
+  const offerDialogue = (message: typeof candidates[number]) => {
+    prior.push({ id: message.id, sequence: message.sequence, origin: message.origin, text: message.text!.slice(0, 600) })
+    if (!fits()) prior.pop()
+  }
+  for (const message of candidates.filter(message=>replyTargets.has(message.id))) offerDialogue(message)
+  const otherDialogue = candidates.filter(message=>!replyTargets.has(message.id))
   previousReadScope=previousReadCandidates
   if(!fits())previousReadScope=undefined
   active = activeCandidate
@@ -149,15 +156,22 @@ export function ownerSemanticRouteInput(s: ChatService, turn: AgentTurn, group: 
   const memoryCandidates = personalMemoryCandidates(s, agent, group, current)
   const agentCandidates = assistantTeamAgents(s).filter(candidate=>candidate.id!==turn.agentContactId)
   const recentFileCandidates=fileCandidates.filter(file=>file.role==='recent')
-  for (let i = 0; i < Math.min(20, Math.max(candidates.length, memoryCandidates.length,agentCandidates.length,recentFileCandidates.length,continuationCandidates.length)); i++) {
-    const message = candidates[i], memory = memoryCandidates[i], specialist=agentCandidates[i]
-    if (message) {
-      prior.push({ id: message.id, sequence: message.sequence, origin: message.origin, text: message.text!.slice(0, 600) })
-      if (!fits()) prior.pop()
-    }
+  const otherLanes=Math.max(otherDialogue.length,agentCandidates.length,recentFileCandidates.length,continuationCandidates.length)
+  // Memory labels can come from the entire effective index. The memory array
+  // is present even when empty, so each label costs just its JSON and comma.
+  // After the short other lanes end, never reserialize the growing prompt for
+  // every omitted memory, and stop when even the smallest label cannot fit.
+  const memoryBytes=memoryCandidates.map(memory=>Buffer.byteLength(JSON.stringify(memory),'utf8'))
+  const minimumMemoryBytes=memoryBytes.reduce((least,size)=>Math.min(least,size),Infinity)
+  let remainingBytes=inputLimit-chatInputTokenBound(system,serialize())
+  for (let i = 0; i < Math.max(otherLanes,memoryCandidates.length); i++) {
+    if(i>=otherLanes&&remainingBytes<minimumMemoryBytes+(memories.length?1:0))break
+    const message = otherDialogue[i], memory = memoryCandidates[i], specialist=agentCandidates[i]
+    if (message) offerDialogue(message)
+    if(i<otherLanes)remainingBytes=inputLimit-chatInputTokenBound(system,serialize())
     if (memory) {
-      memories.push(memory)
-      if (!fits()) memories.pop()
+      const size=memoryBytes[i]!+(memories.length?1:0)
+      if(size<=remainingBytes){memories.push(memory);remainingBytes-=size}
     }
     if(specialist){
       agents.push({...specialist,capabilityDescription:specialist.capabilityDescription.slice(0,240)})
@@ -167,11 +181,13 @@ export function ownerSemanticRouteInput(s: ChatService, turn: AgentTurn, group: 
     if(continuation){continuations.push(continuation);if(!fits())continuations.pop()}
     const file=recentFileCandidates[i]
     if(file){files.push(file);if(!fits())files.pop()}
+    if(i<otherLanes)remainingBytes=inputLimit-chatInputTokenBound(system,serialize())
   }
-  const modelInput: ModelInput = { provider: 'deepseek', model, system, prompt: serialize(),
-    reasoningEffort: 'off', maxTokens, timeoutMs: Math.min(15000, (input.budget.maxSeconds - 5) * 1000) }
+  const modelInput: ModelInput = { provider, model, system, prompt: serialize(),
+    ...(provider === 'deepseek' ? { reasoningEffort: 'off' as const } : {}), maxTokens, timeoutMs: Math.min(15000, (input.budget.maxSeconds - 5) * 1000) }
   return { modelInput, sources: dialogueSources(s, prior.map(message => message.id)), agentIds: agents.map(agent => agent.id),
-    dialogueIds: prior.map(message => message.id), memoryIds: memories.map(memory => memory.id), activeTopicSnapshot: active?.entrySnapshot,
+    dialogueIds: prior.map(message => message.id), replyIds: prior.filter(message=>replyTargets.has(message.id)).map(message=>message.id),
+    memoryIds: memories.map(memory => memory.id), activeTopicSnapshot: active?.entrySnapshot,
     fileIds:files.map(file=>file.id),continuationIds:continuations.map(candidate=>candidate.id),
     previousReadScopeFingerprint:previousReadScope?.length?ownerReadScopeFingerprint(previousReadScope):undefined }
 }

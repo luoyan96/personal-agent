@@ -824,7 +824,7 @@ export class ChatService {
         agent.identity.ownerMemberId === this.c.actor.id && agent.profile.role === 'coordinator' && !agent.agentRuntime
       const semanticFileModel = ownsAssistant && !input.context.length
         ? personalModelRuntime(this.db, this.c.actor, this.config) : undefined
-      const semanticFileMode = !!(this.client.semanticFileDelegation && semanticFileModel?.enabled && semanticFileModel.provider === 'deepseek' && input.text.trim() &&
+      const semanticFileMode = !!(this.client.semanticFileDelegation && semanticFileModel?.enabled && input.text.trim() &&
         (name !== 'agentFileMessage' || (b as {text?:string}).text))
       const todoDestination = ownsAssistant && name === 'agentChatMessage' && !input.context.length &&
         !(b as {fileSelection?:AgentFileSelection}).fileSelection && explicitTodoDestination(input.text)
@@ -833,7 +833,7 @@ export class ChatService {
         !(b as {peerFileRequest?:unknown}).peerFileRequest && teamTreeRequest(input.text)
       const workspaceRequest = ownsAssistant && !semanticFileMode && !todoDestination && !treeArrangement ? assistantWorkspaceRequest(input.text) : undefined
       const canContinue = ownsAssistant && name === 'agentChatMessage' && input.intent === 'ask_agent' &&
-        !todoDestination && !treeArrangement && !workspaceRequest && !input.context.length && !connectionRow(this,agent.id)?.configured &&
+        (semanticFileMode || !todoDestination && !treeArrangement) && !workspaceRequest && !input.context.length && !connectionRow(this,agent.id)?.configured &&
         !(b as {fileSelection?:AgentFileSelection;peerFileRequest?:unknown}).fileSelection &&
         !(b as {peerFileRequest?:unknown}).peerFileRequest
       const fileDelegationCapable = ownsAssistant && this.client.personalFileDelegation && !input.context.length && (semanticFileMode || !todoDestination && !treeArrangement && !usesFileCollaborationPath(input.text))
@@ -843,7 +843,7 @@ export class ChatService {
       let replyTo = (b as {replyToMessageId?:string}).replyToMessageId, replyUnavailable = false, continuationReplyUnavailable = false
       try { linkMessageReply(this, message.id, replyTo) }
       catch (error) {
-        continuationReplyUnavailable = !!canContinue && continuationMayUseUnavailableReply(this,id,input.text,replyTo)
+        continuationReplyUnavailable = !!canContinue && continuationMayUseUnavailableReply(this,id,input.text,replyTo,semanticFileMode)
         if (!(workspaceRequest || privateEdit || identifiedFileDelegation || continuationReplyUnavailable) ||
           !(error instanceof ApiError) || !['VALIDATION_ERROR', 'NOT_FOUND', 'FORBIDDEN'].includes(error.code)) throw error
         replyTo = undefined
@@ -882,7 +882,7 @@ export class ChatService {
       const artifactRequest=(name==='agentChatMessage'||ownsAssistant)&&!todoDestination&&!skill&&!purpose&&!external&&group.kind==='personal'&&group.ownerMemberId===this.c.actor.id&&agent?.profile.role==='coordinator'?workbenchArtifactRequest(input.text):undefined
       // A fresh explicit creation/work imperative after small talk is a new
       // request, not permission inferred from a quoted/older first sentence.
-      if(pending){const old=decode(pending.request_json) as TurnInput;if(artifactRequest||purpose&&old.purpose!=='create_agent'||!skill&&!purpose&&!old.assistantMode&&!old.fileSource&&group.kind==='personal'&&agent?.profile.role==='coordinator'&&personalWorkRequest(input.text)){supersedeTurn(this,String(pending.id));pending=undefined}}
+      if(pending){const old=decode(pending.request_json) as TurnInput;if(!semanticFileMode&&artifactRequest||purpose&&old.purpose!=='create_agent'||!semanticFileMode&&!skill&&!purpose&&!old.assistantMode&&!old.fileSource&&group.kind==='personal'&&agent?.profile.role==='coordinator'&&personalWorkRequest(input.text)){supersedeTurn(this,String(pending.id));pending=undefined}}
       const style=name==='agentChatMessage'&&!skill&&!purpose&&!(b as {fileSelection?:unknown}).fileSelection&&agent?agentStyleCommand(this,agent,group,message):null
       const management=!todoDestination&&!style&&name==='agentChatMessage'&&!skill&&!purpose&&!(b as {fileSelection?:unknown}).fileSelection&&agent&&ownLocalMemoryScope(this,agent,group)?{memory:memoryCommand(this,input.text,message,group.kind==='personal'&&agent.profile.role==='coordinator'),followup:followupCommand(this,input.text,message)}:null
       const limitation=!pageContext&&name==='agentChatMessage'&&!skill&&!purpose&&!(b as {fileSelection?:unknown}).fileSelection&&group.kind==='personal'&&agent?.profile.role==='coordinator'?unsupportedCollaboration(this,input.text):null
@@ -942,7 +942,7 @@ export class ChatService {
             ...(fileDocument ? { newUpload: { filename: fileDocument.metadata.filename, withoutText: !(b as { text?: string }).text } } : {}),
           }, () => startTurn(true))
         }
-        if (!workspace && (!artifactRequest || workspaceRequest)) {
+        if (!workspace && (semanticFileMode || !artifactRequest || workspaceRequest)) {
           workspace = assistantWorkspaceChat(this,message,agent.id,replyTo,fileDocument ? message.id : selectedFile?.messageId,startTurn,replyUnavailable, undefined, semanticFileMode)
         }
       }

@@ -1,7 +1,7 @@
 import { legacyChatMessage, type ChatService, type TurnInput } from './chat.js'
 import { ApiError } from './errors.js'
 import { personalModelRuntime } from './personal-models.js'
-import { assistantProjectSystem } from './personal-assistant.js'
+import { assistantProjectSystem } from './assistant-project-prompts.js'
 import { researchConversationPolicy } from './conversation-policy.js'
 
 export const intakeRecoverySystem=assistantProjectSystem+'\nFor ordinary chat, a casual question or a one-off discussion, return {kind:"reply",answer:string,recordWork:false} with a natural useful answer. A failed call never authorizes creating a project. Only the current owner instruction can do so. '+researchConversationPolicy

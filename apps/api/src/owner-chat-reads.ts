@@ -7,7 +7,7 @@ import { ApiError, fail } from './errors.js'
 import { contextTerms, legacyOwnerReadFallback, readableDialogueMessage, relatedScore } from './dialogue-context.js'
 import { assistantPreferenceView, listPersonalPreferences, preferenceSourceCurrent } from './personal-preferences.js'
 import { relationshipSourceSuppressed, topicRelationshipSourcesCurrent } from './assistant-relationship-memory.js'
-import { handleAssistantMemory } from './assistant-memories.js'
+import { confirmedOwnerMemoryRecords, handleAssistantMemory } from './assistant-memories.js'
 import { handleAssistantTopic, topicEntryVisibility } from './assistant-topics.js'
 import { legacyTopicNotes, topicEntries } from './topic-store.js'
 import { isMessageRetracted } from './chat-message-actions.js'
@@ -33,7 +33,7 @@ export const OwnerReadRequest = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('read_deliveries'), id, scope }),
 ])
 export type OwnerReadRequest = z.infer<typeof OwnerReadRequest>
-export type OwnerReadSource = { kind: string; id: string; version: number | null; fingerprint?: string; citation?: ResearchCitation; bindingVersion?: number; projection?: 'task_search_v2' }
+export type OwnerReadSource = { kind: string; id: string; version: number | null; fingerprint?: string; citation?: ResearchCitation; bindingVersion?: number; projection?: 'task_search_v2' | 'memory_full_v2' }
 export type OwnerReadReceipt = { request: OwnerReadRequest; sources: OwnerReadSource[]; fingerprint: string; taskPageVersion?: 1 }
 export type OwnerReadResult = OwnerReadReceipt & { data: unknown }
 
@@ -99,17 +99,37 @@ function ranked(records: RecordRead[], query: string, scanOmitted = false, seman
   const diverse = [...new Set(spread)]
   const candidates = [...matches.slice(0, lexicalLimit), ...diverse.slice(0,4), ...matches.slice(lexicalLimit), ...diverse.slice(4)].map(match => match.record)
   if (offset === undefined) return boundedRecords(candidates, scanOmitted, semantic && !!query)
-  const possible = candidates.slice(offset,offset+itemLimit)
-  let bytes = 0, count = 0
-  for (const record of possible) {
-    const size = Buffer.byteLength(JSON.stringify(record.value),'utf8')
-    if (bytes+size>resultBytes && count>0) break
-    bytes += size
-    count++
+  return memoryPage(candidates, scanOmitted, semantic && !!query, offset)
+}
+
+function memoryPage(candidates: RecordRead[], scanOmitted: boolean, semantic: boolean, offset?: number): ReadData {
+  const start = offset ?? 0
+  const possible = candidates.slice(start, start + itemLimit)
+  const projections = possible.map(record => {
+    const value = record.value as ReturnType<typeof memoryValue>
+    if (Buffer.byteLength(JSON.stringify(value), 'utf8') <= resultBytes) return value
+    // Long notes may exceed a whole response budget. The stored payload is
+    // canonical and is preferred over its duplicated detail text.
+    const { detail: _detail, ...withoutDetail } = value
+    const compact = { ...withoutDetail, detailOmitted: true }
+    if (Buffer.byteLength(JSON.stringify(compact), 'utf8') <= resultBytes) return compact
+    const { payload: _payload, ...index } = compact
+    const summary = { ...index, payloadOmitted: true }
+    if (Buffer.byteLength(JSON.stringify(summary), 'utf8') <= resultBytes) return summary
+    // The source label is optional, but can itself be large or escape-heavy.
+    // The remaining fields have schema bounds that fit a single page.
+    return { ...summary, source: { ...summary.source, label: null }, sourceLabelOmitted: true }
+  })
+  const records = fitRecords(projections, resultBytes, itemLimit)
+  const selected = possible.slice(0, records.length)
+  const nextOffset = start + records.length < candidates.length && records.length ? start + records.length : null
+  const incomplete = records.some(record => 'detailOmitted' in record)
+  return {
+    data: { state: 'available', records, limited: scanOmitted || incomplete || selected.length < candidates.length,
+      ...(semantic ? { selection: 'semantic_candidates' } : {}),
+      ...(offset !== undefined ? { offset, nextOffset } : {}) },
+    sources: selected.map(record => ({ ...record.source, fingerprint: hash(JSON.stringify(record.value)) })),
   }
-  const nextOffset = offset+count<candidates.length ? offset+count : null
-  const page = boundedRecords(possible.slice(0,count), scanOmitted || nextOffset!==null, semantic && !!query)
-  return { ...page, data: { ...(page.data as object), offset, nextOffset } }
 }
 
 function boundedRecords(candidates: RecordRead[], scanOmitted: boolean, semantic = false): ReadData {
@@ -145,10 +165,10 @@ function messageCurrent(s: ChatService, messageId: string) {
   return visible(() => s.projectedMessage(messageId)) !== undefined
 }
 
-function memoryValue(s: ChatService, value: AssistantMemory) {
+function memoryValue(s: ChatService, value: AssistantMemory, full = false) {
   const observedVersion = value.source.kind === 'task' ? s.c.task(value.source.id!).version :
     value.source.kind === 'conversation' ? s.conversation(value.source.id!, false).version : value.source.kind === 'message' ? 1 : null
-  return { id: value.id, version: value.version, type: value.type, topic: value.topic, summary: clip(value.summary), detail: clip(value.detail), payload: value.payload, updatedAt: value.updatedAt, source: { ...value.source, observedVersion } }
+  return { id: value.id, version: value.version, type: value.type, topic: value.topic, summary: full ? value.summary : clip(value.summary), detail: full ? value.detail : clip(value.detail), payload: value.payload, updatedAt: value.updatedAt, source: { ...value.source, observedVersion } }
 }
 
 function memoryCurrent(s: ChatService, value: AssistantMemory) {
@@ -156,40 +176,29 @@ function memoryCurrent(s: ChatService, value: AssistantMemory) {
     (value.source.kind !== 'message' || !!value.source.id && messageCurrent(s, value.source.id))
 }
 
-function memory(s: ChatService, id: string) {
+function memory(s: ChatService, id: string, full = false) {
   const value = visible(() => AssistantMemory.parse((handleAssistantMemory(s, 'assistantMemory', { params: { id }, query: {}, headers: {}, body: null }) as { data: unknown }).data))
   if (!value || !memoryCurrent(s, value)) return undefined
   if (value.type === 'preference' && !listPersonalPreferences(s, 'confirmed').some(preference => preference.id === id)) return undefined
-  return memoryValue(s, value)
+  return memoryValue(s, value, full)
 }
 
 function memories(s: ChatService, query: string, ids?: string[], offset = 0): ReadData {
   if (ids) {
     const records = [...new Set(ids)].flatMap(id => {
-      const value = memory(s, id)
-      return value ? [{ value, source: source('memory', value) }] : []
+      const value = memory(s, id, true)
+      return value ? [{ value, source: { ...source('memory', value), projection: 'memory_full_v2' as const } }] : []
     })
-    return boundedRecords(records, records.length < new Set(ids).size, true)
+    return memoryPage(records, records.length < new Set(ids).size, true, offset)
   }
-  const confirmed = listPersonalPreferences(s, 'confirmed').map(assistantPreferenceView)
-  const eligible = `FROM assistant_memories WHERE owner_id=? AND scope='personal' AND type!='preference' AND status='confirmed'`
-  const rows = s.db.prepare(`SELECT id ${eligible} ORDER BY updated_at DESC,id DESC LIMIT ?`).all(s.c.actor.id, scanLimit + 1)
-  const hits = query ? s.db.prepare(`SELECT id ${eligible} AND EXISTS(SELECT 1 FROM json_each(?) term WHERE instr(lower(topic||' '||summary||' '||coalesce(detail,'')||' '||payload_json),term.value)>0)
-    ORDER BY updated_at DESC,id DESC LIMIT ?`).all(s.c.actor.id, queryTerms(query), scanLimit + 1) : []
-  const total = Number(s.db.prepare(`SELECT count(*) n ${eligible}`).get(s.c.actor.id)?.n??0)
-  const olderOffsets = [...new Set([Math.floor(total/4),Math.floor(total/2),Math.floor(total*3/4),total-1].filter(index=>index>=scanLimit))]
-  const at = s.db.prepare(`SELECT id ${eligible} ORDER BY updated_at DESC,id DESC LIMIT 1 OFFSET ?`)
-  const samples = olderOffsets.flatMap(index=>{ const row=at.get(s.c.actor.id,index);return row?[row]:[] })
-  const candidates = new Set([...rows.slice(0, scanLimit), ...hits.slice(0, scanLimit), ...samples].map(row => String(row.id)))
-  for (const id of candidates) {
-    const value = visible(() => AssistantMemory.parse((handleAssistantMemory(s, 'assistantMemory', { params: { id }, query: {}, headers: {}, body: null }) as { data: unknown }).data))
-    if (value) confirmed.push(value)
-  }
+  // Count and paginate the complete current owner inventory, including
+  // nonlexical memories outside the former recent/hit sampling windows.
+  const confirmed = [...listPersonalPreferences(s, 'confirmed').map(assistantPreferenceView), ...confirmedOwnerMemoryRecords(s)]
   const records = confirmed.filter(value => memoryCurrent(s, value)).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt)||a.id.localeCompare(b.id)).map(value => ({
-    value: memoryValue(s, value),
-    source: source('memory', value),
+    value: memoryValue(s, value, true),
+    source: { ...source('memory', value), projection: 'memory_full_v2' as const },
   }))
-  return ranked(records, query, rows.length > scanLimit || hits.length > scanLimit, true, offset)
+  return ranked(records, query, false, true, offset)
 }
 
 function topicCurrent(s: ChatService, assistantId: string, id: string) {
@@ -573,7 +582,7 @@ export function ownerPreviousReadScope(s: ChatService, group: { id:string; kind:
 
 function selectedSource(s: ChatService, turn: AgentTurn, input: TurnInput, ref: OwnerReadSource) {
   switch (ref.kind) {
-    case 'memory': return memory(s, ref.id)
+    case 'memory': return memory(s, ref.id, ref.projection === 'memory_full_v2')
     case 'topic': return topicCurrent(s, turn.agentContactId, ref.id)
     case 'message': return historyMessage(s, turn, input, ref.id)
     case 'library_excerpt': {

@@ -75,6 +75,7 @@ export function registerTaskDshBridge(
   updateComposerFiles: (sessionId: string, files: AssistantDocumentComposer["files"]) => void = () => {},
   clearComposer: (target: TaskTarget) => void = () => {},
   notifyFileDelivery: (sessionId: string) => void = () => {},
+  connectDownload: (event: Electron.IpcMainInvokeEvent) => Promise<Connection> = connect,
 ) {
   const coordinators = new Map<string, InstanceType<typeof TeamExecution>>();
   const stores = new Map<string, InstanceType<typeof DshTaskWorkspace>>();
@@ -156,13 +157,15 @@ export function registerTaskDshBridge(
       req.end(body === undefined ? undefined : JSON.stringify(body));
     });
   }
-  async function downloadOriginal(c:Connection,url:string,destination:string,expected:number) {
+  async function downloadOriginal(c:Connection,url:string,destination:string,expected:number,checkPage?:()=>void) {
     if(!Number.isSafeInteger(expected)||expected<1||expected>512*1024*1024)throw Error('共享原件大小不受支持。');
     await c.account.valid();
     const file=await open(destination,'wx');
     try {for(let offset=0;offset<expected;offset+=1048576){
+      checkPage?.();
       const length=Math.min(1048576,expected-offset);
       const bytes=await business(c,url+`&offset=${offset}&length=${length}`,undefined,undefined,true);
+      checkPage?.();
       if(bytes.length!==length)throw Error('原件未完整下载，请重试。');
       await file.writeFile(bytes);
     }} finally {await file.close();}
@@ -1434,28 +1437,54 @@ export function registerTaskDshBridge(
   ipcMain.handle("task-dsh-submit", (event, target, summary, names, expectedDigest) =>
     submitSelected(event, target, summary, names, expectedDigest));
   ipcMain.handle("task-dsh-download-delivery", async (event, target: TaskTarget, locator: string) => {
-    const a = await authorized(event, target);
+    const owner = authority(event).owner;
+    taskKey(target);
+    const checkPage = () => {
+      if (authority(event).owner !== owner || !taskPageMatches(event, target, ["/workbench", "/dsh"]))
+        throw Error("请在对应任务工作页操作。");
+    };
+    checkPage();
     const match = typeof locator === "string" && /^research-library:([A-Za-z0-9_-]+):v([1-9][0-9]*):([a-f0-9]{64})$/.exec(locator);
-    const permitted = target.kind === "research" ? a.data.deliverables?.some((delivery: any) => delivery.sources?.some((item: any) => item.locator === locator)) : a.task.result?.sources?.some((item: any) => item.locator === locator);
-    if (!match || !permitted) throw Error("这份文件不在当前任务的交付记录中。");
+    if (!match || !Number.isSafeInteger(Number(match[2]))) throw Error("这份文件不在当前任务的交付记录中。");
+    const c = await connectDownload(event);
+    const authorizeDelivery = async () => {
+      checkPage();
+      const data = await business(c, target.kind === "research" ? `/api/v1/tasks/${target.taskId}` : `/api/v1/work/tasks/${target.taskId}`);
+      checkPage();
+      const task = target.kind === "research" ? data.task : data;
+      if (!task || task.summaryOnly || task.workbenchJob?.failure === "authority_changed")
+        throw Error("任务或资料当前不可访问，请核对参与权限。");
+      const permitted = target.kind === "research"
+        ? data.deliverables?.some((delivery: any) => delivery.sources?.some((item: any) => item.locator === locator))
+        : task.result?.sources?.some((item: any) => item.locator === locator);
+      if (!permitted) throw Error("这份文件不在当前任务的交付记录中。");
+    };
+    await authorizeDelivery();
     const selected = { kind: "library" as const, id: match[1], version: Number(match[2]) };
-    const original = await source(a.c, selected, target);
-    if (original.metadata.sha256 !== match[3]) throw Error("交付版本校验值不一致，请联系提交人。");
+    const readOriginal = async () => {
+      const original = await source(c, selected, target);
+      checkPage();
+      if (original.metadata.sha256 !== match[3]) throw Error("交付版本校验值不一致，请联系提交人。");
+      return original;
+    };
+    const original = await readOriginal();
     if (!Number.isSafeInteger(original.metadata.byteLength) || original.metadata.byteLength < 1 || original.metadata.byteLength > 512 * 1048576) throw Error("交付文件大小无效或超过 512 MiB。");
     const result = await dialog.showSaveDialog(BrowserWindow.fromWebContents(event.sender)!, {
       title: "保存交付文件", defaultPath: path.basename(original.metadata.filename),
     });
     if (result.canceled || !result.filePath) return false;
-    await authorized(event, target);
+    await authorizeDelivery();
+    await readOriginal();
     const temporary = path.join(path.dirname(result.filePath), ".acceptcat-" + randomUUID() + ".download");
     try {
-      await downloadOriginal(a.c, original.url, temporary, original.metadata.byteLength);
+      await downloadOriginal(c, original.url, temporary, original.metadata.byteLength, checkPage);
       const hash = createHash("sha256");
       for await (const chunk of createReadStream(temporary)) hash.update(chunk);
       if (hash.digest("hex") !== match[3]) throw Error("文件校验失败，请重试下载。");
-      await authorized(event, target);
-      await source(a.c, selected, target);
-      await a.c.account.valid();
+      await authorizeDelivery();
+      await readOriginal();
+      await c.account.valid();
+      checkPage();
       await rename(temporary, result.filePath);
       return true;
     } finally { await unlink(temporary).catch(() => {}); }
