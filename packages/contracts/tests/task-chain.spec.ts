@@ -56,4 +56,15 @@ describe('task chain contracts', () => {
     expect(taskChainRoutes.taskChain.request.safeParse({...request,query:{beforeSeq:0}}).success).toBe(false)
     expect(taskChainRoutes.taskChain.request.safeParse({...request,query:{limit:201}}).success).toBe(false)
   })
+
+  it('negotiates team history and validates its stable point cursor', () => {
+    const base = { params: {id:'task_1'}, headers:{}, body:null }
+    const beforePoint = `${at}|point_1`
+    expect(taskChainRoutes.taskChain.request.safeParse({...base, query:{taskScope:'lab',teamHistory:'v2',beforePoint}}).success).toBe(true)
+    expect(taskChainRoutes.taskChain.request.safeParse({...base, query:{taskScope:'lab',beforePoint}}).success).toBe(false)
+    expect(taskChainRoutes.taskChain.request.safeParse({...base, query:{teamHistory:'v2',beforePoint:'malformed'}}).success).toBe(false)
+    expect(taskChainRoutes.taskChain.request.safeParse({...base, query:{teamHistory:'v2',beforePoint,beforeSeq:1}}).success).toBe(false)
+    const progress = {id:'entry_1',taskId:'task_1',authorId:'member_A',authorName:'Synthetic member',text:'Current progress',references:[],version:2,createdAt:at,updatedAt:at,canEdit:true}
+    expect(TaskChainPoint.parse({id:'point_1',chainId:'chain_1',seq:1,occurredAt:at,actorId:'member_A',action:'progress_recorded',nodeRef:'task_1',fromStatus:null,toStatus:null,sourceKind:'task_progress',sourceId:progress.id,sourceVersion:2,detail:'Daily progress',progress}).progress).toEqual(progress)
+  })
 })

@@ -1,8 +1,8 @@
 import "./task-work-page.scss";
 import "./personal-task-list.scss";
 
-import { CalendarOutlined, CheckCircleOutlined, CheckOutlined, CommentOutlined, EditOutlined, LockOutlined, PaperClipOutlined, ProfileOutlined, RedoOutlined, StarOutlined, UserOutlined } from "@ant-design/icons";
-import type { TaskProgressEntry } from "@research-agent-platform/contracts";
+import { ApartmentOutlined, CalendarOutlined, CheckCircleOutlined, CheckOutlined, CommentOutlined, EditOutlined, LockOutlined, PaperClipOutlined, ProfileOutlined, RedoOutlined, RightOutlined, StarOutlined, UserOutlined } from "@ant-design/icons";
+import type { TaskProgressEntry, TaskStatus } from "@research-agent-platform/contracts";
 import { Alert, App, Button, Input, Select } from "antd";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
@@ -177,7 +177,9 @@ export function TaskWorkPage({
       ? task : undefined;
   const personalTodo = !!todoTask;
   const executionRecords = task && !personalTodo && (
-    <TaskExecutionRecords taskId={taskId} scope={kind === "personal" ? "personal" : "lab"} memberNames={memberNames} label={kind === "research" ? "查看任务链" : undefined} />
+    <TaskExecutionRecords taskId={taskId} scope={kind === "personal" ? "personal" : "lab"} memberNames={memberNames}
+      label={kind === "research" ? "查看任务链" : undefined} teamHistory={kind === "research"}
+      refreshKey={kind === "research" ? `${task.version}:${detail.data?.progressEntries?.map(entry => `${entry.id}:${entry.version}`).join("|") ?? ""}` : undefined} />
   );
   const nativeStatusReady = !personalTodo && (kind === "research" || Boolean(task));
   const todoSourceConversation = todoTask?.sourceConversationId;
@@ -464,6 +466,16 @@ export function TaskWorkPage({
         setSection((value) => ({ ...value, plan: true, materials: false }));
       }
     }, true);
+  const submitExternal = () => {
+    const { isCurrent } = operation.capture();
+    const summary = noteText.trim();
+    if (!summary || busy || !actions.includes("submit") || !isCurrent()) return;
+    modal.confirm({ title: `提交 v${(latestDelivery?.revision || 0) + 1} 验收？`, content: summary, okText: "提交验收", cancelText: "取消",
+      onOk: () => isCurrent() && command(async () => {
+        await researchApi("submit", { params: { id: taskId }, body: { expectedVersion: currentVersion(), summary, artifactRefs: [], sources: [] } });
+        if (isCurrent()) { setNoteText(""); setShowTaskDetails(false); }
+      }, true) });
+  };
   const sourceConversation = task && "sourceConversationId" in task &&
     (personalTodo || (personalResult && task.sourceConversationId === task.conversationId))
       ? task.sourceConversationId : undefined;
@@ -609,6 +621,41 @@ export function TaskWorkPage({
   const feedbackBy = returnedDelivery?.review
     ? memberNames?.get(returnedDelivery.review.reviewerId)
     : task && "owner" in task ? task.owner.displayName : undefined;
+  const teamNextByStatus: Partial<Record<TaskStatus, string>> = {
+    in_review: actions.includes("review") ? `核对${latestDelivery ? ` v${latestDelivery.revision}` : "成果"}并作出验收决定` : `等待验收${latestDelivery ? ` v${latestDelivery.revision}` : ""}`,
+    changes_requested: returnedDelivery?.review ? `按 v${returnedDelivery.revision} 退回意见修改：${returnedDelivery.review.comment}` : "修改后重新提交验收",
+    ready: "开始任务",
+    awaiting_acceptance: "等待确认承接",
+    unassigned: "安排负责人",
+    in_progress: "准备本轮交付成果",
+  };
+  const teamNextStep = teamTask && !completed && (teamTask.blocker
+    ? teamTask.blocker.requestedAction || "处理当前阻塞" : teamNextByStatus[teamTask.status]);
+  const reviewRecentProgress = reviewDelivery && !showTaskDetails
+    ? detail.data?.progressEntries?.reduce<TaskProgressEntry | undefined>((latest, entry) => !latest || Date.parse(entry.createdAt) > Date.parse(latest.createdAt) ? entry : latest, undefined) : undefined;
+  const teamCurrent = kind === "research" && <section className="team-task-current" aria-label="当前任务">
+    <h3 className="team-task-module-title"><ApartmentOutlined aria-hidden /> 当前任务</h3>
+    {teamTask && <div className="team-task-current-details">
+      <ul className="team-task-current-people">
+        {[["负责", teamTask.leadId], ["验收", teamTask.reviewerId]].map(([role, id]) => {
+          const name = id ? memberNames?.get(id) : undefined;
+          return <li key={role}>
+            <span className="team-task-member-avatar" aria-hidden>{name ? Array.from(name).slice(-2).join("") : <UserOutlined />}</span>
+            <strong>{name || (id ? "成员姓名暂不可读" : "未指定")}</strong>
+            <span className="team-task-role">{role}</span>
+          </li>;
+        })}
+      </ul>
+      <div className="team-task-current-deadline"><CalendarOutlined aria-hidden /><span>截止</span><strong>{planDate(teamTask.schedule.hardDeadline) || "未设置"}{teamTask.schedule.hardDeadline && !teamTask.schedule.hardDeadline.confirmed ? "（待确认）" : ""}</strong></div>
+      {teamTask.goal && <details className="team-task-current-goal">
+        <summary><strong>目标</strong><span>{teamTask.goal}</span><RightOutlined aria-hidden /></summary>
+      </details>}
+      {reviewRecentProgress && <p className="team-task-current-next"><strong>最近进展</strong><span title={reviewRecentProgress.text}>{reviewRecentProgress.authorName} · {reviewRecentProgress.text}</span></p>}
+      {teamTask.blocker && <p className="team-task-current-blocker"><strong>当前阻塞</strong> {teamTask.blocker.reason}</p>}
+      {teamNextStep && <p className="team-task-current-next"><strong>下一步</strong><span title={teamNextStep}>{teamNextStep}</span></p>}
+    </div>}
+    {executionRecords}
+  </section>;
 
   if (teamTask && reviewDelivery && !showTaskDetails) {
     return (
@@ -616,7 +663,7 @@ export function TaskWorkPage({
         <header className="task-work-heading">
           <div>
             {reviewContext && <p className="team-task-context">{reviewContext}</p>}
-            <div className="task-work-title-row"><h2>{teamTask.title}</h2><span className="workspace-status">{statusLabel}</span></div>
+            <div className="task-work-title-row"><h2>{teamTask.title}</h2><span className="workspace-status" data-task-status={serviceStatus}>{statusLabel}</span></div>
           </div>
           <Button onClick={() => setShowTaskDetails(true)}>任务工作页</Button>
         </header>
@@ -628,7 +675,7 @@ export function TaskWorkPage({
               target={target} taskVersion={teamTask.version} delivery={reviewDelivery} criteria={teamTask.acceptanceCriteria}
               onChanged={async () => { detail.invalidate(true); await detail.refresh(); await onChanged(); }} />
             <TeamTaskHandoffs deliveries={deliveries} memberNames={memberNames} />
-            {executionRecords}
+            {teamCurrent}
           </aside>
         </div>
       </section>
@@ -753,8 +800,8 @@ export function TaskWorkPage({
           <div className="task-work-title-row">
             <h2>{task?.title || "正在读取任务…"}</h2>
             {(workbenchJob || statusLabel) && (
-              <span className="workspace-status" role={workbenchJob ? "status" : undefined}>
-                {workbenchJob ? workbenchJobLabel(workbenchJob) : statusLabel}
+              <span className="workspace-status" data-task-status={kind === "research" ? serviceStatus : undefined} role={workbenchJob ? "status" : undefined}>
+                {kind === "personal" && workbenchJob ? workbenchJobLabel(workbenchJob) : statusLabel || (workbenchJob && workbenchJobLabel(workbenchJob))}
               </span>
             )}
             {cancelAction}
@@ -773,6 +820,15 @@ export function TaskWorkPage({
         {!completed && Boolean(connectionError || state) && (
           <span>{connectionError ? "本机进度待核对" : phases[state!.phase]}</span>
         )}
+        {kind === "research" && actions.includes("submit") && !bridge?.taskStageDelivery && (
+          <Button type="primary" loading={busy} disabled={busy || !noteText.trim()} onClick={submitExternal}>提交 v{(latestDelivery?.revision || 0) + 1} 验收</Button>
+        )}
+        {kind === "research" && actions.includes("submit") && bridge?.taskStageDelivery && (
+          <Button type="primary" disabled={busy} onClick={() => {
+            if (focusedModule !== "delivery") focusModule("delivery");
+            else page.current?.scrollTo({ top: 0, behavior: "smooth" });
+          }}>准备 v{(latestDelivery?.revision || 0) + 1} 交付</Button>
+        )}
       </header>
       {kind === "personal" && returnedResult && canWork && (
         <div className="task-work-handoff">
@@ -781,7 +837,7 @@ export function TaskWorkPage({
         </div>
       )}
       {!completed && !awaitingReview && <TaskExecutionStatus target={target} />}
-      {!state && (canStart || canClaim || canActivate) && (
+      {!state && ((canStart && !canWork) || canClaim || canActivate) && (
         <div className="task-work-start" role="status">
           <Button
             type="primary"
@@ -789,12 +845,12 @@ export function TaskWorkPage({
             disabled={!task}
             onClick={() => void (canClaim ? claim() : start())}
           >
-            {canStart ? "开始这一步" : canClaim ? "确认认领" : "确认任务并开始"}
+            {canStart ? "开始任务" : canClaim ? "确认认领" : "确认任务并开始"}
           </Button>
           <span>
             {canActivate
               ? "确认安排后开始工作；有真人协作成员时才创建群。"
-              : "开始后就能在本机文件夹里动手，不需要先上传材料。"}
+              : "确认开始后可记录进展，并在完成后提交验收。"}
           </span>
         </div>
       )}
@@ -913,14 +969,7 @@ export function TaskWorkPage({
             <Input.TextArea aria-label="交付摘要" value={noteText} rows={3} maxLength={8000} disabled={busy}
               placeholder="记录在外部完成的成果、核对结果或本轮修改情况"
               onChange={(event) => setNoteText(event.target.value)} />
-            <Button type="primary" disabled={busy || !noteText.trim()} loading={busy} onClick={() => {
-              const { isCurrent } = operation.capture();
-              modal.confirm({ title: `提交 v${(latestDelivery?.revision || 0) + 1} 验收？`, content: noteText, okText: "提交验收", cancelText: "取消",
-                onOk: () => isCurrent() && command(async () => {
-                  await researchApi("submit", { params: { id: taskId }, body: { expectedVersion: currentVersion(), summary: noteText.trim(), artifactRefs: [], sources: [] } });
-                  if (isCurrent()) { setNoteText(""); setShowTaskDetails(false); }
-                }, true) });
-            }}>提交 v{(latestDelivery?.revision || 0) + 1} 验收</Button>
+            {bridge?.taskStageDelivery && <Button type="primary" disabled={busy || !noteText.trim()} loading={busy} onClick={submitExternal}>提交文字成果</Button>}
           </div>
           </details>
         )}
@@ -1055,7 +1104,9 @@ export function TaskWorkPage({
         {!state ? (
           <div className="task-work-empty">
             <p>
-              {canWork
+              {kind === "research" && !bridge?.taskOpen
+                ? "可在本页记录进展和交付。本机工作台在桌面端可用。"
+                : canWork
                 ? "选一个已有素材所在的工作文件夹即可开始，无需先上传到资料库。DSH 在此目录读取、修改和生成文件，使用当前 DeepChat 模型。"
                 : "开始任务后，这里会出现本机工作区。"}
             </p>
@@ -1372,22 +1423,11 @@ export function TaskWorkPage({
       </div>
       {kind === "research" && (
         <aside className="team-task-work-corner">
-          <section className="team-task-current" aria-label="当前任务">
-            <h3 className="team-task-module-title"><ProfileOutlined /> 当前任务</h3>
-            <dl>
-              {teamTask && <>
-                <div><dt>负责人</dt><dd>{teamTask.leadId ? memberNames?.get(teamTask.leadId) || "成员姓名暂不可读" : "未指定"}</dd></div>
-                <div><dt>验收人</dt><dd>{memberNames?.get(teamTask.reviewerId) || "成员姓名暂不可读"}</dd></div>
-                <div><dt><CalendarOutlined /> 截止</dt><dd>{planDate(teamTask.schedule.hardDeadline) || "未设置"}{teamTask.schedule.hardDeadline && !teamTask.schedule.hardDeadline.confirmed ? "（待确认）" : ""}</dd></div>
-              </>}
-              <div><dt>状态</dt><dd>{statusLabel || "正在读取"}</dd></div>
-            </dl>
-            {executionRecords}
-          </section>
+          {teamCurrent}
           {teamTask && (
             <section className="team-task-progress">
               {detail.data?.progressEntries ? <TaskProgressTimeline key={operation.scope}
-                heading="记进展" showAuthor entries={detail.data.progressEntries} busy={busy}
+                heading="记进展" showAuthor compact entries={detail.data.progressEntries} busy={busy}
                 onCreate={detail.data.canRecordProgress && detail.data.progressEntries.length < 200 ? (input) => command(async () => {
                   await researchApi("createTeamTaskProgress", { params: { id: taskId }, body: input });
                   detail.invalidate();

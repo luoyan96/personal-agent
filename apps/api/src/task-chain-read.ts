@@ -7,6 +7,7 @@ import type { ChatService } from './chat.js'
 import { fail } from './errors.js'
 import { personalWork } from './workspace.js'
 import { isMessageRetracted } from './chat-message-actions.js'
+import { teamHistoryPage, teamHistorySummary } from './team-task-chain-history.js'
 
 type ChainRow = {
   id: string
@@ -161,9 +162,9 @@ function historyPage(s: ChatService, history: VisibleHistory, query: TaskChainDe
   return {points: page.reverse().map(row => point(row, contentRefs(row))), nextBeforeSeq: rows.length > limit ? page[0]!.seq : null}
 }
 
-type VisibleChain = TaskChainIndex & {nodes: TaskChainNode[]; edges: TaskChainEdge[]; history: VisibleHistory; contentRefs: (row: PointRow) => TaskChainContentRef[] | undefined}
+type VisibleChain = TaskChainIndex & {nodes: TaskChainNode[]; edges: TaskChainEdge[]; history: VisibleHistory; contentRefs: (row: PointRow) => TaskChainContentRef[] | undefined; fullTasks?: Map<string, TaskModel>}
 
-function readTeam(s: ChatService, chain: ChainRow, taskId?: string): VisibleChain | null {
+function readTeam(s: ChatService, chain: ChainRow, taskId?: string, modern = false): VisibleChain | null {
   const collab = s.c
   let labId: string
   try { labId = collab.labId } catch { return null }
@@ -214,12 +215,15 @@ function readTeam(s: ChatService, chain: ChainRow, taskId?: string): VisibleChai
   const history = {chainId: chain.id, nodeIds: [...fullTasks.keys()], planPoints: plan !== null && !taskId}
   const stats = historyStats(s, history)
   updated.push(stats.latest)
+  const teamSummary = modern ? teamHistorySummary(s,fullTasks,nodes.length) : undefined
+  if (teamSummary) updated.push(teamSummary.latestProgressAt)
   const header: TaskChainHeader = {
-    title: plan ? plan.goal.slice(0, 200) : null,
-    goal: plan ? plan.goal : null,
+    title: modern && taskId ? nodes[0]?.title ?? null : plan ? plan.goal.slice(0, 200) : null,
+    goal: modern && taskId ? fullTasks.get(taskId)?.goal ?? null : plan ? plan.goal : null,
     memberIds: [...members].slice(0, 100),
     statusCounts,
     updatedAt: latestInstant(updated) || chain.created_at,
+    ...(teamSummary ? {teamSummary} : {}),
   }
   return {
     id: chain.id,
@@ -227,7 +231,7 @@ function readTeam(s: ChatService, chain: ChainRow, taskId?: string): VisibleChai
     unitId: chain.unit_id,
     version: stats.count + 1,
     header,
-    nodes, edges, history, contentRefs: row => teamContentRefs(s, row, fullTasks),
+    nodes, edges, history, fullTasks, contentRefs: row => teamContentRefs(s, row, fullTasks),
   }
 }
 
@@ -271,23 +275,34 @@ function readPersonal(s: ChatService, chain: ChainRow): VisibleChain | null {
   }
 }
 
-function readVisible(s: ChatService, chain: ChainRow, taskId?: string): VisibleChain | null {
-  return chain.scope === 'lab' ? readTeam(s, chain, taskId) : readPersonal(s, chain)
+function readVisible(s: ChatService, chain: ChainRow, taskId?: string, modern = false): VisibleChain | null {
+  return chain.scope === 'lab' ? readTeam(s, chain, taskId, modern) : readPersonal(s, chain)
 }
 
 export function readTaskChain(s: ChatService, id: string, query: TaskChainDetailQuery = {}): TaskChainDetail {
-  const chain = (query.taskScope === 'lab'
+  let chain = (query.taskScope === 'lab'
     ? s.db.prepare("SELECT c.* FROM task_chains c JOIN tasks t ON t.plan_id=c.unit_id WHERE c.scope='lab' AND t.id=?").get(id)
     : query.taskScope === 'personal'
       ? s.db.prepare("SELECT * FROM task_chains WHERE scope='personal' AND unit_id=?").get(id)
       : s.db.prepare('SELECT * FROM task_chains WHERE id=?').get(id)) as ChainRow | undefined
-  const visible = chain ? readVisible(s, chain, query.taskScope ? id : undefined) : null
+  // Older confirmed tasks may have no v1 chain row. Give the modern read a
+  // stable plan identity while keeping the original chain id wherever it exists.
+  if (!chain && query.teamHistory === 'v2' && query.taskScope !== 'personal') {
+    chain = s.db.prepare(`SELECT p.id,'lab' AS scope,p.owner_id,p.lab_id,p.id AS unit_id,p.version AS source_version,1 AS version,
+      json_extract(p.document,'$.createdAt') AS created_at,json_extract(p.document,'$.createdAt') AS updated_at
+      FROM plans p WHERE p.id=${query.taskScope === 'lab' ? '(SELECT plan_id FROM tasks WHERE id=?)' : '?'} AND json_extract(p.document,'$.status')='confirmed'`).get(id) as ChainRow|undefined
+  }
+  const visible = chain ? readVisible(s, chain, query.taskScope ? id : undefined, query.teamHistory === 'v2') : null
   if (!visible) fail('NOT_FOUND')
-  const {nodes, edges, history, contentRefs, ...index} = visible
+  if (query.beforePoint && visible.scope !== 'lab') fail('VALIDATION_ERROR')
+  const {nodes, edges, history, contentRefs, fullTasks, ...index} = visible
+  if (query.teamHistory === 'v2' && visible.scope === 'lab' && fullTasks) {
+    return {...index,route:{nodes,edges,...teamHistoryPage(s,{chainId:visible.id,tasks:fullTasks},query)}}
+  }
   return {...index, route: {nodes, edges, ...historyPage(s, history, query, contentRefs)}}
 }
 
-export function listTaskChains(s: ChatService, query: { scope?: 'personal' | 'lab'; limit?: number }): TaskChainIndex[] {
+export function listTaskChains(s: ChatService, query: { scope?: 'personal' | 'lab'; limit?: number; teamHistory?: 'v2' }): TaskChainIndex[] {
   const actor = s.c.actor.id
   const candidates: string[] = []
   const values: string[] = []
@@ -302,10 +317,20 @@ export function listTaskChains(s: ChatService, query: { scope?: 'personal' | 'la
     try {
       const visibility = s.c.visible('lab')
       const labId = s.c.labId
-      candidates.push(`SELECT c.*,COALESCE(v.visible_at,json_extract(p.document,'$.createdAt'),c.created_at) AS visible_at
-        FROM task_chains c JOIN plans p ON p.id=c.unit_id AND p.lab_id=c.lab_id
-        LEFT JOIN (SELECT t.plan_id,MAX(CASE WHEN acl.access='full' THEN json_extract(t.document,'$.updatedAt') ELSE t.created_at END) AS visible_at ${visibility.sql} GROUP BY t.plan_id) v ON v.plan_id=c.unit_id
-        WHERE c.scope='lab' AND c.lab_id=? AND (p.owner_id=? OR v.plan_id IS NOT NULL)`)
+      if (query.teamHistory === 'v2') {
+        candidates.push(`SELECT COALESCE(c.id,p.id) AS id,'lab' AS scope,p.owner_id,p.lab_id,p.id AS unit_id,p.version AS source_version,
+          COALESCE(c.version,1) AS version,COALESCE(c.created_at,json_extract(p.document,'$.createdAt')) AS created_at,
+          COALESCE(c.updated_at,json_extract(p.document,'$.createdAt')) AS updated_at,
+          COALESCE(v.visible_at,json_extract(p.document,'$.createdAt')) AS visible_at
+          FROM plans p LEFT JOIN task_chains c ON p.id=c.unit_id AND c.scope='lab'
+          LEFT JOIN (SELECT t.plan_id,MAX(CASE WHEN acl.access='full' THEN json_extract(t.document,'$.updatedAt') ELSE t.created_at END) AS visible_at ${visibility.sql} GROUP BY t.plan_id) v ON v.plan_id=p.id
+          WHERE p.lab_id=? AND json_extract(p.document,'$.status')='confirmed' AND (p.owner_id=? OR v.plan_id IS NOT NULL)`)
+      } else {
+        candidates.push(`SELECT c.*,COALESCE(v.visible_at,json_extract(p.document,'$.createdAt'),c.created_at) AS visible_at
+          FROM task_chains c JOIN plans p ON p.id=c.unit_id AND p.lab_id=c.lab_id
+          LEFT JOIN (SELECT t.plan_id,MAX(CASE WHEN acl.access='full' THEN json_extract(t.document,'$.updatedAt') ELSE t.created_at END) AS visible_at ${visibility.sql} GROUP BY t.plan_id) v ON v.plan_id=c.unit_id
+          WHERE c.scope='lab' AND c.lab_id=? AND (p.owner_id=? OR v.plan_id IS NOT NULL)`)
+      }
       values.push(...visibility.values, labId, actor)
     } catch { /* no current team lab */ }
   }
@@ -319,7 +344,7 @@ export function listTaskChains(s: ChatService, query: { scope?: 'personal' | 'la
     const batchSize = limit - result.length
     const rows = statement.all(...values, cursor?.visible_at ?? null, cursor?.visible_at ?? null, cursor?.visible_at ?? null, cursor?.id ?? null, batchSize) as (ChainRow & {visible_at: string})[]
     for (const row of rows) {
-      const visible = readVisible(s, row)
+      const visible = readVisible(s, row, undefined, query.teamHistory === 'v2')
       if (visible) result.push({id: visible.id, scope: visible.scope, unitId: visible.unitId, version: visible.version, header: visible.header})
     }
     if (rows.length < batchSize) break

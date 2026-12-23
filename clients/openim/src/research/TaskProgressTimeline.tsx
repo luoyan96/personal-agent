@@ -51,7 +51,7 @@ export function ProgressReferenceLink({ reference }: { reference: ProgressRefere
   return href ? <a href={href} target="_blank" rel="noopener noreferrer">{reference.label || href}</a> : <span>{reference.label}</span>;
 }
 
-export function TaskProgressTimeline({ entries, onCreate, onUpdate, onDelete, busy = false, showAuthor = false, heading = "进展记录" }: {
+export function TaskProgressTimeline({ entries, onCreate, onUpdate, onDelete, busy = false, showAuthor = false, heading = "进展记录", compact = false }: {
   entries: readonly TaskProgressEntry[];
   onCreate?: (input: ProgressDraft) => Promise<void>;
   onUpdate?: (entry: TaskProgressEntry, input: ProgressDraft) => Promise<void>;
@@ -59,12 +59,14 @@ export function TaskProgressTimeline({ entries, onCreate, onUpdate, onDelete, bu
   busy?: boolean;
   showAuthor?: boolean;
   heading?: string;
+  compact?: boolean;
 }) {
   const [draft, setDraft] = useState<ProgressDraft>({ text: "", references: [] });
   const [editing, setEditing] = useState<TaskProgressEntry>();
   const [edit, setEdit] = useState<ProgressDraft>({ text: "", references: [] });
   const [failure, setFailure] = useState("");
   const [saving, setSaving] = useState(false);
+  const [showAll, setShowAll] = useState(false);
   const inFlight = useRef(false);
   const disabled = busy || saving;
   const write = async (action: () => Promise<void>, done?: () => void) => {
@@ -77,7 +79,7 @@ export function TaskProgressTimeline({ entries, onCreate, onUpdate, onDelete, bu
   };
   const composer = (value: ProgressDraft, change: (value: ProgressDraft) => void, submit: () => void, isEdit = false) =>
     <div className="task-progress-composer">
-      <Input.TextArea aria-label={isEdit ? "修改进展" : "记一条进展"} placeholder="记一句做到哪里了…"
+      <Input.TextArea aria-label={isEdit ? "修改进展" : "记一条进展"} placeholder={compact ? "记下进展或阻塞" : "记一句做到哪里了…"}
         autoSize={{ minRows: 3, maxRows: 6 }} maxLength={8000} value={value.text} disabled={disabled}
         onChange={(e) => change({ ...value, text: e.target.value })} />
       <div className="task-progress-composer-footer">
@@ -88,15 +90,18 @@ export function TaskProgressTimeline({ entries, onCreate, onUpdate, onDelete, bu
         </div>
       </div>
     </div>;
-  return <section className="task-progress-timeline" aria-label={heading}>
-    {heading && <h3>{heading}</h3>}
+  const sorted = [...entries].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  const displayed = compact && !showAll ? sorted.slice(0, 1) : sorted;
+  return <section className={`task-progress-timeline${compact ? " team-task-progress-compact" : ""}`} aria-label={heading}>
+    {heading && <h3>{compact && <EditOutlined aria-hidden />}{heading}</h3>}
     {failure && <Alert type="error" showIcon message={failure} />}
     {entries.length === 0 && <p className="task-progress-empty">暂无进展记录</p>}
     <ol className="task-progress-entries">
-      {[...entries].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)).map((entry) => <li key={entry.id}>
+      {displayed.map((entry) => <li key={entry.id}>
         <div className="task-progress-entry-meta">
+          {compact && showAuthor && <strong className="team-task-progress-author">{entry.authorName}</strong>}
           <time dateTime={entry.createdAt}>{new Date(entry.createdAt).toLocaleString("zh-CN", { month: "long", day: "numeric", hour: "2-digit", minute: "2-digit" })}</time>
-          {showAuthor && <span>{entry.authorName}</span>}
+          {showAuthor && !compact && <span>{entry.authorName}</span>}
           {entry.updatedAt !== entry.createdAt && <small>已编辑</small>}
           {entry.canEdit && <div className="task-progress-entry-actions">
             {onUpdate && <Button size="small" type="text" icon={<EditOutlined />} aria-label="编辑进展" disabled={disabled}
@@ -114,6 +119,8 @@ export function TaskProgressTimeline({ entries, onCreate, onUpdate, onDelete, bu
           </div>}</>}
       </li>)}
     </ol>
+    {compact && entries.length > 1 && <Button type="link" size="small" className="team-task-more-progress" aria-expanded={showAll}
+      disabled={disabled || !!editing} onClick={() => setShowAll(!showAll)}>{showAll ? "收起早期进展" : `查看全部 ${entries.length} 条进展`}</Button>}
     {onCreate && entries.length >= 200 && <p className="task-progress-empty">已达到 200 条进展记录上限。</p>}
     {onCreate && entries.length < 200 && composer(draft, setDraft, () => void write(
       () => onCreate({ text: draft.text.trim(), references: draft.references }), () => setDraft({ text: "", references: [] })))}

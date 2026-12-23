@@ -155,7 +155,12 @@ export function PersonalTaskRecord({ taskId, task, loading, error, progressAvail
       <h4>参考资料</h4>
       {references.length === 0 ? <p>暂无参考资料</p> : references.map((reference, i) => <div key={i}><ProgressReferenceLink reference={reference} /></div>)}
     </>}
-    {canEdit && <Button icon={<EditOutlined />} onClick={startEdit} disabled={busy}>编辑记录</Button>}
+    {(canEdit || canCancel) && <div className="personal-record-detail-actions">
+      {canEdit && <Button icon={<EditOutlined />} onClick={startEdit} disabled={busy}>编辑记录</Button>}
+      {canCancel && <Popconfirm title="取消这项个人待办？" okText="确认取消" cancelText="返回" onConfirm={() => changeStatus("cancelPersonalWorkTask")}>
+        <Button type="text" danger disabled={busy}>取消待办</Button>
+      </Popconfirm>}
+    </div>}
     {priorityAvailable && priority && <div className="personal-record-priority-details">
       <label>预估用时（分钟）<InputNumber key={priority.version} min={1} max={600000} precision={0} disabled={busy}
         defaultValue={priority.estimatedMinutes ?? undefined} onBlur={(e) => {
@@ -170,12 +175,9 @@ export function PersonalTaskRecord({ taskId, task, loading, error, progressAvail
       <p><StarOutlined /> {priority.origin === "manual" ? "由你手动安排" : priority.reason || "助理尚未提供分类依据"}</p>
     </div>}
   </div>;
-  return <Modal open centered width={680} className="personal-task-record-dialog" title={<span className="personal-record-privacy"><LockOutlined /> 仅自己可见</span>}
+  return <Modal open centered width={740} rootClassName="personal-task-record-overlay" className="personal-task-record-dialog" title={<span className="personal-record-privacy"><LockOutlined /> 仅自己可见</span>}
     onCancel={onClose} closable={!busy} keyboard={!busy} maskClosable={!busy} footer={
       <>
-        {canCancel && <Popconfirm title="取消这项个人待办？" okText="确认取消" cancelText="返回" onConfirm={() => changeStatus("cancelPersonalWorkTask")}>
-          <Button type="text" danger className="personal-record-cancel" disabled={busy || !!edit}>取消待办</Button>
-        </Popconfirm>}
         <Button disabled={busy} onClick={onClose}>关闭</Button>
         {complete && <Button type="primary" icon={<CheckOutlined />} disabled={!!edit} loading={busy} onClick={() => changeStatus("completePersonalTodo")}>标记完成</Button>}
         {reopen && <Button type="primary" icon={<RedoOutlined />} loading={busy} onClick={() => changeStatus("reopenPersonalTodo")}>重新打开</Button>}
@@ -188,7 +190,7 @@ export function PersonalTaskRecord({ taskId, task, loading, error, progressAvail
       <header>
         <h2>{task.title}</h2>
         <div className="personal-record-meta">
-          <span><CalendarOutlined /> {task.dueDate || "未设置期限"}</span>
+          <span className="personal-record-deadline"><CalendarOutlined /> {task.dueDate ? <time dateTime={task.dueDate}>{task.dueDate}</time> : "未设置期限"}</span>
           <Select<PriorityQuadrant | "auto"> aria-label="优先级" bordered={false} className="personal-record-quadrant"
             data-tone={quadrant?.tone} disabled={!priorityAvailable || !priority || busy}
             value={priority?.quadrant ?? "auto"}
@@ -200,7 +202,7 @@ export function PersonalTaskRecord({ taskId, task, loading, error, progressAvail
       {progressAvailable ? <TaskProgressTimeline entries={task.progressEntries ?? []} busy={busy || !!edit}
         onCreate={canEdit ? recordProgress : undefined} onUpdate={canEdit ? editProgress : undefined} onDelete={canEdit ? deleteProgress : undefined} /> :
         <Alert type="info" message="服务更新后即可记录进展、计划及参考链接。" />}
-      <Collapse items={[{ key: "details", label: <span><FileTextOutlined /> 计划、期限与参考资料</span>, children: details }]} />
+      <Collapse expandIconPosition="end" items={[{ key: "details", label: <span className="personal-record-details-label"><FileTextOutlined /> 计划、期限与参考资料</span>, children: details }]} />
       {task.sourceConversationId && task.sourceMessageId && <section className="personal-record-source">
         <strong><StarOutlined /> 来源 · 个人助理</strong>
         <p>{source.data?.data.withdrawn ? "原消息已撤回" : source.data?.data.message.text?.slice(0, 500) || (source.error ? "原消息暂不可用" : "正在读取原消息…")}</p>

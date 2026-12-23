@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Research Agent Platform B0 contract",
-    "version": "0.72.0"
+    "version": "0.73.0"
   },
   "paths": {
     "/api/v1/library/repository": {
@@ -70562,7 +70562,7 @@
     "/api/v1/task-chains": {
       "get": {
         "operationId": "taskChains",
-        "description": "Current session only. Return only chains with a visible unit: plan owner or current task ACL; personal owner or current participant visibility. Summary-only members receive limited nodes without private fields or history, and no chain appears without visible source authority.",
+        "description": "Current session only. Return only chains with a visible unit: plan owner or current task ACL; personal owner or current participant visibility. Summary-only members receive limited nodes without private fields or history, and no chain appears without visible source authority. With teamHistory=v2, include visible confirmed plans even if their v1 chain was never recorded and report authorized team summary counts.",
         "x-stage": "TASKCHAIN1",
         "x-implemented": true,
         "security": [
@@ -70592,6 +70592,15 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 100
+            }
+          },
+          {
+            "name": "teamHistory",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "const": "v2"
             }
           }
         ],
@@ -70719,6 +70728,51 @@
                                 "type": "string",
                                 "format": "date-time",
                                 "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                              },
+                              "teamSummary": {
+                                "type": "object",
+                                "properties": {
+                                  "visibleTaskCount": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "maximum": 9007199254740991
+                                  },
+                                  "summaryOnlyCount": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "maximum": 9007199254740991
+                                  },
+                                  "acceptedTaskCount": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "maximum": 9007199254740991
+                                  },
+                                  "progressCount": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "maximum": 9007199254740991
+                                  },
+                                  "latestProgressAt": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string",
+                                        "format": "date-time",
+                                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ]
+                                  }
+                                },
+                                "required": [
+                                  "visibleTaskCount",
+                                  "summaryOnlyCount",
+                                  "acceptedTaskCount",
+                                  "progressCount",
+                                  "latestProgressAt"
+                                ],
+                                "additionalProperties": false
                               }
                             },
                             "required": [
@@ -70889,7 +70943,7 @@
     "/api/v1/task-chains/{id}": {
       "get": {
         "operationId": "taskChain",
-        "description": "Current session and current source authority. With taskScope, id identifies a task and history is scoped to that task. Points are paged newest first with beforeSeq as an exclusive cursor and returned in ascending sequence order. Team plan title and goal are plan-owner-only; task ACL filters full nodes, summary nodes, edges, points and referenced content before pagination. Personal goals and results are hidden for summary-only participation. Missing visibility is NOT_FOUND.",
+        "description": "Current session and current source authority. With taskScope, id identifies a task and history is scoped to that task. Points are paged newest first with beforeSeq as an exclusive cursor and returned in ascending sequence order. Team plan title and goal are plan-owner-only; task ACL filters full nodes, summary nodes, edges, points and referenced content before pagination. With teamHistory=v2 for team tasks, current authoritative progress, task actions, change proposals, submissions and decisions form a single history, with stable beforePoint cursor and visible-task summary. Progress remains restricted to current full-access participants. Personal goals and results are hidden for summary-only participation. Missing visibility is NOT_FOUND.",
         "x-stage": "TASKCHAIN1",
         "x-implemented": true,
         "security": [
@@ -70938,6 +70992,24 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 200
+            }
+          },
+          {
+            "name": "teamHistory",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "const": "v2"
+            }
+          },
+          {
+            "name": "beforePoint",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 200
             }
           }
         ],
@@ -71062,6 +71134,51 @@
                               "type": "string",
                               "format": "date-time",
                               "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                            },
+                            "teamSummary": {
+                              "type": "object",
+                              "properties": {
+                                "visibleTaskCount": {
+                                  "type": "integer",
+                                  "minimum": 0,
+                                  "maximum": 9007199254740991
+                                },
+                                "summaryOnlyCount": {
+                                  "type": "integer",
+                                  "minimum": 0,
+                                  "maximum": 9007199254740991
+                                },
+                                "acceptedTaskCount": {
+                                  "type": "integer",
+                                  "minimum": 0,
+                                  "maximum": 9007199254740991
+                                },
+                                "progressCount": {
+                                  "type": "integer",
+                                  "minimum": 0,
+                                  "maximum": 9007199254740991
+                                },
+                                "latestProgressAt": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string",
+                                      "format": "date-time",
+                                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "visibleTaskCount",
+                                "summaryOnlyCount",
+                                "acceptedTaskCount",
+                                "progressCount",
+                                "latestProgressAt"
+                              ],
+                              "additionalProperties": false
                             }
                           },
                           "required": [
@@ -71337,6 +71454,88 @@
                                       ],
                                       "additionalProperties": false
                                     }
+                                  },
+                                  "progress": {
+                                    "type": "object",
+                                    "properties": {
+                                      "id": {
+                                        "type": "string",
+                                        "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                      },
+                                      "taskId": {
+                                        "type": "string",
+                                        "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                      },
+                                      "authorId": {
+                                        "type": "string",
+                                        "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                      },
+                                      "authorName": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 200
+                                      },
+                                      "text": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 8000
+                                      },
+                                      "references": {
+                                        "maxItems": 20,
+                                        "type": "array",
+                                        "items": {
+                                          "type": "object",
+                                          "properties": {
+                                            "label": {
+                                              "type": "string",
+                                              "minLength": 1,
+                                              "maxLength": 200
+                                            },
+                                            "url": {
+                                              "type": "string",
+                                              "maxLength": 2048,
+                                              "format": "uri"
+                                            }
+                                          },
+                                          "required": [
+                                            "label",
+                                            "url"
+                                          ],
+                                          "additionalProperties": false
+                                        }
+                                      },
+                                      "version": {
+                                        "type": "integer",
+                                        "minimum": 1,
+                                        "maximum": 9007199254740991
+                                      },
+                                      "createdAt": {
+                                        "type": "string",
+                                        "format": "date-time",
+                                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                                      },
+                                      "updatedAt": {
+                                        "type": "string",
+                                        "format": "date-time",
+                                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                                      },
+                                      "canEdit": {
+                                        "type": "boolean"
+                                      }
+                                    },
+                                    "required": [
+                                      "id",
+                                      "taskId",
+                                      "authorId",
+                                      "authorName",
+                                      "text",
+                                      "references",
+                                      "version",
+                                      "createdAt",
+                                      "updatedAt",
+                                      "canEdit"
+                                    ],
+                                    "additionalProperties": false
                                   }
                                 },
                                 "required": [
@@ -71363,6 +71562,17 @@
                                   "type": "integer",
                                   "exclusiveMinimum": 0,
                                   "maximum": 9007199254740991
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "nextBeforePoint": {
+                              "anyOf": [
+                                {
+                                  "type": "string",
+                                  "maxLength": 200
                                 },
                                 {
                                   "type": "null"
@@ -107479,7 +107689,7 @@
                         },
                         "contractVersion": {
                           "type": "string",
-                          "const": "0.72.0"
+                          "const": "0.73.0"
                         },
                         "checks": {
                           "type": "object",
@@ -107538,7 +107748,7 @@
                 "example": {
                   "data": {
                     "status": "ok",
-                    "contractVersion": "0.72.0",
+                    "contractVersion": "0.73.0",
                     "checks": {
                       "database": "ok",
                       "storage": "ok",
@@ -107712,7 +107922,7 @@
                         },
                         "contractVersion": {
                           "type": "string",
-                          "const": "0.72.0"
+                          "const": "0.73.0"
                         },
                         "checks": {
                           "type": "object",
@@ -107771,7 +107981,7 @@
                 "example": {
                   "data": {
                     "status": "ok",
-                    "contractVersion": "0.72.0",
+                    "contractVersion": "0.73.0",
                     "checks": {
                       "database": "ok",
                       "storage": "ok",
@@ -107923,7 +108133,7 @@
                         },
                         "contractVersion": {
                           "type": "string",
-                          "const": "0.72.0"
+                          "const": "0.73.0"
                         },
                         "checks": {
                           "type": "object",
@@ -107982,7 +108192,7 @@
                 "example": {
                   "data": {
                     "status": "ok",
-                    "contractVersion": "0.72.0",
+                    "contractVersion": "0.73.0",
                     "checks": {
                       "database": "ok",
                       "storage": "ok",

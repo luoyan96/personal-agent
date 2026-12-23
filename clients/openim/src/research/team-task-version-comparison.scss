@@ -1,0 +1,166 @@
+.team-task-version-comparison {
+  min-width: 0;
+  padding: 17px;
+  background: #fff;
+  border: 1px solid var(--task-border, #d3e0ee);
+  border-radius: 12px;
+  .team-task-version-card {
+    padding: 17px;
+    border: 1px solid var(--task-border, #d3e0ee);
+    border-radius: 10px;
+  }
+  .team-task-version-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 14px;
+    margin: 0 0 22px;
+  }
+  .team-task-version-document {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+    font-size: 17px;
+    overflow-wrap: anywhere;
+    .anticon {
+      flex: none;
+      font-size: 30px;
+      color: #2766ac;
+    }
+    .delivery-icon-excel { color: #16814e; }
+    .delivery-icon-pdf { color: #c33b3b; }
+    .delivery-icon-word { color: #2465b0; }
+  }
+  .team-task-version-lock {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 7px;
+    background: #e9eff6;
+    border-radius: 5px;
+    color: #314a68;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .team-task-version-byline {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: #42566d;
+    font-size: 13px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .team-task-comparison-scroll {
+    overflow-x: auto;
+    border: 1px solid var(--task-border, #d3e0ee);
+    border-radius: 8px;
+  }
+  .team-task-comparison-table {
+    width: 100%;
+    min-width: 320px;
+    border-collapse: collapse;
+    table-layout: fixed;
+    text-align: left;
+    font-size: 14px;
+    th, td {
+      padding: 5px;
+      border-bottom: 1px solid var(--task-border, #d3e0ee);
+      overflow-wrap: anywhere;
+    }
+    th + th, td { border-left: 1px solid var(--task-border, #d3e0ee); }
+    th { text-align: center; font-weight: 650; color: #163455; }
+    thead th {
+      padding: 12px 5px;
+      background: #e0edfa;
+    }
+    thead th:first-child { width: 88px; }
+    tbody tr:last-child th, tbody tr:last-child td { border-bottom: 0; }
+    tbody th { background: #f7f9fc; }
+    td { vertical-align: top; }
+    td > div { min-width: 0; padding: 10px; border-radius: 6px; }
+    td[data-tone="returned"] > div { background: #fff5e6; }
+    td[data-tone="current"] > div { background: #edf6fc; }
+    td p { margin: 0 0 6px; }
+    td p:last-child { margin-bottom: 0; }
+    .task-delivery-file {
+      background: #fff;
+      flex-wrap: wrap;
+      padding: 7px;
+      gap: 5px 7px;
+      margin: 0;
+    }
+    .task-delivery-file + .task-delivery-file { margin-top: 6px; }
+    .task-delivery-file strong { font-size: 13px; min-width: 0; }
+    .task-delivery-file .ant-btn { color: #0669cd; border-color: #b8d4f0; }
+    .team-task-version-artifacts { margin: 0; padding-left: 16px; }
+  }
+  .team-task-version-feedback {
+    position: relative;
+    margin: 22px 0 14px;
+    padding: 14px 14px 14px 42px;
+    background: #fff5e6;
+    border-radius: 9px;
+    overflow-wrap: anywhere;
+    &::before {
+      content: "“";
+      position: absolute;
+      top: 5px;
+      left: 13px;
+      font-size: 48px;
+      font-weight: 700;
+      line-height: 1;
+      color: #c87d0c;
+    }
+    color: #563819;
+    strong { display: block; color: #253b55; margin-bottom: 5px; }
+  }
+}
+
+.team-task-member-initial {
+  display: inline-flex;
+  flex: none;
+  justify-content: center;
+  align-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: #e0ecf9;
+  color: #284e78;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.team-task-handoffs {
+  ol { list-style: none; margin: 0; padding: 0 0 0 10px; }
+  li {
+    position: relative;
+    padding-left: 18px;
+    border-left: 1px solid #c2d4ea;
+    &::before {
+      content: "";
+      position: absolute;
+      top: 19px;
+      left: -5px;
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: #a6bacf;
+      box-shadow: 0 0 0 3px #fff;
+    }
+    &:first-child::before { background: #1677d9; }
+    &:last-child { border-color: transparent; }
+    &:last-child .team-task-handoff-row { border-bottom: 0; }
+  }
+  .team-task-handoff-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px 9px;
+    padding: 9px 0;
+    border-bottom: 1px solid #e5edf4;
+    overflow-wrap: anywhere;
+    time { color: #61768c; font-size: 12px; margin-inline-start: auto; }
+  }
+}

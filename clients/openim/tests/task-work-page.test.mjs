@@ -9,14 +9,14 @@ const read = (file) => readFile(new URL(file, import.meta.url), "utf8");
 test("the task page leads with goal and acceptance, not a next-step banner", async () => {
   const page = await read("../src/research/TaskWorkPage.tsx");
   assert.doesNotMatch(page, /task-work-next/);
-  assert.doesNotMatch(page, />\s*下一步\s*</);
+  assert.match(page, /team-task-current-next/);
   assert.match(page, /TaskBrief/);
   const sections = await read("../src/research/TaskWorkSections.tsx");
   assert.match(sections, /逐条对照，全部满足才算完成/);
   assert.match(sections, /checklist/);
   // Only a real blocker keeps an action row, and it is not called a next step.
   assert.match(page, /className="task-work-start"/);
-  assert.match(page, /开始这一步/);
+  assert.match(page, /开始任务/);
 });
 
 test("task delivery has one area and keeps server review history beside the files", async () => {
@@ -85,7 +85,7 @@ async function loadTaskWorkDependencies(ts, vm, dependencies) {
 
 // Execute the actual work page against returned service snapshots. Transport and
 // the React host are controlled; no account data or desktop IPC is touched.
-async function workPageHost({ kind = "research", status = "completed", deliveries = [], result, localState, allowedActions = [], bridge, materialsOpen = false, cancellation, conversationId, sourceConversationId, onOpenConversation, todo = false, todoSourceDetails, dueDate, notes } = {}) {
+async function workPageHost({ kind = "research", status = "completed", deliveries = [], result, localState, allowedActions = [], bridge, materialsOpen = false, cancellation, conversationId, sourceConversationId, onOpenConversation, todo = false, todoSourceDetails, dueDate, notes, progressEntries, canRecordProgress } = {}) {
   const ts = (await import("typescript")).default;
   const vm = await import("node:vm");
   const source = await read("../src/research/TaskWorkPage.tsx");
@@ -115,7 +115,7 @@ async function workPageHost({ kind = "research", status = "completed", deliverie
         task.allowedActions = [];
       }
     } },
-    "./useResearchRead": { useResearchRead: (_read, key, enabled) => ({ data: key.startsWith("work-page:") ? { task, artifacts: [], deliverables: deliveries, teamTask: kind === "research" ? task : undefined } : key.startsWith("todo-source:") && enabled && todoSourceDetails ? { data: todoSourceDetails } : undefined, refresh: async () => cancellation?.refresh?.(), invalidate: () => cancellation?.invalidate?.() }) },
+    "./useResearchRead": { useResearchRead: (_read, key, enabled) => ({ data: key.startsWith("work-page:") ? { task, artifacts: [], deliverables: deliveries, teamTask: kind === "research" ? task : undefined, progressEntries, canRecordProgress } : key.startsWith("todo-source:") && enabled && todoSourceDetails ? { data: todoSourceDetails } : undefined, refresh: async () => cancellation?.refresh?.(), invalidate: () => cancellation?.invalidate?.() }) },
     "./task-planning": { planDate: () => undefined },
     "./usePersonalOperation": { usePersonalOperation: () => ({ scope: "synthetic", capture: () => ({ isCurrent: () => cancellation?.isCurrent?.() ?? true }) }) },
     "./task-dsh-events": { taskEventRows: () => [] },
@@ -168,7 +168,51 @@ test("actual team and personal work task pages expose one task-scoped execution 
     assert.equal(record.length, 1);
     assert.equal(record[0].props.scope, scope);
     assert.equal(record[0].props.taskId, "synthetic_task");
+    assert.equal(record[0].props.teamHistory, kind === "research");
   }
+});
+
+test("returned work keeps direct resubmission available without a misleading start action", async () => {
+  const tree = await renderWorkPage({ status: "changes_requested", deliveries: [delivery(1, "changes_requested")], allowedActions: ["start", "submit"] });
+  assert.equal(nodes(tree).some(node => node.props?.className === "task-work-start"), false);
+  const submitButtons = nodes(tree).filter(node => node.type === "Button" && /提交\s*v\s*2\s*验收/.test(renderText(node)));
+  assert.equal(submitButtons.length, 1);
+  assert.equal(submitButtons[0].props.disabled, true);
+  assert.equal(nodes(tree).some(node => node.type === "NativeWorkbenchTaskButton"), false);
+  const next = nodes(tree).find(node => node.props?.className === "team-task-current-next");
+  assert.match(renderText(next), /按 v1 退回意见修改/);
+  const ready = await renderWorkPage({ status: "ready", allowedActions: ["start"] });
+  assert.match(renderText(ready), /开始任务/);
+  const accepted = await renderWorkPage({ status: "completed", deliveries: [delivery(2, "accepted")] });
+  assert.equal(nodes(accepted).some(node => node.props?.className === "team-task-current-next"), false);
+  const reviewer = await renderWorkPage({ status: "in_review", deliveries: [{ ...delivery(2), review: null }], allowedActions: ["review"], progressEntries: [
+    { id: "first", version: 1, authorName: "First author", text: "Older note", createdAt: "2026-12-18T10:00:00Z" },
+    { id: "latest", version: 1, authorName: "Latest author", text: "Latest note", createdAt: "2026-12-19T10:00:00Z" },
+  ] });
+  const current = nodes(reviewer).find(node => node.props?.["aria-label"] === "当前任务");
+  assert.match(renderText(current), /Latest author.*Latest note/);
+  assert.doesNotMatch(renderText(current), /Older note/);
+  assert.match(renderText(current), /核对.*v2.*验收决定/);
+});
+
+test("revised or deleted progress rebinds the open team history and existing write grants", async () => {
+  const progressEntries = [{ id: "progress_1", version: 1, canEdit: true }];
+  const host = await workPageHost({ status: "in_progress", progressEntries, canRecordProgress: true });
+  const find = (tree, type) => nodes(tree).find(node => node.type === type);
+  const initial = host();
+  const timeline = find(initial, "TaskProgressTimeline");
+  assert.equal(timeline.props.compact, true);
+  assert.equal(typeof timeline.props.onCreate, "function");
+  assert.equal(typeof timeline.props.onUpdate, "function");
+  assert.equal(typeof timeline.props.onDelete, "function");
+  const before = find(initial, "TaskExecutionRecords").props.refreshKey;
+  progressEntries[0].version++;
+  const after = find(host(), "TaskExecutionRecords").props.refreshKey;
+  assert.notEqual(before, after);
+  progressEntries.pop();
+  assert.notEqual(find(host(), "TaskExecutionRecords").props.refreshKey, after);
+  const viewer = await renderWorkPage({ progressEntries, canRecordProgress: false });
+  assert.equal(find(viewer, "TaskProgressTimeline").props.onCreate, undefined);
 });
 
 test("to-do excerpts show only the current authorized, unwithdrawn message", async () => {

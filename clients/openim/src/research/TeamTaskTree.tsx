@@ -368,6 +368,7 @@ export function TeamTaskTree({
         <button
           type="button"
           className="team-canvas-task-row-main"
+          title={node && !node.taskId ? "打开任务草稿" : "打开任务工作页"}
           onClick={() => {
             if (node) openNode(node);
             else if (row) onOpenTask(row.task.id, true);
@@ -474,7 +475,8 @@ export function TeamTaskTree({
                 <Icon className="team-canvas-node-icon" aria-hidden />
                 {!root && <span className="team-canvas-kind">{teamNodeLabel[node.kind]}</span>}
                 {overlay ? <strong className="team-canvas-node-title" title={node.title}>{node.title}</strong> :
-                  <button type="button" className="team-canvas-node-title" title={node.title} onClick={() => openNode(node)}>{node.title}</button>}
+                  <button type="button" className="team-canvas-node-title"
+                    title={node.taskId ? `打开任务工作页：${node.title}` : node.title} onClick={() => openNode(node)}>{node.title}</button>}
                 <div className="team-canvas-tools">
                   {marker && <span className="team-canvas-preview-marker">{marker === "new" ? "＋ 新增" : "已有"}</span>}
                   {marker !== "new" && meta?.status}
@@ -576,7 +578,8 @@ function TreeCanvas({
     const area = viewport.current;
     if (!area) return;
     function measure() {
-      if (area) setSize({ width: area.clientWidth, height: area.clientHeight });
+      if (area?.clientWidth && area.clientHeight)
+        setSize({ width: area.clientWidth, height: area.clientHeight });
     }
     measure();
     const observer = new ResizeObserver(measure);

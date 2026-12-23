@@ -1,16 +1,19 @@
+.personal-task-record-overlay .ant-modal-mask {
+  background: rgba(70, 109, 151, 0.2);
+}
+
 .personal-task-record-dialog {
-  .ant-modal-content { padding: 20px 24px 16px; border-radius: 15px; }
-  .ant-modal-header { margin-bottom: 15px; }
+  .ant-modal-content { padding: 23px 30px 18px; border-radius: 16px; box-shadow: 0 14px 40px #263f6550; }
+  .ant-modal-header { margin-bottom: 19px; }
   .ant-modal-body {
-    max-height: min(calc(100dvh - 174px), 720px);
+    max-height: min(calc(100dvh - 190px), 720px);
     overflow: auto;
     scrollbar-width: thin;
     padding: 0 2px;
     .ant-alert { margin-bottom: 8px; }
   }
-  .ant-modal-footer { border-top: 1px solid #dce5ef; margin: 16px -24px -1px; padding: 14px 24px 0; }
-  .ant-modal-footer > .ant-btn { min-height: 38px; border-radius: 8px; padding-inline: 19px; }
-  .personal-record-cancel { float: left; }
+  .ant-modal-footer { border-top: 1px solid #dce5ef; margin: 20px -30px -1px; padding: 16px 30px 0; }
+  .ant-modal-footer > .ant-btn { min-height: 42px; border-radius: 9px; padding-inline: 25px; font-size: 15px; font-weight: 550; }
 }
 @media (max-height: 480px) {
   .personal-task-record-dialog .ant-modal-body { max-height: calc(100dvh - 148px); }
@@ -18,26 +21,35 @@
   .personal-task-record-dialog .ant-modal-header { margin-bottom: 8px; }
   .personal-task-record-dialog .ant-modal-footer { margin-top: 8px; padding-top: 8px; }
 }
-.personal-record-privacy { color: #4d6072; font-size: 14px; font-weight: 500; }
+.personal-record-privacy { display: inline-flex; align-items: center; gap: 7px; color: #31475f; font-size: 15px; font-weight: 500; }
 .personal-record-body {
   display: grid; gap: 18px;
   > header {
-    padding-bottom: 15px;
+    padding-bottom: 17px;
     border-bottom: 1px solid #dbe5ef;
-    h2 { margin: 0 0 10px; font-size: 25px; line-height: 1.4; font-weight: 720; color: #172e4b; overflow-wrap: anywhere; }
+    h2 { margin: 0 0 13px; font-size: clamp(23px, 3vw, 29px); line-height: 1.4; font-weight: 720; color: #142c4d; overflow-wrap: anywhere; }
   }
   .ant-collapse { border-color: #cfdeee; background: #fafcfe; }
-  .ant-collapse-header { font-weight: 650; color: #193750; }
+  .ant-collapse-header { font-weight: 650; color: #193750; font-size: 16px; }
+  .task-progress-timeline { gap: 15px; }
+  .task-progress-timeline h3 { font-size: 22px; }
+  .task-progress-entry-meta { font-size: 14px; }
+  .task-progress-entries > li > p { font-size: 16px; }
+  .task-progress-composer textarea { font-size: 15px; padding: 10px 13px; }
+  .task-progress-composer-footer > div:last-child > .ant-btn { min-height: 35px; }
 }
 .personal-record-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; color: #253b4e; }
 .personal-record-meta > span { display: inline-flex; gap: 6px; align-items: center; }
-.personal-record-quadrant { min-width: 130px; background: #e9f1fa; border-radius: 8px; }
+.personal-record-deadline { padding-right: 12px; border-right: 1px solid #c7d5e5; }
+.personal-record-quadrant { min-width: 130px; background: #e9f1fa; border-radius: 8px; font-weight: 550; }
 .personal-record-quadrant[data-tone="urgent"] { background: #fce3e3; }
 .personal-record-quadrant[data-tone="important"] { background: #e0f0fc; }
 .personal-record-quadrant[data-tone="routine"] { background: #fff0d6; }
 .personal-record-quadrant[data-tone="later"] { background: #e0f2e7; }
 .personal-record-status { color: #48647f; font-size: 12px; }
 .personal-record-status[data-completed="true"] { color: #1a7655; }
+.personal-record-details-label { display: inline-flex; gap: 10px; align-items: center; }
+.personal-record-detail-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .personal-record-note { white-space: pre-wrap; overflow-wrap: anywhere; }
 .personal-record-editor, .personal-record-details { display: grid; gap: 9px; }
 .personal-record-editor > label { display: grid; gap: 4px; }

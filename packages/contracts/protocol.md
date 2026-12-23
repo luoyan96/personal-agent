@@ -16,6 +16,8 @@
 
 ## 个人待办完成
 
+契约 0.73.0 使用迁移 059。团队任务链详情可传入 `taskScope=lab&teamHistory=v2`，按当前任务读取经权限过滤的操作、进展、交付与审阅记录。使用响应中的 `nextBeforePoint` 作为下一次读取的 `beforePoint`。日常进展展示现存内容，修改或删除不会保留旧正文。未声明该能力时仍使用原有序号分页。
+
 契约 0.72.0 与迁移 059 增加独立进展记录。携带 `X-AcceptCat-Task-Progress: progress-v1` 的详情读取可见个人待办的 `progressEntries`、`planItems`、`references`，以及有完整权限的团队参与者可见的 `progressEntries` 和 `canRecordProgress`。更新个人待办时可在原请求追加计划与参考链接，省略则保留已有内容。计划项的勾选、进展文本、增改删都不会改变任务状态、交付版本或验收结果。
 
 个人待办在原路径 `/work/tasks/{id}/todo/progress`，团队任务在 `/tasks/{id}/progress`，分别以实例的 `/{entryId}` 编辑、`/{entryId}/delete` 删除，均使用 POST。记录包括作者、文本、可选 HTTP(S) 参考链接、独立版本与创建和更新时间。编辑和删除校验记录的 `expectedVersion`，只允许当前拥有任务访问权限的原作者操作。已完成或取消的任务保留记录供授权成员查看。每项任务最多 200 条记录，每条最多 20 个链接，单条文本最多 8000 字符。团队共享进展以任务当前 ACL 和参与关系过滤，旧客户端继续读取原详情结构。重试只保留最小幂等回执，返回当前授权记录，无权时拒绝；不会恢复已删除内容。
