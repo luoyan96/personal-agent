@@ -60,3 +60,41 @@ test("a text-only receipt does not suggest downloading an absent original", () =
   assert.equal(view.some(node => node.type === "TaskDeliveryDownload"), false);
   assert.equal(view.some(node => node.type === "p" && /核对原件/.test(String(node.props.children))), false);
 });
+
+test("the version download uses the native disk-saving bridge from the selected team's acceptance page", async () => {
+  const downloadSource = await readFile(new URL("../src/research/TaskDeliveryDownload.tsx", import.meta.url), "utf8");
+  const target = { kind: "research", taskId: "task" };
+  const locator = `research-library:source:v2:${"a".repeat(64)}`;
+  const calls = [];
+  const unexpected = () => { throw new Error("The renderer must not read a native task original"); };
+  const downloadModule = { exports: {} };
+  const dependencies = {
+    ...imports,
+    antd: { Button: "Button" },
+    react: { useState: initial => [initial, () => {}] },
+    "react-router-dom": {
+      useLocation: () => ({ pathname: "/workbench", search: "?view=team&task=task&taskKind=research&detail=1" }),
+      useNavigate: () => unexpected,
+    },
+    "./api": { researchApi: unexpected },
+    "./research-library-api": { readResearchFileBytes: unexpected },
+    "./task-artifact-download": { saveTaskArtifact: unexpected },
+    "./usePersonalOperation": { usePersonalOperation: () => ({ capture: () => ({ isCurrent: () => true }) }) },
+    "./useResearchRead": { useResearchRead: () => ({}) },
+    "./workbench-links": { workbenchTaskPath: unexpected },
+  };
+  vm.runInNewContext(ts.transpileModule(downloadSource, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+  }).outputText, {
+    module: downloadModule, exports: downloadModule.exports, require: name => dependencies[name], URLSearchParams,
+    window: { electronAPI: { localDsh: { taskDownloadDelivery: async (...args) => { calls.push(args); return true; } } } },
+  });
+  const view = nodes(downloadModule.exports.TaskDeliveryDownload({ target, locator, label: "large.xlsx", appearance: "version" }));
+  const button = view.find(node => node.type === "Button" && node.props.children === "下载此版");
+  assert.ok(button);
+  button.props.onClick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], target);
+  assert.equal(calls[0][1], locator);
+});

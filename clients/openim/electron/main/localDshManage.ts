@@ -420,6 +420,11 @@ export function registerLocalDshBridge() {
     view.webContents.send("dsh-assistant-composer-files", { sessionId, token: current.token, files });
   }, target => { void clearAssistantComposer(target); }, sessionId => {
     if (view && !view.webContents.isDestroyed()) view.webContents.send("dsh-file-delivery-ready", sessionId);
+  }, async event => {
+    // Reading a submitted original requires the user's session, not a running model or local workspace.
+    const { contents } = authority(event);
+    const downloadAccount = await dshAccount(event);
+    return { account: downloadAccount, session: contents.session, origin: new URL(contents.getURL()).origin };
   });
   ipcMain.handle('local-dsh-connect', async (event) => { authorize(event, false); await start(event); return snapshot(); });
   ipcMain.handle('local-dsh-disconnect', async (event) => { authorize(event, false); await stop(); });

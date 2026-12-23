@@ -7,6 +7,49 @@ import type { ModelInput } from '../src/execution-worker.js'
 
 const headers = {'X-AcceptCat-File-Delegation':'files-v1','X-AcceptCat-Owner-File-Routing':'semantic-v1','X-AcceptCat-Workbench-Edit':'html-v1','X-AcceptCat-Task-Files':'files-v1','X-AcceptCat-Workbench-Jobs':'jobs-v1'}
 
+it.each(['qwen','doubao'] as const)('classifies private dialogue and bounded delegation with the selected %s runtime', async provider=>{
+  const a=await setupAssistantProject(headers)
+  const model=(await a.call('createPersonalModel',{name:`Synthetic ${provider}`,provider,model:'synthetic-model',enabled:true,apiKey:'synthetic-provider-only'})).value.data
+  const settings=(await a.call('personalModels')).value.data
+  expect((await a.call('defaultPersonalModel',{configurationId:model.id,expectedVersion:settings.version})).status).toBe(200)
+  const casual='帮我研究一下群体的空间安排如何影响实验结果？'
+  const sent=await a.send(casual)
+  expect(sent.turn.status).toBe('queued')
+  const routeCall=vi.fn(async(input:ModelInput)=>{
+    expect(input.provider).toBe(provider)
+    expect(input.model).toBe('synthetic-model')
+    expect(input.reasoningEffort).toBeUndefined()
+    expect(JSON.parse(input.prompt).currentRequest).toBe(casual)
+    return result(JSON.stringify({kind:'chat',relevantDialogueIds:[],relevantMemoryIds:[]}))
+  })
+  const answer=vi.fn(async(input:ModelInput)=>{
+    expect(input.provider).toBe(provider)
+    expect(JSON.parse(input.prompt)).not.toHaveProperty('localSpecialists')
+    expect(input.system).not.toContain('kind:"delegate"')
+    return result('可以比较不同空间安排下的实验结果。')
+  })
+  await new ChatWorker(a.db,a.config,answer,undefined,Date.now,undefined,routeCall).tick()
+  expect(routeCall).toHaveBeenCalledOnce();expect(answer).toHaveBeenCalledOnce()
+  const turn=(await a.call('chatTurn',null,{id:sent.turn.id})).value.data
+  expect(turn).toMatchObject({status:'succeeded'})
+  expect(turn).not.toHaveProperty('assistantReceipt')
+  const request='交由最擅长比较研究方案的同事，核对当前两个方案的差异。'
+  const delegated=await a.send(request)
+  const classify=vi.fn(async(input:ModelInput)=>{
+    expect(input.provider).toBe(provider)
+    expect(JSON.parse(input.prompt).agents).toContainEqual(expect.objectContaining({id:a.specialist.id}))
+    return result(JSON.stringify({kind:'collaborate',agentIds:[a.specialist.id],evidence:request}))
+  })
+  const plan=vi.fn(async(input:ModelInput)=>{
+    expect(input.provider).toBe(provider)
+    expect(JSON.parse(input.prompt).localSpecialists.map((agent:{id:string})=>agent.id)).toEqual([a.specialist.id])
+    return result(JSON.stringify({kind:'delegate',contactId:a.specialist.id,profile:null,authorizationEvidence:request,requiredCapability:'text'}))
+  })
+  await new ChatWorker(a.db,a.config,plan,undefined,Date.now,undefined,classify).tick()
+  expect(classify).toHaveBeenCalledOnce();expect(plan).toHaveBeenCalledOnce()
+  expect((await a.call('chatTurn',null,{id:delegated.turn.id})).value.data).toMatchObject({status:'succeeded',assistantReceipt:{kind:'delegate',contactId:a.specialist.id}})
+})
+
 it('uses the current semantic file commission and never commits rejected, quoted or failed requests', async () => {
   const a = await setupAssistantProject(headers)
   const count = () => a.db.prepare('SELECT count(*) n FROM personal_work_tasks').get()!.n

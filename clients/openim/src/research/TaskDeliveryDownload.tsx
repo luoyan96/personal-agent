@@ -54,12 +54,13 @@ export function TaskDeliveryDownload({
     setFailure("");
     setDownloadRequested(false);
     try {
-      if (native && appearance !== "receipt" && appearance !== "version") {
+      if (native && appearance !== "receipt") {
         if (!nativeAllowed) {
           navigate(workbenchTaskPath(target.taskId, target.kind));
           return;
         }
-        await native(target, locator);
+        const saved = await native(target, locator);
+        if (saved && isCurrent() && appearance === "version") setDownloadRequested(true);
         return;
       }
       const result = await researchApi("researchFile", { params: { id: match[1] } });
@@ -68,10 +69,10 @@ export function TaskDeliveryDownload({
         (item) => item.version === Number(match[2]) && item.sha256 === match[3],
       );
       if (!version) throw Error("这份交付版本暂不可读取，请联系提交人。");
-      // Automatic workbench outputs are bounded to 32 MiB. Their exact
-      // versions can be saved directly from the receipt using chunked reads.
+      // Keep the renderer's bounded download path for receipts and browser-only clients.
+      // The desktop bridge streams task originals to disk instead.
       if (version.byteLength > (appearance === "receipt" || appearance === "version" ? 32 : 10) * 1048576) {
-        if (appearance === "version") throw Error(`此文件较大，请在资料页选择 v${version.version} 下载。`);
+        if (appearance === "version") throw Error(`此文件较大，请在桌面客户端的版本验收页下载 v${version.version} 原件。`);
         if (appearance === "receipt" && native) {
           // The native task action can save only a file from the current result.
           const current = await researchApi("personalWorkTask", { params: { id: target.taskId } });
@@ -87,7 +88,7 @@ export function TaskDeliveryDownload({
       const bytes = await readResearchFileBytes(match[1], version);
       if (isCurrent()) {
         saveTaskArtifact(bytes, version.filename);
-        if (appearance === "receipt") setDownloadRequested(true);
+        if (appearance === "receipt" || appearance === "version") setDownloadRequested(true);
       }
     } catch (error) {
       if (isCurrent())
@@ -112,6 +113,7 @@ export function TaskDeliveryDownload({
     <div className="task-delivery-file">
       <FileOutlined /> <strong>{label}</strong>
       <Button size="small" icon={<DownloadOutlined />} loading={busy} onClick={() => void download()}>下载此版</Button>
+      {downloadRequested && <p role="status">{native && nativeAllowed ? "已保存此版原件。" : "已发起下载，请查看下载目录或保存窗口。"}</p>}
       {failure && <p role="alert">{failure}</p>}
     </div>
   );

@@ -143,6 +143,7 @@ it('keeps distant nonlexical memories discoverable and reads selected current ID
   const query='晚上要不要吃龙虾？'
   const candidates=personalMemoryCandidates(f.owner,f.own.agent,f.own.conversation,query)
   expect(candidates.map(candidate=>candidate.id)).toContain(memory.id)
+  expect(candidates).toHaveLength(41)
   expect(JSON.stringify(candidates)).not.toMatch(/ARCHIVED_FACT|UNRELATED_BODY|FOREIGN_BODY/)
   const selection=personalMemoryContext(f.owner,f.own.agent,f.own.conversation,query,[memory.id])
   expect(selection.records.map(record=>record.id)).toEqual([memory.id])
@@ -158,6 +159,70 @@ it('keeps distant nonlexical memories discoverable and reads selected current ID
   f.call(f.owner,'decidePersonalMemory',{expectedVersion:memory.version,decision:'revoke'},memory.id)
   expect(f.own.current(chosen)).toBe(false)
   expect(f.own.read({kind:'search_memories',query,ids:[memory.id]}).sources).toHaveLength(0)
+})
+
+it('keeps unlabelled facts out of classifier headers but finds them by an explicit nonlexical memory read', async () => {
+  const f=await fixture()
+  const fact='我对甲壳类过敏'
+  const memory=f.call(f.owner,'createPersonalMemory',{topic:fact,content:fact,scope:'general'})
+  const query='晚餐能点龙虾吗？'
+  expect(personalMemoryCandidates(f.owner,f.own.agent,f.own.conversation,query).map(candidate=>candidate.id)).not.toContain(memory.id)
+  const result=f.own.read({kind:'search_memories',query})
+  expect(result.data).toMatchObject({selection:'semantic_candidates'})
+  expect(result.sources.map(source=>source.id)).toContain(memory.id)
+  expect(JSON.stringify(result.data)).toContain(fact)
+  expect(f.own.current(result)).toBe(true)
+})
+
+it('pages current owner memories beyond the former scan window with long details intact', async () => {
+  const f = await fixture()
+  const target = f.call(f.owner, 'createAssistantMemory', {
+    scope:'personal', subjectId:null, type:'note', topic:'仪器校准笔记', summary:'历史校准记录',
+    detail:'校'.repeat(700)+'DETAIL_TAIL', payload:{type:'note',text:'保留原始校准条件'},
+  })
+  f.db.prepare('UPDATE assistant_memories SET updated_at=? WHERE id=?').run('2025-01-01T00:00:00.000Z',target.id)
+  const insert = f.db.prepare(`INSERT INTO assistant_memories
+    (id,owner_id,scope,type,topic,status,origin,source_kind,summary,payload_json,version,created_at,updated_at)
+    VALUES(?,?,'personal','note',?,'confirmed','explicit','manual','合成记录',?,1,?,?)`)
+  const filler = JSON.stringify({type:'note',text:'合成填充记录'})
+  transaction(f.db,()=>{
+    for(let index=0;index<430;index++){
+      const date = index<420?'2026-01-01T00:00:00.000Z':'2024-01-01T00:00:00.000Z'
+      insert.run(`memory_synthetic_${index}`,f.owner.c.actor.id,`填充记录 ${index}`,filler,date,date)
+    }
+  })
+  const page = f.own.read({kind:'search_memories',query:'',offset:416})
+  expect(page.sources.map(source=>source.id)).toContain(target.id)
+  expect(JSON.stringify(page.data)).toContain('DETAIL_TAIL')
+  expect(page.data).toMatchObject({offset:416,nextOffset:424,limited:true})
+  expect(f.own.current(page)).toBe(true)
+  const next=f.own.read({kind:'search_memories',query:'',offset:424})
+  expect(next.sources.some(source=>page.sources.some(previous=>source.id===previous.id))).toBe(false)
+  expect(f.peer.read({kind:'search_memories',query:'',ids:[target.id]}).sources).toHaveLength(0)
+  const selected=f.own.read({kind:'search_memories',query:'仪器标准化',ids:[target.id]})
+  expect(JSON.stringify(selected.data)).toContain('DETAIL_TAIL')
+  expect(f.own.current(selected)).toBe(true)
+})
+
+it('makes progress past an oversized memory under the result byte budget', async () => {
+  const f = await fixture()
+  const records = Array.from({length:5}, (_,index) => f.call(f.owner, 'createAssistantMemory', {
+    scope:'personal',subjectId:null,type:'note',topic:`长记录 ${index}`,
+    summary:'\u0001'.repeat(300),detail:'校'.repeat(4000),payload:{type:'note',text:'验'.repeat(2000)},
+    source:{kind:'manual',id:null,version:null,label:'\u0001'.repeat(1000)},
+  }))
+  const ids=records.map(record=>record.id)
+  const first=f.own.read({kind:'search_memories',query:'',ids})
+  const data=first.data as {records:object[];nextOffset:number}
+  expect(first.sources[0]?.id).toBe(ids[0])
+  expect(data.records[0]).toMatchObject({id:ids[0],detailOmitted:true,payloadOmitted:true})
+  expect(data.nextOffset).toBeGreaterThan(0)
+  expect(data.nextOffset).toBeLessThan(ids.length)
+  expect(first.sources).toHaveLength(data.nextOffset)
+  expect(Buffer.byteLength(JSON.stringify(data.records),'utf8')).toBeLessThanOrEqual(8600)
+  expect(f.own.current(first)).toBe(true)
+  const next=f.own.read({kind:'search_memories',query:'',ids,offset:data.nextOffset})
+  expect(next.sources[0]?.id).toBe(ids[data.nextOffset])
 })
 
 it('supplies bound library candidates for paraphrases and fences withdrawn or unbound passages', async () => {

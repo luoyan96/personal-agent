@@ -7,7 +7,7 @@ import { unquotedOwnerText } from './assistant-workbench-intent.js'
 import { completePersonalTodo, createWork, reopenPersonalTodo } from './workspace.js'
 import { ApiError } from './errors.js'
 import { currentTurnText } from './continuous-chat.js'
-import { readableDialogueMessage } from './dialogue-context.js'
+import { readableDialogueMessage, relatedScore } from './dialogue-context.js'
 
 const evidence = z.strictObject({ messageId: Id, quote: z.string().trim().min(1).max(1000) })
 export const PersonalTodoOutput = z.discriminatedUnion('action', [
@@ -49,6 +49,7 @@ const localReference = /(?:这|那)(?:件|条|个|项)|上面|\b(?:this|that)\s+
 const todoObject = /待办|任务清单|任务列表|个人任务|备忘清单|清单|\b(?:to[ -]?dos?|task list|checklist|my list)\b/iu
 const addSignal = /记|加|添|写入|列|录|保存|放|收|登记|建|新增|创建|加入|纳入|^[^：:\n]{0,15}待办\s*[：:]|\b(?:add|put|save|log|create|record|note|enter)\b/iu
 const completeSignal = /(?:标(?:记|为)|设为|改为|打钩|打勾|勾|结案|结掉|销项|划掉|办结|关闭|完成|做完)|\b(?:complete|done|finish|check (?:it|.+?) off|close off|mark|cross off)\b/iu
+const reopenSignal = /重开|重新打开|恢复为未完成|改回未完成|撤销完成|\b(?:reopen|uncheck|mark.*incomplete)\b/iu
 
 // The model may identify an item, but it must not turn a mention of the
 // operation into permission. Require an imperative in the owner's own words.
@@ -125,7 +126,7 @@ export function prioritizeTodoInventory(text: string, inventory: Pick<PersonalTo
   const listCommand = command.split(/[，,。；;：:\n]/u).some(clause =>
     todoObject.test(clause) && (addSignal.test(clause.replace(todoObject, '')) || completeSignal.test(clause)))
   const namedCompletion = !nonInstruction.test(command) && !withdrew.test(command) &&
-    inventory.tasks?.some(task => normalized(text).includes(normalized(task.title)) || command.includes(task.id))
+    inventory.tasks?.some(task => normalized(text).includes(normalized(task.title)) || command.includes(task.id) || relatedScore(task.title, command) > 0)
   return Boolean(inventory.pending || explicitTodoDestination(command) || listCommand ||
     completeSignal.test(command) && (namedCompletion || inventory.quotedTaskId || inventory.recentTaskId && (recentReference.test(command) || localReference.test(command))))
 }
@@ -191,8 +192,21 @@ export function todoInventory(s: ChatService, group: Conversation, turn: AgentTu
     (row.sourceMessageId === quoted || row.receiptMessageId === quoted))
   const recentTask = recentTodo(rows, input.inputSequence)
   const command = normalized(currentText)
-  const named = rows.filter(row => command.includes(normalized(row.title)) || command.includes(row.id))
-  const tasks = [...new Set([...named, ...(quotedTask ? [quotedTask] : []), ...(recentTask ? [recentTask] : []), ...rows])].slice(0, 8)
+  const desiredStatus = pending?.intent === 'reopen' || reopenSignal.test(command) ? 'completed' : 'active'
+  const literal = (row: TodoRow) => command.includes(normalized(row.title)) || command.includes(row.id)
+  const relevant = rows.map(row => ({ row, score: relatedScore(row.title, command) }))
+    .sort((a, b) => b.score - a.score).map(({row}) => row)
+  const proposedId = pending?.proposal && 'taskId' in pending.proposal ? pending.proposal.taskId : undefined
+  const proposed = rows.find(row => row.id === proposedId)
+  // Explicit message references and names take precedence. Otherwise keep the
+  // requested lifecycle ahead of history, with partial title hits ranked first.
+  // The worker admits these title-only candidates under the actual turn budget.
+  const tasks = [...new Set([
+    ...(proposed ? [proposed] : []), ...(quotedTask ? [quotedTask] : []),
+    ...(recentTask ? [recentTask] : []), ...relevant.filter(literal),
+    ...relevant.filter(row => row.status === desiredStatus),
+    ...relevant.filter(row => row.status !== desiredStatus),
+  ])].slice(0, 24)
   const mayNeedContent = semanticTodo || pending?.intent === 'add' || (todoObject.test(command) && addSignal.test(command))
   const recent = mayNeedContent
     ? s.db.prepare("SELECT id FROM chat_messages WHERE conversation_id=? AND sequence<? AND json_extract(document,'$.senderContactId')=? ORDER BY sequence DESC LIMIT 4")
@@ -315,7 +329,11 @@ export function applyTodoOutput(s: ChatService, turn: AgentTurn, input: TurnInpu
   if (output.reference === 'named') {
     if (!target || !matchesNamed) {
       const matchesTask = !!target && (normalized(task.title).includes(target) || normalized(task.id) === target)
-      return semanticTodo && matchesTask && alone && isRecent ? suggest() : clarify()
+      const namedByOwner = !!target && normalized(authority!.text!).includes(target)
+      // For a putative semantic alias, a model-selected ID is only a
+      // proposal. The owner must confirm the displayed, versioned title.
+      // Literal ambiguity stays a clarification, without selecting one match.
+      return semanticTodo && namedMatches.length === 0 && (namedByOwner || matchesTask) ? suggest() : clarify()
     }
     if (!explicit && !proposing && normalized(command).replace(/^(?:就(?:是)?|选|是)\s*/u, '').replace(/(?:那|这)(?:一)?(?:条|个|项)$|[。.!！]$/gu, '').trim() !== target) return clarify()
   }

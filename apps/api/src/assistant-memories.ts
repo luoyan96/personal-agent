@@ -97,6 +97,16 @@ function view(row: Row): AssistantMemory {
     allowedActions: status === 'revoked' ? [] : status === 'candidate' ? ['edit', 'confirm', 'revoke'] : ['edit', 'revoke'],
   })
 }
+
+/** Private owner notes for semantic read ranking. The caller still checks
+ * each record's current source authority before exposing it. */
+export function confirmedOwnerMemoryRecords(s: ChatService): AssistantMemory[] {
+  const rows = s.db.prepare(`SELECT m.* FROM assistant_memories m
+    WHERE m.owner_id=? AND m.scope='personal' AND m.type!='preference' AND m.status='confirmed' AND m.conflict=0
+    AND NOT EXISTS (SELECT 1 FROM personal_memories p WHERE p.member_id=m.owner_id AND p.id=m.id)`).all(s.c.actor.id) as Row[]
+  return rows.map(view)
+}
+
 function preference(s: ChatService, id: string) {
   const value = findPersonalPreference(s.db, s.c.actor.id, id)
   if (value && !preferenceSourceCurrent(s, value)) fail('NOT_FOUND')

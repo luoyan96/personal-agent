@@ -26,7 +26,7 @@ const bundled = await esbuild.build({ entryPoints: [path.join(client, 'electron/
 });
 const runtimeCode = buildLocalDshRuntime(client).outputFiles[0].text;
 async function fixture(t, library, kind = "research", {
-  scopedMemory = false, legacySetup = false, instruction,
+  scopedMemory = false, legacySetup = false, instruction, downloadOnly = false,
   title = instruction ? '文档修改' : 'Synthetic task', goal = instruction || 'Local work',
 } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'acceptcat-material-bridge-'));
@@ -35,7 +35,7 @@ async function fixture(t, library, kind = "research", {
   const target = {kind,taskId:'synthetic-task'}, handlers = new Map(), timers=[];
   let hash = `#/workbench?task=synthetic-task&taskKind=${kind}`, picker = {canceled:false,filePaths:[path.join(root,'work')]};
   let valid = true, owned = true, scope = 'lab_shared', running = false, sessionId;
-  let duringPicker = () => {}, uploads = 0, original;
+  let duringPicker = () => {}, duringDownload = () => {}, uploads = 0, original, newerOriginal;
   const downloadSizes=[], submissions=[];
   let fileDeliverySupported=true;
   let deliveryMode=false, collectionVersion=1, canSubmit=true, loseSubmit=false, conflictUpload=false, duringCollection=()=>{};
@@ -58,7 +58,7 @@ async function fixture(t, library, kind = "research", {
   };
   const electron = {
     app:{getPath:()=>root,getAppPath:()=>client},BrowserWindow:{fromWebContents:()=>({})},ipcMain:{handle:(name,fn)=>handlers.set(name,fn)},
-    dialog:{showOpenDialog:async()=>{duringPicker();return picker;},showSaveDialog:async()=>({canceled:false,filePath:path.join(root,'saved.pptx')})},
+    dialog:{showOpenDialog:async()=>{duringPicker();return picker;},showSaveDialog:async()=>{duringPicker();return {canceled:false,filePath:path.join(root,'saved.pptx')};}},
     shell:{openPath:async file=>{opened.push(file);revealed.push(file);return shellError;},showItemInFolder:file=>revealed.push(file)},
     net:{request:()=>respond(raw=>{
       const {method,payload}=JSON.parse(raw),args=payload.args.request;
@@ -132,17 +132,21 @@ async function fixture(t, library, kind = "research", {
       return{data:{execution}};
     }
     if(url.includes('/collections?'))return{data:[{id:'collection',name:'Synthetic',owned,scope:deliveryMode?'task_scoped':scope,taskIds:['synthetic-task'],version:collectionVersion,status:'available'}]};
-    if(url==='/api/v1/research-library/files/file' && original)return{data:{file:{status:'available'},versions:[{version:1,filename:'saved.pptx',mediaType:'application/octet-stream',byteLength:original.length,sha256:createHash('sha256').update(original).digest('hex')}]}};
-    if(url.startsWith('/api/v1/research-library/files/file/content')){const q=new URL('http://fixture'+url).searchParams;if(!q.has('offset'))return original;const offset=Number(q.get('offset')),length=Number(q.get('length'));downloadSizes.push(length);return original.subarray(offset,offset+length);}
+    if(url==='/api/v1/research-library/files/file' && original)return{data:{file:{status:'available'},versions:[original, newerOriginal].filter(Boolean).map((bytes,index)=>({version:index+1,filename:'saved.pptx',mediaType:'application/octet-stream',byteLength:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')}))}};
+    if(url.startsWith('/api/v1/research-library/files/file/content')){const q=new URL('http://fixture'+url).searchParams,bytes=q.get('version')==='2'?newerOriginal:original;if(!q.has('offset'))return bytes;const offset=Number(q.get('offset')),length=Number(q.get('length'));downloadSizes.push(length);duringDownload(offset,length);return bytes.subarray(offset,offset+length);}
     if(url==='/api/v1/research-library/files/large-source')return{data:{file:{status:'available'},versions:[{version:1,filename:'large-source.pptx',byteLength:original.length,sha256:createHash('sha256').update(original).digest('hex')}]}};
     if(url.startsWith('/api/v1/research-library/files/large-source/content')){const q=new URL('http://fixture'+url).searchParams,offset=Number(q.get('offset')),length=Number(q.get('length'));downloadSizes.push(length);return original.subarray(offset,offset+length);}
     if(url.endsWith('/collections/collection/files')){if(conflictUpload){conflictUpload=false;collectionVersion++;throw Object.assign(Error('collection changed'),{code:'VERSION_CONFLICT'});}uploads++;uploaded.push(body);collectionVersion++;return{data:{id:'file',version:1,sha256:body?.contentBase64?createHash('sha256').update(Buffer.from(body.contentBase64,'base64')).digest('hex'):'a'.repeat(64),extraction:'original_only'}};}
     return{data:{}};
   },scopedMemory?{'x-acceptcat-scoped-memory':'files-v1'}:{},rejectsSetupProtocol(url)?400:200)};
   const connection={account,session:{},origin:'http://127.0.0.1:1',workbenchReady:true};
-  const hooks = mod.exports.registerTaskDshBridge(async()=>connection,
+  const hooks = mod.exports.registerTaskDshBridge(async()=>{
+    if(downloadOnly)throw Error('Model not configured');
+    return connection;
+  },
     async (sessionId, composer) => selectedSessions.push({ sessionId, composer }),
-    (sessionId, files) => composerFiles.push({ sessionId, files }));
+    (sessionId, files) => composerFiles.push({ sessionId, files }),
+    undefined, undefined, async () => connection);
   const event={sender:{getURL:()=>`http://fixture/${hash}`}};
   const invoke=(name,...args)=>handlers.get(name)(event,...args);
   const call=(name,...args)=>invoke(name,target,...args);
@@ -158,7 +162,7 @@ async function fixture(t, library, kind = "research", {
     prompts, blocked, uploaded,
     finish:(requestId)=>{events.push({type:'turn/start',seq:1,data:{turn:1}},{type:'user/message',seq:2,data:{source:{kind:'user',rpcId:requestId}}},
       {type:'turn/end',seq:3,data:{turn:1,reason:{kind:'completed'}}});running=false;},
-  },set:values=>{if('fileDeliverySupported'in values)fileDeliverySupported=values.fileDeliverySupported;if('conflictUpload'in values)conflictUpload=values.conflictUpload;if('duringCollection'in values)duringCollection=values.duringCollection;if('canSubmit'in values)canSubmit=values.canSubmit;if('loseSubmit'in values)loseSubmit=values.loseSubmit;if('original'in values)original=values.original;if('hash'in values)hash=values.hash;if('picker'in values)picker=values.picker;if('valid'in values)valid=values.valid;if('owned'in values)owned=values.owned;if('scope'in values)scope=values.scope;if('running'in values)running=values.running;if('duringPicker'in values)duringPicker=values.duringPicker;}};
+  },set:values=>{if('fileDeliverySupported'in values)fileDeliverySupported=values.fileDeliverySupported;if('conflictUpload'in values)conflictUpload=values.conflictUpload;if('duringCollection'in values)duringCollection=values.duringCollection;if('canSubmit'in values)canSubmit=values.canSubmit;if('loseSubmit'in values)loseSubmit=values.loseSubmit;if('original'in values)original=values.original;if('hash'in values)hash=values.hash;if('picker'in values)picker=values.picker;if('valid'in values)valid=values.valid;if('owned'in values)owned=values.owned;if('scope'in values)scope=values.scope;if('running'in values)running=values.running;if('duringPicker'in values)duringPicker=values.duringPicker;if('duringDownload'in values)duringDownload=values.duringDownload;if('newerOriginal'in values)newerOriginal=values.newerOriginal;}};
 }
 test('document task continuation hands the exact private request and copied original to the same native session', async t => {
   const instruction = '我想在工作台做一个文档修改查看的任务，帮我创立一个';
@@ -736,6 +740,32 @@ test('delivery download verifies the current task reference and saves large orig
   assert(f.downloadSizes.every(size=>size<=1048576));
   await assert.rejects(f.call('task-dsh-download-delivery',locator.replace(/.$/,'a')),/交付记录/);
   f.set({valid:false});await assert.rejects(f.call('task-dsh-download-delivery',locator),/expired/);
+});
+
+test('version acceptance saves a historical original above 32 MiB with exact locator and rechecks the receipt after the save dialog', async t => {
+  const f = await fixture(t, undefined, 'research', { downloadOnly: true });
+  const original = Buffer.alloc(33 * 1048576 + 3, 51);
+  const newerOriginal = Buffer.from('newer contents');
+  f.set({ original, newerOriginal, hash: '#/workbench?view=team&task=synthetic-task&taskKind=research&detail=1' });
+  const locator = `research-library:file:v1:${createHash('sha256').update(original).digest('hex')}`;
+  const first = { sources: [{ locator }] };
+  f.submissions.push(first, { sources: [{ locator: `research-library:file:v2:${createHash('sha256').update(newerOriginal).digest('hex')}` }] });
+  assert.equal(await f.call('task-dsh-download-delivery', locator), true);
+  assert.deepEqual(await fs.readFile(path.join(f.root, 'saved.pptx')), original);
+  assert.equal(f.downloadSizes.length, 34);
+  assert(f.downloadSizes.every(size => size <= 1048576));
+  assert(f.requests.filter(url => url.includes('/content?')).every(url => url.includes('version=1')));
+
+  f.set({ duringPicker: () => f.submissions.shift() });
+  await assert.rejects(f.call('task-dsh-download-delivery', locator), /交付记录/);
+  assert.equal(f.downloadSizes.length, 34);
+  assert.deepEqual(await fs.readFile(path.join(f.root, 'saved.pptx')), original);
+
+  f.submissions.unshift(first);
+  f.set({ duringPicker: () => {}, duringDownload: () => { if (f.submissions[0] === first) f.submissions.shift(); } });
+  await fs.unlink(path.join(f.root, 'saved.pptx'));
+  await assert.rejects(f.call('task-dsh-download-delivery', locator), /交付记录/);
+  assert.equal((await fs.readdir(f.root)).some(name => name === 'saved.pptx' || name.endsWith('.download')), false);
 });
 
 test('lost delivery acknowledgement replays original intent after submit action disappears',async t=>{

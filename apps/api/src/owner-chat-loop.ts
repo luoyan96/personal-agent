@@ -167,8 +167,10 @@ export async function runOwnerReadLoop(opts: {
   let callPending=false
   let errorReason='authorization_failure'
   const taskReadRequired = opts.requiredTaskRead || !!opts.taskSearchScope
+  const currentIds = base.currentRequest && typeof base.currentRequest==='object' && 'messageIds' in base.currentRequest && Array.isArray(base.currentRequest.messageIds)
+    ? new Set(base.currentRequest.messageIds) : undefined
   const currentText = typeof base.currentRequest === 'string' ? base.currentRequest :
-    Array.isArray(base.messages) ? base.messages.filter(message => message[0] !== null && message[1] === 'human').map(message => String(message[3])).join('\n') : ''
+    Array.isArray(base.messages) ? base.messages.filter(message => message[1] === 'human' && (currentIds ? currentIds.has(message[0]) : message[0] !== null)).map(message => String(message[3])).join('\n') : ''
   const taskInventoryRequired = opts.taskSearchScope === 'inventory' ||
     !opts.taskSearchScope && !!opts.requiredTaskRead && (currentWorkInventory.test(currentText) || /(?:我的|我目前|我现在|我还有|目前|当前).{0,12}(?:待办|待执行|未完成)|(?:多少|几[条项个件]).{0,8}(?:待办|任务)/u.test(currentText))
   const hasTaskEvidence = () => {
@@ -238,7 +240,9 @@ export async function runOwnerReadLoop(opts: {
     }
     const key=output?.kind==='read'?JSON.stringify(output.request):null
     const invalid=!output||output.kind!=='read'
-    const outsideTaskScope=opts.taskSearchScope==='specific'&&output?.kind==='read'&&(output.request.kind==='search_tasks'||output.request.kind==='search_task_chains')&&!output.request.query
+    const outsideTaskScope=opts.taskSearchScope==='specific'&&output?.kind==='read'
+      &&(output.request.kind==='search_tasks'||output.request.kind==='search_task_chains')
+      &&(!output.request.query||isOwnerTaskStatusQuery(output.request.query.trim()))
     if(invalid||outsideTaskScope||key!==null&&seen.has(key)){
       const reason=invalid?'invalid_output':outsideTaskScope?'specific_task_scope':'repeated_read'
       const failureReason=reason==='specific_task_scope'?'invalid_output':reason

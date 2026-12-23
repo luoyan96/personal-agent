@@ -95,7 +95,9 @@ export function personalMemoryCandidates(s:ChatService,agent:Contact,group:Conve
  // newer unrelated facts contain more words from the owner's query.
  const historical=[nonlexical[Math.floor(nonlexical.length/2)],nonlexical.at(-1),nonlexical[Math.floor(nonlexical.length/4)],nonlexical[Math.floor(nonlexical.length*3/4)]]
  const ordered=[...lexical.slice(0,4),...nonlexical.slice(0,4),...historical,...lexical.slice(4,12),...nonlexical,...lexical.slice(12)]
- return [...new Map(ordered.filter(v=>v!==undefined).map(v=>[v.id,v])).values()].slice(0,24).map(v=>({id:v.id,topic:v.topic,scope:v.scope}))
+ // The caller fits these labels into its actual prompt budget. Keeping the
+ // complete ordered index here avoids an independent arbitrary recall cutoff.
+ return [...new Map(ordered.filter(v=>v!==undefined).map(v=>[v.id,v])).values()].map(v=>({id:v.id,topic:v.topic,scope:v.scope}))
 }
 
 export function personalMemoryContext(s:ChatService,agent:Contact,group:Conversation,text:string,selectedMemoryIds?:readonly string[]){

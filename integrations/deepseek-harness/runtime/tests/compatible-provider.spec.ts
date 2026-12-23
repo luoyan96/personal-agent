@@ -45,6 +45,33 @@ describe('official Harness seam with isolated synthetic Qwen/Doubao wire; no ven
       for (const [name,value] of Object.entries(attributionHeaders())) expect(requests[0]!.headers[name.toLowerCase()]).toBe(value)
     })
   })
+  for (const provider of ['qwen','doubao'] as const) it(`${provider}: carries semantic routing and read envelopes as JSON text`, async()=>{
+    const route={kind:'read',taskSearchScope:'inventory',relevantDialogueIds:[],relevantMemoryIds:[]}
+    const read={kind:'read',request:{kind:'search_tasks',query:''}}
+    const routing={...input(provider),system:'Classify the current owner request. Return a JSON object.',prompt:'{"currentRequest":"我的待办有哪些？"}',maxTokens:512}
+    const lookup={...input(provider),system:'Use the bounded JSON read protocol. Return a read envelope.',prompt:'{"taskSearchScope":"inventory"}',maxTokens:512}
+    await wire((_req,res,body)=>{
+      const messages=body.messages as {role:string;content:string}[]
+      const response=JSON.stringify(messages[0]!.content===routing.system?route:read)
+      res.writeHead(200,{'content-type':'text/event-stream'})
+      res.end(textEvent(response.slice(0,10))+textEvent(response.slice(10))+finishEvent()+usageEvent()+'data: [DONE]\r\n\r\n')
+    },async requests=>{
+      const classified=await generate(routing)
+      expect(classified).toMatchObject({failure:null,inputTokens:100,outputTokens:12})
+      expect(JSON.parse(classified.text)).toEqual(route)
+      const requested=await generate(lookup)
+      expect(requested.failure).toBeNull()
+      expect(JSON.parse(requested.text)).toEqual(read)
+      expect(requests.map(request=>request.body.messages)).toEqual([routing,lookup].map(call=>[
+        {role:'system',content:call.system},{role:'user',content:call.prompt},
+      ]))
+      for(const request of requests){
+        expect(request.url).toBe(compatibleEndpoints[provider])
+        expect(request.body.tools).toBeUndefined()
+        expect(request.body.reasoning_effort).toBeUndefined()
+      }
+    })
+  })
   it('normalizes aggregate cached prompt without double counting', () => {
     expect(compatibleUsage(usage)).toEqual({inputTokens:30,cacheReadTokens:70,outputTokens:12,totalTokens:112})
     expect(compatibleUsage({prompt_tokens:10,completion_tokens:2})).toEqual({inputTokens:10,cacheReadTokens:0,outputTokens:2,totalTokens:12})

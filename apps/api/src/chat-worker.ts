@@ -147,7 +147,7 @@ function routedDialogue(s:ChatService, group:Conversation, input:TurnInput, curr
   // Re-project it now, under the same source fences used by ordinary history.
   const selected = route.relevantDialogueIds.flatMap(id=>{
     const message = readableDialogueMessage(s,id,input.fileSource?.messageId)
-    return message && !currentIds.includes(id) && message.sequence < input.inputSequence ? [message] : []
+    return message && !currentIds.includes(id) && message.sequence < input.inputSequence && s.projectedMessage(id).conversationId===group.id ? [message] : []
   })
   return [...current,...selected].sort((a,b)=>a.sequence-b.sequence)
 }
@@ -159,6 +159,8 @@ function ordinaryOwnerPrompt(s: ChatService, group: Conversation, turn: AgentTur
     profile: Object.fromEntries(Object.entries(profile).filter(([key, value]) => key !== 'version' && value !== '')) }
   const currentIds = input.continuous?.messageIds ?? [turn.inputMessageId]
   const required = new Set(currentIds)
+  const replyIds = new Set(s.db.prepare('SELECT reply_to_id FROM chat_message_relations WHERE message_id IN (SELECT value FROM json_each(?))')
+    .all(JSON.stringify(currentIds)).map(row=>String(row.reply_to_id)))
   const recent = routedDialogue(s, group, input, currentIds, semanticRoute)
   let messages = recent.filter(message => required.has(message.id))
   if (messages.length !== required.size) throw new ApiError('VERSION_CONFLICT')
@@ -179,8 +181,9 @@ function ordinaryOwnerPrompt(s: ChatService, group: Conversation, turn: AgentTur
     ...(semanticRoute?.query && ownerRouteUsesRead(semanticRoute) ? { suggestedSearchQuery: semanticRoute.query } : {}),
     ...(semanticRoute?.kind==='read'&&semanticRoute.taskSearchScope ? { taskSearchScope: semanticRoute.taskSearchScope } : {}),
     ...(previousReadScope.length?{previousReadScope}:{}),
+    ...(messages.some(message=>replyIds.has(message.id)) ? {replyToMessageIds:messages.filter(message=>replyIds.has(message.id)).map(message=>message.id)} : {}),
     messageColumns: ['id', 'origin', 'sender', 'text'],
-    messages: messages.map(message => [required.has(message.id) ? message.id : null, message.origin,
+    messages: messages.map(message => [required.has(message.id) || replyIds.has(message.id) ? message.id : null, message.origin,
       message.senderContactId ? senderIds.indexOf(message.senderContactId) : null, message.text]),
     ...(preferences.length ? { personalMemories: preferences } : {}),
     ...(preferences.length < personal.records.length || personal.omitted ? { personalMemoriesOmitted: true } : {}),
@@ -242,7 +245,10 @@ function ordinaryOwnerPrompt(s: ChatService, group: Conversation, turn: AgentTur
         previous.memoryContextSources?.some(source => source.kind === 'agent' || source.kind === 'assistant')) ? [String(row.id)] : []
   }) : []
   const excluded = new Set(workMessages)
-  for (const prior of optional.filter(message => !excluded.has(message.id)).slice(-(semanticRoute?.relevantDialogueIds ? 8 : 4)).reverse()) {
+  const eligible = optional.filter(message => !excluded.has(message.id))
+  const quoted = eligible.filter(message=>replyIds.has(message.id)).reverse()
+  const unquoted = eligible.filter(message=>!replyIds.has(message.id)).slice(-(semanticRoute?.relevantDialogueIds ? 8 : 4)).reverse()
+  for (const prior of [...quoted,...unquoted]) {
     const previous = messages
     messages = [...messages, prior].sort((left, right) => left.sequence - right.sequence)
     if (!fits(render())) messages = previous
@@ -453,7 +459,7 @@ export class ChatWorker {
       }
       if (!routePhase && this.semanticCall) {
         const selected = personalModelRuntime(this.db, s.c.actor, this.config)
-        const routing = selected.enabled && selected.provider === 'deepseek' ? ownerSemanticRouteInput(s, turn, group, input, selected.model) : undefined
+        const routing = selected.enabled ? ownerSemanticRouteInput(s, turn, group, input, selected.model, selected.provider) : undefined
         if (routing?.failure) {
           input.ownerSemanticRouteDiagnostic = { status: 'failed', inputTokens: 0, outputTokens: 0, elapsedMs: 0 }
           this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input), turn.id)
@@ -523,6 +529,15 @@ export class ChatWorker {
       }
       const consultation = input.consultationVersion !== undefined
       const semanticRoute = routePhase?.route
+      // A live proposal is consumed before classification. Never reinterpret
+      // an unmatched or repeated confirmation as a new task instruction.
+      if (routePhase && semanticRoute?.kind === 'todo' && isTodoProposalConfirmation(workbenchText)) {
+        const message = s.message(group.id, { senderContactId: turn.agentContactId, origin: 'service',
+          text: '当前没有可确认的待办操作，这次没有修改待办。', mentions: [], resources: [], actionIds: [], turnId: turn.id })
+        turn.status='succeeded';turn.failure=null;turn.outputMessageId=message.id;turn.usage=routePhase.usage;turn.version++;turn.updatedAt=instant();s.saveTurn(turn)
+        finishedLocally = true
+        return null
+      }
       if(input.semanticFileDelegation && semanticRoute){
         const original=s.projectedMessage(turn.inputMessageId)
         const explicitFile=input.fileDocument?.metadata.messageId??input.delegationSelection?.messageId
@@ -744,7 +759,7 @@ export class ChatWorker {
         saveDialogueSelection(s,turn.id,input,{messages:recentDialogue(s,group.id,input.inputSequence,input.continuous?.messageIds??[turn.inputMessageId]).filter(m=>(input.continuous?.messageIds??[turn.inputMessageId]).includes(m.id)),notes:{method:'source_quotes',scope:'current_conversation',summary:[],recalled:[]},tasks:[]},true)
       } else if(coordinateMode){
         promptMode='coordinate'
-        const current=currentTurnText(s,turn.id),agentContext=s.directory.modelContext(turn.agentContactId,group.id),personal=personalMemoryContext(s,agentContext.agent,group,current,semanticRoute?.relevantMemoryIds),complex=semanticRoute?.kind==='collaborate'||assistantComplexRequest(current)
+        const current=currentTurnText(s,turn.id),agentContext=s.directory.modelContext(turn.agentContactId,group.id),personal=personalMemoryContext(s,agentContext.agent,group,current,semanticRoute?.relevantMemoryIds),complex=semanticRoute ? semanticRoute.kind==='collaborate' : assistantComplexRequest(current)
         input.memoryContextSources=memoryContextSources(s,personal.records,agentContext.memories)
         if(personal.records.length||agentContext.memories.length)console.log(`CHAT_MEMORY conversation=${group.id} ${lifecycleReceipt({preference:personal.records.length+agentContext.memories.length,turn:1})} omitted=${personal.omitted}`)
         const required=new Set(input.continuous?.messageIds??[turn.inputMessageId]),recent=routedDialogue(s,group,input,[...required],semanticRoute),notes=semanticRoute?.relevantDialogueIds?{method:'source_quotes' as const,scope:'current_conversation' as const,summary:[],recalled:[]}:olderDialogue(s,group.id,input.inputSequence,recent,current),tasks=dialogueTaskState(s,group,current)
@@ -1159,6 +1174,9 @@ export class ChatWorker {
         proposed.relevantDialogueIds ??= []
         proposed.relevantMemoryIds ??= []
         proposed.useActiveTopic ??= false
+      }
+      if (proposed && routingJob.replyIds.length) {
+        proposed.relevantDialogueIds = [...new Set([...routingJob.replyIds,...(proposed.relevantDialogueIds??[])])].slice(0,8)
       }
       routePhase = { job, result, usage, route: proposed ?? { kind: 'chat' }, valid: !!proposed }
       try { job = await waitForWorkerDatabase(claim) }

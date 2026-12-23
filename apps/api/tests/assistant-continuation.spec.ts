@@ -222,3 +222,28 @@ it.each(['continue', 'stop'] as const)('requires an explicit owner selection bef
   expect(decisions()).toHaveLength(1)
   expect(JSON.parse(String(decisions()[0]!.document))).toMatchObject({ authorizationMessageId: request.message.id })
 })
+
+it('routes a reply to a stored work record before selecting a continuation and requires a definite choice', {timeout:30000}, async()=>{
+  const s=await setupAssistantProject({'X-AcceptCat-File-Delegation':'files-v1','X-AcceptCat-Owner-File-Routing':'semantic-v1'})
+  const {source,project}=await s.create()
+  s.db.prepare("UPDATE assistant_projects SET status='blocked' WHERE id=?").run(project.id)
+  s.db.prepare("UPDATE assistant_project_commitments SET status='blocked',failure='MODEL_UNAVAILABLE' WHERE project_id=?").run(project.id)
+  const original=(await s.call('chatTurn',null,{id:source.turn.id})).value.data
+  const request='这个项目继续做。'
+  const sent=(await s.call('agentChatMessage',{text:request,replyToMessageId:original.outputMessageId},{id:s.own.conversation.id})).value.data
+  expect(sent.turn.status).toBe('queued')
+  const decisions=()=>s.db.prepare("SELECT count(*) n FROM assistant_project_events WHERE project_id=? AND kind='owner_decision'").get(project.id)?.n
+  expect(decisions()).toBe(0)
+  await new ChatWorker(s.db,s.config,async()=>{throw new Error('Expected bounded choice first')},undefined,Date.now,undefined,async input=>{
+    expect(JSON.parse(input.prompt).continuationCandidates).toContainEqual(expect.objectContaining({id:`project:${project.id}`,replyTarget:true}))
+    return projectModelResult(JSON.stringify({kind:'continue',continuationIds:[`project:${project.id}`],evidence:request}))
+  }).tick()
+  const choice=(await s.call('chatTurn',null,{id:sent.turn.id})).value.data
+  expect(choice.status).toBe('succeeded')
+  expect(decisions()).toBe(0)
+  await s.call('agentChatMessage',{text:'还在考虑合成研究方案核对',replyToMessageId:choice.outputMessageId},{id:s.own.conversation.id})
+  expect(decisions()).toBe(0)
+  const selected=await s.call('agentChatMessage',{text:'1',replyToMessageId:choice.outputMessageId},{id:s.own.conversation.id})
+  expect(selected.status).toBe(201)
+  expect(decisions()).toBe(1)
+})

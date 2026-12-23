@@ -64,6 +64,18 @@ describe('bounded owner read protocol',()=>{
   expect(result).toMatchObject({failure:'OWNER_READ_INCOMPLETE',text:'',ownerReadOutcome:{status:'incomplete',reads:1,reason:'missing_task_read'}})
   expect(call).toHaveBeenCalledTimes(3)
  })
+ it('does not treat a quoted historical inventory question as the current task query',async()=>{
+  const prompt=JSON.stringify({currentRequest:{messageIds:['current']},replyToMessageIds:['quoted'],messages:[
+   ['quoted','human',0,'我目前有什么需要执行的个人任务？'],
+   ['current','human',0,'封面任务进展如何？'],
+  ]})
+  const read=vi.fn((request:OwnerReadRequest):OwnerReadResult=>({request,data:{state:'available',records:[{id:'cover',title:'封面任务'}]},sources:[],fingerprint:hash('synthetic')}))
+  const call=vi.fn<ModelCall>().mockResolvedValueOnce(output(request('封面任务'))).mockResolvedValueOnce(output('封面任务仍需处理。'))
+  const result=await runOwnerReadLoop({initial:{...initial,prompt},budget:{maxTokens:16000,maxSeconds:90},call,signal:new AbortController().signal,
+   credential:{apiKey:'synthetic'},authorize:()=>{},read,activity:()=>{},requiredTaskRead:true})
+  expect(result).toMatchObject({failure:null,text:'封面任务仍需处理。',ownerReadOutcome:{status:'answered',reads:1}})
+  expect(read).toHaveBeenCalledExactlyOnceWith({kind:'search_tasks',query:'封面任务'},'tasks')
+ })
  it('keeps approximate task matches explicitly unconfirmed even when the model asserts a match',async()=>{
   const records=[{id:'todo',title:'浏览器插件归档',match:'approximate'}]
   const read=vi.fn((request:OwnerReadRequest):OwnerReadResult=>({request,data:{state:'available',exactMatchCount:0,approximateMatchCount:1,records},sources:[],fingerprint:hash('synthetic'),taskPageVersion:1}))
@@ -158,6 +170,20 @@ describe('bounded owner read protocol',()=>{
   })
   expect(await value.result).toMatchObject({failure:null,text:answer,ownerReadOutcome:{status:'answered',reads:1}})
   expect(value.read).toHaveBeenCalledExactlyOnceWith({kind:'search_tasks',query:'短视频插件'},'tasks')
+ })
+ it('blocks a status-only inventory retry after a named lookup misses',async()=>{
+  const read=vi.fn((request:OwnerReadRequest):OwnerReadResult=>({request,data:{state:'available',records:[],limited:false},sources:[],fingerprint:hash('empty')}))
+  let calls=0
+  const call:ModelCall=async input=>{
+   if(++calls===1)return output(request('短视频插件'))
+   if(calls===2)return output(request('待执行'))
+   expect(JSON.parse(input.prompt).readResults).toHaveLength(1)
+   return output('未找到对应任务。')
+  }
+  const result=await runOwnerReadLoop({initial,budget:{maxTokens:16000,maxSeconds:90},call,signal:new AbortController().signal,
+   credential:{apiKey:'synthetic'},authorize:()=>{},read,activity:()=>{},taskSearchScope:'specific'})
+  expect(result).toMatchObject({failure:null,text:'未找到对应任务。',ownerReadOutcome:{status:'answered',reads:1}})
+  expect(read).toHaveBeenCalledExactlyOnceWith({kind:'search_tasks',query:'短视频插件'},'tasks')
  })
  it('lets the model choose another distinguishing term or source when a specific search misses',async()=>{
   const read=vi.fn((request:OwnerReadRequest):OwnerReadResult=>({request,data:{state:'available',records:[],limited:false},sources:[],fingerprint:hash('empty')}))

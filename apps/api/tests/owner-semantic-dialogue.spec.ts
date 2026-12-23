@@ -80,6 +80,32 @@ it('uses selected speaker history across a correction and excludes it on a topic
   expect(s.db.prepare('SELECT count(*) n FROM personal_work_tasks').get()?.n).toBe(0)
 })
 
+it('passes the explicitly quoted older dialogue to the answer even when the classifier omits its ID',async()=>{
+  const s=await setupAssistantProject({'X-AcceptCat-File-Delegation':'files-v1','X-AcceptCat-Owner-File-Routing':'semantic-v1'})
+  const original=await s.send('合成原话：独立标注流程包含三步。')
+  await s.tick(async()=>projectModelResult('先分发匿名编号，然后独立标注，最后汇总差异。'))
+  const earlier=(await s.call('chatTurn',null,{id:original.turn.id})).value.data
+  for(let i=0;i<85;i++)s.s.message(s.own.conversation.id,{senderContactId:s.s.human().id,origin:'human',text:`无关的对话 ${i}`,mentions:[],resources:[],actionIds:[],turnId:null})
+  const followup=(await s.call('agentChatMessage',{text:'继续解释一下第二步。',replyToMessageId:earlier.outputMessageId},{id:s.own.conversation.id})).value.data
+  expect(followup.turn.status).toBe('queued')
+  const classify=async(input:{prompt:string})=>{
+    const prompt=JSON.parse(input.prompt)
+    expect(prompt.replyToMessageIds).toEqual([earlier.outputMessageId])
+    expect(prompt.recentOwnerDialogue).toContainEqual(expect.objectContaining({id:earlier.outputMessageId}))
+    return projectModelResult(JSON.stringify({kind:'chat',relevantDialogueIds:[],relevantMemoryIds:[]}))
+  }
+  const answer=async(input:{prompt:string})=>{
+    const prompt=JSON.parse(input.prompt)
+    expect(prompt.currentRequest.messageIds).toEqual([followup.message.id])
+    expect(prompt.replyToMessageIds).toEqual([earlier.outputMessageId])
+    expect(prompt.messages).toContainEqual([earlier.outputMessageId,'model',1,'先分发匿名编号，然后独立标注，最后汇总差异。'])
+    expect(input.prompt).not.toContain('无关的对话')
+    return projectModelResult('第二步应由标注员独立完成。')
+  }
+  await new ChatWorker(s.db,s.config,answer,undefined,Date.now,undefined,classify).tick()
+  expect((await s.call('chatTurn',null,{id:followup.turn.id})).value.data).toMatchObject({status:'succeeded'})
+})
+
 it('keeps semantic continuation with a missing named target out of unrelated work', async () => {
   const s = await setupAssistantProject()
   await s.create()
@@ -119,6 +145,24 @@ it('reserves classifier budget for memory, agent candidates and the response wit
     return projectModelResult(JSON.stringify({kind:'chat',relevantDialogueIds:[],relevantMemoryIds:[],useActiveTopic:false}))
   }
   expect(await new ChatWorker(s.db,s.config,async()=>projectModelResult('可以按可读性和兼容性比较。'),undefined,Date.now,undefined,classifier).tick()).toBe(true)
+  expect((await s.call('chatTurn',null,{id:sent.turn.id})).value.data.status).toBe('succeeded')
+})
+
+it('admits all 24 short visible memory labels when the routing budget permits',async()=>{
+  const s=await setupAssistantProject()
+  const ids:string[]=[]
+  for(let i=0;i<24;i++){
+    const memory=await s.call('createPersonalMemory',{topic:`合成主题 ${i}`,content:`合成事实 ${i}`,scope:'general'})
+    expect(memory.status).toBe(201)
+    ids.push(memory.value.data.id)
+  }
+  const sent=await s.send('今天讨论实验安排。')
+  await new ChatWorker(s.db,s.config,async()=>projectModelResult('可以先确定实验的时间和设计。'),undefined,Date.now,undefined,async input=>{
+    const candidates=JSON.parse(input.prompt).personalMemories as {id:string}[]
+    expect(candidates.map(candidate=>candidate.id)).toEqual(expect.arrayContaining(ids))
+    expect(chatInputTokenBound(input.system,input.prompt)).toBeLessThanOrEqual(8000)
+    return projectModelResult(JSON.stringify({kind:'chat',relevantMemoryIds:[],relevantDialogueIds:[]}))
+  }).tick()
   expect((await s.call('chatTurn',null,{id:sent.turn.id})).value.data.status).toBe('succeeded')
 })
 
