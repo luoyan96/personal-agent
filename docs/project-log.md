@@ -337,6 +337,15 @@
 - 广州候选 138 项通过。切换前备份，155 张表行数一致，完整性和外键检查正常。上线复核 API 健康、worker 运行、重启数为零，内外网各 29 项受保护请求匿名返回 401，就绪返回 200。云助手回执为 RELEASE_1_0_41_VERIFIED 和 SITE141_OK。
 - 发布资产见 GitHub Release 的 SHA256SUMS.txt。官网重载期间首次探测出现 404，重试通过。公网兼容入口首次请求失败，复核两个入口首页及安装包各四段、旧版和 Android 下载均通过。下一步用实际账号复测连续追问、断线续读及跨端同步。
 
+## 2026-12-22 · DeepChat 1.0.42 已发布，广州已部署
+
+[#417](https://github.com/luoyan96/personal-agent/pull/417) 整合上述任务工作页、进展记录与个人助理修复及语义处理候选。[#418](https://github.com/luoyan96/personal-agent/pull/418) 更新版本并合入主线 `ed34229b841ca7d2b6fc037d1bc22dbbec593ce9`，源码树 `861246b95334149a3bbc6f95068d0a6c593415cb`。广州 API、worker 与 Windows 安装包对应同一源码树，契约 0.72.0、迁移 059。
+
+- [基础 CI](https://github.com/luoyan96/personal-agent/actions/runs/51074558303) 的 Ubuntu Node 22.19.0、Ubuntu Node 24、Windows Node 24 三项及 [Windows 构建](https://github.com/luoyan96/personal-agent/actions/runs/51074558149) 通过。默认 Harness 检查覆盖固定适配器构建、类型和无凭证边界。Windows 安装包未签名，隔离启动及差分重构通过。
+- 广州候选 git 拉取超时，按固定公开源码归档核验后构建。候选检查 34 个测试文件、719 项通过、1 项跳过，36 项探针。首次切换命令因云助手 60 秒时限在源码复核阶段超时，确认未切换、旧版 API 和 worker 仍运行且数据库为 058 后，按 1600 秒时限重试。正式停写备份与恢复副本迁移演练后应用迁移 059，核对 154 张旧业务表数据行保全及前 58 条迁移记录，总表数从 155 增至 156。最终 API 与 worker 同一镜像 `sha256:45ad6420921fc5ff80540e17a7f7543376c07857c07d435df940e2770a9886ed`，API healthy、worker running，重启数为零，本人私聊规则已启用。内外网就绪 200，受保护接口匿名 401。部署证据为广州云助手的首次超时、旧版状态复核及重试成功回执。
+- [GitHub Release v1.0.42](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.42) 已作为 Latest 公开，核验标签、四份资产、更新及校验清单通过。安装包 425287107 字节，SHA-256 `36eec7be49b42b58153ffac7693dd085b9678470778354eb499cb4c5cac8a8a5`，完整摘要见 Release 的 SHA256SUMS.txt。官网切换时遇到一次 curl 404，随后重试成功，云助手回执 SITE142_OK。两个公网入口首页 SHA-256 均为 `ca4e8470ed5c128276118e8b38bcca1ee9e9c2e4a715dc01dbb091a054637054`，新版安装包各四段匹配，历史 1.0.41 至 1.0.30 及 Android 预览下载均返回 200。
+- 尚待覆盖安装、自动更新全过程、真实 DeepSeek 对话及生产双账号交付、退回、重交和验收联调。
+
 ## 2026-12-23 · 团队任务链与版本验收（本地候选）
 
 分支 `codex/team-chain-workflow` 基于 1.0.42 发布提交 `ed34229b`。契约 0.73.0 复用迁移 059。团队任务工作页可展开当前任务的操作、进展、变更、提交和审阅记录。服务端先核对可见范围，进展仅向具有完整权限的当前参与者展示。进展统计与正式验收独立，个人待办继续使用轻量弹窗。旧客户端使用原有接口，新客户端在旧服务不支持时可回退读取原执行记录。
@@ -344,3 +353,12 @@
 本地使用隔离 SQLite、真实 API 和 Edge 运行桌面端任务页面，两个合成账号分别执行和验收。通过接口创建、承接和开始任务，在界面提交文字成果、退回、补记进展、重交、验收第 2 版，重开任务核实两条进展与验收结果。个人待办补记后可直接完成。复现依据见 [交接集成测试](../apps/api/tests/task-handoffs.spec.ts)、[任务链权限测试](../apps/api/tests/collaboration.spec.ts)和[工作页测试](../clients/openim/tests/task-work-page.test.mjs)。本次未部署、未发布，未验证安装版原生文件桥接、真实模型与生产账号。
 
 代码提交 `02af5ee7`。本地 `pnpm run ci` 通过，123 个文件共 1738 项通过、1 项跳过，包含 Harness 缺凭证边界和生产配置检查。桌面端全量回归 897 项通过，最后调整当前任务摘要后再次通过类型检查、147 项任务专项与 3 项版本对照测试。首次本地走查发现待修订仍出现开始提示、纯文字交付提示下载原件，修正后重新走查。下一步在打包客户端核对原生文件选择、下载与工作台联动。
+
+## 2026-12-23 · DeepChat 1.0.43 已发布，广州已部署
+
+[#420](https://github.com/luoyan96/personal-agent/pull/420) 将团队任务工作页、团队任务链与进展和版本验收整合到主线 `3ccfa3b065004d2eb0035ca53d8b31b6faaedce4`，源码树 `27b72ff2e3978c15fc1a0b93adaefb7bed30c735`。广州 API、worker 与 Windows 安装包对应同一源码树，契约 0.73.0；沿用迁移 059。
+
+- [基础 CI](https://github.com/luoyan96/personal-agent/actions/runs/51225497263) 三项和 [Windows 打包](https://github.com/luoyan96/personal-agent/actions/runs/51225497330) 通过。默认 Harness 核验固定适配器构建、类型和缺凭证边界。正式安装包来自经过验证的 GitHub Actions 产物，本机核对产物归档摘要、NSIS 解包、app.asar 与固定 DSH、稳定更新清单和元数据，隔离启动通过，启动日志有既有日志组件重复初始化提示。安装包未签名。差分回放从 1.0.42 复用 408996929 字节、更新 16281810 字节，完整 SHA-256 一致。
+- 广州先在隔离数据验证两版本运行时均可打开迁移 059 的库，59 项迁移字节一致。正式库切换数据保全通过，156 张表及迁移历史一致，完整性、外键正常。最终 API 与 worker 同一镜像 `sha256:e53df913513a139547c2f1357d0787f7642bc62717efaa1a05123d2d69bd6921`，API healthy、worker running，重启数为零。内外网就绪 200，内外网各 39 项受保护接口匿名返回 401。
+- [GitHub Release v1.0.43](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.43) 已作为 Latest 公开，标签、四份资产、更新与校验清单核验通过。安装包 425278739 字节，SHA-256 `c1a1b58cf483e55d962dc9b268adbe6358f619a50e273b11dc1f64ac6b989084`。官网云助手回执 SITE143_OK。源站差分重构完整摘要一致，两个公网首页 SHA-256 均为 `c49288a3901acc16ad40be1965cb5f9c02f7b323e1e65f9ecb06888c9e4d8eb7`，新版安装包各四段匹配。1.0.42 至 1.0.30 历史安装包及 Android 预览下载均返回 200。切换前基线的兼容入口首次请求失败，重试通过。
+- 本机运行证据位于 deepchat-release-1.0.43 批次的 windows、backend、site-stage 目录，包括 verified-canonical-assets.json、final-offline-drill.log、public-1.0.43-release.json、public-1.0.43-site.json。广州实际部署和检查结果见云助手回执。仍需实测覆盖安装、自动升级全过程、实际账号双成员原生文件提交、退回及验收与真实 DeepSeek 对话。
