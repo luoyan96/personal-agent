@@ -1,5 +1,9 @@
 # DeepChat 当前状态
 
+## 2026-12-23 · Windows 1.0.44 和广州服务
+
+[正式发布](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.44)对应主线 `b72fe671`。广州 API 和 worker 同步上线，契约 0.74.0、聊天协议 1.16.0，沿用迁移 059。切换前独立备份并比对全部 156 张表，内外网就绪检查及匿名访问边界检查通过。下方候选记录反映各自测试时点。待安装版复核长回复、真实消息同步和历史版本保存。
+
 ## 2026-12-23 · 助理长回复与查询显示（本地候选）
 
 在 #422 基础上，a0ebf6d0 优化普通回复的增量写入、实时读取和桌面 Markdown 显示，61e2435a 同步提示词上限测试。查询保留授权检查，先显示读取活动，完成后一次显示答案。支持长文本的客户端按[聊天协议](../packages/contracts/protocol.md)声明能力。无需数据库迁移。
@@ -63,8 +67,8 @@
 
 | 端或服务 | 版本 | 发布证据 |
 | --- | --- | --- |
-| Windows x64 | [1.0.41](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.41) | #415 合并为 `89d2b088`。已核对 GitHub Latest、标签、四份发布文件摘要和[官网](https://deepchat.acceptcat.com/)两个下载入口。安装包未签名。 |
-| 广州 API 与 worker | 契约 `0.71.0` | 两项服务使用 [#415](https://github.com/luoyan96/personal-agent/pull/415) 的合并提交 `89d2b088` 构建的同一镜像，已开启本人私聊规则。正式库为迁移 058，切换后内外网就绪检查通过。 |
+| Windows x64 | [1.0.44](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.44) | #424 合并为 `b72fe671`。已核对 GitHub Latest、标签、四份发布文件摘要和[官网](https://deepchat.acceptcat.com/)两个下载入口。安装包未签名。 |
+| 广州 API 与 worker | 契约 `0.74.0` | 两项服务使用 [#424](https://github.com/luoyan96/personal-agent/pull/424) 的合并提交 `b72fe671` 构建的同一镜像，已开启本人私聊规则。正式库为迁移 059，切换后内外网就绪检查通过。 |
 | Android ARM64 | 0.4.0 预览版 | 这次核验了旧版下载入口。移动端功能和推送需单独验证。 |
 
 ## 四象限与右侧详情（1.0.38 已发布）
