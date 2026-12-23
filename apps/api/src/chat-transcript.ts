@@ -4,6 +4,7 @@ import type { ChatService } from './chat.js'
 import { chatMessageDetails } from './chat-message-actions.js'
 import { groupMessageStatuses } from './group-agent-message.js'
 import { ApiError, fail } from './errors.js'
+import { legacyDisplayMessage } from './chat-text-compat.js'
 
 export function syncTranscript(s: ChatService, conversationId: string, known: string) {
   let input: ReturnType<typeof TranscriptSyncInput.parse>
@@ -14,6 +15,7 @@ export function syncTranscript(s: ChatService, conversationId: string, known: st
   for (const item of input) {
     try {
       const details = chatMessageDetails(s, group.id, item.messageId)
+      if (s.client.legacyChatText) details.message = legacyDisplayMessage(details.message)
       const requests = !details.withdrawn && group.kind === 'group' ? groupMessageStatuses(s, group.id, item.messageId).data.requests : []
       const ids = new Set([...requests.map(request => request.id), ...(details.message.turnId ? [details.message.turnId] : [])])
       const turns = [...ids].flatMap(id => {

@@ -187,12 +187,14 @@ export function useAgentReplyProgress(history: { messageIds: Set<string> }, imID
     let timer: ReturnType<typeof setTimeout>;
     const flights = new Map<string, { controller: AbortController; current: (e: Entry) => boolean }>();
     const lastRead = new Map<string, number>();
+    const nextRead = new Map<string, number>();
     const legacy = new Set<string>();
     const live = new Set<string>();
     const belongs = (e: Entry) => e.generation === generation && e.imID === imID && e.conversationId === conversationId;
     useProgress.setState({ activeScope: scope });
     const read = async (entry: Entry, signal: AbortSignal, sameRead: (e: Entry) => boolean) => {
       const params = { id: entry.turnId };
+      const startedAt = Date.now();
       let cursor = entry.validation === token ? entry.cursor : undefined;
       try {
         const snapshot = await readReply(async requestSignal => {
@@ -224,12 +226,13 @@ export function useAgentReplyProgress(history: { messageIds: Set<string> }, imID
           !progress.inputMessageIds.includes(turn.inputMessageId) ||
           (progress.finalMessageId && progress.finalMessageId !== turn.outputMessageId))
           throw new Error("回复状态与当前会话不一致。");
-        let applied = false;
+        let applied = false, accepted = false;
         useProgress.setState(s => ({
           entries: s.entries.map(e => {
             if (!sameRead(e) || (e.inputMessageId && !progress.inputMessageIds.includes(e.inputMessageId)) ||
               turn.version < (e.turnVersion ?? 0) ||
               (turn.version === e.turnVersion && progress.revision < (e.progressRevision ?? 0))) return e;
+            accepted = true;
             if (snapshot.cursor && snapshot.cursor === e.cursor && e.validation === token && !e.error)
               return { ...e, checkedAt: Date.now() };
             applied = true;
@@ -243,6 +246,10 @@ export function useAgentReplyProgress(history: { messageIds: Set<string> }, imID
             id: progress.supersededByTurnId,
             conversationId: progress.conversationId,
           });
+        // Renew a changing or held cursor as soon as the previous response is
+        // accepted. Pace legacy reads and fast, unchanged snapshots (some older
+        // deployments return these immediately) using the normal polling interval.
+        return accepted && !!snapshot.cursor && (snapshot.cursor !== entry.cursor || Date.now() - startedAt >= 500);
       } catch (error) {
         if (scopeCurrent() && !signal.aborted)
           useProgress.setState(s => ({
@@ -259,15 +266,17 @@ export function useAgentReplyProgress(history: { messageIds: Set<string> }, imID
     };
     const schedule = () => {
       if (!scopeCurrent()) return;
+      clearTimeout(timer);
       const entries = useProgress.getState().entries;
-      for (const [id, flight] of flights) {
+      for (const flight of flights.values()) {
         if (document.visibilityState !== "visible" || !entries.some(flight.current)) {
           flight.controller.abort();
-          flights.delete(id);
         }
       }
       if (document.visibilityState === "visible") {
-        const pending = entries.filter(e => belongs(e) && !flights.has(e.turnId) && progressNeedsRead(e, token))
+        const now = Date.now();
+        const pending = entries.filter(e => belongs(e) && !flights.has(e.turnId) &&
+          (nextRead.get(e.turnId) || 0) <= now && progressNeedsRead(e, token, now))
           .sort((a, b) => (lastRead.get(a.turnId) || 0) - (lastRead.get(b.turnId) || 0))
           .slice(0, Math.max(0, concurrentReads - flights.size));
         for (const entry of pending) {
@@ -278,14 +287,24 @@ export function useAgentReplyProgress(history: { messageIds: Set<string> }, imID
           const flight = { controller: new AbortController(), current: sameRead };
           lastRead.set(entry.turnId, Date.now());
           flights.set(entry.turnId, flight);
-          void read(entry, flight.controller.signal, sameRead).finally(() => {
-            if (flights.get(entry.turnId) === flight) flights.delete(entry.turnId);
+          let renew = false;
+          void read(entry, flight.controller.signal, sameRead).then(result => { renew = !!result; }).finally(() => {
+            if (flights.get(entry.turnId) !== flight) return;
+            flights.delete(entry.turnId);
+            if (renew || flight.controller.signal.aborted) {
+              nextRead.delete(entry.turnId);
+              schedule();
+            } else {
+              nextRead.set(entry.turnId, (lastRead.get(entry.turnId) || 0) + 500);
+            }
           });
         }
       }
       timer = setTimeout(schedule, 500);
     };
     const reset = (id?: string, clear = false) => {
+      if (id) nextRead.delete(id);
+      else nextRead.clear();
       useProgress.setState(s => ({
         entries: s.entries.map(e => belongs(e) && !e.canonicalSeen && (!id || id === e.turnId)
           ? { ...e, cursor: undefined, checkedAt: undefined,
@@ -371,7 +390,9 @@ export function AgentReplyProgress({ visible, receipts, workCard = false, onResi
         const text = p?.phase === "final" ? coordinatorChatText(p.text, agentContactId) : p?.text;
         const active = p?.phase === "queued" || p?.phase === "streaming";
         const typing = active && !text?.trim();
-        const activity = mapping?.kind === "personal" ? progressActivityLabel(p) : undefined;
+        const activity = mapping?.kind === "personal" ?
+          (p?.phase === "streaming" && entry.turn?.status === "running" && entry.turn.fileRead?.ranges.length &&
+            (!p.activity || p.activity === "composing") ? "正在处理附件文字" : progressActivityLabel(p)) : undefined;
         const status = p?.phase === "queued"
           ? `等待${name}回复`
           : p?.phase === "streaming"
@@ -424,7 +445,7 @@ export function AgentReplyProgress({ visible, receipts, workCard = false, onResi
               {p!.phase !== "stopped" && <div role="status" className={typing && activity ? "desktop-streaming-status" : typing ? "desktop-reply-typing" : !text || p!.phase === "final" ? "desktop-streaming-status" : "sr-only"}>
                 {typing ? <>{activity || <><span className="sr-only">{status}</span><span className="desktop-reply-dots" aria-hidden="true"><i /><i /><i /></span></>}</> : status}
               </div>}
-              {text && <SafeMessageMarkdown className="desktop-streaming-prose" text={text} />}
+              {text && <SafeMessageMarkdown className="desktop-streaming-prose" text={text} streaming={active} />}
               {(active || p!.phase === "stopped" || entry.turn?.status === "waiting_input") && <ReplyTurnControls entry={entry} active={active} icons={active} />}
             </div>
           )}

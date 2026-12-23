@@ -106,6 +106,7 @@ async function requestResearchApi<K extends RouteName>(
   assertRequestActive(options.signal);
   const headers: Record<string, string> = { 'X-AcceptCat-Originals': 'chunked-v1' };
   headers['X-AcceptCat-Task-Workflow'] = 'handoff-v1';
+  headers['X-AcceptCat-Chat-Text'] = 'long-v1';
   headers['X-AcceptCat-Work-Rules'] = 'layers-v1';
   headers['X-AcceptCat-Task-Files'] = 'files-v1';
   headers['X-AcceptCat-Workbench-Jobs'] = 'jobs-v1';

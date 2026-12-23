@@ -1,7 +1,23 @@
 import { describe, expect, it } from 'vitest'
-import { AgentTurn, CreatedAgentReceipt, ChatActionPayload, SendChatMessage, routes } from '../src/index.js'
+import { AgentTurn, AgentTurnProgress, ChatMessage, CreatedAgentReceipt, ChatActionPayload, SendChatMessage, routes } from '../src/index.js'
 
 describe('CHAT1 dispatch and sharing boundaries', () => {
+  it('accepts long assistant drafts and replies without expanding human or service messages', () => {
+    const text = '长'.repeat(32000)
+    const reply = { id:'message_a', conversationId:'conversation_a', sequence:1, senderContactId:'agent_a',
+      origin:'model', text, mentions:[], resources:[], actionIds:[], turnId:'turn_a', createdAt:'2026-12-23T00:00:00Z' }
+    const progress = { turnId:reply.turnId, conversationId:reply.conversationId, inputMessageIds:['message_b'],
+      phase:'streaming', text, revision:2, finalMessageId:null, supersededByTurnId:null, updatedAt:reply.createdAt }
+    expect(ChatMessage.parse(reply).text).toBe(text)
+    expect(AgentTurnProgress.parse(progress).text).toBe(text)
+    expect(ChatMessage.safeParse({...reply,text:text+'字'}).success).toBe(false)
+    expect(AgentTurnProgress.safeParse({...progress,text:text+'字'}).success).toBe(false)
+    for (const origin of ['human','service']) {
+      expect(ChatMessage.safeParse({...reply,origin,text:text.slice(0,8000)}).success).toBe(true)
+      expect(ChatMessage.safeParse({...reply,origin,text:text.slice(0,8001)}).success).toBe(false)
+    }
+    expect(SendChatMessage.safeParse({text:text.slice(0,8001)}).success).toBe(false)
+  })
   it('preserves historical ordinary turn shape and limits creation receipts to actual contact pointers', () => {
     const historical={id:'turn_a',conversationId:'conversation_a',inputMessageId:'message_a',agentContactId:'agent_a',status:'queued',failure:null,availability:{status:'available',reason:null},outputMessageId:null,usage:null,budget:{maxTokens:4000,maxSeconds:90},remainingBudget:{maxTokens:4000,maxSeconds:90},allowedActions:[],version:1,createdAt:'2026-10-05T00:00:00Z',updatedAt:'2026-10-05T00:00:00Z'}
     expect(AgentTurn.parse(historical)).toEqual(historical)

@@ -69,6 +69,7 @@ import { confirmTeamTree } from './team-tree-proposal.js'
 import { teamTreeReceiptProjection } from './team-tree-compat.js'
 import { turnProgress } from './continuous-chat.js'
 import { readLiveTurn, waitForLiveTurn } from './live-chat-turn.js'
+import { chatTextProjection, legacyDisplayProgress } from './chat-text-compat.js'
 
 export function createServer(config: Config, options:{imClient?:OpenImClient;externalCall?:ExternalAgentCall;feishuTransport?:FeishuTransport;dshTransport?:DshTransport;literatureSearch?:ArxivSearch;literatureModel?:ModelCall;priorityModel?:ModelCall;teamTreeModel?:ModelCall}={}) {
   if(options.dshTransport&&config.mode!=='test')throw new Error('Injected DSH transport is test-only')
@@ -168,6 +169,7 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         fail('VALIDATION_ERROR',field)
       }
       reply.code(route.status)
+      const longChatText = request.headers['x-acceptcat-chat-text'] === 'long-v1'
       if (name === 'chatTurn' || name === 'chatTurnProgress' || name === 'chatTurnLive') {
         const id = (parsed.data.params as {id:string}).id
         const read = <T,>(project: (chat: ChatService) => T) => {
@@ -180,16 +182,24 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
           })
         }
         if (name === 'chatTurn') return read(chat => teamTreeReceiptProjection(name, routes.chatTurn.response.parse({data:chat.turn(id)}), request.headers['x-acceptcat-team-tree']==='preview-v1'))
-        if (name === 'chatTurnProgress') return read(chat => routes.chatTurnProgress.response.parse({data:turnProgress(chat,id,request.headers['x-acceptcat-agent-progress']==='activity-v1')}))
+        if (name === 'chatTurnProgress') return read(chat => {
+          const progress = turnProgress(chat,id,request.headers['x-acceptcat-agent-progress']==='activity-v1')
+          return routes.chatTurnProgress.response.parse({data:longChatText ? progress : legacyDisplayProgress(progress)})
+        })
         const controller = new AbortController()
         const abort = () => controller.abort()
         request.raw.once('aborted', abort)
         reply.raw.once('close', abort)
         if (request.raw.aborted || reply.raw.destroyed) abort()
         try {
-          // A fresh authorization/projection in each short snapshot. Never retain
-          // a SQLite transaction while waiting for the next observable change.
-          return routes.chatTurnLive.response.parse(await waitForLiveTurn(() => read(chat => readLiveTurn(chat,id)), (parsed.data as RequestFor<'chatTurnLive'>).query.cursor, controller.signal))
+          // data_version is connection-local and observes commits from other
+          // connections, including our own API writer. Keep using this read-only
+          // connection for both the fast invalidation probe and full snapshots.
+          const live = await waitForLiveTurn(() => read(chat => readLiveTurn(chat,id)),
+            () => Number(readDatabase().prepare('PRAGMA data_version').get()!.data_version),
+            (parsed.data as RequestFor<'chatTurnLive'>).query.cursor, controller.signal)
+          if (!longChatText) live.data = { ...live.data, progress: legacyDisplayProgress(live.data.progress) }
+          return routes.chatTurnLive.response.parse(live)
         } catch (error) {
           if (controller.signal.aborted && (request.raw.aborted || reply.raw.destroyed)) {
             reply.hijack()
@@ -284,12 +294,12 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         const authorized=()=>{const actor=authenticate(connection,token);requireCsrf(actor,request.headers['x-csrf-token']);const runtime=labAiRuntime(connection,actor.labId,config);return new ChatService(new Collaboration(connection,actor,config.blobRoot,runtime),config,Date.now,{automaticWorkbenchEdit,personalFileDelegation,semanticFileDelegation})}
         const initial=transaction(connection,()=>{const chat=authorized();return {cached:chat.run('agentFileMessage',input,undefined,true)}})
         const treePreview=request.headers['x-acceptcat-team-tree']==='preview-v1'
-        if(initial.cached)return teamTreeReceiptProjection(name,routes.agentFileMessage.response.parse(initial.cached),treePreview)
+        if(initial.cached)return chatTextProjection(name,teamTreeReceiptProjection(name,routes.agentFileMessage.response.parse(initial.cached),treePreview),longChatText)
         const controller=new AbortController();request.raw.once('aborted',()=>controller.abort());reply.raw.once('close',()=>{if(!reply.raw.writableEnded)controller.abort()})
         const extraction=await extractAgentFile(input.body,controller.signal)
         if(controller.signal.aborted)fail('INVALID_STATE')
         let chat: ChatService | undefined
-        try { return transaction(connection,()=>{chat=authorized();const result=chat.run('agentFileMessage',input,extraction);reconcileChat(connection,config);return teamTreeReceiptProjection(name,result,treePreview)}) }
+        try { return transaction(connection,()=>{chat=authorized();const result=chat.run('agentFileMessage',input,extraction);reconcileChat(connection,config);return chatTextProjection(name,teamTreeReceiptProjection(name,result,treePreview),longChatText)}) }
         catch(error) { if (chat) cleanBlobs(chat.c.createdBlobs); throw error }
       }
       if (name === 'previewTeamTaskTree') {
@@ -457,11 +467,11 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
           const personalFileDelegation=request.headers['x-acceptcat-file-delegation']==='files-v1'
           const agentProgressActivity=request.headers['x-acceptcat-agent-progress']==='activity-v1'
           const semanticFileDelegation=personalFileDelegation&&request.headers['x-acceptcat-owner-file-routing']==='semantic-v1'
-          const result=new ChatService(collaboration,config,Date.now,{automaticWorkbenchEdit,personalFileDelegation,semanticFileDelegation,agentProgressActivity}).run(name as ChatCommand,parsed.data as RequestFor<ChatCommand>)
+          const result=new ChatService(collaboration,config,Date.now,{automaticWorkbenchEdit,personalFileDelegation,semanticFileDelegation,agentProgressActivity,legacyChatText:!longChatText}).run(name as ChatCommand,parsed.data as RequestFor<ChatCommand>)
           reconcileChat(connection,config)
           const personalTodos = request.headers['x-acceptcat-personal-todo'] === 'todo-v1'
           const todoEditing = personalTodos && request.headers['x-acceptcat-personal-todo-editing'] === 'todo-v2'
-          return teamTreeReceiptProjection(name,personalWorkProjection(name,taskProgressProjection(name,result,request.headers['x-acceptcat-task-progress']==='progress-v1'),request.headers['x-acceptcat-task-files']==='files-v1',request.headers['x-acceptcat-workbench-jobs']==='jobs-v1',automaticWorkbenchEdit,personalFileDelegation,personalTodos,todoEditing),request.headers['x-acceptcat-team-tree']==='preview-v1')
+          return chatTextProjection(name,teamTreeReceiptProjection(name,personalWorkProjection(name,taskProgressProjection(name,result,request.headers['x-acceptcat-task-progress']==='progress-v1'),request.headers['x-acceptcat-task-files']==='files-v1',request.headers['x-acceptcat-workbench-jobs']==='jobs-v1',automaticWorkbenchEdit,personalFileDelegation,personalTodos,todoEditing),request.headers['x-acceptcat-team-tree']==='preview-v1'),longChatText)
         }
         if((reuseCommands as readonly string[]).includes(name)){const result=new ReuseService(collaboration).run(name as ReuseCommand,parsed.data as RequestFor<ReuseCommand>);reconcile(connection,config);return result}
         if((aiCommands as readonly string[]).includes(name))return new AiService(collaboration,labAi.enabled,labAi.model,name==='planRequest'?planningModelRuntime(connection,actor,config):undefined,planningColleagueReader(new ChatService(collaboration,config))).run(name as AiCommand,parsed.data as RequestFor<AiCommand>)

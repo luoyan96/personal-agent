@@ -1,7 +1,8 @@
-import { AgentTurnProgress } from '@research-agent-platform/contracts'
+import { AgentTurnProgress, MODEL_REPLY_TEXT_LIMIT } from '@research-agent-platform/contracts'
 import type { ChatService, TurnInput } from './chat.js'
 import { instant } from './ai.js'
 import { fail } from './errors.js'
+import { isDatabaseBusy } from './worker-database.js'
 
 export type ContinuousInput = {
   messageIds:string[]; firstAt:number; lastAt:number; dueAt:number;
@@ -56,10 +57,61 @@ export function turnProgress(s:ChatService,id:string,includeActivity=false,turn=
 }
 export function saveChatDelta(s:ChatService,id:string,fence:number,text:string){
   const row=s.db.prepare('SELECT * FROM chat_turns WHERE id=? AND owner_id=?').get(id,s.c.actor.id)
-  if(!row||row.status!=='running'||row.fence!==fence)return false
-  const {input}=s.checkTurnInput(id)
-  if(!input.continuous||text.length>8000)return false
+  if(!row||row.status!=='running'||row.fence!==fence||Number(row.lease_until)<=Date.now())return false
+  const {input}=s.checkTurnInputRow(row)
+  if(!input.continuous||text.length>MODEL_REPLY_TEXT_LIMIT)return false
+  if(input.continuous.text===text)return true
   input.continuous={...input.continuous,text,revision:input.continuous.revision+1,updatedAt:instant()}
   s.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=? AND fence=? AND status=\'running\'').run(JSON.stringify(input),id,fence)
   return true
+}
+
+// The provider forwards only public text, but an older mixed-mode prompt may
+// still answer with a JSON envelope. Do not expose ambiguous leading protocol
+// tokens (including fenced JSON and XML-style reasoning/tool tags) as a draft.
+function visibleDraft(text:string){
+  if(!text.trim()||/^[\s]*[\[{`<~]/u.test(text))return ''
+  // Hold a possible envelope/tag as soon as its opening token arrives. A
+  // normal Markdown link or mathematical brace can resume on the next delta;
+  // JSON-like payloads and internal tags stay behind the provisional boundary.
+  const protocol=/\{\s*(?:["']|$)|\[\s*(?:\{|["']|$)|<\s*(?:\/?[a-z_]*$|\/?(?:think|thinking|analysis|reasoning|tool(?:_calls?)?|function_calls?)\b)/iu.exec(text)
+  if(protocol)text=text.slice(0,protocol.index)
+  // Incomplete UTF-16 pairs must wait for the following public text delta.
+  return /[\uD800-\uDBFF]$/u.test(text)?text.slice(0,-1):text
+}
+
+export function chatDraftPublisher(controller:AbortController,save:(text:string)=>boolean){
+  const interval=80
+  let draft='',published='',lastPublished=-Infinity,closed=false
+  let timer:ReturnType<typeof setTimeout>|undefined
+  const schedule=(delay:number)=>{
+    timer??=setTimeout(()=>{timer=undefined;publish()},delay)
+  }
+  const publish=()=>{
+    if(closed||controller.signal.aborted)return
+    const text=visibleDraft(draft)
+    if(!text||text===published)return
+    const remaining=interval-(performance.now()-lastPublished)
+    if(remaining>0){schedule(remaining);return}
+    try{
+      if(!save(text)){controller.abort();return}
+      published=text
+      lastPublished=performance.now()
+    }catch(error){
+      // A busy writer can prevent this delta from being persisted. Retry only
+      // the latest bounded snapshot, even if the provider sends no more text.
+      if(isDatabaseBusy(error))schedule(interval)
+      else controller.abort()
+    }
+  }
+  return {
+    onDelta(text:string){
+      if(closed||controller.signal.aborted||typeof text!=='string'||!text)return
+      if(draft.length<MODEL_REPLY_TEXT_LIMIT){
+        draft+=(text.slice(0,MODEL_REPLY_TEXT_LIMIT-draft.length))
+        if(!timer)publish()
+      }
+    },
+    close(){closed=true;if(timer)clearTimeout(timer)}
+  }
 }

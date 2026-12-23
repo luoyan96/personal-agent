@@ -10,7 +10,7 @@ import type { AgentResearchContext, Conversation } from '@research-agent-platfor
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
-import { AgentTurn, ChatActionPayload, PlanInput, Title, Text, Id, SharedContext, ModelUsage, TeamTreePlan } from '@research-agent-platform/contracts'
+import { AgentTurn, ChatActionPayload, PlanInput, Title, Text, ModelReplyText, Id, SharedContext, ModelUsage, TeamTreePlan } from '@research-agent-platform/contracts'
 import { ChatService, type TurnInput } from './chat.js'
 import { transaction } from './database.js'
 import { callHarness } from './execution-worker.js'
@@ -27,7 +27,7 @@ import { fileChatSystem,fileReadMetadata,selectFileExcerpts,pageNumbersFromQuest
 import { AgentCreationOutput, agentCreationSystem, applyAgentCreation, legacyTurnDocument } from './agent-creation.js'
 import { externalForChat } from './agent-connections.js'
 import { callExternalAgent, externalAgentSystem, type ExternalAgentCall } from './external-agent-client.js'
-import { currentTurnText,registerChatCall,saveChatDelta } from './continuous-chat.js'
+import { chatDraftPublisher,currentTurnText,registerChatCall,saveChatDelta } from './continuous-chat.js'
 import { personalMemoryContext } from './personal-memories.js'
 import { preferenceTopicKey } from './personal-preferences.js'
 import { personalAssistantSystem,PersonalAssistantOutput,assistantPeople,assistantTeamAgents,assistantCandidates,rankedAssistantCandidates,assistantComplexRequest,personalWorkRequest,delegateWork,AssistantBudgetError,assistantProjectSystem,assistantProjectCompactSystem,assistantProjectDecisionSystem,assistantProjectEntrySources,minimalProjectEntrySources,admitProjectEntrySources } from './personal-assistant.js'
@@ -106,12 +106,12 @@ function hasProjectMandate({ project, mandate }: ProjectProposal, authorizes: (e
 }
 
 function plainOwnerAnswer(s: ChatService, group: Conversation, turn: AgentTurn, input: TurnInput, value: string) {
-  const answer = Text.parse(value)
+  const answer = ModelReplyText.parse(value)
   const body = answer.trim().replace(/^```(?:json)?[^\S\r\n]*\r?\n([\s\S]*?)\r?\n```$/iu, '$1').trim()
   if (!body) throw new Error('INVALID_MODEL_OUTPUT')
   if (!body.startsWith('{')) return answer
   const reply = assistantReplyText(body)
-  if (reply !== body) return Text.parse(reply)
+  if (reply !== body) return ModelReplyText.parse(reply)
   let protocol: unknown
   try { protocol = JSON.parse(body) } catch { /* Braces can also be literal prose. */ }
   const structured = PersonalAssistantOutput.safeParse(protocol)
@@ -1110,6 +1110,10 @@ export class ChatWorker {
         turn.status = 'unavailable'; turn.failure = 'MODEL_UNAVAILABLE'; turn.version++; turn.updatedAt = instant(); s.saveTurn(turn); return null
       }
       const fence = routePhase ? Number(row.fence) : Number(row.fence) + 1
+      if(input.continuous){
+        input.ownerReadProgress={activity:'composing',revision:(input.ownerReadProgress?.revision??0)+1,updatedAt:instant()}
+        this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input),turn.id)
+      }
       turn.status = 'running'; turn.version++; turn.updatedAt = instant(); s.saveTurn(turn)
       this.db.prepare('UPDATE chat_turns SET fence=?,lease_owner=?,lease_until=? WHERE id=?').run(fence, this.owner, Date.now() + 15000, turn.id)
       if (routePhase) this.db.prepare('UPDATE chat_attempts SET usage_json=NULL WHERE turn_id=?').run(turn.id)
@@ -1207,15 +1211,15 @@ export class ChatWorker {
     let timeout: ReturnType<typeof setTimeout> | undefined
     const interruptedRead = () => ownerReadLoop ? {ownerReadOutcome:{status:'incomplete' as const,reads:job.input.ownerReadReceipts?.length??0,reason:'model_failure'}} : {}
     const expired = new Promise<ModelResult>(resolve => { timeout = setTimeout(() => { controller.abort(); resolve({ ...interruptedRead(),text: '', failure: 'TIMEOUT', inputTokens: null, outputTokens: null, elapsedMs: Date.now() - started }) }, job.modelInput.timeoutMs) })
-    let draft='',lastPublished=0
-    // Plain local daily replies only. JSON workflows, tools and provider
-    // reasoning never enter this provisional channel, even if malformed.
-    const onDelta=!job.treeContext&&!ownerReadLoop&&job.input.continuous&&job.input.dailyChat&&!job.input.purpose&&!job.input.assistantMode&&!job.input.externalAgent&&!job.input.delegatedByTurnId&&!job.workbenchRequest&&!job.todoOnly?(text:string)=>{
-      if(controller.signal.aborted||typeof text!=='string')return
-      draft+=text
-      if(draft.length>8000||/^[\s]*[\[{`]/.test(draft)||Date.now()-lastPublished<80)return
-      try{transaction(this.db,()=>{if(!saveChatDelta(service(this.db,job.ownerId,this.config,job.id),job.id,job.fence,draft))controller.abort()});lastPublished=Date.now()}catch(error){if(!isDatabaseBusy(error))controller.abort()}
-    }:undefined
+    // Plain local daily replies only. Known structured workflows and the
+    // verified owner-read loop do not have a public text callback.
+    const structuredRoute=job.semanticRoute&&ownerRouteUsesIntake(job.semanticRoute)&&
+      !(job.semanticRoute.kind==='file'&&job.semanticRoute.fileUsage==='read')
+    const drafts=!structuredRoute&&!job.treeContext&&!ownerReadLoop&&job.input.continuous&&job.input.dailyChat&&
+      !job.input.purpose&&!job.input.assistantMode&&!job.input.externalAgent&&!job.input.delegatedByTurnId&&
+      !job.input.assistantTopicResume&&!job.input.projectExecution&&!job.input.intakeOutputLimitRecovery&&
+      !job.workbenchRequest&&!job.todoOnly?chatDraftPublisher(controller,text=>transaction(this.db,()=>
+        saveChatDelta(service(this.db,job.ownerId,this.config,job.id),job.id,job.fence,text))):undefined
     let result: ModelResult
     const liveOwnerRead = () => {
       controller.signal.throwIfAborted()
@@ -1251,8 +1255,8 @@ export class ChatWorker {
       }),
     })
     if (job.promptMode) console.log(`CHAT_PROMPT mode=${job.promptMode} conversation=${job.conversationId} turn=${job.id}${job.ownerFallback ? ` reason=${job.ownerFallback}` : ''}`)
-    try { result = await Promise.race([job.externalEndpoint?this.externalCall({endpoint:job.externalEndpoint,model:job.modelInput.model,apiKey:job.credential.apiKey,text:job.modelInput.prompt,maxTokens:job.modelInput.maxTokens,timeoutMs:job.modelInput.timeoutMs},controller.signal):ownerReadLoop?multiRead():this.call(job.modelInput, controller.signal, job.credential,onDelta), expired]) } catch { result = { ...interruptedRead(),text: '', failure: 'MODEL_FAILED', inputTokens: null, outputTokens: null, elapsedMs: Date.now() - started } }
-    finally { unregister(); if (timeout) clearTimeout(timeout) }
+    try { result = await Promise.race([job.externalEndpoint?this.externalCall({endpoint:job.externalEndpoint,model:job.modelInput.model,apiKey:job.credential.apiKey,text:job.modelInput.prompt,maxTokens:job.modelInput.maxTokens,timeoutMs:job.modelInput.timeoutMs},controller.signal):ownerReadLoop?multiRead():this.call(job.modelInput, controller.signal, job.credential,drafts?.onDelta), expired]) } catch { result = { ...interruptedRead(),text: '', failure: 'MODEL_FAILED', inputTokens: null, outputTokens: null, elapsedMs: Date.now() - started } }
+    finally { drafts?.close();unregister(); if (timeout) clearTimeout(timeout) }
     try { await waitForWorkerDatabase(() => transaction(this.db, () => {
       const usage = combinedUsage(routePhase?.usage, modelUsage(result))
       // Actual returned usage survives cancellation even when output is fenced.
@@ -1294,6 +1298,7 @@ export class ChatWorker {
       else if (result.failure) { turn.status = 'failed'; turn.failure = result.failure==='OUTPUT_LIMIT'?'BUDGET_EXCEEDED':'MODEL_FAILED';diagnostic(result.failure==='OUTPUT_LIMIT'?'output_limit':'provider_error') }
       else if (result.inputTokens===null||result.outputTokens===null) { turn.status='failed';turn.failure='MODEL_FAILED';diagnostic('usage_missing') }
       else if (result.inputTokens + result.outputTokens > job.input.budget.maxTokens || !ownerReadLoop&&result.outputTokens>job.modelInput.maxTokens || result.elapsedMs > job.input.budget.maxSeconds * 1000) { turn.status = 'failed'; turn.failure = 'BUDGET_EXCEEDED';diagnostic('usage_limit') }
+      else if(!ownerReadLoop&&result.finishReason==='tool-calls'){turn.status='failed';turn.failure='INVALID_MODEL_OUTPUT';diagnostic('unexpected_tool_call')}
       else {
         // Savepoint guarantees invalid output cannot leave partial plans/actions/messages.
         this.db.exec('SAVEPOINT chat_model_output')
@@ -1326,7 +1331,7 @@ export class ChatWorker {
               }
             }
           } else if(job.input.assistantTopicResume){
-            const {answer}=z.strictObject({answer:Text}).parse(JSON.parse(result.text))
+            const {answer}=z.strictObject({answer:ModelReplyText}).parse(JSON.parse(result.text))
             if(!answer.trim())throw new Error('INVALID_MODEL_OUTPUT')
             const message=s.message(group.id,{senderContactId:turn.agentContactId,origin:'model',text:answer,mentions:[],resources:[],actionIds:[],turnId:turn.id})
             turn.outputMessageId=message.id;turn.status='succeeded';turn.failure=null
@@ -1491,7 +1496,7 @@ export class ChatWorker {
           }else{
           const delegated=job.input.delegatedByTurnId?delegatedAssistantResponse(result.text):undefined
           const groupOutput=group.kind==='group'?GroupAssistantOutput.parse(JSON.parse(result.text)):null
-          const output = groupOutput?{answer:groupOutput.answer,waitingInput:false,group:null,actions:[]}:coordinated?.kind==='reply'?{answer:coordinated.answer,waitingInput:false,group:null,actions:[]}:coordinated?.kind==='collaborate'?{answer:coordinated.answer,waitingInput:false,group:coordinated.group,actions:[]}:job.input.dailyChat?{answer:Text.parse(delegated?.text??stickerText??(job.input.assistantProjectEntry?assistantReplyText(result.text):result.text)),waitingInput:false,group:null,actions:[]}:ChatModelOutput.parse(JSON.parse(result.text))
+          const output = groupOutput?{answer:groupOutput.answer,waitingInput:false,group:null,actions:[]}:coordinated?.kind==='reply'?{answer:coordinated.answer,waitingInput:false,group:null,actions:[]}:coordinated?.kind==='collaborate'?{answer:coordinated.answer,waitingInput:false,group:coordinated.group,actions:[]}:job.input.dailyChat?{answer:ModelReplyText.parse(delegated?.text??stickerText??(job.input.assistantProjectEntry?assistantReplyText(result.text):result.text)),waitingInput:false,group:null,actions:[]}:ChatModelOutput.parse(JSON.parse(result.text))
           if(job.input.dailyChat&&!output.answer.trim())throw new Error('INVALID_MODEL_OUTPUT')
           if(job.input.libraryRead){
             const allowed=new Set(job.input.libraryRead.sources.map(source=>source.label))

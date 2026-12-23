@@ -1,4 +1,4 @@
-import { memo, useMemo, type ReactNode } from "react";
+import { memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import "./SafeMessageMarkdown.scss";
 
 const safeLink = (href: string) => {
@@ -45,11 +45,19 @@ const tableDivider = (line: string) => /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\
 const listLine = (line: string) => line.match(/^\s{0,3}([-+*]|\d+[.)])\s+(.+)$/);
 const special = (line: string) => /^\s{0,3}(#{1,6}\s|```|~~~|>\s?|([-+*]|\d+[.)])\s|([-*_])\3\3)/.test(line);
 
-function blocks(text: string): ReactNode[] {
-  const lines = text.replace(/\r\n?/g, "\n").split("\n"), result: ReactNode[] = [];
+function blocks(text: string, startLine = 0) {
+  const lines = text.split("\n"), result: ReactNode[] = [];
   let index = 0;
+  let stableLine = 0, stableCount = 0;
   while (index < lines.length) {
-    const line = lines[index], key = index;
+    // A block with two complete following lines cannot be changed by a new
+    // suffix. The second line is needed for table-header lookahead. A complete
+    // blank line on its own also closes any block that stopped before it.
+    if (index < lines.length - 2 || (index < lines.length - 1 && !lines[index].trim())) {
+      stableLine = index;
+      stableCount = result.length;
+    }
+    const line = lines[index], key = startLine + index;
     if (!line.trim()) { index++; continue; }
     const fence = line.match(/^\s{0,3}(```|~~~)([^\s]*)\s*$/);
     if (fence) {
@@ -85,11 +93,86 @@ function blocks(text: string): ReactNode[] {
     while (index < lines.length && lines[index].trim() && !special(lines[index]) && !(lines[index].includes("|") && tableDivider(lines[index + 1] || ""))) content.push(lines[index++]);
     result.push(<p key={key}>{inline(content.join("\n"))}</p>);
   }
-  return result;
+  return { nodes: result, stableLine, stableCount, stableLength: lines.slice(0, stableLine).join("\n").length + (stableLine ? 1 : 0) };
 }
 
-function SafeMessageMarkdown({ text, className = "" }: { text: string; className?: string }) {
-  const content = useMemo(() => blocks(text), [text]);
+// A burst is exposed over a few frames, with a fixed deadline even if more
+// deltas arrive before the preceding ones finish. Permission loss, a rewrite
+// or a final reply always replaces the provisional display immediately.
+const frameMs = 32;
+const maxLagMs = 224;
+const segmenter = typeof Intl.Segmenter === "function" ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : undefined;
+
+function useDisplayedText(text: string) {
+  // A provider chunk may end in a UTF-16 high surrogate. Do not expose a
+  // replacement glyph while waiting for its matching low surrogate.
+  const target = text.replace(/[\uD800-\uDBFF]$/, "");
+  const [displayed, setDisplayed] = useState("");
+  const shown = useRef("");
+  const beforeLast = useRef(0);
+  const queued = useRef<{ target: string; start: number; ends: number[]; next: number }>({ target: "", start: 0, ends: [], next: 0 });
+  const deadline = useRef(0);
+  useLayoutEffect(() => {
+    if (!segmenter || !target.startsWith(shown.current) || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      shown.current = target;
+      beforeLast.current = segmenter?.segment(target).containing(target.length - 1)?.index ?? 0;
+      queued.current = { target: "", start: 0, ends: [], next: 0 };
+      deadline.current = 0;
+      setDisplayed(target);
+      return;
+    }
+    if (shown.current === target) { deadline.current = 0; return; }
+    const previous = queued.current;
+    const append = previous.ends.length > 0 && target.startsWith(previous.target);
+    // Keep only pending boundaries and one previously displayed grapheme.
+    // Segment again from the last queued grapheme because a new suffix may
+    // extend it with a combining mark, regional indicator or ZWJ sequence.
+    const first = Math.max(0, previous.next - 1);
+    const start = append ? previous.ends[first - 1] ?? previous.start : beforeLast.current;
+    const from = append ? previous.ends.at(-2) ?? previous.start : start;
+    const retained = append ? previous.ends.slice(first, -1) : [];
+    const ends = retained.concat(Array.from(segmenter.segment(target.slice(from)), part => from + part.index + part.segment.length));
+    const plan = { target, start, ends, next: ends.findIndex(end => end > shown.current.length) };
+    if (plan.next === -1) return;
+    queued.current = plan;
+    if (!deadline.current) deadline.current = performance.now() + maxLagMs;
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = () => {
+      const frames = Math.max(1, Math.ceil((deadline.current - performance.now()) / frameMs));
+      plan.next += Math.ceil((ends.length - plan.next) / frames);
+      beforeLast.current = ends[plan.next - 2] ?? start;
+      shown.current = target.slice(0, ends[plan.next - 1]);
+      setDisplayed(shown.current);
+      if (plan.next < ends.length) timer = setTimeout(tick, frameMs);
+      else deadline.current = 0;
+    };
+    tick();
+    return () => clearTimeout(timer);
+  }, [target]);
+  return target.startsWith(displayed) ? displayed : target;
+}
+
+type MarkdownPrefix = { source: string; nodes: ReactNode[]; length: number; lines: number };
+
+function StreamingMarkdown({ text, className }: { text: string; className: string }) {
+  const displayed = useDisplayedText(text).replace(/\r\n?/g, "\n");
+  const prefix = useRef<MarkdownPrefix>({ source: "", nodes: [], length: 0, lines: 0 });
+  const content = useMemo(() => {
+    let saved = prefix.current;
+    // An abandoned concurrent render or a retraction simply invalidates the
+    // append-only cache. Already settled blocks keep their original React keys.
+    if (!displayed.startsWith(saved.source)) saved = { source: "", nodes: [], length: 0, lines: 0 };
+    const tail = blocks(displayed.slice(saved.length), saved.lines);
+    const stable = [...saved.nodes, ...tail.nodes.slice(0, tail.stableCount)];
+    prefix.current = { source: displayed, nodes: stable, length: saved.length + tail.stableLength, lines: saved.lines + tail.stableLine };
+    return [...stable, ...tail.nodes.slice(tail.stableCount)];
+  }, [displayed]);
   return <div className={`safe-message-markdown ${className}`}>{content}</div>;
+}
+
+function SafeMessageMarkdown({ text, className = "", streaming = false }: { text: string; className?: string; streaming?: boolean }) {
+  const content = useMemo(() => streaming ? null : blocks(text.replace(/\r\n?/g, "\n")).nodes, [text, streaming]);
+  return streaming ? <StreamingMarkdown text={text} className={className} /> :
+    <div className={`safe-message-markdown ${className}`}>{content}</div>;
 }
 export default memo(SafeMessageMarkdown);

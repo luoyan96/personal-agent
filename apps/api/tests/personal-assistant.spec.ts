@@ -8,7 +8,7 @@ import { join,resolve } from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {AssistantProjectWorker} from '../src/assistant-projects.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { routes,AgentTurn,PLATFORM_WORK_RULE,type RouteName } from '@research-agent-platform/contracts'
+import { routes,AgentTurn,PLATFORM_WORK_RULE,MODEL_REPLY_TEXT_LIMIT,type RouteName } from '@research-agent-platform/contracts'
 import { readConfig } from '../src/config.js'
 import { openDatabase, migrate } from '../src/database.js'
 import { createServer } from '../src/server.js'
@@ -932,7 +932,7 @@ describe('personal assistant actual HTTP/SQLite; model callbacks are synthetic',
     expect(JSON.parse(input.prompt).requestedAgent.profile.personality).toBe(personality)
     if(constitutionRules&&request!=='发表情吧。'){
      expect(input.system).toContain('Use the profile\'s style')
-     expect(input.system).toContain('Use plain text, up to 8000 characters')
+     expect(input.system).toContain(`Use plain text, up to ${MODEL_REPLY_TEXT_LIMIT} characters`)
      expect(JSON.parse(input.prompt)).not.toHaveProperty('projectEntrySources')
     }else{
      expect(input.system).toContain('Saved style and address override profile defaults')
