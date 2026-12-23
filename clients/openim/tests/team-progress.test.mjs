@@ -43,7 +43,7 @@ const page = (data, nextCursor = null) => ({
   summary: { total: 201 },
 });
 
-test("team rows expand first and establish the exact controlled route before mounting task actions", async () => {
+test("team list rows and the weekly detail open the same full work page through the controlled route", async () => {
   const source = await readFile(new URL("../src/research/ResearchTeamWorkbench.tsx", import.meta.url), "utf8");
   const effects = [], states = [];
   let cursor = 0;
@@ -63,7 +63,7 @@ test("team rows expand first and establish the exact controlled route before mou
     "./team-progress": teamProgress,
     "./workspace-labels": workspaceLabels,
     "./TaskWorkspace": { TaskWorkspace: "TaskWorkspace", TaskReadNotice: "TaskReadNotice", WorkspaceTaskDetail: "WorkspaceTaskDetail" },
-    "./TaskWeekSchedule": { taskDate: () => "2026-11-26", taskDeadline: () => undefined },
+    "./TaskWeekSchedule": { TaskWeekSchedule: "TaskWeekSchedule", taskDate: () => "2026-11-26", taskDeadline: () => undefined, taskSchedule: () => undefined },
   };
   const module = { exports: {} };
   vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } }).outputText, {
@@ -78,16 +78,31 @@ test("team rows expand first and establish the exact controlled route before mou
   while (effects.length) effects.shift()();
   assert.equal(requests.length, 0);
   initial.find(node => node.props?.className === "blue-team-columns blue-team-task-row").props.onClick();
-  assert.deepEqual(requests, [["selected_team_task"]]);
+  assert.deepEqual(requests, [["selected_team_task", true]]);
   props.selectedTask = requests[0][0];
-  const expanded = find(render());
-  assert.equal(expanded.some(node => node.type === "WorkspaceTaskDetail"), false);
-  expanded.find(node => node.type === "Button" && node.props.children === "查看任务").props.onClick();
-  assert.deepEqual(requests[1], ["selected_team_task", true]);
   props.detailOpen = true;
-  const detail = find(render()).find(node => node.type === "WorkspaceTaskDetail");
+  const fullPage = find(render());
+  const detail = fullPage.find(node => node.type === "WorkspaceTaskDetail");
   assert.equal(detail.props.taskId, "selected_team_task");
   assert.equal(detail.props.kind, "research");
+  assert.equal(fullPage.find(node => node.props?.className === "team-task-list-host").props.hidden, true);
+  assert.equal(fullPage.filter(node => node.type === "WorkspaceTaskDetail").length, 1);
+  fullPage.find(node => node.type === "Button" && node.props.children === "返回任务列表").props.onClick();
+  assert.deepEqual(requests.at(-1), [undefined]);
+
+  props.layout = "week";
+  props.detailOpen = false;
+  const week = find(render());
+  assert.equal(week.find(node => node.props?.className === "team-task-list-host").props.hidden, false);
+  assert.equal(week.filter(node => node.type === "WorkspaceTaskDetail").length, 1);
+  week.find(node => node.type === "Button" && node.props.children === "打开任务工作页").props.onClick();
+  assert.deepEqual(requests.at(-1), ["selected_team_task", true]);
+  props.detailOpen = true;
+  const weekFull = find(render());
+  assert.equal(weekFull.find(node => node.props?.className === "team-task-list-host").props.hidden, true);
+  assert.equal(weekFull.filter(node => node.type === "WorkspaceTaskDetail").length, 1);
+  weekFull.find(node => node.type === "Button" && node.props.children === "返回周安排").props.onClick();
+  assert.deepEqual(requests.at(-1), ["selected_team_task"]);
 });
 
 test("directions use persisted plan IDs and never merge summary projections or matching titles", () => {

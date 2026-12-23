@@ -17,8 +17,8 @@ export function teamProgressWritable(task: TaskModel, actorId: string) {
 }
 
 // Callers must check current task scope and authority before each read, write or replay.
-export function readProgress(db: DatabaseSync, scope: Scope, taskId: string, actorId: string, writable: boolean) {
-  return db.prepare(`SELECT p.*,m.display_name FROM task_progress_entries p JOIN members m ON m.id=p.author_id WHERE p.${columns[scope]}=? ORDER BY p.created_at,p.rowid`).all(taskId).map(row => TaskProgressEntry.parse({
+export function readProgress(db: DatabaseSync, scope: Scope, taskId: string, actorId: string, writable: boolean, entryId?: string) {
+  return db.prepare(`SELECT p.*,m.display_name FROM task_progress_entries p JOIN members m ON m.id=p.author_id WHERE p.${columns[scope]}=? AND (? IS NULL OR p.id=?) ORDER BY p.created_at,p.rowid`).all(taskId,entryId??null,entryId??null).map(row => TaskProgressEntry.parse({
     id: row.id, taskId, authorId: row.author_id, authorName: row.display_name, text: row.text,
     references: JSON.parse(String(row.references_json)), version: row.version,
     createdAt: row.created_at, updatedAt: row.updated_at, canEdit: writable && row.author_id === actorId,

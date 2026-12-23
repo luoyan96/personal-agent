@@ -3,6 +3,7 @@ import { UserOutlined } from "@ant-design/icons";
 import OIMAvatar from "@/components/OIMAvatar";
 import { useContactStore, useConversationStore, useUserStore } from "@/store";
 import { useResearchStore } from "./store";
+import { ProgressReferenceLink } from "./TaskProgressTimeline";
 import "./task-chain-records.scss";
 
 const rawStatusLabel: Record<string, string> = {
@@ -17,9 +18,11 @@ const contentKindLabel: Record<TaskChainContentRef["kind"], string> = {
   change_proposal: "变更", message: "结果",
 };
 
-export function TaskChainPoints({ points, memberNames }: {
+export function TaskChainPoints({ points, memberNames, teamHistory = false, completeTeamHistory = false }: {
   points: TaskChainPoint[];
   memberNames?: Map<string, string>;
+  teamHistory?: boolean;
+  completeTeamHistory?: boolean;
 }) {
   const actor = useResearchStore(state => state.actor);
   const contacts = useResearchStore(state => state.contacts);
@@ -49,15 +52,17 @@ export function TaskChainPoints({ points, memberNames }: {
   }
   if (!points.length) return <p className="task-chain-muted">暂无可查看的执行记录。</p>;
   return (
-    <ol className="task-chain-points">
-      {points.map(point => {
-        const name = point.actorId ? names.get(point.actorId) : undefined;
+    <ol className={`task-chain-points${teamHistory ? " team-task-chain-points" : ""}`}>
+      {(teamHistory ? [...points].sort((a, b) => Date.parse(b.occurredAt) - Date.parse(a.occurredAt) || b.seq - a.seq) : points).map(point => {
+        const progress = teamHistory ? point.progress : undefined;
+        const name = (point.actorId ? names.get(point.actorId) : undefined) || progress?.authorName;
         const label = name || (point.actorId ? "成员姓名暂不可读" : "操作者未记录");
         const transition = point.fromStatus !== point.toStatus && (point.fromStatus || point.toStatus)
           ? [point.fromStatus, point.toStatus].filter(Boolean).map(status => rawStatusLabel[status!] ?? status).join(" → ")
           : null;
+        const refs = completeTeamHistory ? point.contentRefs?.filter(ref => ref.kind === "artifact" || ref.kind === "message") : point.contentRefs;
         return (
-          <li key={point.id}>
+          <li key={point.id} data-progress={progress ? true : undefined}>
             <div className="task-chain-point-actor">
               <span aria-hidden="true">
                 <OIMAvatar shape="circle" size={28} src={point.actorId ? avatars.get(point.actorId) : undefined}
@@ -66,11 +71,17 @@ export function TaskChainPoints({ points, memberNames }: {
               <strong>{label}</strong>
               <time dateTime={point.occurredAt}>{new Date(point.occurredAt).toLocaleString("zh-CN")}</time>
             </div>
-            <p>{point.detail}</p>
+            {progress ? <>
+              <span className="team-task-chain-progress-label">进展记录{progress.updatedAt !== progress.createdAt && " · 已编辑"}</span>
+              <p>{progress.text}</p>
+              {!!progress.references.length && <ul className="task-chain-content-refs">
+                {progress.references.map((reference, index) => <li key={index}><ProgressReferenceLink reference={reference} /></li>)}
+              </ul>}
+            </> : <p>{point.detail}</p>}
             {transition && <p className="task-chain-muted">{transition}</p>}
-            {point.contentRefs?.length ? (
+            {refs?.length ? (
               <ul className="task-chain-content-refs">
-                {point.contentRefs.map(ref => (
+                {refs.map(ref => (
                   <li key={`${ref.kind}:${ref.id}:${ref.version ?? ""}`}>
                     {contentKindLabel[ref.kind]}{ref.label ? `：${ref.label}` : ""}
                   </li>

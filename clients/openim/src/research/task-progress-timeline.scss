@@ -50,3 +50,24 @@
 .task-progress-reference { display: flex; align-items: center; gap: 6px; overflow-wrap: anywhere; }
 .task-progress-reference-form { display: grid; grid-template-columns: 1fr auto auto; gap: 5px; }
 .task-progress-reference-form .ant-input:first-child { grid-column: 1 / -1; }
+
+.team-task-progress-compact {
+  h3 { display: flex; align-items: center; gap: 9px; color: #142c4d; font-size: 18px; }
+  .task-progress-entries {
+    padding: 0;
+    display: grid;
+    gap: 8px;
+    &:empty { display: none; }
+    > li {
+      border: 0;
+      padding: 10px 12px;
+      border-radius: 9px;
+      background: #f1f5fa;
+      &::before { display: none; }
+      > p { margin-top: 4px; }
+    }
+  }
+  .team-task-progress-author { font-size: 13px; font-weight: 650; color: #203b59; }
+  .task-progress-composer textarea { background: #fbfdff; }
+  .team-task-more-progress { justify-self: start; padding: 0; height: auto; font-size: 12px; color: #1a629e; }
+}

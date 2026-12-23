@@ -1,6 +1,6 @@
 import { Alert, Button, Drawer, Input, Segmented, Select } from "antd";
 import type { TeamTaskNodeModel } from "@research-agent-platform/contracts";
-import { DownOutlined, FilterOutlined, ReloadOutlined, RightOutlined, TeamOutlined } from "@ant-design/icons";
+import { ArrowLeftOutlined, DownOutlined, ExpandOutlined, FilterOutlined, ReloadOutlined, RightOutlined, TeamOutlined } from "@ant-design/icons";
 import { useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
 import { researchApi, ResearchApiError } from "./api";
 import { useResearchStore } from "./store";
@@ -8,7 +8,6 @@ import { useResearchRead } from "./useResearchRead";
 import {
   isFullTask,
   teamDeadline,
-  teamNextStep,
   teamTaskStatus,
 } from "./research-team";
 import { teamTaskLabel } from "./workspace-labels";
@@ -21,8 +20,6 @@ import {
 } from "./TaskWorkspace";
 import { transientReadFailure } from "./read-errors";
 import { TaskWeekSchedule, taskDate, taskDeadline, taskSchedule } from "./TaskWeekSchedule";
-import { TaskDeliveryDownload } from "./TaskDeliveryDownload";
-import { deliveryDisplaySummary } from "./task-delivery-command";
 import { TeamTaskTree } from "./TeamTaskTree";
 import { collectTeamTaskTree, teamParentOptions } from "./team-task-tree";
 
@@ -193,6 +190,7 @@ export function ResearchTeamWorkbench({
   const pageCount = Math.max(1, Math.ceil(visible.length / 8)),
     currentPage = Math.min(page, pageCount);
   const selectedRow = rows.find((row) => row.task.id === selectedTask);
+  const fullTaskOpen = Boolean(selectedTask && (detailOpen || layout === "list"));
   const selectedNode = read.data?.tree?.nodes.find(node => node.taskId === selectedTask);
   const ancestors: string[] = [];
   const seenParents = new Set<string>();
@@ -295,11 +293,13 @@ export function ResearchTeamWorkbench({
   const groups = visible.slice((currentPage - 1) * 8, currentPage * 8);
   return (
     <>
-      {layout === "list" && detailOpen && selectedTask && <div className="team-task-full-page">
-        <Button type="text" onClick={() => onSelectTask(undefined)}>‹ 返回任务树</Button>
+      {fullTaskOpen && selectedTask && <div className="team-task-full-page">
+        <Button type="text" icon={<ArrowLeftOutlined />} onClick={() => onSelectTask(layout === "week" ? selectedTask : undefined)}>
+          {layout === "week" ? "返回周安排" : treeMode ? "返回任务树" : "返回任务列表"}
+        </Button>
         {detail}
       </div>}
-      <div hidden={layout === "list" && detailOpen && !!selectedTask} className="team-task-list-host">
+      <div hidden={fullTaskOpen} className="team-task-list-host">
       {layout === "week" ? (
         <TaskWorkspace weekly list={
           <>
@@ -314,7 +314,12 @@ export function ResearchTeamWorkbench({
             })))} notices={notices} />
           </>
         }>
-          {detail || <div className="workspace-empty"><h2>选择一项团队任务</h2></div>}
+          {!fullTaskOpen && (selectedTask ? <>
+            <div className="team-task-week-detail-actions">
+              <Button type="link" icon={<ExpandOutlined />} onClick={() => onSelectTask(selectedTask, true)}>打开任务工作页</Button>
+            </div>
+            {detail}
+          </> : <div className="workspace-empty"><h2>选择一项团队任务</h2></div>)}
         </TaskWorkspace>
       ) : treeMode ? (
         <section className="blue-team-list blue-team-tree" aria-label="课题组任务树">
@@ -384,55 +389,21 @@ export function ResearchTeamWorkbench({
                   const status = teamTaskStatus(task);
                   const deadline = taskDeadline(task.schedule);
                   const dateNote = teamDeadline(task).label;
-                  const expanded = selectedTask === task.id;
                   const assignee = row.acceptedAssignment?.memberId || row.pendingInvitation?.memberId ||
                     (isFullTask(task) ? task.leadId : null);
-                  const delivery = row.latestDeliverable;
-                  const textPreview = delivery && !delivery.sources.length
-                    ? deliveryDisplaySummary(delivery.summary).trim().split(/\r?\n/, 1)[0]
-                        .replace(/^#{1,6}\s+/, "")
-                    : "";
-                  const canReview = isFullTask(task) && status === "in_review" &&
-                    task.allowedActions.includes("review") && delivery && !delivery.review;
                   const statusText = teamTaskLabel(status, task.allowedActions.includes("claim"));
                   return (
                     <div className="blue-team-task" key={task.id}>
-                      <button type="button" className="blue-team-columns blue-team-task-row" aria-expanded={expanded}
-                        onClick={() => onSelectTask(expanded ? undefined : task.id)}>
+                      <button type="button" className="blue-team-columns blue-team-task-row" title="打开任务工作页"
+                        onClick={() => onSelectTask(task.id, true)}>
                         <span>
-                          {expanded ? <DownOutlined aria-hidden /> : <RightOutlined aria-hidden />}
+                          <RightOutlined aria-hidden />
                           <strong>{task.title}</strong>
                         </span>
                         <span>{name(assignee)}</span>
                         <span data-status={status}>{statusText}</span>
                         <span title={dateNote}>{deadline ? <time dateTime={deadline}>{deadline}</time> : "—"}</span>
                       </button>
-                      {expanded && (
-                        <div className="blue-team-task-preview">
-                          {delivery ? (
-                            <>
-                              <p>{name(delivery.submittedBy)}提交了第 {delivery.revision} 版。</p>
-                              {textPreview && <p className="blue-team-preview-text">{textPreview}</p>}
-                              {delivery.review && <p className="blue-team-feedback">审阅意见：{delivery.review.comment}</p>}
-                              <div className="blue-team-preview-actions">
-                                {delivery.sources.map((source, index) => (
-                                  <TaskDeliveryDownload key={`${source.locator}:${index}`}
-                                    target={{ kind: "research", taskId: task.id }} locator={source.locator}
-                                    label={source.label} appearance="link" />
-                                ))}
-                                <Button type="link" onClick={() => onSelectTask(task.id, true)}>
-                                  {canReview ? `审阅第 ${delivery.revision} 版` : "查看交付"}
-                                </Button>
-                              </div>
-                            </>
-                          ) : (
-                            <>
-                              <p>{teamNextStep(task, actor.member.id)}</p>
-                              <Button type="link" onClick={() => onSelectTask(task.id, true)}>查看任务</Button>
-                            </>
-                          )}
-                        </div>
-                      )}
                     </div>
                   );
                 })}

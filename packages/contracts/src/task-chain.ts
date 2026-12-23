@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { Id, Instant, Text, Title, Version, ErrorResponse, errorStatus, data } from './models.js'
+import { TaskProgressEntry } from './task-progress.js'
 
 /**
  * Task chains are short execution records for a plan or personal work task.
@@ -57,6 +58,7 @@ export const TaskChainPoint = z.strictObject({
   sourceVersion: Version.nullable(),
   detail: z.string().trim().min(1).max(2000),
   contentRefs: z.array(TaskChainContentRef).max(101).optional(),
+  progress: TaskProgressEntry.optional(),
 })
 export type TaskChainPoint = z.infer<typeof TaskChainPoint>
 
@@ -96,6 +98,13 @@ export const TaskChainHeader = z.strictObject({
   memberIds: z.array(Id).max(100),
   statusCounts: TaskChainStatusCounts,
   updatedAt: Instant,
+  teamSummary: z.strictObject({
+    visibleTaskCount: z.number().int().nonnegative(),
+    summaryOnlyCount: z.number().int().nonnegative(),
+    acceptedTaskCount: z.number().int().nonnegative(),
+    progressCount: z.number().int().nonnegative(),
+    latestProgressAt: Instant.nullable(),
+  }).optional(),
 })
 export type TaskChainHeader = z.infer<typeof TaskChainHeader>
 
@@ -104,6 +113,7 @@ export const TaskChainRoute = z.strictObject({
   edges: z.array(TaskChainEdge).max(10000),
   points: z.array(TaskChainPoint).max(200),
   nextBeforeSeq: z.number().int().positive().nullable(),
+  nextBeforePoint: z.string().max(200).nullable().optional(),
 })
 export type TaskChainRoute = z.infer<typeof TaskChainRoute>
 
@@ -124,12 +134,18 @@ const taskChainParams = z.strictObject({ id: Id })
 const taskChainListQuery = z.strictObject({
   scope: TaskChainScope.optional(),
   limit: z.number().int().min(1).max(100).default(30),
+  teamHistory: z.literal('v2').optional(),
 })
 const taskChainDetailQuery = z.strictObject({
   taskScope: TaskChainScope.optional(),
   beforeSeq: z.number().int().positive().optional(),
   limit: z.number().int().min(1).max(200).default(200),
-})
+  teamHistory: z.literal('v2').optional(),
+  beforePoint: z.string().max(200).refine(value => {
+    const [at, id, ...rest] = value.split('|')
+    return !rest.length && Instant.safeParse(at).success && Id.safeParse(id).success
+  }).optional(),
+}).refine(query => (!query.beforePoint || (query.teamHistory === 'v2' && query.taskScope !== 'personal')) && !(query.beforePoint && query.beforeSeq))
 export type TaskChainDetailQuery = z.input<typeof taskChainDetailQuery>
 
 export const taskChainRoutes = {
@@ -141,7 +157,7 @@ export const taskChainRoutes = {
     access: 'session',
     implemented: true,
     idempotent: false,
-    rule: 'Current session only. Return only chains with a visible unit: plan owner or current task ACL; personal owner or current participant visibility. Summary-only members receive limited nodes without private fields or history, and no chain appears without visible source authority.',
+    rule: 'Current session only. Return only chains with a visible unit: plan owner or current task ACL; personal owner or current participant visibility. Summary-only members receive limited nodes without private fields or history, and no chain appears without visible source authority. With teamHistory=v2, include visible confirmed plans even if their v1 chain was never recorded and report authorized team summary counts.',
     request: z.strictObject({ params: empty, query: taskChainListQuery, headers: empty, body: z.null() }),
     response: data(z.array(TaskChainIndex).max(100)),
     errors: ErrorResponse,
@@ -155,7 +171,7 @@ export const taskChainRoutes = {
     access: 'session',
     implemented: true,
     idempotent: false,
-    rule: 'Current session and current source authority. With taskScope, id identifies a task and history is scoped to that task. Points are paged newest first with beforeSeq as an exclusive cursor and returned in ascending sequence order. Team plan title and goal are plan-owner-only; task ACL filters full nodes, summary nodes, edges, points and referenced content before pagination. Personal goals and results are hidden for summary-only participation. Missing visibility is NOT_FOUND.',
+    rule: 'Current session and current source authority. With taskScope, id identifies a task and history is scoped to that task. Points are paged newest first with beforeSeq as an exclusive cursor and returned in ascending sequence order. Team plan title and goal are plan-owner-only; task ACL filters full nodes, summary nodes, edges, points and referenced content before pagination. With teamHistory=v2 for team tasks, current authoritative progress, task actions, change proposals, submissions and decisions form a single history, with stable beforePoint cursor and visible-task summary. Progress remains restricted to current full-access participants. Personal goals and results are hidden for summary-only participation. Missing visibility is NOT_FOUND.',
     request: z.strictObject({ params: taskChainParams, query: taskChainDetailQuery, headers: empty, body: z.null() }),
     response: data(TaskChainDetail),
     errors: ErrorResponse,

@@ -42,8 +42,15 @@ const older = {
     id: "point_old", chainId: "chain_1", seq: 1, occurredAt: at, actorId: "member_unknown", nodeRef: "task_1", detail: "更早的合成记录",
   }] },
 };
+const summary = { visibleTaskCount: 1, summaryOnlyCount: 0, acceptedTaskCount: 0, progressCount: 1, latestProgressAt: "2026-12-19T00:00:00Z" };
+const modernPoint = { ...detail.route.points[0], id: "progress_1", seq: 4, occurredAt: summary.latestProgressAt, sourceKind: "task_progress", action: "progress_recorded", detail: "日常进展", contentRefs: [], fromStatus: null, toStatus: null, progress: {
+  id: "progress_1", taskId: "task_1", authorId: "member_B", authorName: "合成成员", text: "已补充真实来源。", references: [{ label: "来源链接", url: "https://example.test/source" }], canEdit: true, version: 2, createdAt: at, updatedAt: summary.latestProgressAt,
+} };
+const cursorPoint = `${detail.route.points[0].occurredAt}|${detail.route.points[0].id}`;
+const modernDetail = { ...detail, header: { ...detail.header, teamSummary: summary }, route: { ...detail.route, points: [...detail.route.points, modernPoint], nextBeforePoint: cursorPoint } };
+const modernOlder = { ...older, header: modernDetail.header, route: { ...older.route, nextBeforePoint: null } };
 
-function fixture({ taskScope = "lab", taskId = "task_1", absent = false } = {}) {
+function fixture({ taskScope = "lab", taskId = "task_1", absent = false, modern = false, oldServer = false } = {}) {
   const state = [];
   let cursor = 0;
   const listReads = [];
@@ -58,6 +65,7 @@ function fixture({ taskScope = "lab", taskId = "task_1", absent = false } = {}) 
     if (taskScope === "personal") return {
       ...detail, scope: "personal", unitId: taskId, route: { ...detail.route, nodes: [detail.route.nodes[0]] },
     };
+    if (modern && !oldServer) return before ? modernOlder : modernDetail;
     return before ? older : detail;
   };
   class ResearchApiError extends Error { constructor(status) { super("unavailable"); this.status = status; } }
@@ -79,7 +87,8 @@ function fixture({ taskScope = "lab", taskId = "task_1", absent = false } = {}) 
         apiCalls.push({ name, options });
         if (name === "taskChains") return { data: [index] };
         if (name === "taskChain") {
-          const data = taskDetail(options.query.beforeSeq);
+          if (oldServer && options.query.teamHistory) throw new ResearchApiError(400);
+          const data = taskDetail(options.query.beforePoint ?? options.query.beforeSeq);
           if (!data) throw new ResearchApiError(404);
           return { data };
         }
@@ -108,7 +117,8 @@ function fixture({ taskScope = "lab", taskId = "task_1", absent = false } = {}) 
       useUserStore: selector => selector({ selfInfo: {} }),
     },
     "@/components/OIMAvatar": { default: "Avatar" },
-    "@ant-design/icons": { UserOutlined: "UserIcon" },
+    "@ant-design/icons": { UserOutlined: "UserIcon", ApartmentOutlined: "ChainIcon", RightOutlined: "RightIcon" },
+    "./TaskProgressTimeline": { ProgressReferenceLink: ({ reference }) => jsx("a", { href: reference.url, children: reference.label }) },
   };
   for (const [name, compiled] of modules) {
     const module = { exports: {} };
@@ -212,4 +222,34 @@ test("personal execution records and absent history use the same task detail ent
   summary.render(true).nodes.find(node => node.type === "button").props.onClick();
   assert.match(summary.render(true).text, /仅有摘要权限/);
   assert.doesNotMatch(summary.render(true).text, /禁止展示的摘要记录/);
+});
+
+test("modern team records show actual progress and references, paginate by stable point cursor, and retain the old service fallback", async () => {
+  const f = fixture({ modern: true });
+  const props = { teamHistory: true, label: "查看任务链" };
+  f.render(true, props).nodes.find(node => node.type === "button").props.onClick();
+  const opened = f.render(true, props);
+  assert.match(opened.text, /进展摘要.*1 条可见进展.*暂无验收通过记录/);
+  assert.match(opened.text, /已补充真实来源。.*来源链接.*提交交付/);
+  assert.doesNotMatch(opened.text, /禁止展示的摘要记录|交付：交付 v1/);
+  assert.equal(opened.nodes.find(node => node.type === "a").props.href, "https://example.test/source");
+  await f.detailReads.at(-1)(new AbortController().signal);
+  assert.equal(f.apiCalls.at(-1).options.query.teamHistory, "v2");
+  assert.equal(f.apiCalls.at(-1).options.query.limit, 30);
+  opened.button("更早记录").props.onClick();
+  assert.match(f.render(true, props).text, /更早的合成记录/);
+  await f.detailReads.at(-1)(new AbortController().signal);
+  assert.equal(f.apiCalls.at(-1).options.query.beforePoint, cursorPoint);
+  assert.equal(f.apiCalls.at(-1).options.query.beforeSeq, undefined);
+  const newer = f.render(true, props);
+  newer.nodes.find(node => node.type === "button").props.onClick();
+  const collapsed = f.render(true, props);
+  assert.equal(collapsed.nodes.find(node => node.type === "button").props["aria-expanded"], false);
+  assert.doesNotMatch(collapsed.text, /更早的合成记录/);
+  const old = fixture({ modern: true, oldServer: true });
+  old.render(true, props).nodes.find(node => node.type === "button").props.onClick();
+  assert.match(old.render(true, props).text, /当前服务提供部分执行记录/);
+  await old.detailReads.at(-1)(new AbortController().signal);
+  assert.equal(old.apiCalls[0].options.query.teamHistory, "v2");
+  assert.equal(old.apiCalls[1].options.query.teamHistory, undefined);
 });
