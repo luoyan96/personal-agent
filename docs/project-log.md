@@ -352,3 +352,11 @@
 真实 DeepSeek Flash 使用本地 HTTP、隔离 SQLite 和 ChatWorker。早期实测出现具名未命中混入无关待办、清单沿用上轮筛选、重复确认失败及追问未识别已完成事项。修复后连续 13 轮共 31 次模型请求，三种清单问法均返回九条已完成事项之前的待办，两个无匹配问题未夹带其他事项。两次确认只更新一次，追问得到已完成状态。两种问法找回另 26 条记录之前的例会时间。讨论群体和日程没有新建任务。模型措辞和语义选择仍可能变化。可复查[待办用例](../apps/api/tests/personal-assistant.spec.ts)、[检索范围](../apps/api/tests/owner-chat-loop.spec.ts)和[记忆来源](../apps/api/tests/owner-chat-reads.spec.ts)。
 
 桌面端 899 项通过，含 33 MiB 原件版本选择、权限变更与完整性校验，见[文件桥接测试](../clients/openim/tests/task-material-bridge.test.mjs)。通义、豆包仅做本地兼容协议测试。未操作生产账号、安装版客户端或广州服务，未发布。后续在打包版核验原生保存窗口和大文件。
+
+## 2026-12-23 · 个人助理回复显示与实测
+
+基于 #422 的 9ba72384，a0ebf6d0 调整草稿写入、游标等待、桌面增量显示和长消息兼容，61e2435a 同步旧提示词断言。可复查[实时读取](../apps/api/tests/live-chat-turn.spec.ts)、[连续回复](../apps/api/tests/continuous-chat.spec.ts)、[聊天契约](../packages/contracts/tests/chat.spec.ts)和[桌面交互](../clients/openim/tests/chat-experience-ui/reply-progress-interaction.cjs)。
+
+第一次全量检查有一条测试仍要求 8,000 字符的提示词。改用共享上限后，两种配置单测均通过，重跑 pnpm run ci 通过，Vitest 1,760 项通过、1 项跳过。桌面端类型检查及 900 项测试通过。独立 Edge 交互验证覆盖长文本追加、改写、撤回和最终替换。
+
+真实 DeepSeek Flash 另测本地 HTTP、隔离 SQLite、ChatWorker 和 Edge 桌面回复组件。早期一次上游传输失败，随后三轮各三问完成。并行回归期间一条长回复最长显示间隔 552 毫秒。最后单独运行，秋叶科普和月球科普分别为 413、1,085 字符，页面正文更新 81、116 次，平均间隔 51、48 毫秒，最长 197、230 毫秒，首字约 9.1、5.6 秒。询问当前任务时先显示读取活动，约 7 秒后一次显示唯一测试待办。三问未记录到浏览器长任务。测试使用本地桥接，未覆盖完整安装版、生产 OpenIM 或广州服务。未部署，下一步检查真实网络下首字延迟、正式消息接续与多会话负载。
