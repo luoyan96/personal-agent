@@ -374,3 +374,11 @@
 初测遇到建议被清单替换、近义词漏查、无关候选进入答案、预算不足、标题过滤被误拒和长背景回归。修复后[只读循环](../apps/api/tests/owner-chat-loop.spec.ts) 89 项及两个长背景用例通过。另见[检索](../apps/api/tests/owner-chat-reads.spec.ts)、[增量回复](../apps/api/tests/continuous-chat.spec.ts)、[实时等待](../apps/api/tests/live-chat-turn.spec.ts)及[调度](../apps/api/tests/worker-scheduler.spec.ts)回归。早期并行测试有账号初始化失败，保留本地失败记录。
 
 隔离数据库、HTTP API、聊天 worker 与 Edge 回复组件使用真实 DeepSeek Flash 和合成数据，最终一轮 17 条均返回并显示。核对 12 项跨页清单、单项建议、标题过滤、近义查询、无匹配、历史原文、资料页及记忆编号。两段长文观测到 21 和 23 次非空正文长度变化。从模型回答请求到首段仍约 7 至 8 秒。记录及截图保存在本地。模拟了 OpenIM 传输，未验证生产同步、安装版与峰值负载。
+
+## 2026-12-27 · DeepChat 1.0.45 发布核验
+
+个人助理检索、回复显示和调度 [#426](https://github.com/luoyan96/personal-agent/pull/426) 的三项检查通过，发布版本 [#427](https://github.com/luoyan96/personal-agent/pull/427) 的四项检查通过。GitHub Latest 和正式标签指向主线 `00c178b3`，Windows x64 构建提交 `6effbbf5` 与该提交的文件树一致。安装包未签名，425280142 字节，SHA-256 为 `c8636d91f5fd62dffae197a1f1005d58644d3042303cb8d417d93657f45e0779`。四项公开资产的摘要与本地成品一致。隔离启动出现重复日志初始化提示，随后通过。更新器 7 项测试通过，从 1.0.44 差分重建的安装包与发布包逐字节一致。[正式发布和资产摘要](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.45) · [Windows 打包检查](https://github.com/luoyan96/personal-agent/actions/runs/52051764637)
+
+广州 API 和 worker 同步更新为 `00c178b3`，复核两项服务健康，重启次数均为零，规则已启用，聊天并发为 2。共享契约 0.74.0，沿用 SQLite 迁移 059。备份与切换前数据库 156 张表的行集一致。候选环境 188 项检查通过，切换后内外网就绪及匿名访问等 88 项状态探针通过。安装版覆盖安装、实际自动更新及生产 OpenIM 消息接续仍待实机验证。
+
+本地发布清单核验起初仍按 1.0.44 匹配，修正版本匹配规则后通过。官网切换时出现一次短暂 404，重试成功，回执为 `SITE145_OK`。独立公网复核通过，两个入口的首页、1.0.45 安装包大小及各四处字节范围均与预期一致，1.0.30 至 1.0.44 的安装包和 Android 预览版入口均可访问。[官网](https://deepchat.acceptcat.com/)
