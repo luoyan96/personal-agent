@@ -374,3 +374,11 @@
 初测遇到建议被清单替换、近义词漏查、无关候选进入答案、预算不足、标题过滤被误拒和长背景回归。修复后[只读循环](../apps/api/tests/owner-chat-loop.spec.ts) 89 项及两个长背景用例通过。另见[检索](../apps/api/tests/owner-chat-reads.spec.ts)、[增量回复](../apps/api/tests/continuous-chat.spec.ts)、[实时等待](../apps/api/tests/live-chat-turn.spec.ts)及[调度](../apps/api/tests/worker-scheduler.spec.ts)回归。早期并行测试有账号初始化失败，保留本地失败记录。
 
 隔离数据库、HTTP API、聊天 worker 与 Edge 回复组件使用真实 DeepSeek Flash 和合成数据，最终一轮 17 条均返回并显示。核对 12 项跨页清单、单项建议、标题过滤、近义查询、无匹配、历史原文、资料页及记忆编号。两段长文观测到 21 和 23 次非空正文长度变化。从模型回答请求到首段仍约 7 至 8 秒。记录及截图保存在本地。模拟了 OpenIM 传输，未验证生产同步、安装版与峰值负载。
+
+## 2026-12-27 · 个人助理记忆引用、长文与同步
+
+候选代码 `d27da868` 基于 `00c178b3`。线上仍为 1.0.45。记忆读取核验当前用户、助理和消息来源，区分本人原计划、后续建议和偏好。仅在当前问题明确要求引用时核对原文。普通 DeepSeek 私聊采用直接生成，按剩余预算安排输出；低额度读取保留工具与证据校验。桌面端接续已确认的消息内容，协商单次输出限制原因。无新增迁移。
+
+并行修改期间的首次全量检查出现 8 项失败。定稿后重新运行 `pnpm run ci`，124 个文件、1792 项通过，1 项跳过；OpenIM 生产检查 3 项和进程冒烟通过。桌面端类型检查、89 项聚焦测试通过，Edge 首轮导航超时，重跑 7 个场景通过。回归覆盖[连续对话](../apps/api/tests/continuous-chat.spec.ts)、[只读循环](../apps/api/tests/owner-chat-loop.spec.ts)、[消息接续](../clients/openim/tests/chat-acknowledgement.test.mjs)和[进度显示](../clients/openim/tests/chat-experience-ui/reply-progress-interaction.cjs)。
+
+真实 DeepSeek Flash 与隔离账号、合成记录、本地 HTTP API、worker 和 Edge 回复组件连续测试。早期复现了错误要求读取任务、原句被剥离、偏好漏查和小额度读取失败。最终 7 条任务、4 条记忆和 3 条长文均返回，核对待验收状态、无匹配、原计划、未记录信息及偏好。长文首次可见为 4.16、3.85、5.84 秒，含约 1.25 秒测试调度等待。最长一次正文变化间隔为 329 毫秒。约 1800 字请求实际返回 1527 字符。原始失败记录、逐轮结果与截图仅保留在本地。模拟 OpenIM 传输，仍需上线后验证生产消息同步和安装版实际体验。
