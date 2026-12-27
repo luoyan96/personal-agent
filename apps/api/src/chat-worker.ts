@@ -1132,7 +1132,7 @@ export class ChatWorker {
     let job = await waitForWorkerDatabase(() => {
       const claimed = claim()
       // Reserve only a successfully committed claim, before yielding back to
-      // the other chat lane.
+      // another chat lane.
       if (claimed && selectedScope) reserve?.(selectedScope)
       return claimed
     })

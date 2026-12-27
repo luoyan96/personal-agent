@@ -163,7 +163,9 @@ services:
     image: research-openim-api:local
     init: true
     command: ["node", "deploy/openim/run-test.mjs", "worker"]
-    environment: *research-env
+    environment:
+      <<: *research-env
+      CHAT_WORKER_CONCURRENCY: ${CHAT_WORKER_CONCURRENCY:-2}
     secrets: *research-secrets
     volumes: *research-volumes
     depends_on:

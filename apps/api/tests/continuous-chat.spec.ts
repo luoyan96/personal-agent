@@ -171,13 +171,19 @@ describe('semantic owner routing', {timeout: 20000}, () => {
   const answer='没有查到短视频插件任务的记录。'
   const model:ModelCall=async input=>{
    const prompt=JSON.parse(input.prompt)
-   expect(prompt.taskSearchScope).toBe('specific')
-   expect(input.prompt).not.toContain('UNRELATED_ACTIVE_TASK_CANARY')
-   if(++calls===1)return result(JSON.stringify({kind:'read',request:{kind:'search_tasks',query:'短视频插件'}}),{finishReason:'tool-calls'})
-   expect(prompt.readResults).toEqual([{request:{kind:'search_tasks',query:'短视频插件'},data:{state:'available',records:[],limited:false,totalCount:0,returnedCount:0,offset:0,nextOffset:null,exactMatchCount:0,approximateMatchCount:0}}])
-   if(calls===2)return result(JSON.stringify({kind:'read',request:{kind:'search_tasks',query:''}}),{finishReason:'tool-calls'})
+   if(++calls===1){
+    expect(prompt.taskSearchScope).toBe('specific')
+    return result(JSON.stringify({kind:'read',request:{kind:'search_tasks',query:'短视频插件'}}),{finishReason:'tool-calls'})
+   }
+   if(calls===2){
+    expect(input.ownerReadSchema).toBeUndefined()
+    expect(prompt.candidateTitles).toEqual([[0,'UNRELATED_ACTIVE_TASK_CANARY']])
+    return result('[]')
+   }
+   expect(prompt.readResults).toEqual([{request:{kind:'search_tasks',query:'短视频插件',recall:true},data:expect.objectContaining({
+    state:'available',semanticSelection:'evaluated',semanticCandidates:[]
+   })}])
    expect(input.ownerReadSchema).toBeUndefined()
-   expect(input.system).toContain('The empty task search is outside the specific task request and was not executed')
    return result(answer)
   }
   expect(await new ChatWorker(s.db,s.config,model,undefined,()=>Date.now()+10000,undefined,route).tick()).toBe(true)
@@ -186,7 +192,8 @@ describe('semantic owner routing', {timeout: 20000}, () => {
   expect(await s.progress(sent.turn.id)).toMatchObject({phase:'final',text:answer})
   const stored=JSON.parse(String(s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(sent.turn.id)!.request_json))
   expect(stored.ownerSemanticRouteDiagnostic).toMatchObject({taskSearchScope:'specific'})
-  expect(stored.ownerReadReceipts).toEqual([expect.objectContaining({request:{kind:'search_tasks',query:'短视频插件'},sources:[]})])
+  expect(stored.ownerReadReceipts).toEqual([expect.objectContaining({request:{kind:'search_tasks',query:'短视频插件',recall:true},
+   sources:[expect.objectContaining({kind:'personal_task',projection:'task_candidate_v1'})]})])
   expect(stored.modelOutputDiagnostic.ownerReadOutcome).toEqual({status:'answered',reads:1})
  })
 
@@ -455,6 +462,11 @@ describe('continuous local chat: actual HTTP/SQLite, synthetic ModelCall only',{
    await s.restart()
    expect((await live()).value.data).toEqual(final.value.data)
   }finally{release?.(result('合成结果有两项限制。'));await pending}
+ })
+ it('authenticates live reads before preparing the turn revision probe',async()=>{
+  const s=await setup()
+  s.db.exec('ALTER TABLE chat_turns RENAME TO unavailable_chat_turns')
+  expect((await s.call('chatTurnLive',null,randomUUID(),2)).status).toBe(401)
  })
  it('rechecks ownership/session during live waits and bounds unchanged-cursor requests',async()=>{
   const s=await setup(),sent=await s.send('讨论合成输入。')
@@ -1381,10 +1393,12 @@ describe('continuous local chat: actual HTTP/SQLite, synthetic ModelCall only',{
  })
  it('keeps leading incomplete protocol and reasoning markers out of provisional text',async()=>{
   const s=await setup()
-  for(const marker of ['{','[','`','<','~']){
+  const payload='{"kind":"read","request":"PRIVATE_PROTOCOL_CANARY"}'
+  const hidden=[['{',payload.slice(1)],['[',`${payload}]`],['```json\n',payload],['<thi','nk>PRIVATE_PROTOCOL_CANARY</think>'],['~~~\n',payload],['<｜DSML','｜function_calls>PRIVATE_PROTOCOL_CANARY']] as const
+  for(const [marker,tail] of hidden){
    const sent=await s.send(`合成协议保护 ${marker}`)
    await s.tick(async(_input,_signal,_credential,delta)=>{
-    delta?.('  \n');delta?.(marker);delta?.('PRIVATE_PROTOCOL_CANARY')
+    delta?.('  \n');delta?.(marker);delta?.(tail)
     await new Promise(resolve=>setTimeout(resolve,120))
     const progress=await s.call('chatTurnProgress',null,sent.turn.id,0,undefined,undefined,undefined,true,true)
     expect(progress.value.data).toMatchObject({phase:'streaming',activity:'composing',text:''})
@@ -1402,6 +1416,22 @@ describe('continuous local chat: actual HTTP/SQLite, synthetic ModelCall only',{
   })
   expect(await s.turn(embedded.turn.id)).toMatchObject({status:'failed',failure:'INVALID_MODEL_OUTPUT',outputMessageId:null})
   expect(await s.progress(embedded.turn.id)).toMatchObject({phase:'stopped',text:''})
+ })
+ it('streams leading Markdown and public JSON examples before the model finalizes',async()=>{
+  const s=await setup()
+  const replies=[['[','参考资料](https://example.test)'],['["','参考资料"](https://example.test)'],
+   ['`','sample.value` 是读取方式。'],['```js\n','console.log(42)\n```'],
+   ['~~~json\n','{"count":3}\n~~~'],['例如写成 {"na','me":"test","count":3}，然后继续。']] as const
+  for(const [start,end] of replies){
+   const sent=await s.send('举一个合成示例。'), answer=start+end
+   await s.tick(async(_input,_signal,_credential,delta)=>{
+    expect(delta).toBeDefined()
+    delta?.(start);delta?.(end)
+    await vi.waitFor(async()=>expect(await s.progress(sent.turn.id)).toMatchObject({phase:'streaming',text:answer,finalMessageId:null}))
+    return result(answer)
+   })
+   expect(await s.progress(sent.turn.id)).toMatchObject({phase:'final',text:answer})
+  }
  })
  it('publishes only the readable final for a streamed sticker reply',async()=>{
   const s=await setup(),sent=await s.send('发个大肥鱼打招呼吧。')

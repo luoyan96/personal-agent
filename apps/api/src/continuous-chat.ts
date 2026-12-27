@@ -66,16 +66,36 @@ export function saveChatDelta(s:ChatService,id:string,fence:number,text:string){
   return true
 }
 
-// The provider forwards only public text, but an older mixed-mode prompt may
-// still answer with a JSON envelope. Do not expose ambiguous leading protocol
-// tokens (including fenced JSON and XML-style reasoning/tool tags) as a draft.
+const internalTags = ['think', 'thinking', 'analysis', 'reasoning', 'tool', 'tool_call', 'tool_calls',
+  'function_call', 'function_calls', '|analysis|', '|reasoning|', '｜dsml｜']
+const protocolFields = ['kind', 'request', 'answer', 'actions', 'arguments', 'tool', 'tool_call', 'tool_calls',
+  'function_call', 'function_calls', 'waitinginput', 'authorizationevidence', 'recordwork']
+const leadingEnvelope = /^\s*(?:\{\s*(?:["']|$)|\[\s*(?:[\[{"']|$))/u
+const quotedMarkdownLink = /^\s*\[\s*(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')\s*\]\(/u
+const fieldCandidate = /(?:\[\s*\{?|\{|,(?=\s*["']))\s*(?:("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*')\s*(?::|$)|["']([^"'\r\n]*)$|$)/gu
+
 function visibleDraft(text:string){
-  if(!text.trim()||/^[\s]*[\[{`<~]/u.test(text))return ''
-  // Hold a possible envelope/tag as soon as its opening token arrives. A
-  // normal Markdown link or mathematical brace can resume on the next delta;
-  // JSON-like payloads and internal tags stay behind the provisional boundary.
-  const protocol=/\{\s*(?:["']|$)|\[\s*(?:\{|["']|$)|<\s*(?:\/?[a-z_]*$|\/?(?:think|thinking|analysis|reasoning|tool(?:_calls?)?|function_calls?)\b)/iu.exec(text)
-  if(protocol)text=text.slice(0,protocol.index)
+  // A bare JSON object/array may be an older reply envelope. Markdown or prose
+  // can contain public examples, so inspect reserved fields there individually.
+  if (leadingEnvelope.test(text) && !quotedMarkdownLink.test(text)) return ''
+  for (const match of text.matchAll(/<\s*\/?([a-z0-9_|｜-]*)/giu)) {
+    const name = match[1]!.toLowerCase()
+    const incomplete = match.index + match[0].length === text.length
+    if (internalTags.some(tag => name === tag || incomplete && tag.startsWith(name)) || name.startsWith('｜dsml｜')) {
+      text = text.slice(0, match.index)
+      break
+    }
+  }
+  for (const match of text.matchAll(fieldCandidate)) {
+    const field = match[1]?.slice(1, -1).replace(/\\u([0-9a-f]{4})/giu, (_, code: string) => String.fromCharCode(Number.parseInt(code, 16))).toLowerCase()
+    const partial = match[2]?.toLowerCase() ?? ''
+    if (field ? protocolFields.includes(field) : partial.includes('\\') || protocolFields.some(key => key.startsWith(partial))) {
+      text = text.slice(0, match.index)
+      break
+    }
+  }
+  // A discarded internal payload may leave only its leading fence header.
+  if (!text.trim() || /^\s*(?:`{3,}|~{3,})[^\r\n]*\s*$/u.test(text)) return ''
   // Incomplete UTF-16 pairs must wait for the following public text delta.
   return /[\uD800-\uDBFF]$/u.test(text)?text.slice(0,-1):text
 }

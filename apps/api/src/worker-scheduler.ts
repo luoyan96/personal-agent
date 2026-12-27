@@ -13,7 +13,6 @@ export type WorkerStages = {
   greeting: Stage
   project: Stage
   chat: Stage
-  chatIndependent?: Stage
   execution: Stage
   push?: Stage
   im: Stage
@@ -58,12 +57,12 @@ async function runOnce(stages: WorkerStages, controller: AbortController) {
 }
 
 export async function runWorkerStages(stages: WorkerStages, controller: AbortController,
-  { once = false, idleDelayMs = 1000 } = {}) {
+  { once = false, idleDelayMs = 1000, chatConcurrency = 1 } = {}) {
   if (once) return runOnce(stages, controller)
   const { signal } = controller
   const run = async (stage: Stage) => {
-    // Each service has exactly one in-flight tick. An awaiting model or
-    // network operation never holds up the other services.
+    // Each lane has one in-flight tick. An awaiting model or network
+    // operation never holds up the other services.
     while (!signal.aborted) {
       const worked = await stage()
       if (signal.aborted) break
@@ -76,7 +75,9 @@ export async function runWorkerStages(stages: WorkerStages, controller: AbortCon
       }
     }
   }
-  const lanes = Object.values(stages).filter((stage): stage is Stage => !!stage).map(run)
+  const lanes = Object.entries(stages).flatMap(([name, stage]) => stage
+    ? Array.from({ length: name === 'chat' ? chatConcurrency : 1 }, () => run(stage))
+    : [])
   try {
     await Promise.all(lanes)
   } catch (error) {
