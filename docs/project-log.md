@@ -382,3 +382,9 @@
 并行修改期间的首次全量检查出现 8 项失败。定稿后重新运行 `pnpm run ci`，124 个文件、1792 项通过，1 项跳过；OpenIM 生产检查 3 项和进程冒烟通过。桌面端类型检查、89 项聚焦测试通过，Edge 首轮导航超时，重跑 7 个场景通过。回归覆盖[连续对话](../apps/api/tests/continuous-chat.spec.ts)、[只读循环](../apps/api/tests/owner-chat-loop.spec.ts)、[消息接续](../clients/openim/tests/chat-acknowledgement.test.mjs)和[进度显示](../clients/openim/tests/chat-experience-ui/reply-progress-interaction.cjs)。
 
 真实 DeepSeek Flash 与隔离账号、合成记录、本地 HTTP API、worker 和 Edge 回复组件连续测试。早期复现了错误要求读取任务、原句被剥离、偏好漏查和小额度读取失败。最终 7 条任务、4 条记忆和 3 条长文均返回，核对待验收状态、无匹配、原计划、未记录信息及偏好。长文首次可见为 4.16、3.85、5.84 秒，含约 1.25 秒测试调度等待。最长一次正文变化间隔为 329 毫秒。约 1800 字请求实际返回 1527 字符。原始失败记录、逐轮结果与截图仅保留在本地。模拟 OpenIM 传输，仍需上线后验证生产消息同步和安装版实际体验。
+
+## 2026-12-27 · 1.0.46 正式发布
+
+#429 和 #430 各四项检查通过后合并。Windows 使用 [Actions 构建](https://github.com/luoyan96/personal-agent/actions/runs/52091408784)，与发布提交 `0d808dbd` 的源码树一致。首次隔离启动退出时临时目录清理失败，重试通过。更新器七项测试和从 1.0.45 差分重建通过。[正式发布](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.46)四项资产与本地摘要一致，安装包未签名。
+
+广州候选镜像 183 项测试及迁移 059 兼容性演练通过。切换前备份并比对 156 张表。切换后 API 就绪，worker 运行，重启数为零，内外网探针通过。官网切换出现一次 404，重试成功，两个公网首页、安装包范围抽检及历史下载入口复查通过。保留云助手切换与验收回执。此前 14 问使用真实模型和模拟 OpenIM，未在生产安装版重测。
