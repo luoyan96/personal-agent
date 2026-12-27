@@ -327,6 +327,41 @@ describe('bounded owner read protocol',()=>{
   expect(await value.result).toMatchObject({failure:null,text:answer,ownerReadOutcome:{status:'answered',reads:1}})
   expect(value.read).toHaveBeenCalledExactlyOnceWith({kind:'search_tasks',query:'短视频插件'},'tasks')
  })
+ it('keeps the native tool available but turns thinking off when a continued read has little output room',async()=>{
+  let calls=0
+  const budget=chatInputTokenBound(initial.system,initial.prompt)+ownerReadProtocolOverhead(initial)+4900
+  const value=run(async input=>{
+   if(++calls===1)return output(request('初始项目'),4200,100)
+   if(calls===2){
+    expect(input.maxTokens).toBeGreaterThanOrEqual(128)
+    expect(input.maxTokens).toBeLessThan(1200)
+    expect(input.reasoningEffort).toBe('off')
+    expect(input.ownerReadSchema).toBeDefined()
+    expect(JSON.parse(input.prompt).readResults).toHaveLength(1)
+    return output(request('另一条线索'),100,100)
+   }
+   expect(JSON.parse(input.prompt).readResults).toHaveLength(2)
+   return output('这两次查询均未找到匹配的任务。',100,40)
+  },budget,new AbortController().signal,'deepseek')
+  expect(await value.result).toMatchObject({failure:null,text:'这两次查询均未找到匹配的任务。',ownerReadOutcome:{status:'answered',reads:2}})
+  expect(calls).toBe(3)
+ })
+ it('answers confirmed habits even when routed to relationship recall and excludes them as original quotes',async()=>{
+  const record={id:'confirmed',topic:'沟通习惯',type:'preference',detail:'优先中文图表标签'}
+  const read=vi.fn((request:OwnerReadRequest):OwnerReadResult=>({request,sources:[],fingerprint:hash('confirmed'),
+   data:{state:'available',records:request.kind==='search_memories'&&!request.exact?[record]:[]}}))
+  const call=vi.fn<ModelCall>(async input=>{
+   expect(JSON.parse(input.prompt).readResults[1].data.records).toEqual([record])
+   expect(input.system).toContain('For preferences and habits, use confirmed personal memory')
+   return output('你偏好使用中文图表标签。')
+  })
+  const recall=(memoryVerbatim=false)=>runOwnerReadLoop({initial:{...initial,prompt:JSON.stringify({currentRequest:'我的图表语言偏好是什么？'})},
+   budget:{maxTokens:16000,maxSeconds:90},call,signal:new AbortController().signal,credential:{apiKey:'synthetic'},
+   authorize:()=>{},activity:()=>{},read,memorySearchScope:'relationship',memoryVerbatim})
+  expect(await recall()).toMatchObject({failure:null,text:'你偏好使用中文图表标签。',ownerReadOutcome:{status:'answered',reads:2}})
+  expect(await recall(true)).toMatchObject({failure:null,text:'找不到原句。',ownerReadOutcome:{status:'answered',reads:2}})
+  expect(call).toHaveBeenCalledTimes(1)
+ })
  it('blocks a status-only inventory retry after a named lookup misses',async()=>{
   const read=vi.fn((request:OwnerReadRequest):OwnerReadResult=>({request,data:{state:'available',records:[],limited:false},sources:[],fingerprint:hash('empty')}))
   let calls=0

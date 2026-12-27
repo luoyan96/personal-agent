@@ -153,6 +153,22 @@ function view(value: Row) {
   })
 }
 
+export function relationshipMemoryReadIndex(s: ChatService, assistantId: string, openThreadsOnly: boolean) {
+  return recentRows(s, s.clock(), assistantId)
+    .filter(value => !openThreadsOnly || value.kind === 'open_thread' && value.status === 'active')
+}
+
+export function readRelationshipMemory(s: ChatService, assistantId: string, id: string, openThreadsOnly: boolean) {
+  const value = s.db.prepare('SELECT * FROM assistant_relationship_memories WHERE id=? AND owner_id=? AND assistant_id=?')
+    .get(id, s.c.actor.id, assistantId) as Row | undefined
+  if (!value || !available(s, value, s.clock()) || openThreadsOnly && (value.kind !== 'open_thread' || value.status !== 'active')) return undefined
+  const record = view(value)
+  // Edits supersede the captured wording and suppress the original message in recall.
+  const originalQuote = !relationshipSourceSuppressed(s, value.message_id) && s.projectedMessage(value.message_id).text?.includes(record.text)
+    ? record.text : null
+  return { recordType: 'relationship_memory' as const, ...record, originalQuote }
+}
+
 export function relationshipMemoryReceipt(s: ChatService, id: string) {
   const value = row(s, id)
   const status = value.expires_at !== null && Date.parse(value.expires_at) <= s.clock() && value.status !== 'forgotten' ? 'expired' : value.status

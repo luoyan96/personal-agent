@@ -230,7 +230,7 @@ export function ResearchTurnStatus({
             }`}
             title={guidance.title}
           >
-            {turn.failure === "BUDGET_EXCEEDED" ? "本次请求超出预算" : guidance.title}
+            {guidance.title}
           </span>}
           {turn.allowedActions.includes("cancel") && (
             <Button

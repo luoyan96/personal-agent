@@ -88,7 +88,7 @@ const decode = (value: unknown) => JSON.parse(String(value))
 const encode = JSON.stringify
 export class ChatService {
   constructor(readonly c: Collaboration, readonly config: Config,readonly clock:()=>number=Date.now,
-    readonly client: { automaticWorkbenchEdit?: boolean; personalFileDelegation?: boolean; semanticFileDelegation?: boolean; agentProgressActivity?: boolean; readOnly?: boolean; legacyChatText?: boolean } = {}) {}
+    readonly client: { automaticWorkbenchEdit?: boolean; personalFileDelegation?: boolean; semanticFileDelegation?: boolean; agentProgressActivity?: boolean; chatBudgetReason?: boolean; readOnly?: boolean; legacyChatText?: boolean } = {}) {}
   get db() { return this.c.db }
   get directory() { return new ContactDirectory(this) }
   get ai() { const r = labAiRuntime(this.db, this.c.actor.labId, this.config); return new AiService(this.c, r.enabled, r.model) }
@@ -391,6 +391,15 @@ export class ChatService {
         if(latest?.id===turn.id&&!active)turn.allowedActions.push('retry')
       }
     }catch{/* Failure state is visible, but no operation may reuse lost context authority. */}
+    if(this.client.chatBudgetReason&&turn.status==='failed'&&turn.failure==='BUDGET_EXCEEDED'){
+      const diagnostic=(decode(row.request_json) as TurnInput).modelOutputDiagnostic
+      const readReason=diagnostic?.ownerReadOutcome?.reason
+      const providerFailure=diagnostic?.stage==='output_limit'||diagnostic?.stage==='owner_read_incomplete'&&
+        (readReason==='model_failure'||readReason==='usage_missing')
+      if(providerFailure&&diagnostic?.failure==='OUTPUT_LIMIT'&&diagnostic.finishReason==='max-tokens'){
+        turn.budgetReason='output_limit'
+      }
+    }
     // Status remains visible after source/agent revocation; output content has separate live ACL checks.
     return turn
   }

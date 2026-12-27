@@ -6,7 +6,7 @@ import { hash } from './auth.js'
 import { ApiError, fail } from './errors.js'
 import { contextTerms, legacyOwnerReadFallback, readableDialogueMessage, relatedScore } from './dialogue-context.js'
 import { assistantPreferenceView, listPersonalPreferences, preferenceSourceCurrent } from './personal-preferences.js'
-import { relationshipSourceSuppressed, topicRelationshipSourcesCurrent } from './assistant-relationship-memory.js'
+import { readRelationshipMemory, relationshipMemoryReadIndex, relationshipSourceSuppressed, topicRelationshipSourcesCurrent } from './assistant-relationship-memory.js'
 import { confirmedOwnerMemoryIndex, handleAssistantMemory } from './assistant-memories.js'
 import { handleAssistantTopic, topicEntryVisibility } from './assistant-topics.js'
 import { legacyTopicNotes, topicEntries } from './topic-store.js'
@@ -20,8 +20,12 @@ import { interleaveCandidates, spreadByRecency } from './retrieval-candidates.js
 const query = z.string().trim().max(200)
 const id = z.string().trim().min(1).max(128)
 const scope = z.enum(['personal', 'lab'])
+const memoryScope = z.enum(['relationship', 'open_thread'])
+export type RelationshipReadScope = z.infer<typeof memoryScope>
+const memoryRead = z.strictObject({ kind: z.literal('search_memories'), query, ids: z.array(id).min(1).max(8).optional(),
+  offset: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(), memoryScope: memoryScope.optional(), exact: z.literal(true).optional() })
 export const OwnerReadRequest = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('search_memories'), query, ids: z.array(id).min(1).max(8).optional(), offset: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional() }),
+  memoryRead,
   z.strictObject({ kind: z.literal('search_topics'), query }),
   z.strictObject({ kind: z.literal('search_history'), query, offset: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional() }),
   z.strictObject({ kind: z.literal('search_library'), query, offset: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional() }),
@@ -188,36 +192,90 @@ function ownerTextScore(text: string, terms: readonly string[]) {
   return terms.reduce((score, term) => score + (normalized.includes(term) ? term.length > 2 ? 3 : 1 : 0), 0)
 }
 
-function memories(s: ChatService, query: string, ids?: string[], offset = 0): ReadData {
-  type Candidate = { id: string; updatedAt: string; score: number; preference?: AssistantMemory }
+const normalizedMemoryText = (text: string) => text.normalize('NFKC').toLowerCase()
+function subjectPositions(normalizedQuery: string, subject: string) {
+  const normalized = normalizedMemoryText(subject)
+  if (!normalized) return []
+  const exact = normalized.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+  const before = /^[a-z0-9_-]/u.test(normalized) ? '(?<![a-z0-9_-])' : ''
+  const after = /[a-z0-9_-]$/u.test(normalized) ? '(?![a-z0-9_-])' : ''
+  return [...normalizedQuery.matchAll(new RegExp(`${before}${exact}${after}`, 'gu'))].map(match => ({ start: match.index, end: match.index + normalized.length }))
+}
+
+function exactRelationshipCandidates<T extends { subject: string | null }>(records: T[], query: string) {
+  const normalized = normalizedMemoryText(query)
+  const mentions = records.flatMap(record => subjectPositions(normalized, record.subject ?? '').map(span => ({record,...span})))
+    .sort((left, right) => left.start - right.start || right.end - left.end)
+  // A name contained in a longer one is a separate match only if mentioned separately.
+  const matches = new Set<T>()
+  let widestStart = -1, widestEnd = -1
+  for (const {record, start, end} of mentions) {
+    if (end > widestEnd) { widestStart = start; widestEnd = end }
+    if (start === widestStart && end === widestEnd) matches.add(record)
+  }
+  return records.filter(record => matches.has(record))
+}
+
+export function relationshipRecallRequest(text: string, scope: RelationshipReadScope, suggestedQuery?: string) {
+  // The exact record must be named in the current request. An inferred query
+  // is useful for semantic candidates, but cannot turn into a literal match.
+  const query = text.trim().slice(0, 200)
+  return { kind: 'search_memories' as const, memoryScope: scope, exact: { query, exact: true as const },
+    semantic: { query: suggestedQuery?.trim().slice(0, 200) || query } }
+}
+
+export type RelationshipReadRecord = NonNullable<ReturnType<typeof readRelationshipMemory>>
+
+export function relationshipRecallLabels(s: ChatService, assistantId: string, text: string) {
+  return exactRelationshipCandidates(relationshipMemoryReadIndex(s, assistantId, false), text.slice(0, 2000)).slice(0, 8).flatMap(({id}) => {
+    const record = readRelationshipMemory(s, assistantId, id, false)
+    return record ? [{ subject: record.subject, kind: record.kind, status: record.status }] : []
+  })
+}
+
+function memories(s: ChatService, assistantId: string, request: z.infer<typeof memoryRead>): ReadData {
+  const { query, ids, offset = 0, memoryScope: scope, exact } = request
+  type Candidate = { id: string; updatedAt: string; score: number; preference?: AssistantMemory; relationship?: true }
   const terms = contextTerms(query)
   const score = (topic: string, body: string) => 2 * ownerTextScore(topic, terms) + ownerTextScore(body, terms)
+  const relationshipOnly = scope === 'open_thread' || scope === 'relationship' && exact
   let candidates: Candidate[]
   if (ids) candidates = [...new Set(ids)].map(id => ({ id, updatedAt: '', score: 0 }))
   else {
-    const prefs = listPersonalPreferences(s, 'confirmed').map(assistantPreferenceView)
+    const prefs = relationshipOnly ? [] : listPersonalPreferences(s, 'confirmed').map(assistantPreferenceView)
     candidates = prefs.map(preference => ({ id: preference.id, updatedAt: preference.updatedAt, preference,
       score: terms.length ? score(preference.topic, [preference.summary, preference.detail, JSON.stringify(preference.payload)].join(' ')) : 0 }))
-    for (const note of confirmedOwnerMemoryIndex(s, terms.length > 0)) {
+    for (const note of relationshipOnly ? [] : confirmedOwnerMemoryIndex(s, terms.length > 0)) {
       candidates.push({ id: String(note.id), updatedAt: String(note.updated_at),
         score: terms.length ? score(String(note.topic), [note.summary, note.detail, note.payload_json].join(' ')) : 0 })
     }
+    const relationship = scope ? relationshipMemoryReadIndex(s, assistantId, scope === 'open_thread') : []
+    for (const record of exact ? exactRelationshipCandidates(relationship, query) : relationship) {
+      candidates.push({ id: record.id, updatedAt: record.updated_at, relationship: true,
+        score: terms.length ? score(record.subject ?? '', record.text ?? '') : 0 })
+    }
     candidates.sort((a,b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id))
-    if (query) {
+    if (query && !exact) {
       const lexical = candidates.filter(candidate => candidate.score > 0).sort((a,b) => b.score - a.score)
       const broad = spreadByRecency(candidates.filter(candidate => candidate.score === 0))
       candidates = interleaveCandidates(lexical, broad, 2)
     }
   }
   let unavailable = false
-  const { records, sources, nextOffset } = candidatePage(candidates.length, offset, index => {
-    const {id, preference} = candidates[index]!
+  const { records, sources, nextOffset } = candidatePage<RelationshipReadRecord | ReturnType<typeof compactMemory>>(candidates.length, offset, index => {
+    const {id, preference, relationship} = candidates[index]!
+    if (relationship || scope && ids) {
+      const record = readRelationshipMemory(s, assistantId, id, scope === 'open_thread')
+      if (record && (!exact || subjectPositions(normalizedMemoryText(query), record.subject).length))
+        return { record, source: { ...source('relationship_memory', record), fingerprint: hash(JSON.stringify(record)) } }
+      if (relationship || relationshipOnly) { unavailable = true; return undefined }
+    }
     const value = preference ? (memoryCurrent(s, preference) ? memoryValue(s, preference, true) : undefined) : memory(s, id, true)
     if (!value) { unavailable = true; return undefined }
     return { record: compactMemory(value), source: { ...source('memory', value), projection: 'memory_full_v2', fingerprint: hash(JSON.stringify(value)) } }
   })
   return { data: { state: 'available', records, limited: nextOffset !== null || records.some(record => 'detailOmitted' in record) || !!ids && unavailable,
-    ...(query || ids ? { selection: 'semantic_candidates' } : {}), offset, nextOffset }, sources }
+    ...(!exact && (query || ids) ? { selection: 'semantic_candidates' } : {}), offset, nextOffset }, sources }
 }
 
 function topicCurrent(s: ChatService, assistantId: string, id: string) {
@@ -645,7 +703,7 @@ function deliveries(s: ChatService, taskId: string, scope: 'personal' | 'lab'): 
 
 function read(s: ChatService, turn: AgentTurn, input: TurnInput, request: OwnerReadRequest): ReadData {
   switch (request.kind) {
-    case 'search_memories': return memories(s, request.query, request.ids, request.offset)
+    case 'search_memories': return memories(s, turn.agentContactId, request)
     case 'search_topics': return topics(s, turn.agentContactId, request.query)
     case 'search_history': return history(s, turn, input, request.query, request.offset)
     case 'search_library': return librarySearch(s, turn, request.query, request.offset)
@@ -697,13 +755,15 @@ export function ownerPreviousReadScope(s: ChatService, group: { id:string; kind:
   const refs=JSON.parse(String(previous.request_json)) as TurnInput
   return (refs.ownerReadReceipts??[]).filter(receipt=>revalidateOwnerRead(s,earlier,refs,receipt)).map(receipt=>({
     kind:receipt.request.kind,...('query' in receipt.request?{query:receipt.request.query}:{}),
+    ...(receipt.request.kind==='search_memories'&&receipt.request.memoryScope?{memoryScope:receipt.request.memoryScope}:{}),
     ids:receipt.sources.filter(source=>source.projection!=='task_candidate_v1').map(source=>source.id).slice(0,8),
   }))
 }
 
-function selectedSource(s: ChatService, turn: AgentTurn, input: TurnInput, ref: OwnerReadSource) {
+function selectedSource(s: ChatService, turn: AgentTurn, input: TurnInput, ref: OwnerReadSource, request: OwnerReadRequest) {
   switch (ref.kind) {
     case 'memory': return memory(s, ref.id, ref.projection === 'memory_full_v2')
+    case 'relationship_memory': return readRelationshipMemory(s, turn.agentContactId, ref.id, request.kind === 'search_memories' && request.memoryScope === 'open_thread')
     case 'topic': return topicCurrent(s, turn.agentContactId, ref.id)
     case 'message': {
       const message = historyMessage(s, turn, input, ref.id)
@@ -752,7 +812,7 @@ export function revalidateOwnerRead(s: ChatService, turn: AgentTurn, input: Turn
     // remain live during historical reads.
     if (receipt.request.kind.startsWith('search_') && receipt.sources.length && receipt.sources.every(ref => !!ref.fingerprint)) {
       return receipt.sources.every(ref => {
-        const value = selectedSource(s, turn, input, ref)
+        const value = selectedSource(s, turn, input, ref, receipt.request)
         return value !== undefined && hash(JSON.stringify(value)) === ref.fingerprint
       })
     }

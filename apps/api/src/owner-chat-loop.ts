@@ -3,7 +3,7 @@ import { ModelReplyText, MODEL_REPLY_TEXT_LIMIT } from '@research-agent-platform
 import type { AgentTurnActivity } from '@research-agent-platform/contracts'
 import { chatInputTokenBound } from './chat-model-input.js'
 import type { ModelCall, ModelInput, ModelResult } from './execution-worker.js'
-import { isOwnerTaskStatusQuery, OwnerReadRequest, ownerReadPageSize, ownerReadProgress, type OwnerReadResult } from './owner-chat-reads.js'
+import { isOwnerTaskStatusQuery, OwnerReadRequest, ownerReadPageSize, ownerReadProgress, relationshipRecallRequest, type OwnerReadResult, type RelationshipReadRecord } from './owner-chat-reads.js'
 import { unquotedOwnerText } from './assistant-workbench-intent.js'
 import { ownerReadCorrections, ownerReadProtocol, ownerReadProtocolOverhead, ownerReadSchema, ownerReadSchemaOverhead, usesNativeOwnerRead } from './owner-chat-protocol.js'
 import { isDatabaseBusy } from './worker-database.js'
@@ -76,6 +76,16 @@ function validAnswer(answer: string) {
     !/^\s*```/u.test(answer) &&
     !rawReadCall.test(answer) &&
     !/[{[]\s*["'](?:kind|request|actions|tool_calls|arguments|name|type|tool|method|(?:search|read)_[a-z_]+)["']\s*:/iu.test(answer)
+}
+
+const comparableQuote = (text: string) => text.normalize('NFC').replace(/\r\n/gu, '\n')
+  .replace(/[“”]/gu, '"').replace(/[‘’]/gu, "'").replace(/。/gu, '.')
+  .replace(/[，！？：；（）]/gu, punctuation => punctuation.normalize('NFKC'))
+
+function verifiedMemoryQuote(answer: string, records: RelationshipReadRecord[]) {
+  const candidate = comparableQuote(answer)
+  const matches = records.filter(record => record.originalQuote && candidate.includes(comparableQuote(record.originalQuote)))
+  return matches.length === 1 ? matches[0]!.originalQuote : null
 }
 
 type TaskCandidate = {scope:string;id:string;title:string;status:string;myTask:boolean;pendingExecution?:boolean;quadrant?:string|null;priorityDueDate?:string|null;myActions?:string[]}
@@ -266,6 +276,7 @@ export async function runOwnerReadLoop(opts: {
   initial: ModelInput; budget: {maxTokens:number;maxSeconds:number}; call: ModelCall; signal: AbortSignal; credential:{apiKey:string};
   taskSearchScope?: OwnerSemanticRoute['taskSearchScope'];
   requiredTaskRead?: boolean;
+  memorySearchScope?: OwnerSemanticRoute['memorySearchScope']; memoryVerbatim?: boolean;
   authorize: ()=>void | Promise<void>; read: (request: z.infer<typeof OwnerReadRequest>, activity: AgentTurnActivity)=>OwnerReadResult | Promise<OwnerReadResult>;
   activity: (activity: AgentTurnActivity)=>void | Promise<void>;
 }): Promise<ModelResult> {
@@ -291,6 +302,19 @@ export async function runOwnerReadLoop(opts: {
     ? new Set(base.currentRequest.messageIds) : undefined
   const currentText = typeof base.currentRequest === 'string' ? base.currentRequest :
     Array.isArray(base.messages) ? base.messages.filter(message => message[1] === 'human' && (currentIds ? currentIds.has(message[0]) : message[0] !== null)).map(message => String(message[3])).join('\n') : ''
+  const memoryRows = () => results.flatMap(({request,data}) => request.kind === 'search_memories' && request.memoryScope
+    ? (data as { records: (RelationshipReadRecord | { recordType?: never })[] }).records : [])
+  const memoryEvidence = () => memoryRows().filter((record): record is RelationshipReadRecord => record.recordType === 'relationship_memory')
+  const chinese = /\p{Script=Han}/u.test(currentText)
+  const noQuote = chinese ? '找不到原句。' : 'I couldn’t find the original wording.'
+  const memoryFallback = () => {
+    const records = memoryEvidence()
+    const exact = results.at(-1)?.request
+    const record = exact?.kind === 'search_memories' && exact.exact && records.length === 1 ? records[0] : undefined
+    const text = opts.memoryVerbatim ? record?.originalQuote : record?.text
+    if (text && validAnswer(text)) return `${chinese ? '查到的记录' : 'Matching record'}\n\n${text}`
+    return opts.memoryVerbatim ? noQuote : chinese ? '这次没有找到能核实问题的记忆记录。' : 'I couldn’t verify the answer from the saved memories.'
+  }
   const taskInventoryRequired = opts.taskSearchScope === 'inventory' ||
     !opts.taskSearchScope && !!opts.requiredTaskRead && (currentWorkInventory.test(currentText) || /(?:我的|我目前|我现在|我还有|目前|当前).{0,12}(?:待办|待执行|未完成)|(?:多少|几[条项个件]).{0,8}(?:待办|任务)/u.test(currentText))
   const routedInventoryQuery = opts.taskSearchScope==='inventory'&&typeof base.suggestedSearchQuery==='string'
@@ -329,6 +353,16 @@ export async function runOwnerReadLoop(opts: {
     return {result}
   }
   try {
+  if (opts.memorySearchScope) {
+    const { kind, memoryScope, exact, semantic } = relationshipRecallRequest(currentText, opts.memorySearchScope,
+      typeof base.suggestedSearchQuery === 'string' ? base.suggestedSearchQuery : undefined)
+    signal.throwIfAborted(); await opts.authorize(); signal.throwIfAborted()
+    errorReason='read_failure'
+    results.push(await opts.read({kind,memoryScope,...exact}, 'memory'))
+    if (!memoryEvidence().length) results.push(await opts.read({kind,memoryScope,...semantic}, 'memory'))
+    if (!memoryRows().length || opts.memoryVerbatim && !memoryEvidence().some(record => record.originalQuote)) return complete(memoryFallback())
+    finalSynthesis=true
+  }
   for(let step=0;step<=maxPagedReads;step++){
     errorReason='authorization_failure'
     signal.throwIfAborted()
@@ -338,7 +372,10 @@ export async function runOwnerReadLoop(opts: {
     const mayExtend=step<maxPagedReads&&results.length<maxPagedReads&&continuesPage(results.at(-1))
     let forceAnswer=finalSynthesis||extraRead&&!mayExtend
     let nativeRead=usesNativeOwnerRead(initial)&&!forceAnswer
-    const protocolSystem=()=>initial.system+'\n'+ownerReadProtocol(initial,forceAnswer)+(correction&&(!forceAnswer||correction!=='invalid_output')?'\n'+ownerReadCorrections[correction]:'')
+    const memoryInstructions = !opts.memorySearchScope ? '' : opts.memoryVerbatim ?
+      '\nUse only readResults from memory management. If an originalQuote answers the request, copy only its exact relevant wording, with no comments. If the requested words are absent or ambiguous, say they could not be found. Never quote text when originalQuote is null.' :
+      '\nUse only the returned saved records. For preferences and habits, use confirmed personal memory. An earlier plan describes what the owner planned at the time of the record. If the records do not answer the question, say so. Do not substitute later chat or recommend a next step.'
+    const protocolSystem=()=>initial.system+'\n'+ownerReadProtocol(initial,forceAnswer)+memoryInstructions+(correction&&(!forceAnswer||correction!=='invalid_output')?'\n'+ownerReadCorrections[correction]:'')
     let system=protocolSystem()
     const renderPrompt=()=>JSON.stringify({...base,...(results.length?{readResults:readProjection(results,selected)}:{})})
     let prompt=renderPrompt()
@@ -371,7 +408,7 @@ export async function runOwnerReadLoop(opts: {
     if(maxTokens<minimumOutput||timeoutMs<=0){
       // No extra call if the conservative prompt bound cannot fit. Never
       // discard usage already spent in an attempt to produce another answer.
-      return incomplete('budget','OUTPUT_LIMIT')
+      return opts.memorySearchScope&&timeoutMs>0 ? complete(memoryFallback()) : incomplete('budget','OUTPUT_LIMIT')
     }
     if(forceAnswer){
       await opts.activity('composing')
@@ -380,13 +417,16 @@ export async function runOwnerReadLoop(opts: {
       if(timeoutMs<=0)return incomplete('budget','OUTPUT_LIMIT')
     }
     const answered=await invoke({...initial,system,prompt,maxTokens,timeoutMs,ownerReadSchema:nativeRead?ownerReadSchema:undefined,
-      ...(forceAnswer&&usesNativeOwnerRead(initial)&&(tightSynthesis||maxTokens<synthesisReserve)?{reasoningEffort:'off' as const}:{})})
+      ...(usesNativeOwnerRead(initial)&&(maxTokens<synthesisReserve||forceAnswer&&(opts.memorySearchScope||tightSynthesis))?{reasoningEffort:'off' as const}:{})})
     if('failure' in answered)return answered.failure
     const {result}=answered
     const parsed=parseOutput(result.text)
     const output=result.finishReason==='tool-calls'&&(!nativeRead||parsed?.kind!=='read')?null:parsed
     const answer=output&&output.kind!=='read'?output.answer.trim():null
     if(answer!==null&&validAnswer(answer)){
+      if (opts.memoryVerbatim) {
+        return complete(verifiedMemoryQuote(answer, memoryEvidence()) ?? noQuote)
+      }
       if(taskReadRequired&&!hasTaskEvidence()){
         if(forceAnswer||corrected)return incomplete('missing_task_read')
         correction='missing_task_read'
@@ -397,6 +437,7 @@ export async function runOwnerReadLoop(opts: {
       const inventoryAnswer = inventory ? authoritativeInventoryAnswer(inventory,answer) : undefined
       return complete(inventoryAnswer ?? approximateTaskAnswer(results) ?? answer)
     }
+    if (opts.memorySearchScope) return complete(memoryFallback())
     const originalRequest=output?.kind==='read'?output.request:null
     // The server can supply a small semantic candidate page on the first
     // specific search, saving a second tool declaration and model round.

@@ -1,5 +1,5 @@
 Use literal kind, listed fields and exact IDs.
-search_memories(query,ids?,offset?): confirmed memories; ids select exact records.
+search_memories(query,ids?,offset?,memoryScope?): confirmed memories by default. Scope relationship includes saved experiences/decisions/intentions. Scope open_thread only searches active 待接着聊. ids select exact records. originalQuote is verified original wording when present.
 search_topics(query): topic index. read_topic(id): topic and entries.
 search_history(query,offset?): private messages or exact excerpts. search_library(query,offset?): bound excerpts with filenames and page citations.
 Paginate with nextOffset and the same query and IDs.

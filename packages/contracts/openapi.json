@@ -83181,6 +83181,11 @@
                                         }
                                       ]
                                     },
+                                    "budgetReason": {
+                                      "description": "The provider reported reaching its output token limit. Available to the requester through chatTurn, chatTurnLive, and chatTranscriptSync with X-AcceptCat-Chat-Budget: reason-v1.",
+                                      "type": "string",
+                                      "const": "output_limit"
+                                    },
                                     "availability": {
                                       "type": "object",
                                       "properties": {
@@ -96098,6 +96103,11 @@
                                     }
                                   ]
                                 },
+                                "budgetReason": {
+                                  "description": "The provider reported reaching its output token limit. Available to the requester through chatTurn, chatTurnLive, and chatTranscriptSync with X-AcceptCat-Chat-Budget: reason-v1.",
+                                  "type": "string",
+                                  "const": "output_limit"
+                                },
                                 "availability": {
                                   "type": "object",
                                   "properties": {
@@ -96974,6 +96984,11 @@
                                     "type": "null"
                                   }
                                 ]
+                              },
+                              "budgetReason": {
+                                "description": "The provider reported reaching its output token limit. Available to the requester through chatTurn, chatTurnLive, and chatTranscriptSync with X-AcceptCat-Chat-Budget: reason-v1.",
+                                "type": "string",
+                                "const": "output_limit"
                               },
                               "availability": {
                                 "type": "object",
@@ -98486,6 +98501,11 @@
                                     }
                                   ]
                                 },
+                                "budgetReason": {
+                                  "description": "The provider reported reaching its output token limit. Available to the requester through chatTurn, chatTurnLive, and chatTranscriptSync with X-AcceptCat-Chat-Budget: reason-v1.",
+                                  "type": "string",
+                                  "const": "output_limit"
+                                },
                                 "availability": {
                                   "type": "object",
                                   "properties": {
@@ -99852,6 +99872,11 @@
                                     }
                                   ]
                                 },
+                                "budgetReason": {
+                                  "description": "The provider reported reaching its output token limit. Available to the requester through chatTurn, chatTurnLive, and chatTranscriptSync with X-AcceptCat-Chat-Budget: reason-v1.",
+                                  "type": "string",
+                                  "const": "output_limit"
+                                },
                                 "availability": {
                                   "type": "object",
                                   "properties": {
@@ -100922,6 +100947,11 @@
                               "type": "null"
                             }
                           ]
+                        },
+                        "budgetReason": {
+                          "description": "The provider reported reaching its output token limit. Available to the requester through chatTurn, chatTurnLive, and chatTranscriptSync with X-AcceptCat-Chat-Budget: reason-v1.",
+                          "type": "string",
+                          "const": "output_limit"
                         },
                         "availability": {
                           "type": "object",
@@ -102280,6 +102310,11 @@
                                 }
                               ]
                             },
+                            "budgetReason": {
+                              "description": "The provider reported reaching its output token limit. Available to the requester through chatTurn, chatTurnLive, and chatTranscriptSync with X-AcceptCat-Chat-Budget: reason-v1.",
+                              "type": "string",
+                              "const": "output_limit"
+                            },
                             "availability": {
                               "type": "object",
                               "properties": {
@@ -103508,6 +103543,11 @@
                             }
                           ]
                         },
+                        "budgetReason": {
+                          "description": "The provider reported reaching its output token limit. Available to the requester through chatTurn, chatTurnLive, and chatTranscriptSync with X-AcceptCat-Chat-Budget: reason-v1.",
+                          "type": "string",
+                          "const": "output_limit"
+                        },
                         "availability": {
                           "type": "object",
                           "properties": {
@@ -104641,6 +104681,11 @@
                               "type": "null"
                             }
                           ]
+                        },
+                        "budgetReason": {
+                          "description": "The provider reported reaching its output token limit. Available to the requester through chatTurn, chatTurnLive, and chatTranscriptSync with X-AcceptCat-Chat-Budget: reason-v1.",
+                          "type": "string",
+                          "const": "output_limit"
                         },
                         "availability": {
                           "type": "object",

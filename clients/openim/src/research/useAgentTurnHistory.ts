@@ -22,11 +22,11 @@ export function useAgentTurnHistory(
   connectionState: string,
 ) {
   const scope = JSON.stringify([generation, imID, conversationId, selfUserID, peerUserID]);
-  const indexed = useRef<{ scope: string; ids: Set<string>; placements: Map<string, TurnPlacement & { version: number }> }>({
-    scope, ids: new Set(), placements: new Map(),
+  const indexed = useRef<{ scope: string; ids: Set<string>; resolved: Set<string>; placements: Map<string, TurnPlacement & { version: number }> }>({
+    scope, ids: new Set(), resolved: new Set(), placements: new Map(),
   });
   if (indexed.current.scope !== scope)
-    indexed.current = { scope, ids: new Set(), placements: new Map() };
+    indexed.current = { scope, ids: new Set(), resolved: new Set(), placements: new Map() };
   const [, setUpdate] = useState(0);
   useEffect(() => {
     if (!conversationId || !peerUserID || !selfUserID) return;
@@ -49,6 +49,7 @@ export function useAgentTurnHistory(
             const snapshot = await readChatMessage(conversationId, pointer.messageId,
               pointer.sequence, controller.signal);
             if (!current()) return;
+            index.resolved.add(pointer.messageId);
             if (snapshot.fact.turnId && !snapshot.details?.withdrawn) {
               const turn = snapshot.turns?.find(turn => turn.id === snapshot.fact.turnId) ||
                 (await readChatTurn(conversationId, snapshot.fact.turnId)).data;
@@ -73,11 +74,14 @@ export function useAgentTurnHistory(
             // update can retry indexing without replacing SDK rows.
           }
         }));
-        if (current()) setUpdate(value => value + 1);
+        if (current()) {
+          index.resolved = new Set(index.resolved);
+          setUpdate(value => value + 1);
+        }
       }
     })();
     return () => controller.abort();
   }, [scope, messages, conversationId, peerUserID, selfUserID, generation, imID, connectionState]);
   // Keep a fresh reference when the index updates so the projection rerenders.
-  return { placements: [...indexed.current.placements.values()] };
+  return { placements: [...indexed.current.placements.values()], resolvedMessageIds: indexed.current.resolved };
 }

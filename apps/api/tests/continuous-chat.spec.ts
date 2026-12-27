@@ -10,6 +10,7 @@ import {openDatabase,migrate} from '../src/database.js'
 import {createServer} from '../src/server.js'
 import {masterAvailable} from '../src/lab-ai-settings.js'
 import {ChatWorker,reconcileChat} from '../src/chat-worker.js'
+import {chatInputTokenBound} from '../src/chat-model-input.js'
 import {canonicalAgentRole} from '../src/agent-roles.js'
 import {TopicCuratorWorker} from '../src/topic-curator-worker.js'
 import {extendContinuous,startContinuous} from '../src/continuous-chat.js'
@@ -20,7 +21,7 @@ import {DatabaseSync} from 'node:sqlite'
 import {ChatService} from '../src/chat.js'
 import {serviceFor} from '../src/execution-worker.js'
 import {completePersonalTodo} from '../src/workspace.js'
-import {parseOwnerSemanticRoute} from '../src/owner-semantic-route.js'
+import {authorizeMemoryQuote,parseOwnerSemanticRoute} from '../src/owner-semantic-route.js'
 
 const clean:(()=>unknown|Promise<unknown>)[]=[]
 afterEach(async()=>{for(const fn of clean.splice(0).reverse())await fn()})
@@ -29,7 +30,7 @@ const profile={displayName:'研究助手',introduction:'讨论提供的研究文
 // Verbatim strict persisted turn shape from pre-creation0.14, also accepted by
 // deployed0.18. This is independent of the new optional progress contract.
 const LegacyTurn=z.strictObject({id:Id,conversationId:Id,inputMessageId:Id,agentContactId:Id,status:z.enum(['queued','running','waiting_input','succeeded','unavailable','failed','interrupted','cancelled']),failure:z.enum(['MODEL_UNAVAILABLE','INVALID_MODEL_OUTPUT','MODEL_FAILED','LEASE_EXPIRED_USAGE_UNCERTAIN','AUTHORITY_CHANGED','INPUT_CHANGED','BUDGET_EXCEEDED']).nullable(),availability:ChatAvailability,outputMessageId:Id.nullable(),usage:ModelUsage.nullable(),budget:Budget,remainingBudget:Budget.nullable(),allowedActions:z.array(z.enum(['cancel','retry'])).max(2),version:Version,createdAt:Instant,updatedAt:Instant})
-async function setup({ownerPrompt=false,desktopFiles=false}={}){
+async function setup({ownerPrompt=false,desktopFiles=false,provider='deepseek'}:{ownerPrompt?:boolean;desktopFiles?:boolean;provider?:NonNullable<ModelInput['provider']>}={}){
  const dir=mkdtempSync(join(tmpdir(),'rap-continuous-'));clean.push(()=>rmSync(dir,{recursive:true,force:true}))
  // Match the real credential guard on POSIX as well as Windows. A default
  // write is0644 under Linux umask022, correctly rejected as world-readable.
@@ -39,8 +40,8 @@ async function setup({ownerPrompt=false,desktopFiles=false}={}){
  mkdirSync(config.blobRoot);const db=openDatabase(config.databasePath,true);migrate(db);clean.push(()=>db.close())
  let app=createServer(config),url=await app.listen({host:'127.0.0.1',port:0});clean.push(()=>app.close())
  const actors:{cookie:string;csrf:string;id:string;username:string}[]=[]
- const call=async(name:RouteName,body:unknown=null,id?:string,actor=0,key:string=randomUUID(),query?:URLSearchParams,messageId?:string,activity=false,longText=false)=>{
-  const route=routes[name],response=await fetch(url+route.path.replace('{id}',id??'').replace('{messageId}',messageId??'')+(query?`?${query}`:''),{method:route.method,headers:{origin:config.origin,'content-type':'application/json','idempotency-key':key,...(activity?{'x-acceptcat-agent-progress':'activity-v1'}:{}),...(longText?{'x-acceptcat-chat-text':'long-v1'}:{}),...(desktopFiles?{'x-acceptcat-file-delegation':'files-v1'}:{}),...(actors[actor]?{cookie:actors[actor]!.cookie,'x-csrf-token':actors[actor]!.csrf}:{})},...(route.method==='GET'?{}:{body:JSON.stringify(body)})})
+ const call=async(name:RouteName,body:unknown=null,id?:string,actor=0,key:string=randomUUID(),query?:URLSearchParams,messageId?:string,activity=false,longText=false,budgetReason=false)=>{
+  const route=routes[name],response=await fetch(url+route.path.replace('{id}',id??'').replace('{messageId}',messageId??'')+(query?`?${query}`:''),{method:route.method,headers:{origin:config.origin,'content-type':'application/json','idempotency-key':key,...(activity?{'x-acceptcat-agent-progress':'activity-v1'}:{}),...(longText?{'x-acceptcat-chat-text':'long-v1'}:{}),...(budgetReason?{'x-acceptcat-chat-budget':'reason-v1'}:{}),...(desktopFiles?{'x-acceptcat-file-delegation':'files-v1'}:{}),...(actors[actor]?{cookie:actors[actor]!.cookie,'x-csrf-token':actors[actor]!.csrf}:{})},...(route.method==='GET'?{}:{body:JSON.stringify(body)})})
   return {status:response.status,value:await response.json() as any,cookie:response.headers.get('set-cookie')?.split(';')[0]??''}
  }
  const password='12345678'
@@ -57,7 +58,7 @@ async function setup({ownerPrompt=false,desktopFiles=false}={}){
   const username=`continuous_${randomUUID().slice(0,8)}`
   expect((await call('register',{username,password,displayName:`连续聊天者${actor}`},undefined,actor)).status).toBe(201)
   await login(username)
-  const model=await call('createPersonalModel',{name:'合成模型',provider:'deepseek',model:'deepseek-flash',apiKey:'synthetic-no-live-key',enabled:true},undefined,actor)
+  const model=await call('createPersonalModel',{name:'合成模型',provider,model:provider==='deepseek'?'deepseek-flash':'synthetic-chat-model',apiKey:'synthetic-no-live-key',enabled:true},undefined,actor)
   expect(model.status,JSON.stringify(model.value)).toBe(201)
  }
  const own=(await call('personalConversation',{})).value.data
@@ -77,6 +78,96 @@ function captureChatLogs() {
 }
 
 describe('semantic owner routing', {timeout: 20000}, () => {
+ it('streams a long plain answer before completion within the turn budget shared with classification',async()=>{
+  const s=await setup({ownerPrompt:true,desktopFiles:true})
+  const sent=await s.send('请用 1800 字介绍海洋环流。')
+  const routeUsage={inputTokens:1240,outputTokens:40,elapsedMs:1500}
+  const answerUsage={inputTokens:1766,outputTokens:4101,elapsedMs:31900}
+  const start='海洋环流从风和密度差两方面理解。\n\n'
+  const middle='表层风推动海水，温度与盐度影响密度。'.repeat(100)
+  const end='\n\n两种驱动力共同塑造全球海洋的热量输送。'
+  const answer=start+middle+end
+  const route:ModelCall=async(_input,_signal,_credential,onDelta)=>{
+   expect(onDelta).toBeUndefined()
+   return result('{"kind":"chat","relevantDialogueIds":[],"relevantMemoryIds":[]}',routeUsage)
+  }
+  const model:ModelCall=async(input,_signal,_credential,onDelta)=>{
+   expect(input.reasoningEffort).toBe('off')
+   expect(input.maxTokens).toBe(sent.turn.budget.maxTokens-routeUsage.inputTokens-routeUsage.outputTokens-chatInputTokenBound(input.system,input.prompt))
+   expect(input.maxTokens).toBeGreaterThanOrEqual(answerUsage.outputTokens)
+   expect(input.timeoutMs).toBeLessThan(sent.turn.budget.maxSeconds*1000)
+   expect(onDelta).toBeDefined()
+   onDelta?.(start)
+   await vi.waitFor(async()=>expect(await s.progress(sent.turn.id)).toMatchObject({phase:'streaming',text:start,finalMessageId:null}))
+   onDelta?.(middle)
+   await vi.waitFor(async()=>expect(await s.progress(sent.turn.id)).toMatchObject({phase:'streaming',text:start+middle,finalMessageId:null}))
+   return result(answer,{...answerUsage,finishReason:'stop'})
+  }
+  expect(await new ChatWorker(s.db,s.config,model,undefined,()=>Date.now()+10000,undefined,route).tick()).toBe(true)
+  expect(await s.turn(sent.turn.id)).toMatchObject({status:'succeeded',budget:{maxTokens:16000,maxSeconds:90},
+   usage:{inputTokens:3006,outputTokens:4141,elapsedMs:33400}})
+  expect(await s.progress(sent.turn.id)).toMatchObject({phase:'final',text:answer,finalMessageId:expect.any(String)})
+  expect(s.count('chat_attempts')).toBe(1)
+ })
+
+ it.each(['qwen','doubao'] as const)('keeps the plain reply allowance for %s',async provider=>{
+  const s=await setup({ownerPrompt:true,provider}), sent=await s.send('介绍一下海洋环流。')
+  await s.tick(async input=>{
+   expect(input.provider).toBe(provider)
+   expect(input.maxTokens).toBe(4096)
+   expect(input.reasoningEffort).toBeUndefined()
+   return result('风与海水密度差都能推动海洋环流。')
+  })
+  expect(await s.turn(sent.turn.id)).toMatchObject({status:'succeeded'})
+ })
+
+ it('projects a confirmed output limit only in opted-in requester reads',async()=>{
+  const s=await setup({ownerPrompt:true}), sent=await s.send('写一篇合成综述。')
+  const diagnostic=result('',{failure:'OUTPUT_LIMIT',finishReason:'max-tokens'})
+  await s.tick(async()=>diagnostic)
+  const legacy=await s.turn(sent.turn.id)
+  expect(legacy).toMatchObject({status:'failed',failure:'BUDGET_EXCEEDED'})
+  expect(LegacyTurn.safeParse(legacy).success).toBe(true)
+  const read=async(name:'chatTurn'|'chatTurnLive',id=sent.turn.id,actor=0)=>(await s.call(name,null,id,actor,undefined,undefined,undefined,false,false,true))
+  expect((await read('chatTurn')).value.data.budgetReason).toBe('output_limit')
+  expect((await read('chatTurnLive')).value.data.turn.budgetReason).toBe('output_limit')
+  expect((await s.call('chatTurnLive',null,sent.turn.id)).value.data.turn).not.toHaveProperty('budgetReason')
+  expect((await read('chatTurn',sent.turn.id,1)).status).toBe(404)
+  const transcript=async(revision:string|null,budgetReason:boolean)=>{
+   const query=new URLSearchParams({known:JSON.stringify([{messageId:sent.message.id,revision}])})
+   return (await s.call('chatTranscriptSync',null,sent.turn.conversationId,0,undefined,query,undefined,false,false,budgetReason)).value.data.changes
+  }
+  const [before]=await transcript(null,false)
+  expect(before.turns[0]).not.toHaveProperty('budgetReason')
+  const [after]=await transcript(before.revision,true)
+  expect(after.turns[0].budgetReason).toBe('output_limit')
+  expect(after.revision).not.toBe(before.revision)
+  expect(await transcript(before.revision,false)).toEqual([])
+  expect(await transcript(after.revision,true)).toEqual([])
+  const unknown=await s.send('写另一篇合成综述。')
+  await s.tick(async()=>result('',{failure:'OUTPUT_LIMIT'}))
+  expect((await read('chatTurn',unknown.turn.id)).value.data).toMatchObject({status:'failed',failure:'BUDGET_EXCEEDED'})
+  expect((await read('chatTurn',unknown.turn.id)).value.data).not.toHaveProperty('budgetReason')
+ })
+
+ it('reports a provider-confirmed owner read output limit and keeps local allowance failures generic',async()=>{
+  const s=await setup({ownerPrompt:true,desktopFiles:true})
+  const route:ModelCall=async()=>result('{"kind":"read","taskSearchScope":"inventory"}')
+  for(const overAllowance of [false,true]){
+   const sent=await s.send('我目前有什么待办？')
+   const model:ModelCall=async(input,_signal,_credential,onDelta)=>{
+    expect(input.ownerReadSchema).toBeDefined()
+    expect(onDelta).toBeUndefined()
+    return result('',{failure:'OUTPUT_LIMIT',finishReason:'max-tokens',outputTokens:input.maxTokens+Number(overAllowance)})
+   }
+   expect(await new ChatWorker(s.db,s.config,model,undefined,()=>Date.now()+10000,undefined,route).tick()).toBe(true)
+   const turn=(await s.call('chatTurnLive',null,sent.turn.id,0,undefined,undefined,undefined,false,false,true)).value.data.turn
+   expect(turn).toMatchObject({status:'failed',failure:'BUDGET_EXCEEDED',outputMessageId:null})
+   if(overAllowance)expect(turn).not.toHaveProperty('budgetReason')
+   else expect(turn.budgetReason).toBe('output_limit')
+  }
+ })
+
  it('uses semantic selection of a distant private memory and reacquires read evidence on an elliptical follow-up',async()=>{
   const s=await setup({ownerPrompt:true})
   const saved=await s.call('createPersonalMemory',{topic:'饮食禁忌',content:'对甲壳类过敏 ARCHIVED_FACT',scope:'topic'})
@@ -126,11 +217,96 @@ describe('semantic owner routing', {timeout: 20000}, () => {
   expect(await new ChatWorker(s.db,s.config,chat,undefined,()=>Date.now()+10000,undefined,switchRoute).tick()).toBe(true)
   expect(await s.turn(switched.turn.id)).toMatchObject({status:'succeeded'})
  })
+ it('answers a recorded intention from memory management without later chat or task evidence',{timeout:60000},async()=>{
+  const s=await setup({ownerPrompt:true})
+  const subject='打样清单 A052', quote=`${subject}的下一步是核对封套尺寸。`
+  const original=await s.send(quote)
+  await s.tick(async()=>result('已了解。'))
+  const curator=new TopicCuratorWorker(s.db,s.config,Date.now,async()=>result(JSON.stringify({action:'no_change',relationship:{
+   remember:[{kind:'open_thread',subject,quote,messageId:original.message.id}],
+  }})))
+  expect(await curator.tick()).toBe(true)
+  const [record]=(await s.call('assistantRelationshipMemories')).value.data
+  expect(record).toMatchObject({subject,text:quote,kind:'open_thread',status:'active'})
+  await s.send(`${subject}的封套尺寸已经核对。`)
+  await s.tick(async()=>result('然后可以让装订厂出样。'))
+  const requested=await s.send(`翻一下我以前记的${subject}，当时写的下一步是什么？`)
+  const classify:ModelCall=async input=>{
+   expect(JSON.parse(input.prompt).relationshipMemories).toContainEqual({subject,kind:'open_thread',status:'active'})
+   return result(JSON.stringify({kind:'read',memorySearchScope:'relationship',query:subject}))
+  }
+  const synthesize:ModelCall=async input=>{
+   expect(input.prompt).toContain(quote)
+   expect(input.prompt).not.toMatch(/已经核对|装订厂出样/)
+   expect(input.ownerReadSchema).toBeUndefined()
+   return result('当时记的是核对封套尺寸。')
+  }
+  expect(await new ChatWorker(s.db,s.config,synthesize,undefined,()=>Date.now()+10000,undefined,classify).tick()).toBe(true)
+  const turn=await s.turn(requested.turn.id)
+  expect(turn).toMatchObject({status:'succeeded',failure:null})
+  expect((await s.call('chatMessages',null,s.own.conversation.id)).value.data).toContainEqual(expect.objectContaining({id:turn.outputMessageId,text:'当时记的是核对封套尺寸。'}))
+  const metadata=JSON.parse(String(s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(turn.id)!.request_json))
+  expect(metadata.ownerReadReceipts).toEqual([expect.objectContaining({request:expect.objectContaining({kind:'search_memories',memoryScope:'relationship'}),
+   sources:[expect.objectContaining({kind:'relationship_memory',id:record.id})]})])
+  const sizeFact=await s.send(`请查${subject}记录里的最终厚度和编号。`)
+  const misclassifiedQuote:ModelCall=async()=>result(JSON.stringify({kind:'read',memorySearchScope:'relationship',query:subject,
+   memoryVerbatim:true,quoteInstructionEvidence:'逐字引用原话'}))
+  const sizeAnswer='记录只提到要核对封套尺寸，里面没有最终厚度或编号。'
+  const answerSize:ModelCall=async input=>{
+   expect(input.system).not.toContain('copy only its exact')
+   return result(sizeAnswer)
+  }
+  expect(await new ChatWorker(s.db,s.config,answerSize,undefined,()=>Date.now()+10000,undefined,misclassifiedQuote).tick()).toBe(true)
+  const sizeTurn=await s.turn(sizeFact.turn.id)
+  expect((await s.call('chatMessages',null,s.own.conversation.id)).value.data).toContainEqual(expect.objectContaining({id:sizeTurn.outputMessageId,text:sizeAnswer}))
+ })
+ it('verifies exact open-thread quotes and degrades malformed or ungrounded output safely',{timeout:60000},async()=>{
+  const s=await setup({ownerPrompt:true})
+  const subject='标签回执 K031', quote=`${subject}的下一步是测量标签宽度。`
+  const original=await s.send(quote)
+  await s.tick(async()=>result('已了解。'))
+  const id=randomUUID(), at=new Date().toISOString(), expiresAt=new Date(Date.now()+86_400_000).toISOString()
+  s.db.prepare(`INSERT INTO assistant_relationship_memories(id,owner_id,assistant_id,conversation_id,message_id,kind,subject,text,status,proactive,version,created_at,updated_at,expires_at)
+    VALUES (?,?,?,?,?,'open_thread',?,?,'active',0,1,?,?,?)`)
+   .run(id,s.actors[0]!.id,s.own.agent.id,s.own.conversation.id,original.message.id,subject,quote,at,at,expiresAt)
+  const ask=async (modelText:string, expectedText:string, classification=result(JSON.stringify({kind:'read',taskSearchScope:'specific',query:subject})))=>{
+   const request=await s.send(`只查记忆管理里「待接着聊」的${subject}，逐字引用原话。`)
+   const worker=new ChatWorker(s.db,s.config,async()=>result(modelText),undefined,()=>Date.now()+10000,undefined,async()=>classification)
+   expect(await worker.tick()).toBe(true)
+   const turn=await s.turn(request.turn.id)
+   expect(turn).toMatchObject({status:'succeeded',failure:null})
+   expect((await s.call('chatMessages',null,s.own.conversation.id)).value.data).toContainEqual(expect.objectContaining({id:turn.outputMessageId,text:expectedText}))
+   return turn.outputMessageId
+  }
+  const answer=await ask(`原话是“${quote.replace('。','.')}”\n\n这是记忆管理中的记录。`,quote)
+  await ask('{malformed',`查到的记录\n\n${quote}`,result('{malformed'))
+  await ask('下一步是把标签交给供应商。','找不到原句。')
+  await ask('测量标签宽度','找不到原句。')
+  expect((await s.call('updateAssistantRelationshipMemory',{expectedVersion:1,operation:'edit',subject,text:'更新后的说明。'},id)).status).toBe(200)
+  await ask(quote,'找不到原句。')
+  expect((await s.call('chatMessages',null,s.own.conversation.id)).value.data).toContainEqual(expect.objectContaining({id:answer,text:'这条回复所用的记录已变化，可重新查询。'}))
+ })
  it('requires an identifying query before marking a task read specific',()=>{
   expect(parseOwnerSemanticRoute(result(JSON.stringify({kind:'read',taskSearchScope:'specific'})),[])).toEqual({kind:'read'})
   expect(parseOwnerSemanticRoute(result(JSON.stringify({kind:'read',query:'  合成文档  ',taskSearchScope:'specific'})),[])).toEqual({kind:'read',query:'合成文档',taskSearchScope:'specific'})
   expect(parseOwnerSemanticRoute(result(JSON.stringify({kind:'read',taskSearchScope:'inventory'})),[])).toEqual({kind:'read',taskSearchScope:'inventory'})
   expect(parseOwnerSemanticRoute(result(JSON.stringify({kind:'read',query:'合成文档'})),[])).toEqual({kind:'read',query:'合成文档'})
+ })
+ it('only authorizes verbatim output from an explicit quote instruction in the current owner text',()=>{
+  const current='查标签回执，逐字引用我最初写的计划。'
+  const classified=(quoteInstructionEvidence:string)=>parseOwnerSemanticRoute(result(JSON.stringify({kind:'read',memorySearchScope:'relationship',
+   memoryVerbatim:true,quoteInstructionEvidence})),[])!
+  for(const alleged of ['逐字引用原话','我最初写的计划']){
+   const route=classified(alleged)
+   authorizeMemoryQuote(route,current)
+   expect(route.memoryVerbatim).toBeUndefined()
+  }
+  const allowed=classified('逐字引用我最初写的计划')
+  authorizeMemoryQuote(allowed,current)
+  expect(allowed.memoryVerbatim).toBe(true)
+  const askedForFacts=classified('找不到原句')
+  authorizeMemoryQuote(askedForFacts,'记录里写了哪种颜色？找不到原句就写颜色。')
+  expect(askedForFacts.memoryVerbatim).toBeUndefined()
  })
  it('classifies a natural request first and accounts for both model calls in one attempt', async () => {
   const s = await setup({ownerPrompt:true})
@@ -842,7 +1018,7 @@ describe('continuous local chat: actual HTTP/SQLite, synthetic ModelCall only',{
    for (const key of ['projectEntrySources','taskState','fileRead','fileExcerpts','pageContext','workbenchRequest','selectedSkill']) {
     expect(payload).not.toHaveProperty(key)
    }
-   expect(input.maxTokens).toBe(4096)
+   expect(input.maxTokens).toBe(sent.turn.budget.maxTokens-chatInputTokenBound(input.system,input.prompt))
    return result(reply)
   })).toBe(true)
   const turn=await s.turn(sent.turn.id)
