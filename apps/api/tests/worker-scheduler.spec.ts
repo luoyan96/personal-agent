@@ -6,6 +6,7 @@ import { expect, it, vi } from 'vitest'
 import { provisionTestAccounts } from '../src/auth.js'
 import { ChatService } from '../src/chat.js'
 import { ChatWorker } from '../src/chat-worker.js'
+import { readConfig } from '../src/config.js'
 import { seed, transaction } from '../src/database.js'
 import { serviceFor, type ModelInput, type ModelResult } from '../src/execution-worker.js'
 import { runPersonalModel } from '../src/personal-models.js'
@@ -101,7 +102,7 @@ it('serves another account while a slow chat is running, and never overlaps an o
   const controller = new AbortController()
   const tick = vi.fn(() => worker.tick(true))
   const turn = async (id: string) => (await f.call('chatTurn', null, { id })).value.data
-  const running = runWorkerStages({ ...idleStages(), chat: tick, chatIndependent: tick }, controller, { idleDelayMs: 20 })
+  const running = runWorkerStages({ ...idleStages(), chat: tick }, controller, { idleDelayMs: 20, chatConcurrency: 2 })
   try {
     await vi.waitFor(() => expect(b.call('chatTurn', null, other.turn.id).data.status).toBe('succeeded'))
     expect(await turn(first.turn.id)).toMatchObject({ status: 'running' })
@@ -184,14 +185,13 @@ it('runs a single maintenance pass in the previous foreground order and waits fo
     invitation: record('invitation'), reminder: record('reminder'),
     greeting: record('greeting'), project: record('project'), chat: record('chat'),
     execution: record('execution'), push: record('push'), im: record('im'), feedback: record('feedback'),
-    chatIndependent: record('chatIndependent'),
   }
   let exited = false
-  const running = runWorkerStages(stages, controller, { once: true }).then(() => { exited = true })
+  const running = runWorkerStages(stages, controller, { once: true, chatConcurrency: 3 }).then(() => { exited = true })
   try {
     await vi.waitFor(() => expect(stages.feedback).toHaveBeenCalledTimes(1))
     expect(order).toEqual(['invitation', 'reminder', 'greeting', 'project', 'chat', 'execution', 'push', 'im', 'feedback'])
-    for (const [name, stage] of Object.entries(stages)) expect(stage).toHaveBeenCalledTimes(name === 'chatIndependent' ? 0 : 1)
+    for (const stage of Object.values(stages)) expect(stage).toHaveBeenCalledTimes(1)
     expect(controller.signal.aborted).toBe(true)
     expect(exited).toBe(false)
   } finally {
@@ -199,7 +199,7 @@ it('runs a single maintenance pass in the previous foreground order and waits fo
     await running
   }
   expect(exited).toBe(true)
-  for (const [name, stage] of Object.entries(stages)) expect(stage).toHaveBeenCalledTimes(name === 'chatIndependent' ? 0 : 1)
+  for (const stage of Object.values(stages)) expect(stage).toHaveBeenCalledTimes(1)
 })
 
 it('backs off empty and busy stages, skips an unconfigured push stage, and releases idle timers on stop', async () => {
@@ -268,25 +268,32 @@ it('handles a rejected background stage in the single-pass path and drains the r
   expect(failure).toHaveBeenCalledExactlyOnceWith(error)
 })
 
-it('drains both chat lanes on shutdown without starting another tick', async () => {
-  const first = deferred<boolean>(), second = deferred<boolean>()
+it('starts the configured number of chat lanes and drains each on shutdown', async () => {
+  const config = readConfig({ CHAT_WORKER_CONCURRENCY: '3' })
+  const jobs = Array.from({ length: config.chatWorkerConcurrency }, () => deferred<boolean>())
   const controller = new AbortController()
-  const stages = { ...idleStages(), chat: vi.fn(() => first.promise), chatIndependent: vi.fn(() => second.promise) }
+  let index = 0
+  const stages = { ...idleStages(), chat: vi.fn(() => jobs[index++]!.promise) }
   let exited = false
-  const running = runWorkerStages(stages, controller, { idleDelayMs: 20 }).then(() => { exited = true })
+  const running = runWorkerStages(stages, controller, { idleDelayMs: 20, chatConcurrency: config.chatWorkerConcurrency }).then(() => { exited = true })
   try {
-    expect(stages.chat).toHaveBeenCalledTimes(1)
-    expect(stages.chatIndependent).toHaveBeenCalledTimes(1)
+    expect(stages.chat).toHaveBeenCalledTimes(3)
     controller.abort()
-    first.resolve(true)
+    jobs[0]!.resolve(true)
     await delay(30)
     expect(exited).toBe(false)
   } finally {
     controller.abort()
-    first.resolve(true)
-    second.resolve(true)
+    for (const job of jobs) job.resolve(true)
     await running
   }
-  expect(stages.chat).toHaveBeenCalledTimes(1)
-  expect(stages.chatIndependent).toHaveBeenCalledTimes(1)
+  expect(stages.chat).toHaveBeenCalledTimes(3)
+})
+
+it('defaults to two chat lanes and rejects invalid concurrency', () => {
+  expect(readConfig({}).chatWorkerConcurrency).toBe(2)
+  expect(readConfig({ CHAT_WORKER_CONCURRENCY: '1' }).chatWorkerConcurrency).toBe(1)
+  expect(readConfig({ CHAT_WORKER_CONCURRENCY: '8' }).chatWorkerConcurrency).toBe(8)
+  for (const value of ['0', '-1', '9', '1.5', 'NaN', ''])
+    expect(() => readConfig({ CHAT_WORKER_CONCURRENCY: value })).toThrow('CHAT_WORKER_CONCURRENCY')
 })

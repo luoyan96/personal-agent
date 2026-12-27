@@ -3,21 +3,27 @@ import { ModelReplyText, MODEL_REPLY_TEXT_LIMIT } from '@research-agent-platform
 import type { AgentTurnActivity } from '@research-agent-platform/contracts'
 import { chatInputTokenBound } from './chat-model-input.js'
 import type { ModelCall, ModelInput, ModelResult } from './execution-worker.js'
-import { isOwnerTaskStatusQuery, OwnerReadRequest, ownerReadProgress, type OwnerReadResult } from './owner-chat-reads.js'
+import { isOwnerTaskStatusQuery, OwnerReadRequest, ownerReadPageSize, ownerReadProgress, type OwnerReadResult } from './owner-chat-reads.js'
 import { unquotedOwnerText } from './assistant-workbench-intent.js'
 import { ownerReadCorrections, ownerReadProtocol, ownerReadProtocolOverhead, ownerReadSchema, ownerReadSchemaOverhead, usesNativeOwnerRead } from './owner-chat-protocol.js'
 import { isDatabaseBusy } from './worker-database.js'
 import type { OwnerSemanticRoute } from './owner-semantic-route.js'
+import { PERSONAL_ASSISTANT_PROMPTS } from './generated/personal-assistant-prompts.js'
 
 export { ownerReadProtocolOverhead } from './owner-chat-protocol.js'
 
 const maxReads = 3
 const maxCalls = maxReads + 1
+const maxPagedReads = 6
 const minimumOutput = 128
 const synthesisReserve = 1200
+const inventoryRowBytes = 430
+const inventoryPageFramingBytes = 320
 const readOutput = z.strictObject({ kind: z.literal('read'), request: OwnerReadRequest })
 const answerOutput = z.strictObject({ kind: z.literal('answer'), answer: ModelReplyText })
+const taskSelectionOutput = z.array(z.number().int().nonnegative()).max(20)
 const currentWorkInventory = /我(?:目前|现在|当前)?(?:还)?有(?:什么|哪些)(?:需要(?:执行|处理|完成)的?)?(?:个人)?(?:任务|待办)/u
+const normalizedQuery = (text:string) => text.normalize('NFKC').trim().toLocaleLowerCase()
 const callNames = ['owner_read', ...OwnerReadRequest.options.map(option => option.shape.kind.value)]
 const rawReadCall = new RegExp(`\\b(?:${callNames.join('|')})\\s*\\(\\s*(?:[{'\"]|(?:kind|id|query|scope)\\s*[=:])`, 'iu')
 
@@ -72,12 +78,17 @@ function validAnswer(answer: string) {
     !/[{[]\s*["'](?:kind|request|actions|tool_calls|arguments|name|type|tool|method|(?:search|read)_[a-z_]+)["']\s*:/iu.test(answer)
 }
 
-function readProjection(results: OwnerReadResult[]) {
+type TaskCandidate = {scope:string;id:string;title:string;status:string;myTask:boolean;pendingExecution?:boolean;quadrant?:string|null;priorityDueDate?:string|null;myActions?:string[]}
+
+function readProjection(results: OwnerReadResult[], selected: ReadonlyMap<OwnerReadResult,TaskCandidate[]>) {
   // Keep the newest returned projection of duplicate search hits. Detail reads
   // supersede their matching search summaries. Independent projections such as
   // task status and delivery evidence retain their respective contents.
   const seen=new Set<string>()
-  return [...results].reverse().map(({request,data,sources})=>{
+  const verifiedTasks=new Set(results.filter(result=>result.request.kind==='read_task'&&taskEvidence(result))
+    .map(({request})=>request.kind==='read_task'?`${request.scope}:${request.id}`:''))
+  return [...results].reverse().map(result=>{
+    const {request,data,sources}=result
     if(!data||typeof data!=='object')return {request,data}
     if('records' in data&&Array.isArray(data.records)){
       const records=data.records.filter((_,index)=>{
@@ -90,15 +101,49 @@ function readProjection(results: OwnerReadResult[]) {
         seen.add(key);return true
       })
       const coveredByLaterResultsCount=data.records.length-records.length
-      return {request,data:{
-        ...data,records,
-        ...(coveredByLaterResultsCount?{returnedCount:data.records.length,coveredByLaterResultsCount}:{})
-      }}
+      const candidates='semanticCandidates' in data&&Array.isArray(data.semanticCandidates) ? data.semanticCandidates : undefined
+      const selection=selected.get(result)
+      if(selection){
+        const {candidateNextOffset,candidateLimited}=data as {candidateNextOffset?:number|null;candidateLimited?:boolean}
+        return {request,data:{state:'available',candidateNextOffset,candidateLimited,semanticSelection:'evaluated',
+          semanticCandidateColumns:['scope','id','title','status','myTask','pendingExecution','quadrant','dueDate','myActions'],
+          semanticCandidates:selection.map(({scope,id,title,status,myTask,pendingExecution,quadrant,priorityDueDate,myActions})=>[scope,id,title,status,myTask,pendingExecution===true,quadrant,priorityDueDate,myActions])
+        }}
+      }
+      const verifiedCandidates=candidates?.filter(record=>verifiedTasks.has(`${record.scope}:${record.id}`))
+      const projectedCandidates=verifiedCandidates?.length ? verifiedCandidates : candidates
+      const compactRecords = result.taskPageVersion===1&&taskInventoryEvidence(result) ? records.map(compactInventoryRecord) : records
+      const covered=coveredByLaterResultsCount?{returnedCount:data.records.length,coveredByLaterResultsCount}:{}
+      if(projectedCandidates?.length){
+        const {records:_,semanticCandidates:__,totalCount,exactMatchCount,approximateMatchCount,returnedCount,limited,offset,nextOffset,...candidateData}=data as Record<string,unknown>
+        return {request,data:{
+          ...candidateData,
+          semanticCandidateColumns:['scope','id','title','status','myTask','pendingExecution','quadrant','dueDate','myActions'],
+          semanticCandidates:projectedCandidates.map(({scope,id,title,status,myTask,pendingExecution,quadrant,priorityDueDate,myActions})=>[scope,id,title,status,myTask,pendingExecution===true,quadrant,priorityDueDate,myActions]),
+          lexicalMatches:{records:compactRecords,totalCount,exactMatchCount,approximateMatchCount,returnedCount,limited,offset,nextOffset,...covered},
+        }}
+      }
+      return {request,data:{...data,records:compactRecords,...covered}}
     }
     if(request.kind==='read_topic'||request.kind==='read_task'||request.kind==='read_task_chain'||request.kind==='read_plan')
       for(const source of sources)seen.add(`${source.kind}:${source.id}:${source.version}`)
     return {request,data}
   }).reverse()
+}
+
+function taskSelectionCandidates(result:OwnerReadResult) {
+  if(result.request.kind!=='search_tasks'||!result.request.recall||!taskEvidence(result))return []
+  const {exactMatchCount,semanticCandidates,records}=result.data as {exactMatchCount:number;semanticCandidates?:TaskCandidate[];records?:TaskCandidate[]}
+  if(exactMatchCount!==0||!semanticCandidates)return []
+  return [...(records??[]),...semanticCandidates].filter(record=>typeof record.title==='string'&&record.title.trim()).slice(0,20)
+}
+
+function selectedIndexes(text:string, candidates:number) {
+  try {
+    const selected=taskSelectionOutput.safeParse(JSON.parse(text))
+    if(selected.success&&selected.data.every(index=>index<candidates)&&new Set(selected.data).size===selected.data.length)return selected.data
+  } catch { /* A malformed selector result supplies no usable evidence. */ }
+  return undefined
 }
 
 function taskEvidence(result: OwnerReadResult) {
@@ -111,24 +156,85 @@ function taskInventoryEvidence(result: OwnerReadResult) {
   return taskEvidence(result) && result.request.kind === 'search_tasks' && (!result.request.query || isOwnerTaskStatusQuery(result.request.query))
 }
 
-// When a list only fits in pages, the server owns the inventory count and the
-// page boundaries. Do not publish a model's potentially incorrect total.
-function authoritativeInventoryAnswer(results: OwnerReadResult[], answer: string) {
+type InventoryRecord = {id:string; scope?:string; title:string; statusMeaning:string; quadrant:string|null; priorityDueDate:string|null}
+type InventoryPage = {totalCount:number; records:InventoryRecord[]; offset?:number; returnedCount?:number; nextOffset?:number|null}
+
+const executionActions = new Set(['accept','activate','claim','complete','decide','review','run','start','submit'])
+function compactInventoryRecord({id,scope,title='',status,myTask,myActions,personalTodo,pendingExecution,quadrant,priorityDueDate}:InventoryRecord & {
+  status?:string; myTask?:boolean; myActions?:string[]; personalTodo?:boolean; pendingExecution?:boolean
+}) {
+  const index={id,scope,title,status,myTask,myActions,personalTodo,pendingExecution,quadrant,priorityDueDate}
+  if(Buffer.byteLength(JSON.stringify(index),'utf8')<=inventoryRowBytes)return index
+  index.title=''
+  index.myActions=myActions?.filter(action=>executionActions.has(action))
+  const titleBytes=inventoryRowBytes-Buffer.byteLength(JSON.stringify(index),'utf8')
+  if(Buffer.byteLength(JSON.stringify(title),'utf8')-2<=titleBytes)return {...index,title}
+  let shortened=''
+  let remaining=titleBytes-3
+  for(const char of title){
+    remaining-=Buffer.byteLength(JSON.stringify(char),'utf8')-2
+    if(remaining<0)break
+    shortened+=char
+  }
+  return {...index,title:shortened+'…'}
+}
+
+function inventoryContinuation(result:OwnerReadResult|undefined) {
+  if(!result || result.taskPageVersion!==1 || !taskInventoryEvidence(result) || result.request.kind!=='search_tasks')return undefined
+  const page=result.data as InventoryPage
+  const offset=result.request.offset??0
+  const next=page.nextOffset
+  if(typeof next!=='number'||!Number.isSafeInteger(next)||!Number.isSafeInteger(page.totalCount)||
+    page.offset!==offset||page.returnedCount!==page.records.length||next!==offset+page.returnedCount||next<=offset||next>=page.totalCount)return undefined
+  const request={...result.request,offset:next}
+  const extraBytes=Buffer.byteLength(JSON.stringify(request),'utf8')+inventoryPageFramingBytes+
+    Math.min(ownerReadPageSize,page.totalCount-next)*(inventoryRowBytes+1)
+  return {request,extraBytes}
+}
+
+function inventoryPages(results: OwnerReadResult[]) {
   const inventories = results.filter(result => taskInventoryEvidence(result) && result.taskPageVersion === 1)
-  // For the broad current inventory, do not combine a separate status search.
-  const query = inventories.some(result => result.request.kind === 'search_tasks' && !result.request.query) ? '' :
-    inventories[0]?.request.kind === 'search_tasks' ? inventories[0].request.query : undefined
+  const queries = inventories.map(result=>result.request.kind==='search_tasks' ? result.request.query : undefined)
+  const query = queries.includes('') ? '' : queries[0]
   const pages = inventories.filter(result => result.request.kind === 'search_tasks' && result.request.query === query)
-    .map(result => result.data as {totalCount:number; limited:boolean; records: {id:string; title:string; statusMeaning:string; quadrant:string|null; priorityDueDate:string|null}[]})
+    .map(result => result.data as InventoryPage)
+    .sort((a,b)=>(a.offset??0)-(b.offset??0))
   const first = pages[0]
-  if (!first) return undefined
-  const claimsEmpty = /(?:没有|并无|暂无|无任何|零(?:条|项|个)|0\s*(?:条|项|个))(?:任何|未完成的?|待处理的?|需要执行的?|待验收的?)?\s*(?:任务|待办|事项)|\b(?:no|zero|0)\s+(?:pending\s+)?(?:tasks?|todos?|to-dos?)\b/iu.test(answer)
-  if (!pages.some(page => page.limited) && !(first.totalCount > 0 && claimsEmpty)) return undefined
-  const records = [...new Map(pages.flatMap(page => page.records).map(record => [record.id,record])).values()]
+  if (!first || query===undefined) return undefined
+  const records = [...new Map(pages.flatMap(page => page.records).map(record => [`${record.scope??''}:${record.id}`,record])).values()]
+  const nextOffset = pages.at(-1)?.nextOffset
+  return { query, totalCount:first.totalCount, records, nextOffset }
+}
+
+// Server counts describe the whole selected scope. Coverage describes distinct
+// rows actually read, including when the last page was reached from an offset.
+function authoritativeInventoryAnswer(inventory: NonNullable<ReturnType<typeof inventoryPages>>, answer: string) {
+  const {query,totalCount,records} = inventory
+  const remaining = Math.max(0,totalCount-records.length)
+  const count = `你当前共有 ${totalCount} 项${query || '未结束'}任务。`
+  const emptyClaim = /(?:^|[。！？\n])\s*(?:你)?(?:目前|当前|现在)?(?:没有|并无|暂无|无任何)(?:任何|未结束的?)?\s*(?:任务|待办|事项)(?=$|[。！？\n])|(?:^|[.!?\n])\s*(?:you have )?(?:no|zero|0)\s+(?:pending\s+)?(?:tasks?|todos?|to-dos?)\b(?=$|[.!?\n])/iu.exec(answer)
+  const countClaim = /(?:^|[。！？\n])\s*(?:你(?:目前|当前|现在)?(?:还)?有|(?:你)?(?:目前有|当前有|共有|共计|总计|一共|总共|共))\s*([0-9０-９]+|[零一二两三四五六七八九十]+)\s*[条项个件](?=(?:未结束|当前|个人)?(?:任务|待办|事项)|\s*[。！？\n]*$)/iu.exec(answer)
+  const numeral = countClaim?.[1]?.normalize('NFKC') ?? ''
+  const digit = (text:string) => '零一二三四五六七八九'.indexOf(text === '两' ? '二' : text)
+  const [tens,ones] = numeral.split('十')
+  const claimedCount = !numeral ? undefined : /^\d+$/u.test(numeral) ? Number(numeral) :
+    ones===undefined ? digit(tens!) : (tens ? digit(tens) : 1)*10+(ones ? digit(ones) : 0)
+  const inaccurateCount = totalCount>0&&emptyClaim || claimedCount!==undefined&&claimedCount>=0&&claimedCount!==totalCount
+  const coverage = remaining ? `本次读取了 ${records.length} 项，当前共有 ${totalCount} 项${query || '未结束'}任务。` : ''
+  if (!inaccurateCount) return coverage ? `${answer}\n\n${coverage}` : undefined
+  const claim = totalCount>0&&emptyClaim ? emptyClaim : countClaim
+  if (claim) {
+    const end = claim.index+claim[0].length
+    const trailing = answer.slice(end).replace(/^(?:未结束|当前|个人)?(?:任务|待办|事项)/u,'').replace(/^[\s。！？，,.!?]+/u,'')
+    if (claim.index>0 || trailing) {
+      const correctedClaim = claim===countClaim ? claim[0].replace(claim[1]!,String(totalCount)) : claim[0].replace(/[^。！？\n.!?]+$/u,count.slice(0,-1))
+      const corrected = answer.slice(0,claim.index)+correctedClaim+answer.slice(end)
+      return [corrected,coverage].filter(Boolean).join('\n\n')
+    }
+  }
   const labels: Record<string,string> = {urgent_important:'重要且紧急', important_not_urgent:'重要但不紧急', urgent_not_important:'紧急但不重要', neither:'不重要且不紧急'}
   const lines = records.map(record => `- ${record.title}（${[record.statusMeaning,record.quadrant ? labels[record.quadrant] : '优先级待分类',record.priorityDueDate ? `截止 ${record.priorityDueDate}` : ''].filter(Boolean).join('，')}）`)
-  const remaining = first.totalCount-records.length
-  return [`你当前共有 ${first.totalCount} 项${query || '未结束'}任务。本次读取了其中 ${records.length} 项。`, ...lines,
+  return [`${count}本次读取了其中 ${records.length} 项。`, ...lines,
     ...(remaining > 0 ? [`还有 ${remaining} 项未展开，可以继续查询后续事项。`] : [])].join('\n')
 }
 
@@ -137,10 +243,23 @@ function approximateTaskAnswer(results: OwnerReadResult[]) {
   if (taskResults.length !== 1) return undefined
   const [result] = taskResults
   if (result!.request.kind !== 'search_tasks' || !result!.request.query || result!.taskPageVersion !== 1) return undefined
-  const page = result!.data as {exactMatchCount:number; approximateMatchCount:number; records:{title?:string; goal?:string}[]}
+  const page = result!.data as {exactMatchCount:number; approximateMatchCount:number; records:{title?:string; goal?:string}[]; semanticCandidates?:unknown[]}
+  if (page.semanticCandidates) return undefined
   if (page.exactMatchCount !== 0 || !page.approximateMatchCount) return undefined
   const titles = page.records.map(record => record.title ?? record.goal).filter(Boolean)
   return `没有查到与“${result!.request.query}”完全匹配的任务。${titles.length ? '可能相关的候选：'+titles.join('、')+'，需要进一步核对。' : ''}`
+}
+
+function continuesPage(result:OwnerReadResult|undefined, request?:OwnerReadRequest) {
+  if (!result || !result.request.kind.startsWith('search_') || !result.data || typeof result.data!=='object') return false
+  const page = result.data as {nextOffset?:number|null; candidateNextOffset?:number|null}
+  const next = 'candidateNextOffset' in page ? page.candidateNextOffset : page.nextOffset
+  if (typeof next!=='number') return false
+  if (!request) return true
+  if (!('offset' in request)||request.offset!==next) return false
+  const {offset:_,...previous}=result.request as OwnerReadRequest & {offset?:number}
+  const {offset:__,...current}=request
+  return JSON.stringify(current)===JSON.stringify(previous)
 }
 
 export async function runOwnerReadLoop(opts: {
@@ -153,6 +272,7 @@ export async function runOwnerReadLoop(opts: {
   const started=Date.now(), {initial,budget,call,signal,credential}=opts
   const base=JSON.parse(initial.prompt) as Record<string,unknown>
   const results: OwnerReadResult[]=[]
+  const selected=new Map<OwnerReadResult,TaskCandidate[]>()
   let usedInput=0, usedOutput=0, elapsed=0, finishReason:string|undefined
   const usage=()=>Math.max(elapsed,Date.now()-started)
   const complete=(text:string,failure:string|null=null,reason?:string):ModelResult=>({
@@ -173,7 +293,19 @@ export async function runOwnerReadLoop(opts: {
     Array.isArray(base.messages) ? base.messages.filter(message => message[1] === 'human' && (currentIds ? currentIds.has(message[0]) : message[0] !== null)).map(message => String(message[3])).join('\n') : ''
   const taskInventoryRequired = opts.taskSearchScope === 'inventory' ||
     !opts.taskSearchScope && !!opts.requiredTaskRead && (currentWorkInventory.test(currentText) || /(?:我的|我目前|我现在|我还有|目前|当前).{0,12}(?:待办|待执行|未完成)|(?:多少|几[条项个件]).{0,8}(?:待办|任务)/u.test(currentText))
+  const routedInventoryQuery = opts.taskSearchScope==='inventory'&&typeof base.suggestedSearchQuery==='string'
+    ? normalizedQuery(base.suggestedSearchQuery) : ''
+  // Ground a routed keyword filter in the current request before using it as
+  // evidence. An arbitrary keyword search cannot establish the whole list.
+  const normalizedCurrent = normalizedQuery(currentText)
+  const keywordInventoryQuery = routedInventoryQuery&&!isOwnerTaskStatusQuery(routedInventoryQuery)&&normalizedCurrent.includes(routedInventoryQuery)
+    ? routedInventoryQuery : undefined
+  const explicitInventoryLiteral = keywordInventoryQuery&&[['「','」'],['『','』'],['“','”'],['"','"'],["'","'"]]
+    .some(([left,right])=>normalizedCurrent.includes(`${left}${keywordInventoryQuery}${right}`))
   const hasTaskEvidence = () => {
+    const keywordRead = keywordInventoryQuery&&results.some(result=>taskEvidence(result)&&result.request.kind==='search_tasks'&&
+      normalizedQuery(result.request.query)===keywordInventoryQuery)
+    if(keywordRead || explicitInventoryLiteral)return !!keywordRead
     const broad = results.some(result => taskInventoryEvidence(result) && result.request.kind === 'search_tasks' &&
       (!result.request.query || currentText.includes(result.request.query)))
     if (taskInventoryRequired) return broad
@@ -181,24 +313,59 @@ export async function runOwnerReadLoop(opts: {
       results.some(result => taskEvidence(result) && !(result.request.kind === 'search_tasks' && !result.request.query))
     return results.some(taskEvidence)
   }
+  const invoke=async (input:ModelInput):Promise<{result:ModelResult}|{failure:ModelResult}>=>{
+    errorReason='model_failure'
+    callPending=true
+    const result=await call(input,signal,credential)
+    callPending=false
+    elapsed+=result.elapsedMs;finishReason=result.finishReason
+    if(result.inputTokens===null||result.outputTokens===null)return {failure:{...incomplete('usage_missing',result.failure??'MODEL_FAILED'),inputTokens:null,outputTokens:null}}
+    usedInput+=result.inputTokens;usedOutput+=result.outputTokens
+    if(usedInput+usedOutput>budget.maxTokens||result.outputTokens>input.maxTokens||usage()>budget.maxSeconds*1000)return {failure:incomplete('budget','OUTPUT_LIMIT')}
+    if(result.failure)return {failure:incomplete('model_failure',result.failure)}
+    errorReason='authorization_failure'
+    signal.throwIfAborted();await opts.authorize();signal.throwIfAborted()
+    if(usage()>budget.maxSeconds*1000)return {failure:incomplete('budget','OUTPUT_LIMIT')}
+    return {result}
+  }
   try {
-  for(let step=0;step<maxCalls;step++){
+  for(let step=0;step<=maxPagedReads;step++){
     errorReason='authorization_failure'
     signal.throwIfAborted()
     await opts.authorize()
     signal.throwIfAborted()
-    let forceAnswer=finalSynthesis||step===maxCalls-1||results.length>=maxReads
+    const extraRead=step>=maxCalls-1||results.length>=maxReads
+    const mayExtend=step<maxPagedReads&&results.length<maxPagedReads&&continuesPage(results.at(-1))
+    let forceAnswer=finalSynthesis||extraRead&&!mayExtend
     let nativeRead=usesNativeOwnerRead(initial)&&!forceAnswer
     const protocolSystem=()=>initial.system+'\n'+ownerReadProtocol(initial,forceAnswer)+(correction&&(!forceAnswer||correction!=='invalid_output')?'\n'+ownerReadCorrections[correction]:'')
     let system=protocolSystem()
-    const prompt=JSON.stringify({...base,...(results.length?{readResults:readProjection(results)}:{})})
-    const outputAllowance=()=>Math.min(4096,budget.maxTokens-usedInput-usedOutput-chatInputTokenBound(system,prompt)-(nativeRead?ownerReadSchemaOverhead:0))
+    const renderPrompt=()=>JSON.stringify({...base,...(results.length?{readResults:readProjection(results,selected)}:{})})
+    let prompt=renderPrompt()
+    const remainingAllowance=()=>budget.maxTokens-usedInput-usedOutput-chatInputTokenBound(system,prompt)-(nativeRead?ownerReadSchemaOverhead:0)
+    const outputAllowance=()=>Math.min(4096,remainingAllowance())
     let maxTokens=outputAllowance()
     const tightSynthesis=results.length>0&&!forceAnswer&&(maxTokens<minimumOutput||results.length>1&&maxTokens<synthesisReserve)
     if(tightSynthesis){
       // Spending the remainder on another round of tool schema and reasoning
       // can leave no budget to answer from already acquired source evidence.
       forceAnswer=true;nativeRead=false;system=protocolSystem();maxTokens=outputAllowance()
+      if(opts.taskSearchScope==='inventory'&&results.length<maxReads){
+        const continuation=inventoryContinuation(results.at(-1))
+        const key=continuation&&JSON.stringify(continuation.request)
+        if(continuation&&key&&!seen.has(key)&&remainingAllowance()>=synthesisReserve+continuation.extraBytes&&usage()<budget.maxSeconds*1000){
+          await opts.authorize()
+          signal.throwIfAborted()
+          if(usage()<budget.maxSeconds*1000){
+            seen.add(key)
+            errorReason='read_failure'
+            results.push(await opts.read(continuation.request,'tasks'))
+            signal.throwIfAborted()
+            prompt=renderPrompt()
+            maxTokens=outputAllowance()
+          }
+        }
+      }
     }
     let timeoutMs=budget.maxSeconds*1000-usage()
     if(maxTokens<minimumOutput||timeoutMs<=0){
@@ -212,19 +379,10 @@ export async function runOwnerReadLoop(opts: {
       timeoutMs=budget.maxSeconds*1000-usage()
       if(timeoutMs<=0)return incomplete('budget','OUTPUT_LIMIT')
     }
-    errorReason='model_failure'
-    callPending=true
-    const result=await call({...initial,system,prompt,maxTokens,timeoutMs,ownerReadSchema:nativeRead?ownerReadSchema:undefined,
-      ...(forceAnswer&&usesNativeOwnerRead(initial)&&(tightSynthesis||maxTokens<synthesisReserve)?{reasoningEffort:'off' as const}:{})},signal,credential)
-    callPending=false
-    elapsed+=result.elapsedMs;finishReason=result.finishReason
-    if(result.inputTokens===null||result.outputTokens===null)return {...incomplete('usage_missing',result.failure??'MODEL_FAILED'),inputTokens:null,outputTokens:null}
-    usedInput+=result.inputTokens;usedOutput+=result.outputTokens
-    if(usedInput+usedOutput>budget.maxTokens||result.outputTokens>maxTokens||usage()>budget.maxSeconds*1000)return incomplete('budget','OUTPUT_LIMIT')
-    if(result.failure)return incomplete('model_failure',result.failure)
-    errorReason='authorization_failure'
-    signal.throwIfAborted();await opts.authorize();signal.throwIfAborted()
-    if(usage()>budget.maxSeconds*1000)return incomplete('budget','OUTPUT_LIMIT')
+    const answered=await invoke({...initial,system,prompt,maxTokens,timeoutMs,ownerReadSchema:nativeRead?ownerReadSchema:undefined,
+      ...(forceAnswer&&usesNativeOwnerRead(initial)&&(tightSynthesis||maxTokens<synthesisReserve)?{reasoningEffort:'off' as const}:{})})
+    if('failure' in answered)return answered.failure
+    const {result}=answered
     const parsed=parseOutput(result.text)
     const output=result.finishReason==='tool-calls'&&(!nativeRead||parsed?.kind!=='read')?null:parsed
     const answer=output&&output.kind!=='read'?output.answer.trim():null
@@ -235,10 +393,17 @@ export async function runOwnerReadLoop(opts: {
         corrected=true
         continue
       }
-      const inventoryAnswer = opts.taskSearchScope !== 'mixed' ? authoritativeInventoryAnswer(results, answer) : undefined
+      const inventory = opts.taskSearchScope !== 'mixed' ? inventoryPages(results) : undefined
+      const inventoryAnswer = inventory ? authoritativeInventoryAnswer(inventory,answer) : undefined
       return complete(inventoryAnswer ?? approximateTaskAnswer(results) ?? answer)
     }
-    const key=output?.kind==='read'?JSON.stringify(output.request):null
+    const originalRequest=output?.kind==='read'?output.request:null
+    // The server can supply a small semantic candidate page on the first
+    // specific search, saving a second tool declaration and model round.
+    const request=opts.taskSearchScope==='specific'&&originalRequest?.kind==='search_tasks'&&originalRequest.query&&
+      !isOwnerTaskStatusQuery(originalRequest.query)
+      ? {...originalRequest,recall:true as const} : originalRequest
+    const key=request?JSON.stringify(request):null
     const invalid=!output||output.kind!=='read'
     const outsideTaskScope=opts.taskSearchScope==='specific'&&output?.kind==='read'
       &&(output.request.kind==='search_tasks'||output.request.kind==='search_task_chains')
@@ -263,24 +428,51 @@ export async function runOwnerReadLoop(opts: {
       continue
     }
     if(forceAnswer)return incomplete('read_limit')
-    if(!output||output.kind!=='read'||key===null)return incomplete('invalid_output')
+    if(!request||key===null)return incomplete('invalid_output')
+    if(extraRead&&!continuesPage(results.at(-1),request)){
+      finalSynthesis=true
+      continue
+    }
     correction=undefined
     seen.add(key)
     errorReason='read_failure'
-    const value=await opts.read(output.request,ownerReadProgress[output.request.kind])
+    const value=await opts.read(request,ownerReadProgress[request.kind])
     results.push(value)
+    if(opts.taskSearchScope==='specific'&&request.kind==='search_tasks'){
+      const candidates=taskSelectionCandidates(value)
+      if(candidates.length){
+        const selectionSystem=PERSONAL_ASSISTANT_PROMPTS.taskRecallSelection
+        const selectionPrompt=JSON.stringify({currentRequest:currentText,query:request.query,candidateTitles:candidates.map(({title},index)=>[index,title])})
+        const selectionBound=chatInputTokenBound(selectionSystem,selectionPrompt)+minimumOutput
+        // Rejected titles will not reach synthesis. Reserve room for the
+        // minimum selected projection, then check the actual one before use.
+        selected.set(value,[])
+        const finalBound=chatInputTokenBound(initial.system+'\n'+ownerReadProtocol(initial,true),renderPrompt())+minimumOutput
+        if(budget.maxTokens-usedInput-usedOutput<selectionBound+finalBound)return incomplete('budget','OUTPUT_LIMIT')
+        errorReason='authorization_failure'
+        signal.throwIfAborted();await opts.authorize();signal.throwIfAborted()
+        const timeoutMs=budget.maxSeconds*1000-usage()
+        if(timeoutMs<=0)return incomplete('budget','OUTPUT_LIMIT')
+        const selection=await invoke({...initial,system:selectionSystem,prompt:selectionPrompt,maxTokens:minimumOutput,timeoutMs,ownerReadSchema:undefined,reasoningEffort:'off'})
+        if('failure' in selection)return selection.failure
+        const indexes=selectedIndexes(selection.result.text,candidates.length)
+        if(!indexes||selection.result.finishReason==='tool-calls')return incomplete('invalid_output')
+        selected.set(value,indexes.map(index=>candidates[index]!))
+        finalSynthesis=true
+      }
+    }
     // Avoid presenting the same auto-injected topic/preference records twice.
     // Receipts for the original context remain attached to the owning turn.
-    if(output.request.kind==='search_memories'&&Array.isArray(base.personalMemories)){
+    if(request.kind==='search_memories'&&Array.isArray(base.personalMemories)){
       const ids=new Set(value.sources.map(source=>source.id))
       base.personalMemories=base.personalMemories.filter(preference=>!ids.has(preference.id))
     }
-    if(output.request.kind==='search_history'&&Array.isArray(base.messages)&&value.data&&typeof value.data==='object'&&'records' in value.data&&Array.isArray(value.data.records)){
+    if(request.kind==='search_history'&&Array.isArray(base.messages)&&value.data&&typeof value.data==='object'&&'records' in value.data&&Array.isArray(value.data.records)){
       const excerpts=new Set(value.data.records.map(record=>record.text))
       base.messages=base.messages.filter(message=>message[0]!==null||message[1]!=='human'||!excerpts.has(message[3]))
     }
     const currentTopic=base.currentTopic
-    if(output.request.kind==='read_topic'&&currentTopic&&typeof currentTopic==='object'&&'id' in currentTopic&&value.sources.some(source=>source.id===currentTopic.id))delete base.currentTopic
+    if(request.kind==='read_topic'&&currentTopic&&typeof currentTopic==='object'&&'id' in currentTopic&&value.sources.some(source=>source.id===currentTopic.id))delete base.currentTopic
   }
   return incomplete('read_limit')
   } catch (error) {

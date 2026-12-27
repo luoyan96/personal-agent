@@ -1,6 +1,6 @@
 # DeepChat 版本与试用说明
 
-截至 2026-12-22，Windows x64 正式版为 **1.0.41**，广州 API 与 worker 提供契约 **0.71.0**。Android 为 **0.4.0 ARM64 预览版**。下载入口集中在[官网](https://deepchat.acceptcat.com/)与[项目首页](../README.md)。[Windows 发布说明](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.41) · [部署与核验状态](current-state.md)
+截至 2026-12-23，Windows x64 正式版为 **1.0.44**，广州 API 与 worker 提供契约 **0.74.0**。Android 为 **0.4.0 ARM64 预览版**。下载入口集中在[官网](https://deepchat.acceptcat.com/)与[项目首页](../README.md)。[Windows 发布说明](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.44) · [部署与核验状态](current-state.md)
 
 | 场景 | 现有入口与能力 |
 | --- | --- |

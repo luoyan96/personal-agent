@@ -98,13 +98,12 @@ function view(row: Row): AssistantMemory {
   })
 }
 
-/** Private owner notes for semantic read ranking. The caller still checks
- * each record's current source authority before exposing it. */
-export function confirmedOwnerMemoryRecords(s: ChatService): AssistantMemory[] {
-  const rows = s.db.prepare(`SELECT m.* FROM assistant_memories m
+/** Stream the confirmed note index for recall. Read full records and check
+ * their source authority only when projecting them for the model. */
+export function confirmedOwnerMemoryIndex(s: ChatService, searchBody: boolean) {
+  return s.db.prepare(`SELECT m.id,m.updated_at${searchBody ? ',m.topic,m.summary,m.detail,m.payload_json' : ''} FROM assistant_memories m
     WHERE m.owner_id=? AND m.scope='personal' AND m.type!='preference' AND m.status='confirmed' AND m.conflict=0
-    AND NOT EXISTS (SELECT 1 FROM personal_memories p WHERE p.member_id=m.owner_id AND p.id=m.id)`).all(s.c.actor.id) as Row[]
-  return rows.map(view)
+    AND NOT EXISTS (SELECT 1 FROM personal_memories p WHERE p.member_id=m.owner_id AND p.id=m.id)`).iterate(s.c.actor.id)
 }
 
 function preference(s: ChatService, id: string) {

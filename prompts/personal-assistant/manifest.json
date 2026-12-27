@@ -93,6 +93,11 @@
       "maxBytes": 1000
     },
     {
+      "id": "taskRecallSelection",
+      "path": "prompts/personal-assistant/protocols/taskRecallSelection.md",
+      "maxBytes": 800
+    },
+    {
       "id": "route",
       "path": "prompts/personal-assistant/protocols/route.md",
       "maxBytes": 3300

@@ -96,6 +96,57 @@ it('reads historical topics and owner messages with source withdrawal enforced a
   expect(curatorSystem).not.toContain('主人')
 })
 
+it('finds exact excerpts beyond a long history prefix and pages across distant and lexical records', async () => {
+  const f = await fixture()
+  const past = (text: string) => f.owner.message(f.own.conversation.id, { senderContactId: f.owner.human().id, origin: 'human', text, mentions: [], resources: [], actionIds: [], turnId: null })
+  const exact = 'verified-schedule-88'
+  const archive = transaction(f.db, () => {
+    const oldest = past('校准会议安排在星期四的午休。')
+    const long = past(`${'x'.repeat(1200)} 🙂 ${exact}: 例会改到周五下午。`)
+    for(let i=0;i<420;i++) past(`普通讨论 schedule ${i}`)
+    const withdrawn = past(`${exact} WITHDRAWN_CANARY`)
+    return { oldest, long, withdrawn }
+  })
+  f.db.prepare('INSERT INTO chat_message_retractions VALUES(?,?,?)').run(archive.withdrawn.id, f.owner.c.actor.id, new Date().toISOString())
+  const search = { kind: 'search_history' as const, query: exact }
+  const first = f.own.read(search)
+  const page = first.data as { records: { id: string; text: string; start?: number; end?: number; partial?: boolean }[]; nextOffset: number | null }
+  const passage = page.records.find(record => record.id === archive.long.id)!
+  expect(passage).toMatchObject({ start: expect.any(Number), end: expect.any(Number), partial: true })
+  expect(passage.text).toContain(`${exact}: 例会改到周五下午。`)
+  expect(passage.text).toBe(archive.long.text!.slice(passage.start, passage.end))
+  expect(page.records.map(record => record.id)).toContain(archive.oldest.id)
+  expect(JSON.stringify(first.data)).not.toContain('WITHDRAWN_CANARY')
+  expect(page.nextOffset).not.toBeNull()
+  const next = f.own.read({ ...search, offset: page.nextOffset! })
+  expect(next.sources.length).toBeGreaterThan(0)
+  expect(next.sources.every(source => !first.sources.some(prior => source.id === prior.id))).toBe(true)
+  expect(f.peer.read(search).sources).toHaveLength(0)
+
+  const oldValue = { id: archive.long.id, sequence: archive.long.sequence, createdAt: archive.long.createdAt, text: `${'x'.repeat(900)}…` }
+  const oldSources = [{ kind: 'message', id: archive.long.id, version: 1, fingerprint: hash(JSON.stringify(oldValue)) }]
+  const data = { state: 'available', records: [oldValue], limited: true, selection: 'semantic_candidates' }
+  const legacy = { request: search, data, sources: oldSources, fingerprint: hash(JSON.stringify({ data, sources: oldSources })) }
+  expect(f.own.current(first)).toBe(true)
+  expect(f.own.current(legacy)).toBe(true)
+  f.db.prepare('INSERT INTO chat_message_retractions VALUES(?,?,?)').run(archive.long.id, f.owner.c.actor.id, new Date().toISOString())
+  expect(f.own.current(first)).toBe(false)
+  expect(f.own.current(legacy)).toBe(false)
+  expect(f.own.read(search).sources.map(source => source.id)).not.toContain(archive.long.id)
+})
+
+it('revalidates pre-pagination empty memory, history and bound-library receipts', async () => {
+  const f = await fixture()
+  const empty = { state: 'available', records: [], limited: false, selection: 'semantic_candidates' }
+  const bounded = { state: 'available', records: [], selection: 'semantic_candidates', limited: true,
+    limitation: 'Bounded extracted passages only. Cite the actual filename and page when relying on a passage. Original-only assets and whole documents have not been read.' }
+  for (const kind of ['search_memories', 'search_history', 'search_library'] as const) {
+    const request = { kind, query: 'Synthetic protocol reference' }, data = kind === 'search_library' ? bounded : empty, sources: [] = []
+    expect(f.own.read(request).data).toMatchObject({ records: [], nextOffset: null })
+    expect(f.own.current({ request, data, sources, fingerprint: hash(JSON.stringify({ data, sources })) })).toBe(true)
+  }
+})
+
 it('offers bounded private dialogue and topic preferences for semantic selection, then injects only selected current preferences', async () => {
   const f = await fixture()
   const allergy = f.call(f.owner, 'createPersonalMemory', { topic: '饮食禁忌', content: '对甲壳类过敏', scope: 'topic' })
@@ -202,6 +253,13 @@ it('pages current owner memories beyond the former scan window with long details
   const selected=f.own.read({kind:'search_memories',query:'仪器标准化',ids:[target.id]})
   expect(JSON.stringify(selected.data)).toContain('DETAIL_TAIL')
   expect(f.own.current(selected)).toBe(true)
+  const record = { ...(selected.data as { records: object[] }).records[0], detail: `${'校'.repeat(600)}…` }
+  const sources = [{ kind: 'memory', id: target.id, version: target.version, fingerprint: hash(JSON.stringify(record)) }]
+  const data = { state: 'available', records: [record], limited: true, selection: 'semantic_candidates' }
+  const legacy = { request: { kind: 'search_memories' as const, query: '仪器标准化' }, data, sources, fingerprint: hash(JSON.stringify({ data, sources })) }
+  expect(f.own.current(legacy)).toBe(true)
+  f.call(f.owner, 'decideAssistantMemory', { expectedVersion: target.version, decision: 'revoke' }, target.id)
+  expect(f.own.current(legacy)).toBe(false)
 })
 
 it('makes progress past an oversized memory under the result byte budget', async () => {
@@ -255,6 +313,46 @@ it('supplies bound library candidates for paraphrases and fences withdrawn or un
   expect(f.own.read(search).sources).toHaveLength(0)
 })
 
+it('pages passages across bound files and keeps exact citations from earlier retrievals', async () => {
+  const f = await fixture()
+  const library = new ResearchLibraryService(f.db, f.owner.c.actor, f.owner.config.blobRoot)
+  const request = (body: unknown, id?: string) => ({ body, params: (id ? { id } : {}) as Record<string, string>, query: {}, headers: { 'Idempotency-Key': randomUUID() } })
+  const collection = (name: string) => (library.run('createResearchCollection', request({ name, scope: 'owner_private', taskIds: [] })) as { data: { id: string } }).data
+  const bound = collection('Synthetic older and newer reports'), others = collection('Other bound reports')
+  const upload = (collectionId: string, filename: string, ...texts: string[]) => {
+    const body = { expectedCollectionVersion: library.collection(collectionId).version, filename, mediaType: 'text/plain', contentBase64: Buffer.from(texts.join('\n')).toString('base64') }
+    const pages = texts.map((text, index) => ({ pageNumber: index + 1, text }))
+    return (library.run('importResearchFile', request(body, collectionId), { pages, extraction: 'text_extracted', reason: null }) as {data: {id: string; version: number}}).data
+  }
+  const target = upload(bound.id, 'archive-z900.txt', `由评委答复 SYNTHETIC_OLDER_SOURCE${'x'.repeat(1500)}`, 'SECOND_PAGE_CANARY')
+  for(let i=0;i<13;i++) upload(bound.id, `synthetic-${i}.txt`, `普通记录 ${i}`)
+  upload(others.id, 'other-source.txt', 'SECOND_COLLECTION_CANARY')
+  const binding = (library.run('bindAgentResearchCollections', request({ expectedVersion: 1, collectionIds: [bound.id, others.id] }, f.own.agent.id)) as {data: { version: number }}).data
+
+  const broad = { kind: 'search_library' as const, query: '多久才能收到消息' }
+  const first = f.own.read(broad)
+  expect(JSON.stringify(first.data)).toContain('SECOND_COLLECTION_CANARY')
+  expect(first.sources.some(ref => ref.citation?.sourceId === target.id)).toBe(false)
+  const nextOffset = (first.data as {nextOffset: number}).nextOffset
+  expect(nextOffset).toBeGreaterThan(0)
+  const second = f.own.read({ ...broad, offset: nextOffset })
+  expect(second.sources.every(source => !first.sources.some(prior => source.id === prior.id))).toBe(true)
+  expect(second.sources.map(ref => ref.citation?.sourceId)).toContain(target.id)
+  expect(f.own.current(second)).toBe(true)
+
+  const named = { kind: 'search_library' as const, query: 'archive-z900' }
+  expect(f.own.read(named).sources[0]?.citation?.sourceId).toBe(target.id)
+  const record = library.excerpt(target.id, target.version, 1, 0, 1200)
+  const sources = [{ kind: 'library_excerpt', id: `${target.id}:1:0:1200`, version: target.version, bindingVersion: binding.version, citation: record.citation, fingerprint: hash(JSON.stringify(record)) }]
+  const data = { state: 'available', records: [record], selection: 'semantic_candidates', limited: true }
+  const legacy = { request: named, data, sources, fingerprint: hash(JSON.stringify({ data, sources })) }
+  expect(f.own.current(legacy)).toBe(true)
+  library.run('withdrawResearchFile', request({ expectedVersion: target.version }, target.id))
+  expect(f.own.current(second)).toBe(false)
+  expect(f.own.current(legacy)).toBe(false)
+  expect(f.own.read(named).sources.some(ref => ref.citation?.sourceId === target.id)).toBe(false)
+})
+
 it('reports a ready personal to-do as pending execution until the owner completes it', async () => {
   const f = await fixture()
   const todo = f.call(f.owner, 'createPersonalTodo', { title: '核对合成数据' })
@@ -306,6 +404,36 @@ it('labels a shared lexical fragment as an approximate named task match', async 
     totalCount:2,exactMatchCount:1,approximateMatchCount:1,
     records:[expect.objectContaining({id:matching.id,match:'exact'}),expect.objectContaining({id:candidate.id,match:'approximate'})],
   })
+})
+
+it('keeps semantic task candidates separate from hits and excludes other accounts', async () => {
+  const f = await fixture()
+  const cover = f.call(f.owner, 'createPersonalTodo', {title:'核对封面色样',quadrant:'urgent_important'})
+  const sources = f.call(f.owner, 'createPersonalTodo', {title:'整理参考文献',quadrant:'important_not_urgent'})
+  for(let index=0;index<11;index++) f.call(f.owner,'createPersonalTodo',{title:`校准显微镜 ${index}`})
+  f.db.prepare("UPDATE personal_work_tasks SET updated_at='2025-01-01T00:00:00.000Z' WHERE id=?").run(cover.id)
+  f.db.prepare("UPDATE personal_work_tasks SET updated_at='2025-01-02T00:00:00.000Z' WHERE id=?").run(sources.id)
+  const foreign = f.call(f.other,'createPersonalTodo',{title:'检查书皮配色'})
+  const lexical = f.own.read({kind:'search_tasks',query:'检查书皮配色'})
+  expect(lexical.data).toMatchObject({records:[],totalCount:0})
+  const query = {kind:'search_tasks' as const,query:'检查书皮配色',recall:true as const}
+  const candidatePage = f.own.read(query)
+  expect(candidatePage.data).toMatchObject({records:[],totalCount:0,exactMatchCount:0,approximateMatchCount:0,candidateNextOffset:12,
+    semanticCandidates:expect.arrayContaining([expect.objectContaining({id:cover.id,quadrant:'urgent_important',myTask:true})])})
+  const secondPage = f.own.read({...query,offset:12})
+  expect(secondPage.data).toMatchObject({records:[],totalCount:0,candidateNextOffset:null})
+  const candidateSources=[...candidatePage.sources,...secondPage.sources]
+  expect(new Set(candidateSources.map(ref=>ref.id)).size).toBe(13)
+  expect(candidateSources.some(ref=>ref.id===foreign.id)).toBe(false)
+  const paperQuery = {kind:'search_tasks' as const,query:'汇总论文出处',recall:true as const}
+  expect(f.own.read(paperQuery).data).toMatchObject({records:[],candidateNextOffset:12})
+  expect(f.own.read({...paperQuery,offset:12}).data).toMatchObject({
+    records:[],semanticCandidates:expect.arrayContaining([expect.objectContaining({id:sources.id})])})
+  expect(f.own.read({kind:'search_tasks',query:cover.title}).data).toMatchObject({
+    records:[expect.objectContaining({id:cover.id,match:'exact',quadrant:'urgent_important'})]})
+  expect(f.own.current(candidatePage)).toBe(true)
+  f.call(f.owner,'completePersonalTodo',{expectedVersion:cover.version},cover.id)
+  expect(f.own.current(candidatePage)).toBe(false)
 })
 
 it('keeps previously saved task-search receipts current only while their original source remains readable and unchanged', async () => {

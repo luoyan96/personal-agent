@@ -61,14 +61,13 @@ try {
     greeting: bestEffort(() => workerStep('GREETING', () => greetingWorker.tick()), 'Assistant greeting worker unavailable.'),
     project: () => workerStep('PROJECT', () => projectWorker.tick()),
     chat: () => workerStep('CHAT', () => chatWorker.tick(true)),
-    ...(!once ? { chatIndependent: () => workerStep('CHAT', () => chatWorker.tick(true)) } : {}),
     execution: () => workerStep('EXECUTION', () => worker.tick()),
     ...(config.androidFcmCredentialsFile || config.androidJPushCredentialsFile ? {
       push: bestEffort(() => workerStep('ANDROID_PUSH', () => pushWorker.tick()), 'Android assistant push worker unavailable.'),
     } : {}),
     im: () => workerStep('IM', () => imWorker.tick()),
     feedback: bestEffort(() => feedbackWorker.tick(), 'Assistant feedback worker unavailable'),
-  }, stopping, { once })
+  }, stopping, { once, chatConcurrency: config.chatWorkerConcurrency })
 } finally {
   stop()
   db.close()

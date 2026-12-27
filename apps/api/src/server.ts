@@ -68,7 +68,7 @@ import { previewTeamTree } from './team-tree-model.js'
 import { confirmTeamTree } from './team-tree-proposal.js'
 import { teamTreeReceiptProjection } from './team-tree-compat.js'
 import { turnProgress } from './continuous-chat.js'
-import { readLiveTurn, waitForLiveTurn } from './live-chat-turn.js'
+import { prepareLiveTurnRevision, readLiveTurn, waitForLiveTurn } from './live-chat-turn.js'
 import { chatTextProjection, legacyDisplayProgress } from './chat-text-compat.js'
 
 export function createServer(config: Config, options:{imClient?:OpenImClient;externalCall?:ExternalAgentCall;feishuTransport?:FeishuTransport;dshTransport?:DshTransport;literatureSearch?:ArxivSearch;literatureModel?:ModelCall;priorityModel?:ModelCall;teamTreeModel?:ModelCall}={}) {
@@ -83,6 +83,7 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
   const app = Fastify({ logger: false, bodyLimit: 1048576, requestIdHeader: false, genReqId: () => randomUUID(), requestTimeout: 10000 })
   let db: ReturnType<typeof openDatabase> | undefined
   let readDb: ReturnType<typeof openReadDatabase> | undefined
+  let liveTurnRevision: ReturnType<typeof prepareLiveTurnRevision> | undefined
   function database() {
     try {
       if (!db) {
@@ -192,11 +193,11 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         reply.raw.once('close', abort)
         if (request.raw.aborted || reply.raw.destroyed) abort()
         try {
-          // data_version is connection-local and observes commits from other
-          // connections, including our own API writer. Keep using this read-only
-          // connection for both the fast invalidation probe and full snapshots.
-          const live = await waitForLiveTurn(() => read(chat => readLiveTurn(chat,id)),
-            () => Number(readDatabase().prepare('PRAGMA data_version').get()!.data_version),
+          const revision = () => (liveTurnRevision ??= prepareLiveTurnRevision(readDatabase()))(id)
+          // Capture the revision in the same authorized transaction as its
+          // projection. An independent commit after it is still observable.
+          const live = await waitForLiveTurn(() => read(chat => ({ data: readLiveTurn(chat,id), revision: revision() })),
+            revision,
             (parsed.data as RequestFor<'chatTurnLive'>).query.cursor, controller.signal)
           if (!longChatText) live.data = { ...live.data, progress: legacyDisplayProgress(live.data.progress) }
           return routes.chatTurnLive.response.parse(live)

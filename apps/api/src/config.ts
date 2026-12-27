@@ -11,6 +11,9 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env) {
   if (mode === 'production' && (!isAbsolute(env.DATABASE_PATH!) || !isAbsolute(env.BLOB_ROOT!))) throw new Error('Production data paths must be absolute')
   const port = Number(env.PORT ?? 3100)
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid PORT')
+  const chatWorkerConcurrency = Number(env.CHAT_WORKER_CONCURRENCY ?? 2)
+  if (!Number.isInteger(chatWorkerConcurrency) || chatWorkerConcurrency < 1 || chatWorkerConcurrency > 8)
+    throw new Error('CHAT_WORKER_CONCURRENCY must be an integer from 1 to 8')
   const origin = env.APP_ORIGIN ?? `http://127.0.0.1:${port}`
   if (new URL(origin).origin !== origin || !['http:', 'https:'].includes(new URL(origin).protocol)) throw new Error('APP_ORIGIN must be an exact HTTP origin')
   if (mode === 'production' && (!env.APP_ORIGIN || !origin.startsWith('https://'))) throw new Error('Production requires HTTPS APP_ORIGIN')
@@ -26,6 +29,6 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env) {
   if(feishu.appId&&!/^cli_[A-Za-z0-9]{4,100}$/.test(feishu.appId))throw new Error('Invalid FEISHU_APP_ID')
   // 规则注入默认在开发与生产开启；测试环境默认关闭，避免改动既有预算断言的基准。
   // 需要覆盖注入路径的用例显式传 CONSTITUTION_RULES=1。
-  return { feishu, communitySync, aiEnabled: env.B3_AI_ENABLED === '1', model: env.DEEPSEEK_MODEL ?? 'deepseek-flash', constitutionRules: env.CONSTITUTION_RULES === '1' || (env.CONSTITUTION_RULES !== '0' && mode !== 'test'), credentialKeyFile, mode, databasePath, blobRoot, host: env.HOST ?? '127.0.0.1', port, origin, openIm, androidFcmCredentialsFile, androidJPushCredentialsFile }
+  return { feishu, communitySync, aiEnabled: env.B3_AI_ENABLED === '1', model: env.DEEPSEEK_MODEL ?? 'deepseek-flash', constitutionRules: env.CONSTITUTION_RULES === '1' || (env.CONSTITUTION_RULES !== '0' && mode !== 'test'), credentialKeyFile, mode, databasePath, blobRoot, host: env.HOST ?? '127.0.0.1', port, origin, openIm, androidFcmCredentialsFile, androidJPushCredentialsFile, chatWorkerConcurrency }
 }
 export type Config = ReturnType<typeof readConfig>
