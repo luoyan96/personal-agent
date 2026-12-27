@@ -366,3 +366,11 @@
 [检索和原件下载](https://github.com/luoyan96/personal-agent/pull/422)、[长回复显示](https://github.com/luoyan96/personal-agent/pull/423)、[版本号](https://github.com/luoyan96/personal-agent/pull/424)各四项检查通过后依次合并。[正式发布](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.44)指向 `b72fe671`。Windows x64 构建提交 `7acd219b` 与主线文件树一致，安装包未签名，425279225 字节，SHA-256 为 `adc6e6baeca7e61ca47543becfbd913c4f6a92ba5adb391e96a95fb2d82c4adc`。四项公开资产摘要与本机一致。隔离启动出现一次重复日志初始化提示，随后通过。更新器 7 项测试及从 1.0.43 差分重建通过。
 
 广州 API 和 worker 同步更新为 `b72fe671`，独立复验健康、规则启用、重启次数均为零。契约 0.74.0，沿用迁移 059。备份与切换前数据库 156 张表行集一致，完整性、外键、内外网就绪和匿名探针通过。已验证旧后端无法读取部分超长回复，回退前应在最新副本验证兼容性。官网切换时有一次 404，重试成功，随后两个公网入口的首页、下载大小、四处字节范围和旧版入口复核通过。尚未在用户设备执行覆盖安装、真实自动更新或生产账号长回复复测。
+
+## 2026-12-27 · 个人助理检索、回复和调度复核（本地候选）
+
+基于主线 b72fe671，沿用 #425 的发布记录提交 3196d7c1。1ec8553e 更新待办证据校验、分页和近义候选筛选，扩展记忆、历史及绑定资料的查询范围，调整 Markdown 和 JSON 示例预览、实时轮次等待及聊天并发配置。未更新广州服务或用户安装版。沿用迁移 059。新旧服务对新来源回执的识别可能不同，部署和回退前须在副本验证。
+
+初测遇到建议被清单替换、近义词漏查、无关候选进入答案、预算不足、标题过滤被误拒和长背景回归。修复后[只读循环](../apps/api/tests/owner-chat-loop.spec.ts) 89 项及两个长背景用例通过。另见[检索](../apps/api/tests/owner-chat-reads.spec.ts)、[增量回复](../apps/api/tests/continuous-chat.spec.ts)、[实时等待](../apps/api/tests/live-chat-turn.spec.ts)及[调度](../apps/api/tests/worker-scheduler.spec.ts)回归。早期并行测试有账号初始化失败，保留本地失败记录。
+
+隔离数据库、HTTP API、聊天 worker 与 Edge 回复组件使用真实 DeepSeek Flash 和合成数据，最终一轮 17 条均返回并显示。核对 12 项跨页清单、单项建议、标题过滤、近义查询、无匹配、历史原文、资料页及记忆编号。两段长文观测到 21 和 23 次非空正文长度变化。从模型回答请求到首段仍约 7 至 8 秒。记录及截图保存在本地。模拟了 OpenIM 传输，未验证生产同步、安装版与峰值负载。
