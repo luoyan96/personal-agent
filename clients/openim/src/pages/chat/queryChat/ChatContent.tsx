@@ -122,9 +122,16 @@ const ChatContent = () => {
     }
     return { messageIds, latestOwnId };
   }, [loadState.messageList, selfUserID, anchoredConversation]);
-  const agentProgress = useAgentReplyProgress(pointerHistory, conversationID || "", !!anchoredConversation);
   const agentHistory = useAgentTurnHistory(loadState.messageList, anchoredConversation,
     conversationID || "", actorGeneration, selfUserID, coordinator?.peerUserID || undefined, connectionState);
+  const agentProgress = useAgentReplyProgress(
+    { ...pointerHistory, resolvedMessageIds: agentHistory.resolvedMessageIds },
+    conversationID || "", !!anchoredConversation,
+  );
+  const progressHistory = useMemo(
+    () => ({ ...pointerHistory, handoff: agentProgress.handoff }),
+    [pointerHistory, agentProgress.handoff],
+  );
   const rows = anchoredConversation ? projectTurnTimeline(
     messages,
     message => {
@@ -516,7 +523,7 @@ const ChatContent = () => {
           <Spin spinning />
         </div>
       ) : (
-        <AgentProgressHistory.Provider value={pointerHistory}>
+        <AgentProgressHistory.Provider value={progressHistory}>
           <AgentProgressFooterContext.Provider value={{
             ...(anchoredConversation ? { visible: [], receipts: [] } : agentProgress),
             onResize: scrollToBottom,

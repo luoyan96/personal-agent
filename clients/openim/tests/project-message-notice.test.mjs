@@ -50,14 +50,14 @@ test('a whole page of eligible legacy history performs only one capability404',a
  await read(2,'personal','different-account');assert.equal(count,2);
 });
 
-async function renderMessage(projectNotice,messageFact=fact,turn,previousMessage,{replyTo=reply,kind='personal',sessionOnly=false,stoppedInTimeline=false,extension,withdrawn=false,sendID='sdk-coordinator'}={}){
- const jsx=(type,props)=>({type,props}),queries=[],locations=[],readable=[],registered=[];
+async function renderMessage(projectNotice,messageFact=fact,turn,previousMessage,{replyTo=reply,kind='personal',sessionOnly=false,stoppedInTimeline=false,extension,withdrawn=false,sendID='sdk-coordinator',handoff,pending=false,readError}={}){
+ const jsx=(type,props)=>({type,props}),queries=[],locations=[],readable=[],registered=[],completed=[];
  const mapping={imConversationID:'im',researchConversationId:'personal',peerUserID:'sdk-coordinator',kind};
  const store={generation:1,contacts:[{contact:{id:'coordinator',profile:{role:'coordinator'}}}],mappings:[mapping]};
  if(sessionOnly)Object.assign(store,{session:{coordinator:mapping,user:{userID:'sdk-owner'}},contacts:[],mappings:[]});
  const pointer={type:'research_message',bridgeVersion:'1.0.0',conversationId:messageFact.conversationId,messageId:messageFact.id,sequence:messageFact.sequence};
  const imports={
-  react:{useContext:()=>({messageIds:new Set()}),useEffect(effect){effect();},useState:()=>[undefined,()=>{}]},
+  react:{useContext:()=>({messageIds:new Set(),handoff}),useEffect(effect){effect();},useState:()=>[undefined,()=>{}]},
   'react/jsx-runtime':{jsx,jsxs:jsx,Fragment:'Fragment'},
   antd:{Alert:'Alert',Button:'Button'},
   clsx:(...classNames)=>classNames.filter(Boolean).join(' '),
@@ -66,11 +66,12 @@ async function renderMessage(projectNotice,messageFact=fact,turn,previousMessage
   './ChatSourceQuote':{ChatSourceQuote:'ChatSourceQuote'},
   './useResearchRead':{useResearchRead(_read,identity,enabled,options){
    queries.push({identity,enabled,options});
-   return {data:identity.startsWith('project-message:')?projectNotice:identity===`im:${pointer.conversationId}:${pointer.messageId}:${pointer.sequence}`?{fact:messageFact,details:{replyTo,withdrawn}}:turn&&identity===`im:${turn.id}`?{data:turn}:undefined,refresh(){},invalidate(){}};
+   const messageRead=identity===`im:${pointer.conversationId}:${pointer.messageId}:${pointer.sequence}`;
+   return {data:identity.startsWith('project-message:')?projectNotice:messageRead&&!pending?{fact:messageFact,details:{replyTo,withdrawn}}:turn&&identity===`im:${turn.id}`?{data:turn}:undefined,error:messageRead?readError:undefined,refresh(){},invalidate(){}};
   }},
   './store':{useResearchStore:selector=>selector(store)},
   '@/store':{useConversationStore:selector=>selector({currentConversation:{conversationID:'im'}})},
-  './agent-progress':{AgentProgressHistory:'History',acknowledgeAgentReply(){},useTrackedReply:()=>stoppedInTimeline?{}:undefined,registerAgentProgress:(_generation,_imID,value)=>registered.push(value)},
+  './agent-progress':{AgentProgressHistory:'History',acknowledgeAgentReply(){},completeAgentMessageHandoff:(...args)=>completed.push(args),useTrackedReply:()=>stoppedInTimeline?{}:undefined,registerAgentProgress:(_generation,_imID,value)=>registered.push(value)},
   './agent-progress-state':agentProgressState,
   './task-notice':taskNotice,
   './project-message-notice':{createProjectNoticeReader,isProjectNoticeCandidate},
@@ -90,8 +91,39 @@ async function renderMessage(projectNotice,messageFact=fact,turn,previousMessage
  };
  for(const name of ['./GroupNoticeCard','./ResearchActionCard','./ResearchTaskCard','./ResearchTurnStatus','./CreatedAgentChatButton','./ContinueAgentFileReadingButton','./ResearchReadSummary','./GroupMessageStatuses'])imports[name]={[name.slice(2)]:name.slice(2)};
  const component=(await load('../src/research/ResearchMessageRender.tsx',imports)).default;
- return {tree:component({message:{clientMsgID:'sdk-decision',contentType:110,sendID,customElem:{data:JSON.stringify(pointer),extension}},previousMessage,onReadableText:text=>readable.push(text)}),queries,locations,readable,registered};
+ return {tree:component({message:{clientMsgID:'sdk-decision',contentType:110,sendID,customElem:{data:JSON.stringify(pointer),extension}},previousMessage,onReadableText:text=>readable.push(text)}),queries,locations,readable,registered,completed};
 }
+
+test('private input stays visible after its SDK pointer arrives while the authorized detail is pending',async()=>{
+ const input={...fact,id:'input',origin:'human',text:'请总结当前计划'};
+ const handoff={generation:1,imID:'im',conversationId:'personal',inputs:new Map([[input.id,{receipt:{message:input}}]]),replies:new Map()};
+ const options={sessionOnly:true,sendID:'sdk-owner',handoff,replyTo:null};
+ const waiting=await renderMessage(null,input,undefined,undefined,{...options,pending:true});
+ assert.deepEqual(nodes(waiting.tree).filter(node=>node.type==='SafeMessageMarkdown').map(node=>node.props.text),[input.text]);
+ assert.deepEqual(waiting.readable,['']);
+ assert.deepEqual(waiting.completed,[]);
+ const loaded=await renderMessage(null,input,undefined,undefined,options);
+ assert.deepEqual(loaded.readable,[input.text]);
+ assert.deepEqual(loaded.completed,[[1,'im','personal',input.id]]);
+ const wrongSequence={...handoff,inputs:new Map([[input.id,{receipt:{message:{...input,sequence:2}}}]])};
+ for(const bad of [{...options,handoff:wrongSequence},{...options,handoff:{...handoff,generation:2}},{...options,sendID:'sdk-other'}]){
+  const unmatched=await renderMessage(null,input,undefined,undefined,{...bad,pending:true});
+  assert.ok(!nodes(unmatched.tree).some(node=>node.type==='SafeMessageMarkdown'));
+ }
+});
+
+test('final live text bridges its exact SDK pointer and disappears on authorization failure',async()=>{
+ const longReply={...fact,id:'final',origin:'model',text:'正式正文'.repeat(400)};
+ const handoff={generation:1,imID:'im',conversationId:'personal',inputs:new Map(),replies:new Map([[longReply.id,{progress:{text:longReply.text}}]])};
+ const options={sessionOnly:true,handoff,replyTo:null};
+ const waiting=await renderMessage(null,longReply,undefined,undefined,{...options,pending:true});
+ assert.deepEqual(nodes(waiting.tree).filter(node=>node.type==='SafeMessageMarkdown').map(node=>node.props.text),[longReply.text]);
+ assert.deepEqual(waiting.readable,['']);
+ const denied=await renderMessage(null,longReply,undefined,undefined,{...options,pending:true,readError:'权限已变化'});
+ assert.ok(!nodes(denied.tree).some(node=>node.type==='SafeMessageMarkdown'));
+ assert.ok(nodes(denied.tree).some(node=>node.type==='Alert'&&node.props.description==='权限已变化'));
+ assert.deepEqual(denied.completed,[[1,'im','personal',longReply.id]]);
+});
 
 test('direct-chat input registers active progress, while historical failures retain details and retry',async()=>{
  const outgoing={...fact,origin:'human',senderContactId:'owner',turnId:'turn'};

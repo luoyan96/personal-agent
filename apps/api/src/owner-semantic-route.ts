@@ -11,14 +11,19 @@ import { topicReference } from './topic-context.js'
 import { chatInputTokenBound } from './chat-model-input.js'
 import { PERSONAL_ASSISTANT_PROMPTS } from './generated/personal-assistant-prompts.js'
 import { ownerContinuationCandidates } from './assistant-continuation.js'
-import { ownerPreviousReadScope } from './owner-chat-reads.js'
+import { ownerPreviousReadScope, relationshipRecallLabels } from './owner-chat-reads.js'
 import { wantsOwnerTaskRead } from './owner-chat-loop.js'
+import { unquotedOwnerText } from './assistant-workbench-intent.js'
 import type { ModelInput, ModelResult } from './execution-worker.js'
 
 const Route = z.strictObject({
   kind: z.enum(['chat', 'read', 'library', 'todo', 'tree', 'file', 'continue', 'stop', 'collaborate', 'sticker']),
   query: z.string().trim().min(1).max(500).optional(),
   taskSearchScope: z.enum(['specific', 'inventory', 'mixed']).optional(),
+  memorySearchScope: z.enum(['relationship', 'open_thread']).optional(),
+  quoteInstructionEvidence: z.string().trim().min(1).max(500).optional(),
+  // Older classifiers may still emit this field. The worker derives it from the owner instruction.
+  memoryVerbatim: z.boolean().optional(),
   agentIds: z.array(z.string()).max(8).optional(),
   format: z.enum(['pptx', 'docx', 'xlsx', 'pdf', 'tex', 'html']).optional(),
   fileUsage: z.enum(['read', 'create', 'revise', 'workspace']).optional(),
@@ -39,6 +44,29 @@ const Route = z.strictObject({
 export type OwnerSemanticRoute = z.infer<typeof Route>
 export const ownerSemanticRouteSystem = PERSONAL_ASSISTANT_PROMPTS.route
 
+function requestsVerbatimQuote(text: string) {
+  const directive = /(?:逐字|原样)(?:地)?\s*(?:引用|复述|照录|抄写|复制|读|贴|写|还原)|一字不差|原封不动|(?:照|按)(?:着)?原(?:文|话|句)|(?:引用|复述|给出|给我|贴出|复制|找出|查一下|看一下|只看)[^，。！？；\n]{0,16}原(?:文|话|句)|原(?:文|话|句)(?:是)?(?:什么|哪句|怎么说)|\b(?:verbatim|word for word|exact(?:ly)? (?:wording|words|what I said)|quote (?:my|the) original)\b/iu
+  return unquotedOwnerText(text).split(/[，。！？；;\n]/u).some(clause => {
+    const value = clause.trim()
+    return !/^(?:如果|假设|比如|例如|找不到|无法|未找到|不确定|\b(?:if|without)\b)/iu.test(value) &&
+      !/(?:别|不要|无需|不用|不必|不想|不要求|不需要)\s*(?:逐字|原样|照|按|引用|复述|贴出|给出)|\b(?:do not|don't|no need to)\s+(?:quote|repeat)\b/iu.test(value) && directive.test(value)
+  })
+}
+
+export function authorizeMemoryQuote(route: OwnerSemanticRoute, current: string) {
+  const evidence = route.quoteInstructionEvidence
+  if (route.memorySearchScope && evidence && current.includes(evidence) && requestsVerbatimQuote(evidence) && requestsVerbatimQuote(current))
+    route.memoryVerbatim = true
+}
+
+export function explicitOpenThreadRead(text: string) {
+  // Recognize the actual memory-management label even when the owner quotes it.
+  const instruction = unquotedOwnerText(text.replace(/[「『“"']待接着聊[」』”"']/gu, '待接着聊'))
+  if (!instruction.includes('待接着聊') || !/只(?:查|看|读|引用)|仅(?:查|看|读|引用)/u.test(instruction) ||
+      /^(?:假设|如果|比如|例如|(?:请|帮我)?(?:解释|翻译|举例)|(?:先)?(?:别|不要|不用|无需)(?:查|找|看|读|引用))/u.test(instruction)) return undefined
+  return { verbatim: requestsVerbatimQuote(instruction) }
+}
+
 export function ownerReadScopeFingerprint(scope: ReturnType<typeof ownerPreviousReadScope>) {
   return createHash('sha256').update(JSON.stringify(scope)).digest('hex')
 }
@@ -46,6 +74,7 @@ export function ownerReadScopeFingerprint(scope: ReturnType<typeof ownerPrevious
 // The semantic route is decisive for normal dispatch. Preserve the explicit
 // task-fact safeguard from P1 for an underclassified chat or read.
 export function resolveOwnerReadIntent(route: OwnerSemanticRoute | undefined, current: string, hasAuthorizedFile = false) {
+  if (route?.kind === 'read' && route.memorySearchScope && !route.taskSearchScope) return false
   if (route?.kind === 'chat' && route.usePreviousReadScope) route.kind = 'read'
   if (route?.kind === 'file' && route.fileUsage === 'read') route.kind = 'chat'
   const requiresTaskRead = (!route || route.kind === 'chat' && !(route.fileUsage === 'read' && hasAuthorizedFile) || route.kind === 'read') &&
@@ -123,7 +152,9 @@ export function ownerSemanticRouteInput(s: ChatService, turn: AgentTurn, group: 
   const lastTurn = s.db.prepare(`SELECT json_type(request_json,'$.personalTodoClarification') pending FROM chat_turns
     WHERE conversation_id=? AND owner_id=? AND id<>? AND status='succeeded' ORDER BY rowid DESC LIMIT 1`).get(group.id, s.c.actor.id, turn.id)
   const pendingTodoClarification = lastTurn?.pending === 'object'
+  let relationshipMemories = relationshipRecallLabels(s, turn.agentContactId, current)
   const serialize = () => JSON.stringify({ currentRequest: current, recentOwnerDialogue: [...prior].sort((a,b) => a.sequence-b.sequence), personalMemories: memories, agents, pendingTodoClarification,
+    ...(relationshipMemories.length ? {relationshipMemories} : {}),
     ...(input.semanticFileDelegation?{files}:{}), ...(continuations.length?{continuationCandidates:continuations,ownerCalendar}:{}),
     ...(previousReadScope?.length?{previousReadScope}:{}),
     ...(prior.some(message=>replyTargets.has(message.id)) ? {replyToMessageIds:prior.filter(message=>replyTargets.has(message.id)).map(message=>message.id)} : {}),
@@ -136,6 +167,7 @@ export function ownerSemanticRouteInput(s: ChatService, turn: AgentTurn, group: 
   const requiredTokens = chatInputTokenBound(system, serialize())
   const inputLimit = Math.min(Math.max(8000, requiredTokens),input.budget.maxTokens-maxTokens-1200)
   const fits = () => chatInputTokenBound(system, serialize()) <= inputLimit
+  if (!fits()) relationshipMemories = []
   if (!fits()) return { failure: 'BUDGET_EXCEEDED' as const }
   // Explicit file/response targets and recorded read scope have priority over
   // optional recent candidates. The current request always stays lossless.
@@ -207,6 +239,9 @@ export function parseOwnerSemanticRoute(result: ModelResult, availableAgentIds: 
     if (route.useActiveTopic && !activeTopicAvailable) route.useActiveTopic = false
     if (route.usePreviousReadScope && (!previousReadScopeAvailable || !['read','chat','library'].includes(route.kind))) route.usePreviousReadScope = false
     if (route.kind !== 'read' || route.taskSearchScope === 'specific' && !route.query) delete route.taskSearchScope
+    if (route.kind !== 'read' || route.taskSearchScope) delete route.memorySearchScope
+    if (!route.memorySearchScope) delete route.quoteInstructionEvidence
+    delete route.memoryVerbatim
     // Exact confirmations are handled before semantic classification. An
     // ambiguous checklist query without mutation evidence must be read-only.
     if (route.kind === 'todo') {

@@ -21,6 +21,7 @@ import { useContext, useEffect, useState } from "react";
 import {
   registerAgentProgress,
   acknowledgeAgentReply,
+  completeAgentMessageHandoff,
   AgentProgressHistory,
   useTrackedReply,
 } from "./agent-progress";
@@ -140,6 +141,24 @@ export default function ResearchMessageRender({
     if (session?.user?.userID === message.sendID) return "owner";
   });
   const ownAssistantMessage = ownAssistantSide === "assistant";
+  const handoff = ownAssistantSide && pointer && history.handoff?.generation === actorGeneration &&
+    history.handoff.imID === imID && history.handoff.conversationId === pointer.conversationId
+    ? history.handoff : undefined;
+  const acknowledgedInput = handoff && ownAssistantSide === "owner" && pointer
+    ? handoff.inputs.get(pointer.messageId)?.receipt?.message : undefined;
+  const finalReply = handoff && ownAssistantMessage && pointer
+    ? handoff.replies.get(pointer.messageId) : undefined;
+  const inputPreview = acknowledgedInput?.origin === "human" && acknowledgedInput.sequence === pointer?.sequence
+    ? acknowledgedInput.text : undefined;
+  const awaitingCanonical = !read.data && !read.error;
+  const handoffText = awaitingCanonical
+    ? (inputPreview || (finalReply?.progress?.text && coordinatorChatText(finalReply.progress.text, finalReply.agentContactId, true)))
+    : undefined;
+  const handoffSticker = inputPreview && handoffText ? getPersonalStickerId(inputPreview) : undefined;
+  useEffect(() => {
+    if (!handoff || !pointer || (!read.data && !read.error) || (!acknowledgedInput && !finalReply)) return;
+    completeAgentMessageHandoff(actorGeneration, handoff.imID, pointer.conversationId, pointer.messageId);
+  }, [acknowledgedInput, finalReply, actorGeneration, imID, pointer?.conversationId, pointer?.messageId, read.data, read.error]);
   const projectNotice=useResearchRead(
     ()=>readProjectNotice(actorGeneration,pointer!.conversationId,pointer!.messageId),
     `project-message:${pointer?.conversationId}:${pointer?.messageId}`,
@@ -321,7 +340,11 @@ export default function ResearchMessageRender({
   return (
     <div
       data-canonical-message={read.data?.fact.id}
-      className={clsx(!stickerOnly && styles.bubble, !stickerOnly && plainMessage && "chat-plain-message", !stickerOnly && plainAssistantReply && "chat-assistant-reply")}
+      className={clsx(
+        !stickerOnly && !handoffSticker && styles.bubble,
+        !stickerOnly && !handoffSticker && (plainMessage || handoffText) && "chat-plain-message",
+        !stickerOnly && (plainAssistantReply || (handoffText && ownAssistantMessage)) && "chat-assistant-reply",
+      )}
     >
       {!pointer && <Alert type="warning" message="这条消息暂无法显示" />}
       {read.error && (
@@ -340,8 +363,10 @@ export default function ResearchMessageRender({
           }
         />
       )}
-      {pointer && !read.data && !read.error && (
-        <p className="text-slate-500">正在加载消息…</p>
+      {pointer && awaitingCanonical && (
+        handoffSticker ? <ChatSticker stickerId={handoffSticker} /> : handoffText ? (
+          <SafeMessageMarkdown text={handoffText} />
+        ) : <p className="text-slate-500">正在加载消息…</p>
       )}
       {read.data && (
         <>

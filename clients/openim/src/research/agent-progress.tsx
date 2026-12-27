@@ -67,9 +67,17 @@ export function useTrackedReply(generation: number, imID: string | undefined, tu
     entry.conversationId === conversationId && activeScope === `${generation}:${imID}:${entry.conversationId}` && !entry.canonicalSeen));
 }
 
+type MessageHandoff = {
+  generation: number;
+  imID: string;
+  conversationId: string;
+  inputs: Map<string, ChatSubmission>;
+  replies: Map<string, Entry>;
+};
 export const AgentProgressHistory = createContext<{
   messageIds: Set<string>;
   latestOwnId?: string;
+  handoff?: MessageHandoff;
 }>({ messageIds: new Set() });
 export const AgentProgressFooterContext = createContext<{ visible: Entry[]; receipts: ChatSubmission[]; onResize?: () => void }>({
   visible: [], receipts: [],
@@ -125,6 +133,15 @@ export function acknowledgeAgentReply(
     ),
   }));
 }
+export function completeAgentMessageHandoff(generation: number, imID: string, conversationId: string, messageId: string) {
+  const actor = useResearchStore.getState();
+  if (actor.generation !== generation || progressMapping(actor, imID)?.researchConversationId !== conversationId) return;
+  reconcileAcknowledgedMessages(generation, imID, new Set([messageId]));
+  const reply = useProgress.getState().entries.find(entry => entry.generation === generation &&
+    entry.imID === imID && entry.conversationId === conversationId && !entry.canonicalSeen &&
+    (entry.progress?.finalMessageId || entry.finalMessageId) === messageId);
+  if (reply) acknowledgeAgentReply(generation, imID, reply.turnId, messageId);
+}
 useResearchStore.subscribe((next, previous) => {
   if (next.generation !== previous.generation) useProgress.setState({ entries: [], activeScope: undefined });
 });
@@ -146,28 +163,30 @@ function ReplyTurnControls({ entry, active = false, icons = false }: { entry: En
 }
 
 /** Poll once per loaded conversation, independent of the virtualized rows. */
-export function useAgentReplyProgress(history: { messageIds: Set<string> }, imID: string, anchored = false) {
+export function useAgentReplyProgress(history: { messageIds: Set<string>; resolvedMessageIds?: Set<string> }, imID: string, anchored = false) {
   const generation = useResearchStore((s) => s.generation);
   const mapping = useResearchStore((s) => progressMapping(s, imID));
   const entries = useProgress((s) => s.entries);
   const submissions = useChatOutbox(s => s.items);
   const receipts = submissions.filter(item => item.generation === generation && item.conversationID === imID && item.state === "acknowledged" && item.receipt?.message.conversationId === mapping?.researchConversationId);
+  const settledIds = anchored ? history.resolvedMessageIds : history.messageIds;
   useEffect(() => {
     for (const item of receipts) for (const turn of item.receipt!.turns)
       registerAgentProgress(generation, imID, turn, { inputText: item.receipt!.message.text || item.text });
-    reconcileAcknowledgedMessages(generation, imID, history.messageIds);
-  }, [generation, imID, mapping?.researchConversationId, submissions, history.messageIds]);
+    if (settledIds) reconcileAcknowledgedMessages(generation, imID, settledIds);
+  }, [generation, imID, mapping?.researchConversationId, submissions, settledIds]);
   useEffect(() => {
-    // An exact SDK pointer replaces provisional display even if its row has
-    // not mounted yet. Stop polling that completed turn on history reload.
+    if (!settledIds) return;
+    // In own-assistant chat, wait for the authorized history read even when
+    // the SDK pointer's row is outside the virtualized viewport.
     for (const entry of entries) {
       const output = entry.progress?.finalMessageId || entry.finalMessageId;
       if (entry.generation === generation && entry.imID === imID &&
         entry.conversationId === mapping?.researchConversationId &&
-        !entry.canonicalSeen && output && history.messageIds.has(output))
+        !entry.canonicalSeen && output && settledIds.has(output))
         acknowledgeAgentReply(generation, imID, entry.turnId, output);
     }
-  }, [entries, generation, imID, mapping?.researchConversationId, history.messageIds]);
+  }, [entries, generation, imID, mapping?.researchConversationId, settledIds]);
   const scope = `${generation}:${imID}:${mapping?.researchConversationId || ""}`;
   const validation = useRef({ scope, token: crypto.randomUUID() });
   if (validation.current.scope !== scope)
@@ -317,9 +336,11 @@ export function useAgentReplyProgress(history: { messageIds: Set<string> }, imID
     const resume = () => reset(undefined, true);
     const online = () => reset();
     const unsubscribe = onChatRecordChange(change => {
-      if (scopeCurrent() && change.generation === generation && change.conversation === conversationId &&
-        change.kind === "turn" && useProgress.getState().entries.some(e => belongs(e) && e.turnId === change.id))
+      if (!scopeCurrent() || change.generation !== generation || change.conversation !== conversationId) return;
+      if (change.kind === "turn" && useProgress.getState().entries.some(e => belongs(e) && e.turnId === change.id))
         reset(change.id, change.unavailable);
+      if (anchored && change.kind === "message" && change.unavailable)
+        completeAgentMessageHandoff(generation, imID, conversationId!, change.id);
     });
     document.addEventListener("visibilitychange", resume);
     window.addEventListener("online", online);
@@ -340,14 +361,29 @@ export function useAgentReplyProgress(history: { messageIds: Set<string> }, imID
           } : e),
         }));
     };
-  }, [scope, generation, imID, token]);
+  }, [scope, generation, imID, token, anchored]);
   const scoped = entries.filter(entry => entry.generation === generation && entry.imID === imID &&
     entry.conversationId === mapping?.researchConversationId);
   const visible = recentProgress(scoped, generation, imID, mapping?.researchConversationId).filter(
     (entry) => !history.messageIds.has(entry.progress?.finalMessageId || entry.finalMessageId || "") &&
       entry.validation === token,
   );
-  return { entries: scoped, visible: anchored ? visible : visible.slice(-progressLimit), receipts: receipts.filter(item => !history.messageIds.has(item.receipt!.message.id)) };
+  let handoff: MessageHandoff | undefined;
+  if (anchored && mapping) {
+    const inputs = new Map(receipts.flatMap(item => {
+      const id = item.receipt!.message.id;
+      return history.messageIds.has(id) ? [[id, item] as const] : [];
+    }));
+    const replies = new Map(scoped.flatMap(entry => {
+      const progress = entry.progress;
+      return !entry.canonicalSeen && !entry.error && entry.validation === token &&
+        progress?.phase === "final" && progress.finalMessageId && history.messageIds.has(progress.finalMessageId)
+        ? [[progress.finalMessageId, entry] as const] : [];
+    }));
+    if (inputs.size || replies.size)
+      handoff = { generation, imID, conversationId: mapping.researchConversationId, inputs, replies };
+  }
+  return { entries: scoped, visible: anchored ? visible : visible.slice(-progressLimit), receipts: receipts.filter(item => !history.messageIds.has(item.receipt!.message.id)), handoff };
 }
 
 /** Render ephemeral content only; history and copying use the actual SDK rows. */

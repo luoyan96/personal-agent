@@ -69,7 +69,7 @@ const progress = {
       if (kind !== "unexpected" && request.method() === "GET") {
         status = Array.isArray(modes[kind]) ? modes[kind].shift() ?? 200 : modes[kind];
       }
-      requests.push({ scenario, method: request.method(), pathname, kind, cursor, status, time: Date.now() });
+      requests.push({ scenario, method: request.method(), pathname, kind, cursor, status, time: Date.now(), budgetCapability: request.headers()["x-acceptcat-chat-budget"] });
       if (cursor && cursor === modes.cursor && status === 200)
         await new Promise(resolve => setTimeout(resolve, 500));
       const value = status === 200 ? { data: kind === "live" ? { cursor: modes.cursor, progress: modes.progressData, turn: modes.turnData } : kind === "progress" ? modes.progressData : modes.turnData } : {
@@ -171,6 +171,26 @@ const progress = {
     const finalSamples = await page.evaluate(() => window.replySamples.filter(sample => sample.status?.includes("回复已生成")));
     assert(finalSamples.length && finalSamples.every(sample => sample.paragraph === finalText), "Final state shows complete content at once");
     checks.push("Rendered streaming bursts progress on grapheme boundaries within 300 ms, preserve completed Markdown DOM, render code and tables safely, replace rewritten text and reveal the full final answer immediately");
+    await page.close();
+
+    const budgetTurn = { ...turn, status: "failed", failure: "BUDGET_EXCEEDED", allowedActions: [],
+      usage: { inputTokens: 3011, outputTokens: 4096, elapsedMs: 33400, cost: null, currency: null } };
+    const stopped = { ...progress, phase: "stopped", text: "" };
+    await open("single-call-budget", { turnData: { ...budgetTurn, budgetReason: "output_limit" }, progressData: stopped });
+    await expect(page.getByText("本次回复达到单次输出上限")).toBeVisible({ timeout });
+    await page.getByRole("button", { name: "查看详情" }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByText(/上下文与回复合计 16000 Token/)).toBeVisible();
+    await expect(dialog.getByText(/耗时 33.4 秒/)).toBeVisible();
+    assert(requests.filter(r => r.scenario === "single-call-budget").every(r => r.budgetCapability === "reason-v1"));
+    checks.push("Single-call output caps appear in compact status and details while recorded turn totals still show the actual use");
+    await page.close();
+
+    await open("unknown-budget", { turnData: budgetTurn, progressData: stopped });
+    await expect(page.getByText("本次回复触发用量限制")).toBeVisible({ timeout });
+    await page.getByRole("button", { name: "查看详情" }).click();
+    await expect(page.getByRole("dialog").getByText(/无法确定触发了哪项限制/)).toBeVisible();
+    checks.push("Legacy responses with totals below the turn limits leave the specific cause unconfirmed");
     await page.close();
 
     const progressModes = await open("persistent-live");

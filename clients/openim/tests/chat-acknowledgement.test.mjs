@@ -317,7 +317,7 @@ test("stopped and superseded progress revalidate once after navigation; live upd
   assert.equal(progressNeedsRead({ error: "temporary", validation: "new", checkedAt: 10000 }, "new", 16000), true);
 });
 
-async function progressFixture() {
+async function progressFixture(anchored = false) {
   let clock = 10000, cursor = 0, nextTimer = 0;
   const timers = new Map(), hooks = [], effects = [];
   const createStore = initialize => {
@@ -354,7 +354,7 @@ async function progressFixture() {
     clearTimeout: id => timers.delete(id),
   };
   const progress = { turnId: turn.id, conversationId: turn.conversationId, inputMessageIds: [turn.inputMessageId], revision: 3, phase: "streaming", text: "已读取的回复", finalMessageId: null, supersededByTurnId: null, updatedAt: stamp };
-  const f = { actor, conversation, progress, read: async () => ({ data: progress }), calls: 0, queries: [] };
+  const f = { actor, conversation, progress, read: async () => ({ data: progress }), calls: 0, queries: [], submissions: [], reconciled: [] };
   const imports = {
     react, "react/jsx-runtime": {}, zustand: { create: createStore }, "@/store": { useConversationStore: conversation },
     "./store": { useResearchStore: actor }, "./api": { researchApi: async (name, options) => {
@@ -365,20 +365,23 @@ async function progressFixture() {
       return { data: { turn: { ...turn, id: options.params.id, status: "running" }, progress, cursor: String(progress.revision) } };
     } },
     "./SafeMessageMarkdown": {}, "@/research/ResearchAvatar": {}, "./DesktopWorkCard": {}, "./GroupChatRoster": {},
-    "./chat-outbox": { useChatOutbox: () => [], reconcileAcknowledgedMessages() {} },
-    "./chat-record-cache": { onChatRecordChange: () => () => {} }, "./ResearchTurnStatus": {}, "./chat-reply": {}, "./ChatSticker": {},
+    "./chat-outbox": { useChatOutbox: select => select({ items: f.submissions }), reconcileAcknowledgedMessages(_generation, _imID, ids) {
+      f.reconciled.push(...ids);
+      if (ids.size) f.submissions = f.submissions.filter(item => !ids.has(item.receipt.message.id));
+    } },
+    "./chat-record-cache": { onChatRecordChange: listener => { f.recordChange = listener; return () => { f.recordChange = undefined; }; } }, "./ResearchTurnStatus": {}, "./chat-reply": {}, "./ChatSticker": {},
     "./agent-turn-timeline": {}, "./agent-progress-state": await compiled("../src/research/agent-progress-state.ts", {}, globals),
   };
   imports["./request-deadline"] = await compiled("../src/research/request-deadline.ts", {}, globals);
   imports["./read-errors"] = await compiled("../src/research/read-errors.ts", imports, globals);
   imports["./reply-read"] = await compiled("../src/research/reply-read.ts", imports, globals);
   const module = await compiled("../src/research/agent-progress.tsx", imports, globals);
-  const history = { messageIds: new Set() };
+  f.history = { messageIds: new Set(), resolvedMessageIds: new Set() };
   f.register = value => module.registerAgentProgress(1, "synthetic_im", value);
   f.acknowledge = id => module.acknowledgeAgentReply(1, "synthetic_im", turn.id, id);
   f.render = () => {
     cursor = 0;
-    f.result = module.useAgentReplyProgress(history, "synthetic_im");
+    f.result = module.useAgentReplyProgress(f.history, "synthetic_im", anchored);
     effects.splice(0).forEach(fn => fn());
     return f.result;
   };
@@ -394,6 +397,53 @@ async function progressFixture() {
   await f.settle();
   return f;
 }
+
+test("personal SDK pointers retain scoped handoff bodies only until details settle outside the viewport", async t => {
+  const f = await progressFixture(true); t.after(f.close);
+  const outputMessageId = "exact_output";
+  f.read = async () => ({ data: {
+    progress: { ...f.progress, revision: 4, phase: "final", finalMessageId: outputMessageId },
+    turn: { ...turn, status: "succeeded", outputMessageId }, cursor: "4",
+  } });
+  await f.advance(500);
+  assert.equal(f.result.visible[0].progress.phase, "final");
+
+  f.submissions = [entry()];
+  f.history.messageIds = new Set([message.id, outputMessageId]);
+  const waiting = f.render();
+  assert.equal(waiting.receipts.length, 0);
+  assert.equal(waiting.visible.length, 0);
+  assert.equal(waiting.handoff.inputs.get(message.id).receipt.message.text, message.text);
+  assert.equal(waiting.handoff.replies.get(outputMessageId).progress.text, f.progress.text);
+  assert.deepEqual(f.reconciled, []);
+
+  f.history.resolvedMessageIds = new Set([message.id, outputMessageId]);
+  f.render();
+  const settled = f.render();
+  assert.equal(settled.handoff, undefined);
+  assert.equal(settled.entries[0].canonicalSeen, outputMessageId);
+});
+
+test("personal handoff drops the exact receipt when transcript permissions change", async t => {
+  const f = await progressFixture(true); t.after(f.close);
+  f.submissions = [entry()];
+  f.history.messageIds = new Set([message.id]);
+  assert.equal(f.render().handoff.inputs.size, 1);
+  f.recordChange({ kind: "message", unavailable: true, id: message.id, generation: 2, conversation: message.conversationId });
+  assert.equal(f.render().handoff.inputs.size, 1);
+  f.recordChange({ kind: "message", unavailable: true, id: message.id, generation: 1, conversation: message.conversationId });
+  assert.equal(f.render().handoff, undefined);
+});
+
+test("budget guidance distinguishes a known single-call output limit, recorded overages and unknown causes", async () => {
+  const { turnGuidance } = await compiled("../src/research/turn-guidance.ts", { "./api-errors": {} });
+  const failure = { ...turn, budget: { maxTokens: 16000, maxSeconds: 90 }, failure: "BUDGET_EXCEEDED",
+    usage: { inputTokens: 3011, outputTokens: 4096, elapsedMs: 33400 } };
+  assert.match(turnGuidance(failure).nextStep, /无法确定触发了哪项限制/);
+  assert.equal(turnGuidance({ ...failure, budgetReason: "output_limit" }).title, "本次回复达到单次输出上限");
+  assert.equal(turnGuidance({ ...failure, usage: { ...failure.usage, inputTokens: 14500 } }).title, "本次上下文与回复总量超出预算");
+  assert.equal(turnGuidance({ ...failure, usage: { ...failure.usage, elapsedMs: 90500 } }).title, "本次处理耗时超出预算");
+});
 
 test("one intermittent reply progress read failure keeps the visible provisional reply until recovery", async t => {
   const f = await progressFixture(); t.after(f.close);

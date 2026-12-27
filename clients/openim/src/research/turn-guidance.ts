@@ -122,6 +122,11 @@ export function turnGuidance(turn: AgentTurn, manager = false): Guidance {
     case "MODEL_UNAVAILABLE":
       return modelGuidance(turn, manager);
     case "BUDGET_EXCEEDED": {
+      if (turn.budgetReason === "output_limit") return {
+        title: "本次回复达到单次输出上限",
+        nextStep: "模型这一次调用达到输出上限。可以先请助理给出提纲，再按小节分别生成。",
+        tone: "error",
+      };
       const usage = turn.usage;
       const tokensExceeded =
         usage?.inputTokens != null &&
@@ -137,10 +142,10 @@ export function turnGuidance(turn: AgentTurn, manager = false): Guidance {
             ? "本次上下文与回复总量超出预算"
             : timeExceeded
             ? "本次处理耗时超出预算"
-            : "本次上下文、回复或耗时超出限制",
-        nextStep: turn.remainingBudget
-          ? "内容没能在本次预算内处理完。可以先选最相关的一段材料再发送；原预算不会自动提高。"
-          : "本轮已没有可重试的预算。可以保留当前需求，下次先处理最相关的一段材料。",
+            : "本次回复触发用量限制",
+        nextStep: tokensExceeded || timeExceeded
+          ? "可以缩小本次处理范围，或把需求分成几条消息。"
+          : "当前记录还无法确定触发了哪项限制。可以缩小本次处理范围，或把需求分成几条消息。",
         tone: "error",
       };
     }

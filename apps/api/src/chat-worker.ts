@@ -60,7 +60,7 @@ import { executeOwnerRead, ownerPreviousReadScope } from './owner-chat-reads.js'
 import { teamTreeRequest } from './assistant-team-tree-intent.js'
 import { teamTreeContext, teamTreeSystem, makeTeamTreePreview } from './team-tree-proposal.js'
 import type { AgentTurnActivity } from '@research-agent-platform/contracts'
-import { ownerSemanticRouteInput, parseOwnerSemanticRoute, resolveOwnerReadIntent, ownerReadScopeFingerprint, ownerRouteUsesIntake, ownerRouteUsesRead, type OwnerSemanticRoute } from './owner-semantic-route.js'
+import { authorizeMemoryQuote, explicitOpenThreadRead, ownerSemanticRouteInput, parseOwnerSemanticRoute, resolveOwnerReadIntent, ownerReadScopeFingerprint, ownerRouteUsesIntake, ownerRouteUsesRead, type OwnerSemanticRoute } from './owner-semantic-route.js'
 import { PERSONAL_ASSISTANT_PROMPTS } from './generated/personal-assistant-prompts.js'
 export { reconcileChat } from './chat-reconciliation.js'
 
@@ -226,14 +226,14 @@ function ordinaryOwnerPrompt(s: ChatService, group: Conversation, turn: AgentTur
     preferences.push(preference)
     if (!fits(serialize())) preferences.pop()
   }
-  const reference = semanticRoute?.useActiveTopic === false || semanticRoute?.relevantDialogueIds && !semanticRoute.useActiveTopic ? undefined :
+  const reference = semanticRoute?.memorySearchScope || semanticRoute?.useActiveTopic === false || semanticRoute?.relevantDialogueIds && !semanticRoute.useActiveTopic ? undefined :
     topicReference(s, turn.agentContactId, group.kind, { now, conversationId: group.id, sequence: input.inputSequence, query })
   const topic = reference?.topic
   const attachTopic = (prompt: string) => JSON.stringify({ ...JSON.parse(prompt), currentTopic: topic })
   const currentTopic = topic && fits(attachTopic(serialize())) ? topic : undefined
   const render = () => currentTopic ? attachTopic(serialize()) : serialize()
-  const optional = recent.filter(message => !required.has(message.id) && !message.resources.length &&
-    !!message.senderContactId && senderIds.includes(message.senderContactId))
+  const optional = !semanticRoute?.memorySearchScope ? recent.filter(message => !required.has(message.id) && !message.resources.length &&
+    !!message.senderContactId && senderIds.includes(message.senderContactId)) : []
   const workMessages = optional.length ? s.db.prepare(`SELECT message.id, json_extract(message.document,'$.origin') origin, turn.request_json FROM chat_messages message
     JOIN chat_turns turn ON turn.id=json_extract(message.document,'$.turnId')
     WHERE message.id IN (${optional.map(() => '?').join(',')})`).all(...optional.map(message => message.id)).flatMap(row => {
@@ -489,6 +489,14 @@ export class ChatWorker {
       // The execution path reauthorizes the selected original before reading.
       const selectedFileId=routePhase&&input.semanticFileDelegation&&(input.fileDocument?.metadata.messageId??input.delegationSelection?.messageId??routePhase.route.fileMessageId)
       const authorizedFileRead=!!(selectedFileId&&routePhase?.job.fileIds.includes(selectedFileId))
+      const explicitMemory = !authorizedFileRead && !input.pageContext && !input.pendingFileDelegation && !input.pendingHtmlEdit &&
+        relationshipTurn(s, group, turn.agentContactId, { ...input, assistantMode: undefined }) ? explicitOpenThreadRead(workbenchText) : undefined
+      if (explicitMemory && routePhase && (!routePhase.valid || ['chat','read'].includes(routePhase.route.kind) && routePhase.route.taskSearchScope !== 'mixed')) {
+        routePhase.route = { kind: 'read', memorySearchScope: 'open_thread', memoryVerbatim: explicitMemory.verbatim ? true : undefined,
+          relevantDialogueIds: [], ...(routePhase.valid && routePhase.route.query ? { query: routePhase.route.query } : {}) }
+        routePhase.valid = true
+      }
+      if (routePhase?.valid) authorizeMemoryQuote(routePhase.route, workbenchText)
       const requiresOwnerTaskRead = !!(routePhase?.valid && resolveOwnerReadIntent(routePhase.route, workbenchText, authorizedFileRead))
       let dispatched = false
       try {
@@ -528,7 +536,8 @@ export class ChatWorker {
         delete input.relationshipTopicIds
       }
       const consultation = input.consultationVersion !== undefined
-      const semanticRoute = routePhase?.route
+      const semanticRoute = routePhase?.route ?? (explicitMemory ? { kind: 'read', memorySearchScope: 'open_thread',
+        memoryVerbatim: explicitMemory.verbatim ? true : undefined, relevantDialogueIds: [] } satisfies OwnerSemanticRoute : undefined)
       // A live proposal is consumed before classification. Never reinterpret
       // an unmatched or repeated confirmation as a new task instruction.
       if (routePhase && semanticRoute?.kind === 'todo' && isTodoProposalConfirmation(workbenchText)) {
@@ -1081,6 +1090,10 @@ export class ChatWorker {
       const readEligible=!!ordinary&&(semanticRoute ? ownerRouteUsesRead(semanticRoute) : !!conversationRules?.text&&wantsOwnerRead(currentTurnText(s,turn.id)))
       const requiresTaskRead=readEligible&&(semanticRoute?requiresOwnerTaskRead:resolveOwnerReadIntent(undefined,currentTurnText(s,turn.id)))
       const inputTokenBound=chatInputTokenBound(system,prompt)+(readEligible?ownerReadProtocolOverhead(selected):0),remainingOutput=input.budget.maxTokens-inputTokenBound
+      const directOwnerReply=selected.provider==='deepseek'&&!!ordinary&&!readEligible
+      // A plain DeepSeek reply can use the remaining allowance after route
+      // usage and prompt admission. Workflows and other providers keep their caps.
+      const maxOutputTokens=directOwnerReply?remainingOutput:Math.min(4096,remainingOutput)
       const missingTodoProtocol=todoProtocolRequired&&!input.personalTodos
       const admitted=!missingTodoProtocol && prompt.length <= (input.skill?256000:100000) && remainingOutput>=(readEligible?128:input.intakeOutputLimitRecovery?1024:64)
       delete input.topicReplyEntryIds
@@ -1097,7 +1110,7 @@ export class ChatWorker {
       if (entryIds.size) input.topicReplyEntryIds = [...entryIds]
       // Counts only, private to the requester-side runtime. Never copy prompt,
       // quoted text, model output, keys or other members' private receipts.
-      input.modelInputDiagnostic={budgetMaxTokens:input.budget.maxTokens,inputTokenBound,maxOutputTokens:admitted?Math.min(4096,remainingOutput):0,admitted}
+      input.modelInputDiagnostic={budgetMaxTokens:input.budget.maxTokens,inputTokenBound,maxOutputTokens:admitted?maxOutputTokens:0,admitted}
       this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input),turn.id)
       if (!admitted) {
         turn.status = 'failed'; turn.failure = 'BUDGET_EXCEEDED'; if(routePhase) turn.usage = routePhase.usage; turn.version++; turn.updatedAt = instant(); s.saveTurn(turn); return null
@@ -1118,10 +1131,16 @@ export class ChatWorker {
       this.db.prepare('UPDATE chat_turns SET fence=?,lease_owner=?,lease_until=? WHERE id=?').run(fence, this.owner, Date.now() + 15000, turn.id)
       if (routePhase) this.db.prepare('UPDATE chat_attempts SET usage_json=NULL WHERE turn_id=?').run(turn.id)
       else this.db.prepare('INSERT INTO chat_attempts VALUES (?,?,?,NULL)').run(turn.id, row.root_id!, instant())
-      // Bounded file/project text work needs visible output: provider-default
-      // reasoning can otherwise consume the entire 4096-token output cap.
+      // DeepSeek counts private thinking against output and sends it before
+      // visible text. Use direct generation for plain conversation and the
+      // existing bounded file/project and intake paths.
+      const directGeneration=selected.provider==='deepseek'&&input.dailyChat&&
+        (directOwnerReply||input.fileSource||input.projectExecution||input.intakeOutputLimitRecovery||workbenchRequest||todoOnly||treeContext||
+          semanticRoute&&['todo','file','tree','collaborate'].includes(semanticRoute.kind))
+      const modelInput:ModelInput={provider:selected.provider,system,prompt,model:external?.model??selected.model,
+        maxTokens:maxOutputTokens,timeoutMs:input.budget.maxSeconds*1000,...(directGeneration?{reasoningEffort:'off'}:{})}
       dispatched = true
-      return { kind: 'model' as const, id: turn.id, conversationId: group.id, ownerId: String(row.owner_id), fence, input,semanticRoute,readEligible,requiresTaskRead,assistantStickers,workbenchRequest,shownTeamAgentIds,todoOnly,treeContext,promptMode:todoOnly?'owner_legacy' as const:promptMode,ownerFallback:todoOnly?'todo':ownerFallback,externalEndpoint:external?.endpoint, modelInput: { provider:selected.provider,...(selected.provider==='deepseek'&&input.dailyChat&&(input.fileSource||input.projectExecution||input.intakeOutputLimitRecovery||workbenchRequest||todoOnly||treeContext||semanticRoute&&['todo','file','tree','collaborate'].includes(semanticRoute.kind))?{reasoningEffort:'off' as const}:{}),system, prompt, model:external?.model??selected.model, maxTokens: Math.min(4096,remainingOutput), timeoutMs: input.budget.maxSeconds * 1000 }, credential: { apiKey } }
+      return { kind: 'model' as const, id: turn.id, conversationId: group.id, ownerId: String(row.owner_id), fence, input,semanticRoute,readEligible,requiresTaskRead,assistantStickers,workbenchRequest,shownTeamAgentIds,todoOnly,treeContext,promptMode:todoOnly?'owner_legacy' as const:promptMode,ownerFallback:todoOnly?'todo':ownerFallback,externalEndpoint:external?.endpoint, modelInput, credential: { apiKey } }
       } finally {
         if (routePhase) {
           this.db.prepare("UPDATE chat_turns SET request_json=json_set(request_json,'$.budget',json(?)) WHERE id=?").run(JSON.stringify(originalBudget), turn.id)
@@ -1239,6 +1258,7 @@ export class ChatWorker {
       input.ownerReadProgress={activity,revision:(input.ownerReadProgress?.revision??0)+1,updatedAt:instant()}
     }
     const multiRead = () => !ownerReadLoopFits(job.modelInput,job.input.budget) ? Promise.resolve<ModelResult>({ text:'',failure:'OUTPUT_LIMIT',inputTokens:0,outputTokens:0,elapsedMs:0,ownerReadOutcome:{status:'incomplete',reads:0,reason:'budget'} }) : runOwnerReadLoop({initial:job.modelInput,budget:job.input.budget,credential:job.credential,call:this.call,signal:controller.signal,taskSearchScope:job.semanticRoute?.kind==='read'?job.semanticRoute.taskSearchScope:undefined,requiredTaskRead:job.requiresTaskRead,
+      memorySearchScope:job.semanticRoute?.memorySearchScope,memoryVerbatim:job.semanticRoute?.memoryVerbatim,
       authorize:()=>ownerReadTransaction(()=>{liveOwnerRead()}),
       activity:value=>ownerReadTransaction(()=>{const {input}=liveOwnerRead();activity(input,value);this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input),job.id)}),
       read:(request,value)=>ownerReadTransaction(()=>{
