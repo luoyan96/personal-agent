@@ -314,6 +314,10 @@ function combinedUsage(first: Usage | undefined, second: Usage): Usage {
     elapsedMs: first.elapsedMs + second.elapsedMs }
 }
 
+function routingElapsedMs(startedAt: number, usage: Usage) {
+  return Math.max(usage.elapsedMs, Date.now() - startedAt)
+}
+
 const plainChatText = (text: string) => text.replace(/\s+/gu, ' ').replace(/[\\`*_[\]{}()#+.!>|-]/g, '\\$&')
 
 export class ChatWorker {
@@ -431,7 +435,7 @@ export class ChatWorker {
   private async tickJob(reserve?: (scope: { ownerId: string; conversationId: string }) => void) {
     let selectedScope: { ownerId: string; conversationId: string } | undefined
     let finishedLocally = false
-    let routePhase: { job: SemanticRouteJob; result: ModelResult; usage: Usage; route: OwnerSemanticRoute; valid: boolean } | undefined
+    let routePhase: { job: SemanticRouteJob; startedAt: number; result: ModelResult; usage: Usage; route: OwnerSemanticRoute; valid: boolean } | undefined
     const claim = () => transaction(this.db, () => {
       // Record the completed classifier call even when the input was cancelled
       // while it ran. The running fence stays held through model dispatch.
@@ -541,7 +545,8 @@ export class ChatWorker {
           inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, elapsedMs: usage.elapsedMs, ...(stage ? {stage} : {}), ...terminal }
         this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input), turn.id)
         console.log(`CHAT_OWNER_ROUTE kind=${route.kind} status=${status} conversation=${group.id} turn=${turn.id}${stage ? ` stage=${stage}` : ''}${terminal.failure ? ` failure=${terminal.failure}` : ''}`)
-        const remaining = { maxTokens: originalBudget.maxTokens - (usedTokens ?? originalBudget.maxTokens), maxSeconds: Math.floor(originalBudget.maxSeconds - usage.elapsedMs / 1000) }
+        const remaining = { maxTokens: originalBudget.maxTokens - (usedTokens ?? originalBudget.maxTokens),
+          maxSeconds: Math.floor(originalBudget.maxSeconds - routingElapsedMs(routePhase.startedAt, usage) / 1000) }
         if (failed || !valid || remaining.maxTokens <= 0 || remaining.maxSeconds <= 0) {
           turn.status = 'failed'; turn.failure = result.failure === 'OUTPUT_LIMIT' || remaining.maxTokens <= 0 && usedTokens !== null || remaining.maxSeconds <= 0 ? 'BUDGET_EXCEEDED' : failed ? 'MODEL_FAILED' : 'INVALID_MODEL_OUTPUT'
           turn.usage = usage; turn.version++; turn.updatedAt = instant(); s.saveTurn(turn)
@@ -1215,6 +1220,7 @@ export class ChatWorker {
     if (!job) return finishedLocally
     if (job.kind === 'semantic_route') {
       const routingJob = job
+      const startedAt = Date.now()
       let result = await this.classifyOwnerRoute(routingJob)
       let usage = modelUsage(result)
       const parse = (value: ModelResult) => value.failure ? undefined : parseOwnerSemanticRoute(value, routingJob.agentIds, routingJob.dialogueIds, routingJob.memoryIds, !!routingJob.activeTopicSnapshot, routingJob.fileIds, routingJob.continuationIds, !!routingJob.previousReadScopeFingerprint)
@@ -1225,22 +1231,23 @@ export class ChatWorker {
       if (!proposed && !result.failure && usage.inputTokens !== null && usage.outputTokens !== null) {
         const system = routingJob.modelInput.system + '\n' + PERSONAL_ASSISTANT_PROMPTS.routeRetry
         const remaining = routingJob.budget.maxTokens - usage.inputTokens - usage.outputTokens
-        const timeoutMs = Math.min(routingJob.modelInput.timeoutMs, routingJob.budget.maxSeconds * 1000 - usage.elapsedMs - 5000)
-        if (timeoutMs > 0 && remaining >= chatInputTokenBound(system, routingJob.modelInput.prompt) + routingJob.modelInput.maxTokens + 1200) {
-          const authorized = await waitForWorkerDatabase(() => transaction(this.db, () => {
+        const retryTimeoutMs = () => Math.min(routingJob.modelInput.timeoutMs, routingJob.routingTimeoutMs - routingElapsedMs(startedAt, usage))
+        if (retryTimeoutMs() > 0 && remaining >= chatInputTokenBound(system, routingJob.modelInput.prompt) + routingJob.modelInput.maxTokens + 1200) {
+          const timeoutMs = await waitForWorkerDatabase(() => transaction(this.db, () => {
             this.db.prepare('UPDATE chat_attempts SET usage_json=? WHERE turn_id=?').run(JSON.stringify(usage), routingJob.id)
             reconcileChat(this.db, this.config)
             const row = this.db.prepare("SELECT * FROM chat_turns WHERE id=? AND status='running' AND fence=? AND lease_owner=?").get(routingJob.id,routingJob.fence,this.owner)
-            if (!row) return false
+            if (!row) return 0
             try {
               const s=service(this.db,routingJob.ownerId,this.config,routingJob.id), {group,turn,input}=s.checkTurnInputRow(row)
-              if(routingJob.previousReadScopeFingerprint && routingJob.previousReadScopeFingerprint!==ownerReadScopeFingerprint(ownerPreviousReadScope(s,group,turn,input)))return false
+              if(routingJob.previousReadScopeFingerprint && routingJob.previousReadScopeFingerprint!==ownerReadScopeFingerprint(ownerPreviousReadScope(s,group,turn,input)))return 0
             }
-            catch (error) { if (error instanceof ApiError) return false; throw error }
-            this.db.prepare('UPDATE chat_attempts SET usage_json=NULL WHERE turn_id=?').run(routingJob.id)
-            return true
+            catch (error) { if (error instanceof ApiError) return 0; throw error }
+            const available = retryTimeoutMs()
+            if (available > 0) this.db.prepare('UPDATE chat_attempts SET usage_json=NULL WHERE turn_id=?').run(routingJob.id)
+            return available
           }))
-          if (authorized) {
+          if (timeoutMs > 0) {
             result = await this.classifyOwnerRoute({ ...routingJob, modelInput: { ...routingJob.modelInput, system, timeoutMs } })
             usage = combinedUsage(usage, modelUsage(result))
             proposed = parse(result)
@@ -1258,7 +1265,7 @@ export class ChatWorker {
       if (proposed && routingJob.replyIds.length) {
         proposed.relevantDialogueIds = [...new Set([...routingJob.replyIds,...(proposed.relevantDialogueIds??[])])].slice(0,8)
       }
-      routePhase = { job, result, usage, route: proposed ?? { kind: 'chat' }, valid: !!proposed }
+      routePhase = { job, startedAt, result, usage, route: proposed ?? { kind: 'chat' }, valid: !!proposed }
       try { job = await waitForWorkerDatabase(claim) }
       catch (error) {
         // Claim preparation may fail before dispatch; the completed classifier

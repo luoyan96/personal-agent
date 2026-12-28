@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { attributionHeaders } from '@deepseek-ai/dsh-llm'
-import { generate } from '../src/index.js'
+import { generate, type ModelInput } from '../src/index.js'
 import { compatibleEndpoints, compatibleUsage } from '../src/compatible-provider.js'
 
 vi.mock('../src/model-transport.js', async importOriginal => ({
@@ -119,6 +119,33 @@ const toolFragment = (tool_calls: unknown[]) => data({choices:[{index:0,delta:{t
 const tool = (index: number, name: string, args: string) => ({index, id:`call_${index}`, type:'function', function:{name, arguments:args}})
 
 describe('native tool negotiation and custom model protocol', () => {
+  it('disables thinking only for supported Bailian classifiers on the documented endpoints', async () => {
+    const workspace = { ...custom, baseUrl: 'https://llm-synthetic.cn-beijing.maas.aliyuncs.com/compatible-mode/v1', model: 'deepseek-v4-pro' }
+    const routing = { ownerSemanticRouting: true } as const
+    const calls: { input: ModelInput; enableThinking?: false }[] = [
+      { input: { ...input('qwen'), model: 'qwen3.8-27b', ...routing }, enableThinking: false },
+      { input: { ...workspace, ...routing }, enableThinking: false },
+      { input: workspace },
+      { input: { ...workspace, ...routing, model: 'ZHIPU/GLM-5.3-Flash' } },
+      { input: { ...workspace, ...routing, model: 'qwen3.8-27b-thinking' } },
+      { input: { ...input('doubao'), ...routing, model: 'qwen3.8-27b' } },
+      { input: { ...workspace, ...routing, baseUrl: 'https://llm-synthetic.cn-beijing.maas.aliyuncs.com.example/compatible-mode/v1' } },
+      { input: { ...workspace, ...routing, baseUrl: 'https://dashscope.aliyuncs.com:8443/compatible-mode/v1' } },
+      { input: { ...workspace, ...routing, baseUrl: 'https://dashscope.aliyuncs.com/other/compatible-mode/v1' } },
+    ]
+    await wire((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end(textEvent('{"kind":"chat"}') + finishEvent() + usageEvent() + 'data: [DONE]\n\n')
+    }, async requests => {
+      for (const [index, { input, enableThinking }] of calls.entries()) {
+        const result = await generate(input)
+        expect(result.failure).toBeNull()
+        expect(requests[index]!.body.enable_thinking).toBe(enableThinking)
+      }
+      expect(requests).toHaveLength(calls.length)
+    })
+  })
+
   it.each(['qwen','doubao','custom'] as const)('assembles native read arguments for %s without publishing ancillary text', async provider => {
     const request = {kind:'search_tasks', query:'合成任务'}
     const args = JSON.stringify(request)

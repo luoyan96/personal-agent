@@ -1,6 +1,6 @@
 import { z } from 'zod'
 
-export const contractVersion = '0.75.0' as const
+export const contractVersion = '0.76.0' as const
 export const WorkbenchArtifactFormat=z.enum(['pptx','docx','xlsx','pdf','tex'])
 export type WorkbenchArtifactFormat=z.infer<typeof WorkbenchArtifactFormat>
 export const Id = z.string().regex(/^[A-Za-z0-9_-]{1,96}$/)

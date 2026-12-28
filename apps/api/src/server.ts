@@ -29,7 +29,7 @@ import { FeishuClient, type FeishuTransport } from './integrations/feishu-client
 import { z } from 'zod'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { AgentFileUploadMediaType, contractVersion, data, Health, ErrorResponse, errorStatus, routes, personalModelCapabilityHeader, personalModelCapabilityVersion } from '@research-agent-platform/contracts'
+import { AgentFileUploadMediaType, contractVersion, data, Health, ErrorResponse, errorStatus, routes, personalModelCapabilityHeader, personalModelCapabilityVersion, teamHandoffCapabilityHeader, teamHandoffCapabilityVersion } from '@research-agent-platform/contracts'
 import { openDatabase, openReadDatabase, readTransaction, checkDatabase, transaction } from './database.js'
 import { checkStorage } from './storage.js'
 import type { Config } from './config.js'
@@ -414,7 +414,10 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         const actor = authenticate(connection, token)
         if (route.method !== 'GET') requireCsrf(actor, request.headers['x-csrf-token'])
         if (name === 'confirmTeamTaskTree') return confirmTeamTree(new ChatService(new Collaboration(connection, actor, config.blobRoot), config), parsed.data as RequestFor<'confirmTeamTaskTree'>)
-        if (name === 'prepareTeamTaskHandoff') return prepareTeamHandoff(new ChatService(new Collaboration(connection, actor, config.blobRoot), config), parsed.data as RequestFor<'prepareTeamTaskHandoff'>)
+        if (name === 'prepareTeamTaskHandoff') {
+          const includeDependencySuggestions = request.headers[teamHandoffCapabilityHeader.toLowerCase()] === teamHandoffCapabilityVersion
+          return prepareTeamHandoff(new ChatService(new Collaboration(connection, actor, config.blobRoot), config), parsed.data as RequestFor<'prepareTeamTaskHandoff'>, includeDependencySuggestions)
+        }
         if (name === 'session') return routes.session.response.parse({ data: { member: new Collaboration(connection, actor).member(actor.id), csrfToken: csrfToken(connection, token), expiresAt: actor.expiresAt, isLabManager:isLabManager(connection,actor), spaceKind:connection.prepare('SELECT 1 FROM personal_spaces WHERE lab_id=?').get(teamLabId(actor))?'personal':'laboratory' } })
         if (route.stage === 'TASKCHAIN1') {
           const chat = new ChatService(new Collaboration(connection, actor, config.blobRoot), config)

@@ -66,6 +66,7 @@ function previewSignature(c: Collaboration, payload: string, approved: Omit<Team
 
 type DraftBinding = { taskId:string; sourceHash:string }
 type ChatHandoffBinding = { turnId: string }
+type SignedChatHandoff = ChatHandoffBinding & { suggestedDependencies?: number[][] }
 
 export function previewAssistantSteps(s: ChatService, taskId: string) {
   const labId=s.c.labId
@@ -119,19 +120,25 @@ export function makeTeamTreePreview(c: Collaboration, labId: string, plan: TeamT
   if (expectedFingerprint !== undefined && fingerprint !== expectedFingerprint) fail('VERSION_CONFLICT')
   const nodes: TeamTreePreview['nodes'] = []
   const siblings = new Set<string>()
-  for (const node of valid.data.nodes) {
-    const key = JSON.stringify([node.parent, node.kind, node.title])
+  for (const { parent: parentIndex, kind, title } of valid.data.nodes) {
+    const key = JSON.stringify([parentIndex, kind, title])
     if (siblings.has(key)) fail('VALIDATION_ERROR')
     siblings.add(key)
-    const parent = node.parent === null ? null : nodes[node.parent]!.existingId
+    const parent = parentIndex === null ? null : nodes[parentIndex]!.existingId
     // A proposed new parent cannot have existing descendants. Match only exact siblings.
-    const matches = node.parent !== null && parent === null ? [] : rows.filter(row => row.parentId === parent && row.kind === node.kind && row.title === node.title)
+    const matches = parentIndex !== null && parent === null ? [] : rows.filter(row => row.parentId === parent && row.kind === kind && row.title === title)
     if (matches.length > 1) fail('INVALID_STATE')
-    nodes.push({ ...node, existingId: matches[0]?.id ?? null })
+    nodes.push({ kind, title, parent: parentIndex, existingId: matches[0]?.id ?? null })
   }
-  if (handoff && !isNewProject(nodes)) fail('VALIDATION_ERROR')
+  let signedHandoff: SignedChatHandoff | undefined
+  if (handoff) {
+    if (!isNewProject(nodes)) fail('VALIDATION_ERROR')
+    // The root is the only non-step in a handoff. Keep the original wire preview shape.
+    const suggestedDependencies = valid.data.nodes.slice(1).map(node => (node.dependsOn ?? []).map(index => index - 1))
+    signedHandoff = suggestedDependencies.some(dependencies => dependencies.length) ? { ...handoff, suggestedDependencies } : handoff
+  }
   const approved = { labId, labName, nodes }
-  const payload = Buffer.from(JSON.stringify({ nonce: randomUUID(), fingerprint, draft, handoff })).toString('base64url')
+  const payload = Buffer.from(JSON.stringify({ nonce: randomUUID(), fingerprint, draft, handoff: signedHandoff })).toString('base64url')
   return TeamTreePreview.parse({ ...approved, token: `${payload}.${previewSignature(c, payload, approved)}` })
 }
 
@@ -141,7 +148,7 @@ function verifiedFingerprint(c: Collaboration, preview: TeamTreePreview) {
   if (!payload || !signature || extra !== undefined || !/^[a-f0-9]{64}$/.test(signature)) fail('VALIDATION_ERROR')
   const expected = previewSignature(c, payload, approved)
   if (!timingSafeEqual(Buffer.from(signature, 'hex'), Buffer.from(expected, 'hex'))) fail('FORBIDDEN')
-  const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { nonce: string; fingerprint: string; draft?: DraftBinding; handoff?: ChatHandoffBinding }
+  const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { nonce: string; fingerprint: string; draft?: DraftBinding; handoff?: SignedChatHandoff }
   return data
 }
 
@@ -173,7 +180,7 @@ function appliedTeamTree(c: Collaboration, labId: string, token: string) {
     .get(c.actor.id, `${confirmationCommand}:proposal`, labId, hash(token))
 }
 
-export function prepareTeamHandoff(s: ChatService, input: RequestFor<'prepareTeamTaskHandoff'>) {
+export function prepareTeamHandoff(s: ChatService, input: RequestFor<'prepareTeamTaskHandoff'>, includeDependencySuggestions = false) {
   const labId = input.params.id
   const { preview } = input.body
   s.c.teamTaskTree.authorizeLab(labId)
@@ -192,7 +199,10 @@ export function prepareTeamHandoff(s: ChatService, input: RequestFor<'prepareTea
   if (inventory(s.c, labId).fingerprint !== signed.fingerprint) fail('VERSION_CONFLICT')
   assertChatHandoff(s, preview, signed.handoff)
   const options = input.body.receiptOnly ? undefined : teamHandoffOptions(s, preview)
-  return routes.prepareTeamTaskHandoff.response.parse({ data: { receipt: null, ...(options && { options }) } })
+  const suggestedDependencies = includeDependencySuggestions ? signed.handoff.suggestedDependencies : undefined
+  return routes.prepareTeamTaskHandoff.response.parse({ data: {
+    receipt: null, ...(options && { options: { ...options, ...(suggestedDependencies && { suggestedDependencies }) } }),
+  } })
 }
 
 /** Caller owns the transaction for the tree, optional plan, and source links. */

@@ -34,6 +34,8 @@ export function quotedOwnerTaskQuery(text: string, query: string) {
 }
 const callNames = ['owner_read', ...OwnerReadRequest.options.map(option => option.shape.kind.value)]
 const rawReadCall = new RegExp(`\\b(?:${callNames.join('|')})\\s*\\(\\s*(?:[{'\"]|(?:kind|id|query|scope)\\s*[=:])`, 'iu')
+const directoryProtocolField = /\b(?:read_lab_directory|has_?published_?capability|capability_?description|is_?requester|display_?name|lab_?id|lab_?name|total_?count|next_?offset|covered_?by_?later_?results_?count|returned_?count)\b/iu
+const directoryProtocolValue = /\b(?:records["'`]?\s*[:=]\s*[\[{]|state["'`]?\s*[:=]\s*["'`]?(?:un)?available\b|offset["'`]?\s*[:=]\s*\d)/iu
 
 // Routing only. A question needs an identifiable record domain and a request
 // for recall, status or details. Existing write/delivery routes take precedence.
@@ -116,6 +118,46 @@ function candidateProjection(candidates: TaskCandidate[]) {
   }
 }
 
+type DirectoryRecord = {displayName:string;hasPublishedCapability?:boolean;capabilityDescription?:string|null;isRequester?:boolean}
+type DirectoryPage = {state:'available';labId:string;labName:string;totalCount:number;offset:number;nextOffset:number|null;records:DirectoryRecord[]}
+
+function directoryProjection({labId: _id, ...page}: DirectoryPage, records: DirectoryRecord[]) {
+  return {...page,records:records.map(record => {
+    const {displayName, hasPublishedCapability, capabilityDescription, isRequester} = record
+    if (hasPublishedCapability !== undefined) return [displayName, hasPublishedCapability ? 'Description published' : 'No published description']
+    return [displayName, capabilityDescription ?? 'No published description', ...(isRequester ? ['Requester'] : [])]
+  })}
+}
+
+function directoryFallback(results: OwnerReadResult[], chinese: boolean) {
+  // A directory summary cannot stand in for another requested read domain.
+  const first = results[0]
+  if (!first || first.request.kind !== 'read_lab_directory' || results.some(result => result.request.kind !== 'read_lab_directory')) return
+  const firstPage = first.data as DirectoryPage | {state:'unavailable'}
+  if (firstPage.state === 'unavailable') return chinese ? '暂时无法读取当前课题组的成员目录。' : 'I couldn’t read the selected lab’s member directory.'
+  const {view, query} = first.request
+  const {labName, totalCount} = firstPage
+  const covered = new Map<number, DirectoryRecord>()
+  for (const {request,data} of results) {
+    if (request.kind !== 'read_lab_directory' || request.view !== view || request.query !== query) continue
+    const page = data as DirectoryPage | {state:'unavailable'}
+    if (page.state === 'available' && page.labId === firstPage.labId) page.records.forEach((record,index) => covered.set(page.offset+index,record))
+  }
+  const records = [...covered.values()]
+  if (view === 'capabilities') {
+    const coverage = records.length < totalCount ? (chinese ? `本次只查阅了 ${totalCount} 名成员中的 ${records.length} 名。` :
+      `I checked ${records.length} of ${totalCount} members. `) : ''
+    if (records.length && !records.some(record => record.capabilityDescription)) return coverage + (chinese ?
+      '已查阅的成员还没有发布能力描述。' : 'The members I checked haven’t published capability descriptions.')
+    return coverage + (chinese ? '这次没能根据已查阅的公开资料核实合适的人选。' : 'I couldn’t verify a suitable match from the published information I checked.')
+  }
+  const names = records.map(({displayName,hasPublishedCapability}) => chinese ?
+    `${displayName}（${hasPublishedCapability ? '已发布能力描述' : '暂无公开能力描述'}）` :
+    `${displayName} (${hasPublishedCapability ? 'description published' : 'no published description'})`)
+  if (chinese) return `${labName}共有 ${totalCount} 名成员。` + (names.length ? `本次查到 ${names.length} 名：${names.join('、')}。` : '')
+  return `${labName} has ${totalCount} members.` + (names.length ? ` I read ${names.length} entries: ${names.join(', ')}.` : '')
+}
+
 function readProjection(results: OwnerReadResult[], selected: ReadonlyMap<OwnerReadResult,TaskCandidate[]>) {
   // Keep the newest returned projection of duplicate search hits. Detail reads
   // supersede their matching search summaries. Independent projections such as
@@ -132,11 +174,13 @@ function readProjection(results: OwnerReadResult[], selected: ReadonlyMap<OwnerR
         if(!source)return true
         // The task search projection also records the current owner's actions,
         // which older task-detail receipts do not contain.
-        const key=`${source.kind}:${source.id}:${source.version}${source.projection?`:${source.projection}`:''}`
+        const key=`${source.kind}:${source.id}:${source.version}${source.projection?`:${source.projection}`:''}${request.kind==='read_lab_directory'?`:${request.view}`:''}`
         if(seen.has(key))return false
         seen.add(key);return true
       })
       const coveredByLaterResultsCount=data.records.length-records.length
+      const covered=coveredByLaterResultsCount?{returnedCount:data.records.length,coveredByLaterResultsCount}:{}
+      if (request.kind === 'read_lab_directory') return {request,data:{...directoryProjection(data as DirectoryPage, records), ...covered}}
       const candidates='semanticCandidates' in data&&Array.isArray(data.semanticCandidates) ? data.semanticCandidates : undefined
       const selection=selected.get(result)
       if(selection){
@@ -148,7 +192,6 @@ function readProjection(results: OwnerReadResult[], selected: ReadonlyMap<OwnerR
       const verifiedCandidates=candidates?.filter(record=>verifiedTasks.has(`${record.scope}:${record.id}`))
       const projectedCandidates=verifiedCandidates?.length ? verifiedCandidates : candidates
       const compactRecords = result.taskPageVersion===1&&taskInventoryEvidence(result) ? records.map(compactInventoryRecord) : records
-      const covered=coveredByLaterResultsCount?{returnedCount:data.records.length,coveredByLaterResultsCount}:{}
       if(projectedCandidates?.length){
         const {records:_,semanticCandidates:__,totalCount,exactMatchCount,approximateMatchCount,returnedCount,limited,offset,nextOffset,...candidateData}=data as Record<string,unknown>
         return {request,data:{
@@ -417,8 +460,9 @@ export async function runOwnerReadLoop(opts: {
     const memoryInstructions = !opts.memorySearchScope ? '' : opts.memoryVerbatim ?
       '\nUse only readResults from memory management. If an originalQuote answers the request, copy only its exact relevant wording, with no comments. If the requested words are absent or ambiguous, say they could not be found. Never quote text when originalQuote is null.' :
       '\nUse only the returned saved records. For preferences and habits, use confirmed personal memory. An earlier plan describes what the owner planned at the time of the record. If the records do not answer the question, say so. Do not substitute later chat or recommend a next step.'
-    const directoryInstructions = opts.labDirectory || results.some(result=>result.request.kind==='read_lab_directory') ?
-      '\nUse directory evidence only. Roster gives names and hasPublishedCapability, omitting skill details. Distinguish missing profiles, partial pages and unavailable lab. Give any requested split as text. Recommend only with specific matching published skills. Availability and agreement are unknown. Suggestions cause no invitations, assignments or saved tasks.' : ''
+    const hasDirectoryRead = results.some(result=>result.request.kind==='read_lab_directory')
+    const directoryInstructions = hasDirectoryRead ?
+      '\nUse the directory for lab facts. Rows give names and publication status (roster), or published skills and any requester label (capabilities). Explain unpublished descriptions, partial pages and an unavailable lab plainly. Omit field labels, flags and IDs. Recommend only peers with specific matching published skills. Give requested splits as text. Availability and agreement are unknown. Suggestions create no invitations, assignments or tasks.' : ''
     const protocolSystem=()=>initial.system+'\n'+ownerReadProtocol(initial,forceAnswer)+memoryInstructions+directoryInstructions+(correction&&(!forceAnswer||correction!=='invalid_output')?'\n'+ownerReadCorrections[correction]:'')
     let system=protocolSystem()
     const renderPrompt=()=>JSON.stringify({...base,...(results.length?{readResults:readProjection(results,selected)}:{})})
@@ -467,7 +511,9 @@ export async function runOwnerReadLoop(opts: {
     const parsed=parseOutput(result.text)
     const output=result.finishReason==='tool-calls'&&(!nativeRead||parsed?.kind!=='read')?null:parsed
     const answer=output&&output.kind!=='read'?output.answer.trim():null
-    if(answer!==null&&validAnswer(answer)){
+    const directoryText = hasDirectoryRead && parsed?.kind !== 'read' ? (answer ?? result.text).normalize('NFKC') : ''
+    const leaksDirectoryFields = directoryProtocolField.test(directoryText) || directoryProtocolValue.test(directoryText)
+    if(answer!==null&&validAnswer(answer)&&!leaksDirectoryFields){
       if (opts.memoryVerbatim) {
         return complete(verifiedMemoryQuote(answer, memoryEvidence()) ?? noQuote)
       }
@@ -482,6 +528,10 @@ export async function runOwnerReadLoop(opts: {
       return complete(inventoryAnswer ?? approximateTaskAnswer(results) ?? answer)
     }
     if (opts.memorySearchScope) return complete(memoryFallback())
+    if (hasDirectoryRead && !taskReadRequired && (leaksDirectoryFields || forceAnswer)) {
+      const fallback = directoryFallback(results, chinese)
+      if (fallback) return complete(fallback)
+    }
     // Keep a rejected tool call available for comparison only. Forced
     // synthesis still disallows executing any request.
     const originalRequest=parsed?.kind==='read'?parsed.request:null

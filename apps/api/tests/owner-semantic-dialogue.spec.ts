@@ -1,7 +1,9 @@
 import { expect, it } from 'vitest'
+import { personalModelCapabilityHeader, personalModelCapabilityVersion } from '@research-agent-platform/contracts'
 import { ChatWorker } from '../src/chat-worker.js'
 import { parseOwnerSemanticRoute } from '../src/owner-semantic-route.js'
 import { chatInputTokenBound } from '../src/chat-model-input.js'
+import type { ModelCall } from '../src/execution-worker.js'
 import { projectModelResult, setupAssistantProject } from './helpers/assistant-project-fixture.js'
 
 it('accepts only context IDs presented to the classifier and keeps the valid intent', () => {
@@ -245,6 +247,45 @@ it('recovers a valid classification only after one bounded format correction',as
   expect(classifiers).toBe(2)
   expect(answers).toBe(1)
   expect((await s.call('chatTurn',null,{id:sent.turn.id})).value.data).toMatchObject({status:'succeeded',usage:{inputTokens:300,outputTokens:300}})
+})
+
+it.each([
+  { provider: 'deepseek', model: 'deepseek-flash', firstTimeout: 15_000, firstElapsed: 8000, retryTimeout: 15_000 },
+  { provider: 'qwen', model: 'qwen-plus', firstTimeout: 45_000, firstElapsed: 24_000, retryTimeout: 21_000 },
+  { provider: 'doubao', model: 'ep-synthetic', firstTimeout: 45_000, firstElapsed: 24_000, retryTimeout: 21_000 },
+  { provider: 'custom', model: 'deepseek-v4-pro', baseUrl: 'https://models.example.test/v1', firstTimeout: 45_000, firstElapsed: 24_000, retryTimeout: 21_000 },
+])('shares time across $provider classification, format correction and answer', async ({ provider, model, baseUrl, firstTimeout, firstElapsed, retryTimeout }) => {
+  const s = await setupAssistantProject({ [personalModelCapabilityHeader]: personalModelCapabilityVersion })
+  if (provider !== 'deepseek') {
+    const configuration = await s.call('createPersonalModel', {
+      name: '合成兼容模型', provider, model, ...(baseUrl ? { baseUrl } : {}), enabled: true, apiKey: 'synthetic-compatible-key',
+    })
+    expect(configuration.status, JSON.stringify(configuration.value)).toBe(201)
+    const settings = (await s.call('personalModels')).value.data
+    expect((await s.call('defaultPersonalModel', { configurationId: configuration.value.data.id, expectedVersion: settings.version })).status).toBe(200)
+  }
+  const sent = await s.send('天空为什么是蓝色的？')
+  const classifierOutput = provider === 'deepseek' ? 100 : 900
+  const budgets: number[] = []
+  const classify: ModelCall = async input => {
+    expect(input).toMatchObject({ provider, model, maxTokens: provider === 'deepseek' ? 512 : 2048 })
+    expect(input.reasoningEffort).toBe(provider === 'deepseek' ? 'off' : undefined)
+    expect(input.ownerSemanticRouting).toBe(provider === 'qwen' || provider === 'custom' ? true : undefined)
+    budgets.push(input.timeoutMs)
+    return budgets.length === 1 ? { ...projectModelResult('格式错误'), elapsedMs: firstElapsed } :
+      { ...projectModelResult('{"kind":"chat"}'), elapsedMs: 2000, outputTokens: classifierOutput }
+  }
+  const answer: ModelCall = async input => {
+    expect(input).toMatchObject({ provider, model, timeoutMs: 90_000 - firstElapsed - 2000 })
+    expect(input.ownerSemanticRouting).toBeUndefined()
+    return projectModelResult('由于大气对短波长光的散射。')
+  }
+  expect(await new ChatWorker(s.db, s.config, answer, undefined, Date.now, undefined, classify).tick()).toBe(true)
+  expect(budgets).toEqual([firstTimeout, retryTimeout])
+  expect((await s.call('chatTurn', null, { id: sent.turn.id })).value.data).toMatchObject({
+    status: 'succeeded', budget: { maxTokens: 16_000, maxSeconds: 90 },
+    usage: { inputTokens: 300, outputTokens: 200 + classifierOutput, elapsedMs: firstElapsed + 2010 },
+  })
 })
 
 it('fails an eligible request before calling a model when its original text cannot fit the classifier budget',async()=>{

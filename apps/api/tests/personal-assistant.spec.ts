@@ -189,11 +189,19 @@ describe('personal assistant actual HTTP/SQLite; model callbacks are synthetic',
   await new ChatWorker(s.db,s.config,async input=>{
    const directory=JSON.parse(input.prompt).readResults[0]
    expect(directory).toMatchObject({request:{kind:'read_lab_directory',view:'roster'},data:{labName:'合成课题组',totalCount:2}})
-   expect(directory.data.records).toEqual(expect.arrayContaining([{displayName:'合成创建者1',hasPublishedCapability:true}]))
+   expect(directory.data.records).toEqual(expect.arrayContaining([['合成创建者0','No published description'],['合成创建者1','Description published']]))
+   expect(input.prompt).not.toContain('hasPublishedCapability')
+   expect(input.system).not.toContain('hasPublishedCapability')
    expect(input.prompt).not.toContain('擅长核对多智能体实验结果')
-   return modelResult(JSON.stringify({kind:'reply',answer:'组内成员包括合成创建者0和合成创建者1。'}))
+   return modelResult(JSON.stringify({kind:'reply',answer:'组内成员有合成创建者0（hasPublishedCapability: false）和合成创建者1（hasPublishedCapability: true）。'}))
   },undefined,Date.now,undefined,async()=>modelResult(JSON.stringify({kind:'read',labDirectory:'roster'}))).tick()
-  expect(await s.turn(lookup.turn.id)).toMatchObject({status:'succeeded',failure:null})
+  const rosterReply = await s.turn(lookup.turn.id)
+  expect(rosterReply).toMatchObject({status:'succeeded',failure:null})
+  const rosterMessage = (await s.call('chatMessageDetails',null,{id,messageId:rosterReply.outputMessageId})).value.data.message
+  expect(rosterMessage.text).toContain('合成课题组共有 2 名成员。')
+  expect(rosterMessage.text).toContain('合成创建者0（暂无公开能力描述）')
+  expect(rosterMessage.text).toContain('合成创建者1（已发布能力描述）')
+  expect(rosterMessage.text).not.toContain('hasPublishedCapability')
   const recommendation=await s.send(id,'谁比较适合帮我校对星图？只从当前课题组里推荐。')
   await new ChatWorker(s.db,s.config,async input=>{
    const prompt=JSON.parse(input.prompt)

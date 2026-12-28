@@ -60,7 +60,18 @@ async function readBody(response: Response, maxBytes: number) {
 
 type Terminal = 'stop' | 'max-tokens' | 'tool-calls' | 'content-filter'
 type Tool = { id?: string; name?: string; arguments: string }
-type AdapterOptions = { endpoint?: string; fetcher: (input: string, init: RequestInit) => Promise<Response>; streaming: boolean }
+type AdapterOptions = { endpoint?: string; fetcher: (input: string, init: RequestInit) => Promise<Response>; streaming: boolean; ownerSemanticRouting?: boolean }
+
+const bailianHybridRouteModels = new Set(['qwen3.8-27b', 'deepseek-v4-pro'])
+const bailianHosts = new Set(['dashscope.aliyuncs.com', 'dashscope-intl.aliyuncs.com', 'dashscope-us.aliyuncs.com', 'cn-hongkong.dashscope.aliyuncs.com'])
+const bailianWorkspaceHost = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:cn-beijing|ap-southeast-1|eu-central-1|ap-northeast-1|cn-hongkong|us-east-1)\.maas\.aliyuncs\.com$/u
+
+function bailianNonThinkingRoute(endpoint: string, model: string) {
+  const url = new URL(endpoint)
+  return bailianHybridRouteModels.has(model) && url.origin === `https://${url.hostname}` &&
+    url.href === `${url.origin}/compatible-mode/v1/chat/completions` &&
+    (bailianHosts.has(url.hostname) || bailianWorkspaceHost.test(url.hostname))
+}
 
 // This adapter declares only the API's bounded owner_read tool. The service
 // validates the returned arguments and owns all local reads and permissions.
@@ -74,6 +85,7 @@ export class CompatibleChatAdapter extends LlmAdapter {
       throw new LlmError('Unsupported model request', 'UNSUPPORTED_REQUEST')
     const endpoint = this.provider === 'custom' ? this.connection.endpoint : compatibleEndpoints[this.provider]
     if (!endpoint) throw new LlmError('Model address is missing', 'MODEL_ENDPOINT_UNSAFE')
+    const nonThinkingRoute = this.connection.ownerSemanticRouting && tools.length === 0 && bailianNonThinkingRoute(endpoint, options.model)
     const messages: {role: string; content: string}[] = []
     if (options.system) messages.push({ role: 'system', content: options.system })
     for (const message of options.messages) {
@@ -87,6 +99,7 @@ export class CompatibleChatAdapter extends LlmAdapter {
         method: 'POST', redirect: 'error', signal: options.signal,
         headers: {'content-type': 'application/json', authorization: `Bearer ${this.apiKey}`, ...attributionHeaders()},
         body: JSON.stringify({model: options.model, messages, stream: this.connection.streaming, max_tokens: options.maxTokens,
+          ...(nonThinkingRoute ? {enable_thinking: false} : {}),
           ...(this.connection.streaming ? {stream_options: {include_usage: true}} : {}),
           ...(tools.length ? {tools: tools.map(tool => ({type:'function', function:{name:tool.name, description:tool.description, parameters:tool.parameters}}))} : {}),
           ...(options.temperature === undefined ? {} : {temperature: options.temperature}), ...(options.stop ? {stop: options.stop} : {})}),

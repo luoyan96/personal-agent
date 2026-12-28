@@ -26,8 +26,9 @@ export function TaskChainHandoff({ preview, handoff, onClose, onSaved }: {
   const operation = usePersonalOperation(actor?.spaceKind === "laboratory" && actor.member.labId === preview.labId,
     `task-chain-handoff:${preview.labId}:${preview.token}`);
   const steps = preview.nodes.slice(1);
-  const [fields, setFields] = useState<StepFields[]>(() => steps.map(() => ({
-    allocation: "", deliverable: "", acceptanceCriteria: "", dependsOn: [],
+  const [fields, setFields] = useState<StepFields[]>(() => steps.map((_, index) => ({
+    allocation: "", deliverable: "", acceptanceCriteria: "",
+    dependsOn: handoff.suggestedDependencies?.[index]?.filter(step => Number.isInteger(step) && step >= 0 && step < index) ?? [],
   })));
   const [review, setReview] = useState(false);
   const [receipt, setReceipt] = useState<string[]>();
@@ -91,7 +92,9 @@ export function TaskChainHandoff({ preview, handoff, onClose, onSaved }: {
         </li>)}</ul>
       </> : <>
         <p className="task-chain-muted">{review ? "确认后将在团队任务树创建这些任务。受邀成员可在工作台回应，开放认领的任务摘要对课题组成员可见。" :
-          "为各步骤选择承接方式并填写交付要求。可关联前置步骤作为执行提示。"}</p>
+          handoff.suggestedDependencies?.some(deps => deps.length) ?
+            "请核对助理建议的前置步骤，可修改或清空。再选择承接方式并填写交付要求。" :
+            "为各步骤选择承接方式并填写交付要求。可关联前置步骤作为执行提示。"}</p>
         {steps.map((step, index) => {
           const entry = fields[index];
           const suggestions = handoff.suggestions[index] ?? [];
