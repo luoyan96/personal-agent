@@ -33,7 +33,6 @@ export function ResearchTurnStatus({
   iconActions?: boolean;
   onRetried?: (turn: AgentTurn) => void;
 }) {
-  const guidance = turnGuidance(turn, manager);
   const actorGeneration = useResearchStore((s) => s.generation);
   const actorId = useResearchStore((s) => s.actor?.member.id);
   const imID = useConversationStore((s) => s.currentConversation?.conversationID);
@@ -70,6 +69,7 @@ export function ResearchTurnStatus({
       turn.allowedActions.includes("retry") &&
       turn.remainingBudget,
   );
+  const guidance = turnGuidance(turn, manager, retryAllowed);
   const confirmationCurrent =
     confirmation?.turnId === turn.id &&
     confirmation.version === turn.version &&

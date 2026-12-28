@@ -41,6 +41,7 @@ async function fixture() {
   };
   const react = {
     memo: component => component,
+    forwardRef: component => component,
     useState(initial) {
       const index = cursor++;
       if (!(index in state)) state[index] = typeof initial === "function" ? initial() : initial;
@@ -53,7 +54,7 @@ async function fixture() {
     useCallback(callback) { cursor++; return callback; },
   };
   const jsx = (type, props) => {
-    if (type === "Virtuoso" && props.ref) props.ref.current = { scrollToIndex: value => calls.push(value) };
+    if (type.name === "ChatMessageList" && props.ref) props.ref.current = { scrollToIndex: value => calls.push(value) };
     return { type, props };
   };
   const imports = {
@@ -76,6 +77,7 @@ async function fixture() {
     "@research-agent-platform/contracts": { OpenImResearchPointer: { safeParse: () => ({ success: false }) } },
     "@/constants/im": { SystemMessageTypes: [] }, "@/utils/events": { default: { on() {}, off() {} } },
     "@/utils/imCommon": { formatMessageTime: () => "" }, "./MessageItem": { default: "Message" },
+    "./MessageItem/MessageItemErrorBoundary": { default: "MessageBoundary" },
     "./NotificationMessage": { default: "Notification" }, "./history-notice": { historyNotice: () => "" },
     "./chat-history-cache": { historyCacheFailure: () => "", subscribeHistoryCache() {} },
     "./useHistoryMessageList": { useHistoryMessageList: () => f.history },

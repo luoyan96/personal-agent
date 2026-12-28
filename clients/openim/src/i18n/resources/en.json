@@ -5,6 +5,11 @@
   "no": "No",
   "confirm": "Confirm",
   "retry": "Retry",
+  "chatRecovery": {
+    "unavailable": "Chat is temporarily unavailable",
+    "backToConversations": "Back to conversations",
+    "openContacts": "Open contacts"
+  },
   "cancel": "Cancel",
   "canceled": "Canceled",
   "pieces": "Pieces",
@@ -413,6 +418,7 @@
     "atYouPrefix": "[Someone @you]",
     "unreadCount": "[{{count}} messages]",
     "catchMessage": "[Unsupported Message Type]",
+    "renderFailed": "This message cannot be displayed right now",
     "forwardMessage": "[Forward] {{additional}}",
     "addtionalCardMessage": "[Card] {{additional}}",
     "quoteMessageRevoke": "The cited content has been deleted",

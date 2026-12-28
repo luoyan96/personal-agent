@@ -338,6 +338,12 @@ async function progressFixture(anchored = false) {
   const react = {
     createContext: value => value,
     useRef: value => hooks[cursor++] ??= { current: value },
+    useMemo(callback, deps) {
+      const i = cursor++, old = hooks[i];
+      if (!old || !deps.every((value, index) => Object.is(value, old.deps[index])))
+        hooks[i] = { deps, value: callback() };
+      return hooks[i].value;
+    },
     useEffect(callback, deps) {
       const i = cursor++, old = hooks[i];
       if (!old || !deps.every((value, index) => Object.is(value, old.deps[index]))) {

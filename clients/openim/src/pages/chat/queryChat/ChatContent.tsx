@@ -10,6 +10,7 @@ import {
 } from "@/research/chat-timeline";
 import clsx from "clsx";
 import {
+  forwardRef,
   memo,
   useCallback,
   useEffect,
@@ -18,13 +19,15 @@ import {
   useRef,
   useState,
 } from "react";
-import { Virtuoso, VirtuosoHandle } from "react-virtuoso";
+import { Virtuoso, type ListRange, type VirtuosoHandle, type VirtuosoProps } from "react-virtuoso";
+import type { MessageItem as SdkMessage } from "@openim/wasm-client-sdk";
 
 import { SystemMessageTypes } from "@/constants/im";
 import { useConversationStore, useUserStore } from "@/store";
 import { useResearchStore } from "@/research/store";
-import { AgentReplyProgress, AgentProgressHistory, AgentProgressFooter, AgentProgressFooterContext, useAgentReplyProgress } from "@/research/agent-progress";
-import { projectTurnTimeline } from "@/research/agent-turn-timeline";
+import { AgentReplyProgress, AgentProgressHistory, AgentProgressFooter, AgentProgressFooterContext, useAgentReplyProgress, type Entry } from "@/research/agent-progress";
+import { projectTurnTimeline, type TimelineRow } from "@/research/agent-turn-timeline";
+import type { ChatSubmission } from "@/research/chat-outbox";
 import { useAgentTurnHistory } from "@/research/useAgentTurnHistory";
 import { researchPointer } from "@/research/chat-timeline";
 import { OpenImResearchPointer } from "@research-agent-platform/contracts";
@@ -32,10 +35,53 @@ import emitter from "@/utils/events";
 import { formatMessageTime } from "@/utils/imCommon";
 
 import MessageItem from "./MessageItem";
+import MessageItemErrorBoundary from "./MessageItem/MessageItemErrorBoundary";
 import NotificationMessage from "./NotificationMessage";
 import { historyNotice } from "./history-notice";
 import { historyCacheFailure, subscribeHistoryCache } from './chat-history-cache';
 import { useHistoryMessageList } from "./useHistoryMessageList";
+
+type ChatRow = TimelineRow<SdkMessage, ChatSubmission, Entry>;
+const rowKey = (_: number, row: ChatRow) => row.key;
+
+const ChatMessageList = memo(forwardRef<VirtuosoHandle, VirtuosoProps<ChatRow, unknown>>(
+  function ChatMessageList({ initialTopMostItemIndex, ...props }, ref) {
+    // Virtuoso republishes props in a layout effect. A new initial-position
+    // object recalculates the list even after the starting position was used.
+    const [initialPosition] = useState(initialTopMostItemIndex);
+    return <Virtuoso {...props} ref={ref} initialTopMostItemIndex={initialPosition} />;
+  },
+));
+
+function ChatMessageRow({ row, previousMessage, conversationID, selfUserID, showTime }: {
+  row: ChatRow;
+  previousMessage?: SdkMessage;
+  conversationID?: string;
+  selfUserID: string;
+  showTime: boolean;
+}) {
+  const message = row.message;
+  if (!message) return (
+    <AgentReplyProgress
+      visible={row.progress ? [row.progress] : []}
+      receipts={row.receipt ? [row.receipt] : []}
+    />
+  );
+  if (SystemMessageTypes.includes(message.contentType)) return <NotificationMessage message={message} />;
+  return (
+    <>
+      {showTime && <div className="desktop-message-time">{formatMessageTime(message.sendTime)}</div>}
+      <MessageItem
+        key={message.clientMsgID}
+        conversationID={conversationID}
+        message={message}
+        previousMessage={previousMessage}
+        messageUpdateFlag={`${message.senderNickname ?? ""}${message.senderFaceUrl ?? ""}`}
+        isSender={selfUserID === message.sendID}
+      />
+    </>
+  );
+}
 
 const ChatContent = () => {
   const [cacheFailure, setCacheFailure] = useState(historyCacheFailure);
@@ -97,6 +143,9 @@ const ChatContent = () => {
   // turn history reading back into following merely because geometry is bottom.
   const historyPaused = useRef(false);
   const frame = useRef<number>();
+  const historyFrame = useRef<number>();
+  const latestHistory = useRef({ getMoreOldMessages, hasMoreOld: loadState.hasMoreOld, moreOldLoading });
+  latestHistory.current = { getMoreOldMessages, hasMoreOld: loadState.hasMoreOld, moreOldLoading };
   const touchY = useRef<number>();
   const downwardIntentUntil = useRef(0);
   const pointerScrolling = useRef(false);
@@ -132,19 +181,22 @@ const ChatContent = () => {
     () => ({ ...pointerHistory, handoff: agentProgress.handoff }),
     [pointerHistory, agentProgress.handoff],
   );
-  const rows = anchoredConversation ? projectTurnTimeline(
+  const sdkRows = useMemo(() => messages.map(message => ({ key: message.clientMsgID, message })), [messages]);
+  const { entries, receipts, visible } = agentProgress;
+  const { placements } = agentHistory;
+  const rows = useMemo<ChatRow[]>(() => anchoredConversation ? projectTurnTimeline(
     messages,
     message => {
       const pointer = researchPointer(message);
       return pointer?.conversationId === anchoredConversation ? pointer : undefined;
     },
     message => message.clientMsgID,
-    agentProgress.receipts,
+    receipts,
     item => item.receipt!.message,
-    [...agentHistory.placements, ...agentProgress.entries],
-    agentProgress.visible,
+    [...placements, ...entries],
+    visible,
     pointerHistory.messageIds,
-  ) : messages.map(message => ({ key: message.clientMsgID, message, receipt: undefined, progress: undefined }));
+  ) : sdkRows, [anchoredConversation, messages, receipts, placements, entries, visible, pointerHistory.messageIds, sdkRows]);
   const timestampMessages = useMemo(
     () =>
       new Set(
@@ -210,6 +262,8 @@ const ChatContent = () => {
       });
       if (frame.current !== undefined) cancelAnimationFrame(frame.current);
       frame.current = undefined;
+      if (historyFrame.current !== undefined) cancelAnimationFrame(historyFrame.current);
+      historyFrame.current = undefined;
       historyPaused.current = true;
     };
   }, [scope]);
@@ -379,14 +433,60 @@ const ChatContent = () => {
           </div>
         ) : null,
     }),
-    [loadState.hasMoreOld, moreOldLoading, scrollToBottom],
+    [loadState.hasMoreOld, moreOldLoading],
   );
 
-  const loadMoreMessage = () => {
-    if (!loadState.hasMoreOld || moreOldLoading) return;
+  const loadMoreMessage = useCallback(() => {
+    if (historyFrame.current !== undefined ||
+        !latestHistory.current.hasMoreOld || latestHistory.current.moreOldLoading) return;
 
-    getMoreOldMessages();
-  };
+    // Virtuoso can report the start of the list while publishing its props.
+    // Starting a history request there schedules a React update in that commit.
+    historyFrame.current = requestAnimationFrame(() => {
+      historyFrame.current = undefined;
+      const history = latestHistory.current;
+      if (currentScope.current === scope &&
+          history.hasMoreOld && !history.moreOldLoading)
+        void history.getMoreOldMessages();
+    });
+  }, [scope]);
+
+  const firstItemIndex = loadState.firstItemIndex;
+  const recordRange = useCallback((range: ListRange) => {
+    if (restored.current !== scope || locating) return;
+    const index = Math.max(0, range.startIndex - firstItemIndex);
+    // Temporary rows cannot be restored as history locators.
+    let anchor: string | undefined;
+    for (let position = Math.min(index, rows.length - 1); position >= 0; position--) {
+      anchor = rows[position].message?.clientMsgID;
+      if (anchor !== undefined) break;
+    }
+    visibleAnchor.current = anchor;
+    saveChatPosition(savedKey, { anchor: visibleAnchor.current, atBottom: !historyPaused.current });
+  }, [scope, locating, firstItemIndex, rows, savedKey]);
+
+  const renderRow = useCallback((index: number, row: ChatRow) => (
+    <MessageItemErrorBoundary
+      messageId={row.message?.clientMsgID}
+      source={row.message || row.receipt || row.progress}
+    >
+      <ChatMessageRow
+        row={row}
+        previousMessage={rows[index - firstItemIndex - 1]?.message}
+        conversationID={conversationID}
+        selfUserID={selfUserID}
+        showTime={Boolean(window.electronAPI && row.message && timestampMessages.has(row.message.clientMsgID))}
+      />
+    </MessageItemErrorBoundary>
+  ), [rows, firstItemIndex, conversationID, selfUserID, timestampMessages]);
+
+  const anchorIndex = initialAnchor ? Math.max(0,
+    rows.findIndex(row => row.message?.clientMsgID === initialAnchor),
+  ) : "LAST";
+  const startingPosition = useMemo(() => ({
+    index: anchorIndex,
+    align: anchorIndex === "LAST" ? "end" : "start",
+  } as const), [anchorIndex]);
 
   return (
     <Layout.Content
@@ -528,7 +628,7 @@ const ChatContent = () => {
             ...(anchoredConversation ? { visible: [], receipts: [] } : agentProgress),
             onResize: scrollToBottom,
           }}>
-          <Virtuoso
+          <ChatMessageList
             key={scope}
             id="chat-list"
             tabIndex={0}
@@ -540,66 +640,15 @@ const ChatContent = () => {
             // short resize trap. Follow their actual measured height while the
             // user is waiting at the latest message, never while reading history.
             totalListHeightChanged={scrollToBottom}
-            firstItemIndex={loadState.firstItemIndex}
-            rangeChanged={(range) => {
-              if (restored.current !== scope || locating) return;
-              const index = Math.max(0, range.startIndex - loadState.firstItemIndex);
-              // A temporary row is never a saved history locator. Use its
-              // preceding canonical row while the SDK record is in transit.
-              visibleAnchor.current = rows.slice(0, index + 1).reverse()
-                .find(row => row.message)?.message?.clientMsgID;
-              saveChatPosition(savedKey, {
-                anchor: visibleAnchor.current,
-                atBottom: !historyPaused.current,
-              });
-            }}
-            initialTopMostItemIndex={
-              initialAnchor
-                ? {
-                    index: Math.max(
-                      0,
-                      rows.findIndex((row) => row.message?.clientMsgID === initialAnchor),
-                    ),
-                    align: "start",
-                  }
-                : { index: "LAST", align: "end" }
-            }
+            firstItemIndex={firstItemIndex}
+            rangeChanged={recordRange}
+            initialTopMostItemIndex={startingPosition}
             startReached={loadMoreMessage}
             ref={virtuoso}
             data={rows}
             components={components}
-            computeItemKey={(_, item) => item.key}
-            itemContent={(index, row) => {
-              if (!row.message) return <AgentReplyProgress visible={row.progress ? [row.progress] : []} receipts={row.receipt ? [row.receipt] : []} />;
-              const message = row.message;
-              if (SystemMessageTypes.includes(message.contentType)) {
-                return (
-                  <NotificationMessage key={message.clientMsgID} message={message} />
-                );
-              }
-              const isSender = selfUserID === message.sendID;
-              const showTime =
-                window.electronAPI && timestampMessages.has(message.clientMsgID);
-              return (
-                <>
-                  {showTime && (
-                    <div className="desktop-message-time">
-                      {formatMessageTime(message.sendTime)}
-                    </div>
-                  )}
-                  <MessageItem
-                    key={message.clientMsgID}
-                    conversationID={conversationID}
-                    message={message}
-                    previousMessage={rows[index - loadState.firstItemIndex - 1]?.message}
-                    messageUpdateFlag={`${message.senderNickname ?? ""}${
-                      message.senderFaceUrl ?? ""
-                    }`}
-                    isSender={isSender}
-                  />
-                </>
-              );
-            }}
+            computeItemKey={rowKey}
+            itemContent={renderRow}
           />
           </AgentProgressFooterContext.Provider>
         </AgentProgressHistory.Provider>

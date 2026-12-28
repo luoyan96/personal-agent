@@ -36,10 +36,17 @@ const progress = {
   const checks = [], requests = [], errors = [];
   const timeout = 20000;
   let page;
-  async function open(scenario, initial = {}) {
-    page = await browser.newPage({ viewport: { width: 1000, height: 740 } });
+  async function open(scenario, initial = {}, timeline = false) {
+    page = await browser.newPage({
+      viewport: timeline ? { width: 1278, height: 818 } : { width: 1000, height: 740 },
+      deviceScaleFactor: timeline ? 2 : 1,
+    });
     const modes = { live: 200, progress: 200, detail: 200, cursor: "1".repeat(64), progressData: progress, turnData: turn, ...initial };
     page.on("pageerror", error => errors.push(error.message));
+    page.on("console", message => {
+      if (/maximum update depth|React error #185/i.test(message.text()))
+        errors.push(message.text());
+    });
     await page.addInitScript(({ statusError, detailError }) => {
       // Capture even a one-render flash, including text inserted and removed
       // between assertions in the runner.
@@ -62,7 +69,9 @@ const progress = {
       const request = route.request();
       const pathname = new URL(request.url()).pathname;
       const cursor = new URL(request.url()).searchParams.get("cursor");
-      const kind = pathname === `/api/v1/chat/turns/${turn.id}/live` ? "live" :
+      const kind = pathname === `/api/v1/chat/conversations/personal/messages/${turn.inputMessageId}/details` ? "message" :
+        pathname === "/api/v1/chat/conversations/personal/transcript-sync" ? "transcript" :
+        pathname === `/api/v1/chat/turns/${turn.id}/live` ? "live" :
         pathname === `/api/v1/chat/turns/${turn.id}/progress` ? "progress" :
         pathname === `/api/v1/chat/turns/${turn.id}` ? "detail" : "unexpected";
       let status = 500;
@@ -72,12 +81,19 @@ const progress = {
       requests.push({ scenario, method: request.method(), pathname, kind, cursor, status, time: Date.now(), budgetCapability: request.headers()["x-acceptcat-chat-budget"] });
       if (cursor && cursor === modes.cursor && status === 200)
         await new Promise(resolve => setTimeout(resolve, 500));
-      const value = status === 200 ? { data: kind === "live" ? { cursor: modes.cursor, progress: modes.progressData, turn: modes.turnData } : kind === "progress" ? modes.progressData : modes.turnData } : {
+      const data = {
+        live: { cursor: modes.cursor, progress: modes.progressData, turn: modes.turnData },
+        progress: modes.progressData,
+        detail: modes.turnData,
+        message: modes.messageData,
+        transcript: { changes: [], unavailableIds: [] },
+      };
+      const value = status === 200 ? { data: data[kind] } : {
         error: { code: status === 403 ? "FORBIDDEN" : "SERVICE_UNAVAILABLE", message: "合成读取错误", requestId: "synthetic_error" },
       };
       await route.fulfill({ status, json: value, headers: { "X-Contract-Version": "0.71.0" } });
     });
-    await page.goto("http://127.0.0.1:4391");
+    await page.goto("http://127.0.0.1:4391" + (timeline ? "/?timeline" : ""));
     return modes;
   }
   const screenshot = name => page.screenshot({ path: path.join(output, `${name}.png`) });
@@ -233,6 +249,85 @@ const progress = {
     assert(legacy.some(r => r.kind === "progress"));
     assert(legacy.some(r => r.kind === "detail"));
     checks.push("Older endpoints remain usable when the live route is absent");
+    await page.close();
+
+    const failedTurn = {
+      ...turn, status: "failed", failure: "MODEL_FAILED", allowedActions: ["retry"], version: 2,
+      usage: { inputTokens: 100, outputTokens: 0, elapsedMs: 500, cost: null, currency: null },
+    };
+    const input = {
+      id: turn.inputMessageId, conversationId: turn.conversationId, sequence: 1,
+      senderContactId: "human_me", origin: "human", text: "你好", mentions: [],
+      actionIds: [], resources: [], turnId: turn.id, createdAt: now,
+    };
+    await open("failed-privately", {
+      message: 200, messageData: { message: input, withdrawn: false, version: 1, allowedActions: [], replyTo: null },
+      transcript: 200,
+      turnData: failedTurn, progressData: stopped,
+    }, true);
+    const list = page.locator("#chat-list");
+    await expect(list).toBeVisible();
+    await page.evaluate(({ input, failedTurn }) =>
+      window.fixture.acknowledgeInput({ message: input, turns: [failedTurn] }),
+    { input, failedTurn });
+    await expect(list.getByText("你好", { exact: true })).toBeVisible();
+    await expect(list.getByText("请求已保存 · 等待聊天记录同步")).toBeVisible();
+    await page.evaluate(({ input }) => window.fixture.pushMessage({
+      clientMsgID: "sdk_input", sendID: "im_me", recvID: "im_agent_mine", groupID: "",
+      senderNickname: "测试老师", contentType: 110, status: 2, sendTime: Date.now(), seq: 1,
+      customElem: { data: JSON.stringify({
+        type: "research_message", bridgeVersion: "1.0.0", conversationId: input.conversationId,
+        messageId: input.id, sequence: input.sequence,
+      }) },
+    }), { input });
+    await expect(list.getByText("你好", { exact: true })).toHaveCount(1);
+    await expect(list.getByText("请求已保存 · 等待聊天记录同步")).toHaveCount(0);
+    await expect(list.locator("[data-ai-turn-status]")).toBeVisible();
+    await expect(list.getByRole("button", { name: "核对并重试" })).toBeVisible();
+    await screenshot("04-failed-private-timeline");
+    assert.deepEqual(errors, []);
+    checks.push("A short own-assistant conversation keeps the accepted message and failed-turn controls across the OpenIM handoff");
+
+    const broken = {
+      clientMsgID: "sdk_broken", sendID: "im_me", recvID: "im_agent_mine",
+      groupID: "", senderNickname: { invalid: true }, contentType: 101,
+      status: 2, sendTime: Date.now(), seq: 2, textElem: { content: "更新后可读" },
+    };
+    await page.evaluate(message => window.fixture.pushMessage(message), broken);
+    await expect(list.locator("#chat_sdk_broken[role=status]")).toHaveText("这条消息暂时无法显示");
+    await expect(list.getByText("你好", { exact: true })).toBeVisible();
+    await expect(list.getByRole("button", { name: "核对并重试" })).toBeVisible();
+    await screenshot("05-single-row-failure");
+    // Development React can report a caught render error on window.onerror.
+    assert(errors.every(error => /objects are not valid as a react child/i.test(error)), errors.join("\n"));
+    errors.length = 0;
+    await page.evaluate(message => window.fixture.updateMessage(message), {
+      ...broken, senderNickname: "测试老师",
+    });
+    await expect(list.getByText("更新后可读", { exact: true })).toBeVisible();
+    await expect(list.locator("#chat_sdk_broken[role=status]")).toHaveCount(0);
+    checks.push("A malformed row shows a localized fallback and renders after a corrected SDK update; neighboring rows and controls stay available");
+
+    await page.evaluate(message => {
+      for (let i = 1; i <= 48; i++) window.fixture.pushMessage({
+        ...message, senderNickname: "测试老师", clientMsgID: `sdk_history_${i}`,
+        seq: i + 2, textElem: { content: `历史消息 ${i}` },
+      });
+    }, broken);
+    await expect(list.getByText("历史消息 48", { exact: true })).toBeInViewport();
+    await list.press("Home");
+    await expect(page.getByRole("button", { name: "回到最新消息" })).toBeVisible();
+    await expect(list.getByText("历史消息 48", { exact: true })).toHaveCount(0);
+    await page.setViewportSize({ width: 940, height: 610 });
+    await page.evaluate(message => window.fixture.pushMessage(message), {
+      ...broken, senderNickname: "测试老师", clientMsgID: "sdk_after_resize",
+      seq: 51, textElem: { content: "缩放后的新消息" },
+    });
+    await expect(list.getByText("缩放后的新消息", { exact: true })).toHaveCount(0);
+    await page.getByRole("button", { name: "回到最新消息" }).click();
+    await expect(list.getByText("缩放后的新消息", { exact: true })).toBeInViewport();
+    checks.push("At 200% scale, a longer transcript follows new messages, preserves history reading through resize, and returns to the latest message on request");
+
     assert(requests.every(r => r.method === "GET" && r.kind !== "unexpected"));
     assert.deepEqual(errors, []);
   } catch (error) {

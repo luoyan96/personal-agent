@@ -1,4 +1,4 @@
-const { chromium } = require("@playwright/test");
+const { chromium, expect } = require("@playwright/test");
 const fs = require("node:fs"),
   path = require("node:path"),
   assert = require("node:assert/strict");
@@ -86,10 +86,16 @@ const output =
       ) < 80,
     );
     checks.push("late messages remain scoped and do not steal history position");
+    const savedPosition = await page.evaluate(() =>
+      JSON.parse(sessionStorage.getItem("acceptcat-chat-position:me:fixture_group")),
+    );
+    assert.equal(savedPosition.atBottom, false);
+    assert.ok(savedPosition.anchor);
     await page.getByRole("button", { name: "切换会话", exact: true }).click();
     await page.waitForTimeout(250);
     await page.getByRole("button", { name: "切换会话", exact: true }).click();
-    await page.locator(".chat-message-highlight").waitFor();
+    await expect(page.locator(`#chat_${savedPosition.anchor}.chat-message-highlight`)).toBeInViewport();
+    await shot("timeline-02-restored");
     checks.push("conversation switch restores reading position");
     await page.getByRole("button", { name: "回到最新消息", exact: true }).click();
     await page.locator("#chat_canonical_answer").waitFor();
@@ -139,8 +145,8 @@ const output =
     await page
       .locator("#chat_canonical_answer")
       .getByLabel("消息操作：右键或按 Shift+F10", { exact: true })
-      .click({ button: "right" });
-    await page.getByRole("menuitem", { name: "多选", exact: false }).click();
+      .press("Shift+F10");
+    await page.getByRole("menuitem", { name: "多选", exact: false }).press("Enter");
     await page
       .getByRole("toolbar", { name: "批量消息操作" })
       .getByRole("button", { name: "本机删除", exact: true })

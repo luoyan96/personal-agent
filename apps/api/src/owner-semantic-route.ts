@@ -256,5 +256,6 @@ export function parseOwnerSemanticRoute(result: ModelResult, availableAgentIds: 
 }
 
 export type OwnerSemanticRouteDiagnostic = { status: 'routed' | 'invalid' | 'failed'; kind?: OwnerSemanticRoute['kind']; taskSearchScope?: OwnerSemanticRoute['taskSearchScope'];
-  inputTokens: number | null; outputTokens: number | null; elapsedMs: number }
+  inputTokens: number | null; outputTokens: number | null; elapsedMs: number;
+  stage?: 'admission' | 'output_limit' | 'provider_error' | 'usage_missing' | 'invalid_output'; failure?: string; finishReason?: string }
 export type OwnerSemanticRouteSources = DialogueSource[]

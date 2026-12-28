@@ -6,6 +6,7 @@ import { EmptyChat } from "@/pages/chat/EmptyChat";
 import { QueryChat } from "@/pages/chat/queryChat";
 import { squareEnabled } from "@/research/square-feature";
 
+import ChatErrorElement from "./ChatErrorElement";
 import contactRoutes from "./ContactRoutes";
 import GlobalErrorElement from "./GlobalErrorElement";
 
@@ -21,6 +22,7 @@ const router = createHashRouter([
         children: [
           {
             path: "/chat",
+            errorElement: <ChatErrorElement />,
             async lazy() {
               const { Chat } = await import("@/pages/chat");
               return { Component: Chat };
@@ -33,6 +35,7 @@ const router = createHashRouter([
               {
                 path: ":conversationID",
                 element: <QueryChat />,
+                errorElement: <ChatErrorElement conversation />,
               },
             ],
           },

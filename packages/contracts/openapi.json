@@ -83186,6 +83186,11 @@
                                       "type": "string",
                                       "const": "output_limit"
                                     },
+                                    "modelFailureReason": {
+                                      "description": "The model provider reported a quota error. Available to the requester through chatTurn, chatTurnLive, and chatTranscriptSync with X-AcceptCat-Chat-Model: reason-v1.",
+                                      "type": "string",
+                                      "const": "quota"
+                                    },
                                     "availability": {
                                       "type": "object",
                                       "properties": {
@@ -96108,6 +96113,11 @@
                                   "type": "string",
                                   "const": "output_limit"
                                 },
+                                "modelFailureReason": {
+                                  "description": "The model provider reported a quota error. Available to the requester through chatTurn, chatTurnLive, and chatTranscriptSync with X-AcceptCat-Chat-Model: reason-v1.",
+                                  "type": "string",
+                                  "const": "quota"
+                                },
                                 "availability": {
                                   "type": "object",
                                   "properties": {
@@ -96989,6 +96999,11 @@
                                 "description": "The provider reported reaching its output token limit. Available to the requester through chatTurn, chatTurnLive, and chatTranscriptSync with X-AcceptCat-Chat-Budget: reason-v1.",
                                 "type": "string",
                                 "const": "output_limit"
+                              },
+                              "modelFailureReason": {
+                                "description": "The model provider reported a quota error. Available to the requester through chatTurn, chatTurnLive, and chatTranscriptSync with X-AcceptCat-Chat-Model: reason-v1.",
+                                "type": "string",
+                                "const": "quota"
                               },
                               "availability": {
                                 "type": "object",
@@ -98506,6 +98521,11 @@
                                   "type": "string",
                                   "const": "output_limit"
                                 },
+                                "modelFailureReason": {
+                                  "description": "The model provider reported a quota error. Available to the requester through chatTurn, chatTurnLive, and chatTranscriptSync with X-AcceptCat-Chat-Model: reason-v1.",
+                                  "type": "string",
+                                  "const": "quota"
+                                },
                                 "availability": {
                                   "type": "object",
                                   "properties": {
@@ -99877,6 +99897,11 @@
                                   "type": "string",
                                   "const": "output_limit"
                                 },
+                                "modelFailureReason": {
+                                  "description": "The model provider reported a quota error. Available to the requester through chatTurn, chatTurnLive, and chatTranscriptSync with X-AcceptCat-Chat-Model: reason-v1.",
+                                  "type": "string",
+                                  "const": "quota"
+                                },
                                 "availability": {
                                   "type": "object",
                                   "properties": {
@@ -100952,6 +100977,11 @@
                           "description": "The provider reported reaching its output token limit. Available to the requester through chatTurn, chatTurnLive, and chatTranscriptSync with X-AcceptCat-Chat-Budget: reason-v1.",
                           "type": "string",
                           "const": "output_limit"
+                        },
+                        "modelFailureReason": {
+                          "description": "The model provider reported a quota error. Available to the requester through chatTurn, chatTurnLive, and chatTranscriptSync with X-AcceptCat-Chat-Model: reason-v1.",
+                          "type": "string",
+                          "const": "quota"
                         },
                         "availability": {
                           "type": "object",
@@ -102315,6 +102345,11 @@
                               "type": "string",
                               "const": "output_limit"
                             },
+                            "modelFailureReason": {
+                              "description": "The model provider reported a quota error. Available to the requester through chatTurn, chatTurnLive, and chatTranscriptSync with X-AcceptCat-Chat-Model: reason-v1.",
+                              "type": "string",
+                              "const": "quota"
+                            },
                             "availability": {
                               "type": "object",
                               "properties": {
@@ -103548,6 +103583,11 @@
                           "type": "string",
                           "const": "output_limit"
                         },
+                        "modelFailureReason": {
+                          "description": "The model provider reported a quota error. Available to the requester through chatTurn, chatTurnLive, and chatTranscriptSync with X-AcceptCat-Chat-Model: reason-v1.",
+                          "type": "string",
+                          "const": "quota"
+                        },
                         "availability": {
                           "type": "object",
                           "properties": {
@@ -104686,6 +104726,11 @@
                           "description": "The provider reported reaching its output token limit. Available to the requester through chatTurn, chatTurnLive, and chatTranscriptSync with X-AcceptCat-Chat-Budget: reason-v1.",
                           "type": "string",
                           "const": "output_limit"
+                        },
+                        "modelFailureReason": {
+                          "description": "The model provider reported a quota error. Available to the requester through chatTurn, chatTurnLive, and chatTranscriptSync with X-AcceptCat-Chat-Model: reason-v1.",
+                          "type": "string",
+                          "const": "quota"
                         },
                         "availability": {
                           "type": "object",

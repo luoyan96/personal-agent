@@ -88,7 +88,7 @@ const decode = (value: unknown) => JSON.parse(String(value))
 const encode = JSON.stringify
 export class ChatService {
   constructor(readonly c: Collaboration, readonly config: Config,readonly clock:()=>number=Date.now,
-    readonly client: { automaticWorkbenchEdit?: boolean; personalFileDelegation?: boolean; semanticFileDelegation?: boolean; agentProgressActivity?: boolean; chatBudgetReason?: boolean; readOnly?: boolean; legacyChatText?: boolean } = {}) {}
+    readonly client: { automaticWorkbenchEdit?: boolean; personalFileDelegation?: boolean; semanticFileDelegation?: boolean; agentProgressActivity?: boolean; chatBudgetReason?: boolean; chatModelReason?: boolean; readOnly?: boolean; legacyChatText?: boolean } = {}) {}
   get db() { return this.c.db }
   get directory() { return new ContactDirectory(this) }
   get ai() { const r = labAiRuntime(this.db, this.c.actor.labId, this.config); return new AiService(this.c, r.enabled, r.model) }
@@ -399,6 +399,14 @@ export class ChatService {
       if(providerFailure&&diagnostic?.failure==='OUTPUT_LIMIT'&&diagnostic.finishReason==='max-tokens'){
         turn.budgetReason='output_limit'
       }
+    }
+    if (this.client.chatModelReason && turn.status === 'failed' && turn.failure === 'MODEL_FAILED') {
+      const { ownerSemanticRouteDiagnostic: route, modelOutputDiagnostic: answer } = decode(row.request_json) as TurnInput
+      const readReason = answer?.ownerReadOutcome?.reason
+      const quotaInRoute = route?.stage === 'provider_error' && route.failure === 'QUOTA'
+      const quotaInAnswer = answer?.failure === 'QUOTA' && (answer.stage === 'provider_error' ||
+        answer.stage === 'owner_read_incomplete' && (readReason === 'model_failure' || readReason === 'usage_missing'))
+      if (quotaInRoute || quotaInAnswer) turn.modelFailureReason = 'quota'
     }
     // Status remains visible after source/agent revocation; output content has separate live ACL checks.
     return turn
