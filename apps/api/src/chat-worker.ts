@@ -61,7 +61,7 @@ import { chatServiceForTurn as service, reconcileChat } from './chat-reconciliat
 import { ownerReadLoopFits, ownerReadProtocolOverhead, runOwnerReadLoop, wantsOwnerRead } from './owner-chat-loop.js'
 import { executeOwnerRead, ownerPreviousReadScope } from './owner-chat-reads.js'
 import { teamTreeRequest } from './assistant-team-tree-intent.js'
-import { teamTreeContext, teamTreeSystem, makeTeamTreePreview } from './team-tree-proposal.js'
+import { teamTreeContext, teamTreeSystem, makeTeamTreePreview, teamHandoffOptions } from './team-tree-proposal.js'
 import type { AgentTurnActivity } from '@research-agent-platform/contracts'
 import { authorizeMemoryQuote, explicitOpenThreadRead, ownerSemanticRouteInput, parseOwnerSemanticRoute, resolveOwnerReadIntent, ownerReadScopeFingerprint, ownerRouteUsesIntake, ownerRouteUsesRead, type OwnerSemanticRoute } from './owner-semantic-route.js'
 import { PERSONAL_ASSISTANT_PROMPTS } from './generated/personal-assistant-prompts.js'
@@ -1157,7 +1157,12 @@ export class ChatWorker {
       // usage and prompt admission. Workflows and other providers keep their caps.
       const maxOutputTokens=directOwnerReply?remainingOutput:Math.min(4096,remainingOutput)
       const missingTodoProtocol=todoProtocolRequired&&!input.personalTodos
-      const admitted=!missingTodoProtocol && prompt.length <= (input.skill?256000:100000) && remainingOutput>=(readEligible?128:input.intakeOutputLimitRecovery?1024:64)
+      // Preview has one bounded generation call. Charge routing and prompt
+      // preparation against the same deadline without rounding away time.
+      const timeoutMs = treeContext && routePhase
+        ? originalBudget.maxSeconds * 1000 - routingElapsedMs(routePhase.startedAt, routePhase.usage)
+        : input.budget.maxSeconds * 1000
+      const admitted=timeoutMs>0 && !missingTodoProtocol && prompt.length <= (input.skill?256000:100000) && remainingOutput>=(readEligible?128:input.intakeOutputLimitRecovery?1024:64)
       delete input.topicReplyEntryIds
       const entryIds = new Set(input.topicEntrySnapshot?.entryIds)
       if (input.dialogueSources?.length) {
@@ -1200,7 +1205,8 @@ export class ChatWorker {
         (directOwnerReply||input.fileSource||input.projectExecution||input.intakeOutputLimitRecovery||workbenchRequest||todoOnly||treeContext||
           semanticRoute&&['todo','file','tree','collaborate'].includes(semanticRoute.kind))
       const modelInput:ModelInput={...modelRoute(selected),system,prompt,model:external?.model??selected.model,
-        maxTokens:maxOutputTokens,timeoutMs:input.budget.maxSeconds*1000,...(directGeneration?{reasoningEffort:'off'}:{})}
+        maxTokens:maxOutputTokens,timeoutMs,...(directGeneration?{reasoningEffort:'off'}:{}),
+        ...(treeContext&&(selected.provider==='qwen'||selected.provider==='custom')?{teamTaskPreview:true}:{})}
       dispatched = true
       return { kind: 'model' as const, id: turn.id, conversationId: group.id, ownerId: String(row.owner_id), fence, input,semanticRoute,readEligible,requiresTaskRead,assistantStickers,workbenchRequest,shownTeamAgentIds,todoOnly,treeContext,treeHandoff,groupContextFingerprint,promptMode:todoOnly?'owner_legacy' as const:promptMode,ownerFallback:todoOnly?'todo':ownerFallback,externalEndpoint:external?.endpoint, modelInput, credential: { apiKey } }
       } finally {
@@ -1385,7 +1391,7 @@ export class ChatWorker {
       }
       else if (result.failure) { turn.status = 'failed'; turn.failure = result.failure==='OUTPUT_LIMIT'?'BUDGET_EXCEEDED':'MODEL_FAILED';diagnostic(result.failure==='OUTPUT_LIMIT'?'output_limit':'provider_error') }
       else if (result.inputTokens===null||result.outputTokens===null) { turn.status='failed';turn.failure='MODEL_FAILED';diagnostic('usage_missing') }
-      else if (result.inputTokens + result.outputTokens > job.input.budget.maxTokens || !ownerReadLoop&&result.outputTokens>job.modelInput.maxTokens || result.elapsedMs > job.input.budget.maxSeconds * 1000) { turn.status = 'failed'; turn.failure = 'BUDGET_EXCEEDED';diagnostic('usage_limit') }
+      else if (result.inputTokens + result.outputTokens > job.input.budget.maxTokens || !ownerReadLoop&&result.outputTokens>job.modelInput.maxTokens || result.elapsedMs > job.modelInput.timeoutMs) { turn.status = 'failed'; turn.failure = 'BUDGET_EXCEEDED';diagnostic('usage_limit') }
       else if(!ownerReadLoop&&result.finishReason==='tool-calls'){turn.status='failed';turn.failure='INVALID_MODEL_OUTPUT';diagnostic('unexpected_tool_call')}
       else {
         // Savepoint guarantees invalid output cannot leave partial plans/actions/messages.
@@ -1431,9 +1437,34 @@ export class ChatWorker {
                   if (!member.capabilityDescription.includes(evidence)) continue
                   recommendations.set(task.title, `- ${task.title}：可考虑${member.displayName}，其公开能力写有「${evidence}」。`)
                 }
-                const text = handoff ? `已整理「${plan.nodes[0]!.title}」的团队任务拆分草稿。\n\n${[...recommendations.values()].join('\n') || '现有公开能力资料不足以推荐具体成员。'}\n\n请在草稿里核对任务和分工，再确认保存。` :
-                  `已整理团队任务树草稿，待添加 ${added} 项。请核对层级和标题并确认保存，当前尚未创建或分工。`
-                saveIntakeReply(text)
+                if (handoff) {
+                  const steps = preview.nodes.slice(1)
+                  const options = recommendations.size < steps.length ? teamHandoffOptions(s, preview) : undefined
+                  const lines = steps.map(({ title }, index) => {
+                    const recommendation = recommendations.get(title)
+                    if (recommendation) return recommendation
+                    const matches = options?.suggestions[index] ?? []
+                    const match = matches.length === 1 ? matches[0] : undefined
+                    const member = match && candidates.find(member => member.id === match.memberId)
+                    const evidence = member?.capabilityDescription.split(/[。；;\r\n]+/u).map(text => text.trim()).find(text => {
+                      const normalized = text.normalize('NFKC').toLocaleLowerCase()
+                      return match?.matchingTerms.some(term => normalized.includes(term))
+                    })
+                    if (!member || !evidence) return `- ${title}：当前公开能力资料不足以推荐人选。`
+                    return `- ${title}：可向${member.displayName}核对能否协助，其公开专长写有「${evidence}」。`
+                  })
+                  const heading = `已整理「${plan.nodes[0]!.title}」的团队任务拆分草稿。\n\n`
+                  const footer = '\n\n请在草稿里核对任务和分工，再确认保存。'
+                  const text = heading + lines.join('\n') + footer
+                  if (Text.safeParse(text).success) saveIntakeReply(text)
+                  else {
+                    const lineLimit = Math.floor(((Text.maxLength ?? 8000) - heading.length - footer.length - lines.length + 1) / lines.length)
+                    const compact = lines.map(line => line.length > lineLimit ? `${line.slice(0, lineLimit - 1)}…` : line)
+                    saveIntakeReply(heading + compact.join('\n') + footer)
+                  }
+                } else {
+                  saveIntakeReply(`已整理团队任务树草稿，待添加 ${added} 项。请核对层级和标题并确认保存，当前尚未创建或分工。`)
+                }
                 }
               } catch (error) {
                 if (!(error instanceof ApiError) || error.code !== 'VERSION_CONFLICT') throw error

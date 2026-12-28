@@ -171,7 +171,8 @@ function assertChatHandoff(s: ChatService, preview: TeamTreePreview, handoff: Ch
   const turn = s.turn(handoff.turnId)
   if (turn.status !== 'succeeded' || !turn.outputMessageId || isMessageRetracted(s, turn.outputMessageId) || turn.assistantReceipt?.kind !== 'team_tree' ||
       turn.assistantReceipt.preview.token !== preview.token) fail('FORBIDDEN')
-  const { group } = s.checkTurnInput(turn.id, true)
+  // The finished proposal is committed without another model call.
+  const { group } = s.checkTurnInput(turn.id, true, { ignoreModelSelection: true })
   if (group.kind !== 'personal' || group.ownerMemberId !== s.c.actor.id) fail('FORBIDDEN')
 }
 

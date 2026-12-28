@@ -265,6 +265,12 @@ export function parseOwnerSemanticRoute(result: ModelResult, availableAgentIds: 
   availableFileIds: string[] = [], availableContinuationIds: string[] = [], previousReadScopeAvailable = false): OwnerSemanticRoute | undefined {
   try {
     const route = Route.parse(parseModelJson(result.text))
+    // Directory reads describe human members. A conflicting AI collaboration
+    // classification may read that directory but cannot commission a specialist.
+    if (route.kind === 'collaborate' && route.labDirectory) {
+      return { kind: 'read', labDirectory: route.labDirectory,
+        ...(route.labDirectory === 'capabilities' && route.query ? { query: route.query } : {}) }
+    }
     if (route.kind === 'handoff') {
       route.kind = 'tree'
       route.labDirectory = 'capabilities'

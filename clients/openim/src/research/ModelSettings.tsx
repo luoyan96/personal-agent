@@ -186,7 +186,7 @@ export function ModelSettings({
     setCheckFailure("");
   }, []);
   const configs = read.data?.data.configurations || [];
-  const editorVisible = !!read.data && (editing || configs.length === 0);
+  const editorVisible = !!read.data && (embedded || editing || configs.length === 0);
   const customSupported = !!read.data && supportsCustomPersonalModels();
   const selected = configs.find((c) => c.id === draft?.id);
   const sameEndpoint =
@@ -480,6 +480,7 @@ export function ModelSettings({
   const cancelEdit = () => {
     if (!configs.length) return close();
     confirmation.current?.destroy();
+    if (embedded) return select(editDraft(selected || defaultConfig || configs[0]));
     setEditing(false);
     setDraft(undefined);
     setReplacingKey(false);

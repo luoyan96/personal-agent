@@ -20,13 +20,18 @@ const native = [PERSONAL_ASSISTANT_PROMPTS.readNative, ownerReadCatalog].join('\
 const fallback = [PERSONAL_ASSISTANT_PROMPTS.readFallback, ownerReadCatalog].join('\n')
 
 const final = [PERSONAL_ASSISTANT_PROMPTS.readFinal, answerGuidance, PERSONAL_ASSISTANT_PROMPTS.readFinalEvidence].join('\n')
+const directoryFinal = [
+  'If the current request asks about a member’s skills or suitability for an activity, a roster cannot answer it. Read the published descriptions first. Return only {"kind":"read","request":{"kind":"read_lab_directory","view":"capabilities","query":"<activity or skill>"}}. For names or counts alone, answer from the roster. No other read or action is permitted.',
+  answerGuidance, PERSONAL_ASSISTANT_PROMPTS.readFinalEvidence,
+].join('\n')
 
 export function usesNativeOwnerRead(input: ModelRoute) {
   return !input.provider || input.provider === 'deepseek' || input.nativeTools === true
 }
 
-export function ownerReadProtocol(input: ModelRoute, forceAnswer = false) {
-  return forceAnswer ? final : common + '\n' + (usesNativeOwnerRead(input) ? native : fallback)
+export function ownerReadProtocol(input: ModelRoute, forceAnswer = false, allowDirectoryUpgrade = false) {
+  if (forceAnswer) return allowDirectoryUpgrade ? directoryFinal : final
+  return common + '\n' + (usesNativeOwnerRead(input) ? native : fallback)
 }
 
 // The provider receives a function declaration in addition to both messages.

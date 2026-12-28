@@ -119,14 +119,23 @@ const toolFragment = (tool_calls: unknown[]) => data({choices:[{index:0,delta:{t
 const tool = (index: number, name: string, args: string) => ({index, id:`call_${index}`, type:'function', function:{name, arguments:args}})
 
 describe('native tool negotiation and custom model protocol', () => {
-  it('disables thinking only for supported Bailian classifiers on the documented endpoints', async () => {
+  it('uses only the supported reasoning controls on documented Bailian endpoints', async () => {
     const workspace = { ...custom, baseUrl: 'https://llm-synthetic.cn-beijing.maas.aliyuncs.com/compatible-mode/v1', model: 'deepseek-v4-pro' }
     const routing = { ownerSemanticRouting: true } as const
-    const calls: { input: ModelInput; enableThinking?: false }[] = [
+    const preview = { teamTaskPreview: true } as const
+    const glm = { ...workspace, model: 'ZHIPU/GLM-5.3-Flash' }
+    const calls: { input: ModelInput; enableThinking?: false; reasoningEffort?: 'low' }[] = [
       { input: { ...input('qwen'), model: 'qwen3.8-27b', ...routing }, enableThinking: false },
       { input: { ...workspace, ...routing }, enableThinking: false },
       { input: workspace },
-      { input: { ...workspace, ...routing, model: 'ZHIPU/GLM-5.3-Flash' } },
+      { input: { ...workspace, ...preview } },
+      { input: { ...glm, ...routing }, reasoningEffort: 'low' },
+      { input: { ...glm, ...preview }, reasoningEffort: 'low' },
+      { input: { ...glm, ...preview, baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1' }, reasoningEffort: 'low' },
+      { input: glm },
+      { input: { ...glm, ...preview, nativeTools: true, ownerReadSchema } },
+      { input: { ...glm, ...preview, model: 'ZHIPU/GLM-5.3-FlashX' } },
+      { input: { ...glm, ...preview, baseUrl: custom.baseUrl } },
       { input: { ...workspace, ...routing, model: 'qwen3.8-27b-thinking' } },
       { input: { ...input('doubao'), ...routing, model: 'qwen3.8-27b' } },
       { input: { ...workspace, ...routing, baseUrl: 'https://llm-synthetic.cn-beijing.maas.aliyuncs.com.example/compatible-mode/v1' } },
@@ -137,10 +146,11 @@ describe('native tool negotiation and custom model protocol', () => {
       res.writeHead(200, { 'content-type': 'text/event-stream' })
       res.end(textEvent('{"kind":"chat"}') + finishEvent() + usageEvent() + 'data: [DONE]\n\n')
     }, async requests => {
-      for (const [index, { input, enableThinking }] of calls.entries()) {
+      for (const [index, { input, enableThinking, reasoningEffort }] of calls.entries()) {
         const result = await generate(input)
         expect(result.failure).toBeNull()
         expect(requests[index]!.body.enable_thinking).toBe(enableThinking)
+        expect(requests[index]!.body.reasoning_effort).toBe(reasoningEffort)
       }
       expect(requests).toHaveLength(calls.length)
     })

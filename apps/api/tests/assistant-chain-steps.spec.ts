@@ -200,6 +200,41 @@ it('rechecks the owned chat source and recovers a confirmed receipt after the pr
   expect((await read(current.preview, true)).value.data).toEqual(receipt)
 })
 
+it.each(['default configuration', 'model ID'] as const)('prepares and confirms an existing chat handoff after changing its %s', async change => {
+  const a = await setupAssistantProject({ 'x-acceptcat-team-tree': 'preview-v1' })
+  a.config.constitutionRules = true
+  const { value: { data: lab } } = await a.call('createLab', { name: '合成模型切换组' })
+  const labParams = { id: lab.id }
+  const alternative = await a.call('createPersonalModel', {
+    name: 'Synthetic alternate model', provider: 'qwen', model: 'qwen-test', enabled: true, apiKey: 'synthetic-alternate-key',
+  })
+  expect(alternative.status).toBe(201)
+  const { value: { data: settings } } = await a.call('personalModels')
+  const original = settings.configurations.find((config: { isDefault: boolean }) => config.isDefault)
+  expect(original.model).toBe('deepseek-flash')
+  const source = await a.send('帮我拆分合成样本项目的团队任务。')
+  const nodes = [{ kind: 'project', title: '合成样本项目', parent: null }, { kind: 'task', title: '核对样本', parent: 0 }]
+  expect(await new ChatWorker(a.db, a.config, async () => projectModelResult(JSON.stringify({ nodes, recommendations: [] })),
+    undefined, Date.now, undefined, async () => projectModelResult(JSON.stringify({ kind: 'handoff' }))).tick()).toBe(true)
+  const turn = (await a.call('chatTurn', null, { id: source.turn.id })).value.data
+  expect(turn).toMatchObject({ status: 'succeeded', assistantReceipt: { kind: 'team_tree' } })
+  const { preview } = turn.assistantReceipt
+  const changed = change === 'default configuration'
+    ? await a.call('defaultPersonalModel', { expectedVersion: settings.version, configurationId: alternative.value.data.id })
+    : await a.call('updatePersonalModel', {
+      expectedVersion: original.version, name: original.name, provider: original.provider, model: 'deepseek-v4-pro', enabled: true,
+    }, { id: original.id })
+  expect(changed.status).toBe(200)
+
+  const prepared = await a.call('prepareTeamTaskHandoff', { preview, receiptOnly: false }, labParams)
+  expect(prepared.status).toBe(200)
+  expect(prepared.value.data).toMatchObject({ receipt: null, options: { members: [expect.objectContaining({ id: a.s.c.actor.id })] } })
+  const assignments = [{ deliverable: '合成样本表', acceptanceCriteria: '填写缺失原因', allocation: { kind: 'self' }, dependsOn: [] }]
+  const confirmed = await a.call('confirmTeamTaskTree', { preview, assignments }, labParams)
+  expect(confirmed.status).toBe(200)
+  expect(confirmed.value.data).toMatchObject({ created: 2, taskIds: [expect.any(String)] })
+})
+
 it('prepares explicit chat handoff dependencies and applies only the confirmed edits', async () => {
   const headers: Record<string, string> = { 'x-acceptcat-team-tree': 'preview-v1' }
   const a = await setupAssistantProject(headers)
