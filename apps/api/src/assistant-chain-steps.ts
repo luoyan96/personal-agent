@@ -54,6 +54,7 @@ export function teamDraftSource(s: ChatService, taskId: string, labId: string) {
   assertAssistantProjectSources(s, String(project.id))
   const rows=s.db.prepare(`SELECT id, json_extract(document,'$.title') title FROM assistant_project_commitments
     WHERE project_id=? AND status!='cancelled' AND json_extract(document,'$.phase')='work'
+    AND json_extract(document,'$.parentCommitmentId') IS NULL
     AND json_extract(document,'$.existingTaskId') IS NULL ORDER BY position`).all(project.id!)
   if (!rows.length) return
   return {projectId:String(project.id),title:String(project.title),steps:rows.map(row=>({id:String(row.id),title:String(row.title)}))}

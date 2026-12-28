@@ -10,8 +10,8 @@ describe('B0 executable contract', () => {
     expect(route.response.safeParse(example.response).success).toBe(true)
     expect(route.implemented).toBe(['B0','B1','B2a','B2b','B3','B4a','B5b','CHAT1','IM1','SKILL1','LIBRARY1','FEISHU1','PEER1','CONTEXT1','TEAM1','INDEX1','GITLIB1','MEMORY1','TASKCHAIN1'].includes(route.stage))
     // Token issuance must never cache an IM credential in a canonical receipt.
-    // Remote reconciliation and private binary reads are reauthorized against current state.
-    const immediateTransport=['workDevice','reportWorkExecution','peerDevice','sendPeerSignal','imSession','imSync','imSyncConversation','connectFeishu','disconnectFeishu','previewFeishuDocument','queryFeishuLibrary','bindAndroidPushDevice','unbindAndroidPushDevice','assistantWorkbenchChatSourceContent']
+    // Remote reconciliation and private reads are reauthorized against current state.
+    const immediateTransport=['workDevice','reportWorkExecution','peerDevice','sendPeerSignal','imSession','imSync','imSyncConversation','connectFeishu','disconnectFeishu','previewFeishuDocument','queryFeishuLibrary','bindAndroidPushDevice','unbindAndroidPushDevice','assistantWorkbenchChatSourceContent','prepareTeamTaskHandoff']
     if (route.method !== 'GET' && !['login', 'logout',...immediateTransport].includes(name)) expect(route.idempotent).toBe(true)
     if(immediateTransport.includes(name))expect(route.idempotent).toBe(false)
   })

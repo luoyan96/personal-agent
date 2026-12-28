@@ -45,6 +45,31 @@ describe('semantic personal checklist routes', () => {
       .toEqual({kind:'read',taskSearchScope:'inventory',taskDomain:'lab',taskParticipation:'mine'})
   })
 
+  it('removes a stray specific task scope from a directory lookup and preserves structured task evidence', () => {
+    const directory={kind:'read',labDirectory:'capabilities',query:'校对星图'} as const
+    const specific={...directory,taskSearchScope:'specific',taskDomain:'lab'} as const
+    const recommendation='谁比较适合帮我校对星图？只从当前课题组里推荐。'
+    const roster=classify(specific)!
+    expect(resolveOwnerReadIntent(roster,recommendation)).toBe(false)
+    expect(roster).toEqual(directory)
+    for(const scope of [
+      {...specific,taskParticipation:'mine'},
+      {...specific,taskSearchScope:'inventory'},
+      {...specific,taskSearchScope:'mixed'},
+    ]){
+      const mixed=classify(scope)!
+      expect(resolveOwnerReadIntent(mixed,recommendation)).toBe(true)
+      expect(mixed).toEqual(scope)
+    }
+    const scopedDirectory={...directory,taskDomain:'lab',taskParticipation:'mine'} as const
+    const participation=classify(scopedDirectory)!
+    expect(resolveOwnerReadIntent(participation,recommendation)).toBe(true)
+    expect(participation).toEqual(scopedDirectory)
+    const named=classify(specific)!
+    expect(resolveOwnerReadIntent(named,'查一下这项校对星图任务的进度，再看看谁适合协助。')).toBe(true)
+    expect(named).toEqual(specific)
+  })
+
   it('normalizes a scoped mixed route with no specific task to an inventory', () => {
     const route = {kind:'read',taskSearchScope:'mixed',taskDomain:'personal',taskParticipation:'actionable'}
     expect(classify(route)).toEqual({...route,taskSearchScope:'inventory'})

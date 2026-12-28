@@ -52,16 +52,37 @@ export function personalWorkRequest(text:string){
 }
 const intakeQuote=z.string().trim().min(1).max(1000)
 const intakeCapability=z.enum(['text','workbench','external'])
+const projectOutput = z.strictObject({kind:z.literal('project'),project:PersonalAssistantProjectInput,
+ mandate:z.strictObject({kind:z.enum(['continuing_ownership','coordinated_outcomes']),instruction:intakeQuote,outcome:intakeQuote}).optional(),
+ requiredCapability:intakeCapability.optional()})
+const projectWithOuterMetadata = projectOutput.extend({
+ authorizationEvidence:intakeQuote.optional(),
+ 'project.authorizationEvidence':intakeQuote.optional(),
+ coordinatorFallbackReason:PersonalAssistantProjectInput.shape.coordinatorFallbackReason,
+ 'project.coordinatorFallbackReason':PersonalAssistantProjectInput.shape.coordinatorFallbackReason,
+})
 export const PersonalAssistantOutput=z.discriminatedUnion('kind',[
  z.strictObject({kind:z.literal('project_decision'),projectId:Id,commitmentId:Id,instructions:Text,authorizationEvidence:intakeQuote}),
- z.strictObject({kind:z.literal('project'),project:PersonalAssistantProjectInput,
-  mandate:z.strictObject({kind:z.enum(['continuing_ownership','coordinated_outcomes']),instruction:intakeQuote,outcome:intakeQuote}).optional(),
-  requiredCapability:intakeCapability.optional()}),
+ projectOutput,
  z.strictObject({kind:z.literal('team'),title:z.string().min(1).max(200),contactIds:z.array(Id).min(1).max(99),authorizationEvidence:intakeQuote.optional()}),
  z.strictObject({kind:z.literal('reply'),answer:Text,recordWork:z.boolean().optional(),authorizationEvidence:intakeQuote.optional()}),
  z.strictObject({kind:z.literal('delegate'),contactId:Id.nullable(),profile:GeneratedProfile.nullable(),authorizationEvidence:intakeQuote.optional(),requiredCapability:intakeCapability.optional()}).superRefine((v,c)=>{if((v.contactId===null)===(v.profile===null))c.addIssue({code:'custom',message:'Exactly one existing contact or new compact profile required'})}),
  z.strictObject({kind:z.literal('collaborate'),answer:Text,authorizationEvidence:intakeQuote.optional(),group:z.strictObject({title:z.string().min(1).max(200),plan:PlanInput,contactIds:z.array(Id).min(1).max(99),sharedContext:SharedContext})}),
 ])
+export function parsePersonalAssistantOutput(value: unknown): z.infer<typeof PersonalAssistantOutput> {
+ const canonical = PersonalAssistantOutput.safeParse(value)
+ if (canonical.success) return canonical.data
+ // Accept only known names for the two misplaced metadata fields. Evidence
+ // must already exist in the canonical project and match every outer copy.
+ const compatible = projectWithOuterMetadata.safeParse(value)
+ if (!compatible.success) throw canonical.error
+ const {authorizationEvidence, 'project.authorizationEvidence':qualifiedEvidence, coordinatorFallbackReason,
+  'project.coordinatorFallbackReason':qualifiedReason, project, ...output} = compatible.data
+ const evidenceCopies = [authorizationEvidence, qualifiedEvidence].filter(copy=>copy!==undefined)
+ const reasonCopies = [project.coordinatorFallbackReason, coordinatorFallbackReason, qualifiedReason].filter(copy=>copy!==undefined)
+ if (evidenceCopies.some(copy=>copy!==project.authorizationEvidence) || reasonCopies.some(copy=>copy!==reasonCopies[0])) throw canonical.error
+ return {...output, project: {...project, coordinatorFallbackReason:reasonCopies[0]}}
+}
 export const personalAssistantSystem= PERSONAL_ASSISTANT_PROMPTS.coordinate + ' ' + researchConversationPolicy
 
 export function assistantComplexRequest(text:string){return /合作|协作|团队|组织|安排|一起|分工|邀请|真人|群/.test(text)}

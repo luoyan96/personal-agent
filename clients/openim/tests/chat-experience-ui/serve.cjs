@@ -87,7 +87,7 @@ const plugin = {
       ".woff2": "dataurl",
     },
     define: {
-      "process.env.NODE_ENV": '"development"',
+      "process.env.NODE_ENV": JSON.stringify(process.argv.includes("--production") ? "production" : "development"),
       "import.meta.env.VITE_RESEARCH_MODE": '"true"',
     },
     plugins: [plugin],

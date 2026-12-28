@@ -76,6 +76,10 @@ test("out-of-order concurrent answers, superseded turns and absent historical an
   const a = sdk("a", 1), b = sdk("b", 2), answerB = sdk("answerB", 3), answerA = sdk("answerA", 4);
   const first = { turnId: "first", inputMessageId: "a", finalMessageId: "answerA" };
   const second = { turnId: "second", inputMessageId: "b", finalMessageId: "answerB" };
+  const staleFailure = { turnId: "first", inputMessageId: "a", progress: {
+    phase: "stopped", inputMessageIds: ["a"], finalMessageId: null,
+  } };
+  const otherFailure = { ...staleFailure, turnId: "other" };
   const superseded = { turnId: "old", progress: { phase: "superseded", inputMessageIds: ["a"] } };
   const run = (messages, turns, visible) => projectTurnTimeline(messages, m => m.pointer, m => m.clientMsgID,
     [], () => { throw Error("no receipt"); }, turns, visible, new Set(messages.map(m => m.pointer.messageId)));
@@ -84,6 +88,9 @@ test("out-of-order concurrent answers, superseded turns and absent historical an
     ["message:a", "turn:first", "message:b", "turn:second"]);
   assert.deepEqual(Array.from(run([b, answerB, answerA], [first, second], []), row => row.key),
     ["message:b", "turn:second", "turn:first"]);
+  assert.deepEqual(Array.from(run([a, b, answerB, answerA], [first, second, staleFailure, otherFailure],
+    [staleFailure, otherFailure]), row => row.key),
+    ["message:a", "turn:first", "turn:other", "message:b", "turn:second"]);
   assert.equal(progressActivityLabel({ phase: "streaming", activity: "memory" }), "正在查找相关记忆");
   assert.equal(progressActivityLabel({ phase: "streaming", activity: "history" }), "正在查找聊天记录");
   assert.equal(progressActivityLabel({ phase: "streaming" }), undefined);
@@ -428,6 +435,8 @@ test("personal SDK pointers retain scoped handoff bodies only until details sett
   const settled = f.render();
   assert.equal(settled.handoff, undefined);
   assert.equal(settled.entries[0].canonicalSeen, outputMessageId);
+  f.acknowledge(outputMessageId);
+  assert.equal(f.render().entries[0], settled.entries[0], "A remounted canonical row keeps settled progress unchanged");
 });
 
 test("personal handoff drops the exact receipt when transcript permissions change", async t => {

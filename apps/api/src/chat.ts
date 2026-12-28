@@ -10,6 +10,7 @@ import { checkProjectExecution,projectMessageNotice,type ProjectExecution } from
 import { checkDelegatedAssistantTurn, retryDelegatedAssistantRelay } from './assistant-delegated-work.js'
 import {PeerLibraryService} from './peer-library.js'
 import {authorizeGroupCommand,handleGroupCommand,chooseGroupLab,ensureGroupAssistant,groupAssistantContact,isGroupAssistant} from './group-governance.js'
+import { groupReplyLabSourceCurrent, type GroupReplyLabSource } from './group-assistant-context.js'
 import {chatMessageDetails,withdrawChatMessage,isMessageRetracted,linkMessageReply} from './chat-message-actions.js'
 import { syncTranscript } from './chat-transcript.js'
 import {hasLabMembership} from './lab-access.js'
@@ -69,6 +70,7 @@ export type TurnInput = DialogueSelection & {
   topicReplyEntryIds?: string[]
   ordinaryOwnerPrompt?: true
   ownerReadReceipts?: OwnerReadReceipt[]
+  groupReplyLabSource?: GroupReplyLabSource
   ownerReadProgress?: {activity: AgentTurnActivity; revision: number; updatedAt: string}
   assistantContinuation?: AssistantContinuationState
   assistantTopicResume?: AssistantTopicResume
@@ -439,10 +441,12 @@ export class ChatService {
   }
   projectedMessage(id: string): ChatMessage {
     const row = this.db.prepare('SELECT document FROM chat_messages WHERE id=?').get(id); if (!row) fail('NOT_FOUND')
-    const m = ChatMessage.parse(decode(row.document)); this.conversation(m.conversationId, false)
+    const m = ChatMessage.parse(decode(row.document)); const group = this.conversation(m.conversationId, false)
     if(isMessageRetracted(this,id))return {...m,text:'这条消息已撤回',mentions:[],resources:[],actionIds:[],turnId:null,files:undefined}
     if (m.origin === 'model' && m.turnId) {
       const {turn,input}=this.checkTurnInput(m.turnId,false)
+      if(input.groupReplyLabSource && !groupReplyLabSourceCurrent(this,group,input.groupReplyLabSource))
+        return {...m,text:'这条回复所用的课题组记录已不可读取。',resources:[],actionIds:[],turnId:null}
       if(input.ownerReadReceipts?.length && (!this.db.prepare('SELECT 1 FROM chat_turns WHERE id=? AND owner_id=?').get(m.turnId,this.c.actor.id) ||
         input.ownerReadReceipts.some(receipt=>!revalidateOwnerRead(this,turn,input,receipt))))
         return {...m,text:'这条回复所用的记录已变化，可重新查询。',resources:[],actionIds:[]}

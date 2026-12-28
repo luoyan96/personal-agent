@@ -59,3 +59,43 @@ export const TeamTreePreview = z.strictObject({
   token: z.string().min(1).max(2048),
 })
 export type TeamTreePreview = z.infer<typeof TeamTreePreview>
+
+export const TeamHandoffOptions = z.strictObject({
+  members: z.array(z.strictObject({ id: Id, displayName: NodeTitle })).max(500),
+  suggestions: z.array(z.array(z.strictObject({ memberId: Id, matchingTerms: z.array(NodeTitle).min(1).max(3) })).max(3)).max(20),
+})
+export type TeamHandoffOptions = z.infer<typeof TeamHandoffOptions>
+
+const AssignmentText = DraftText.unwrap()
+export const TeamTreeStepAssignment = z.strictObject({
+  goal: AssignmentText.optional(),
+  deliverable: AssignmentText,
+  acceptanceCriteria: AssignmentText,
+  allocation: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('self') }),
+    z.strictObject({ kind: z.literal('invitation'), memberId: Id }),
+    z.strictObject({ kind: z.literal('claim') }),
+  ]),
+  dependsOn: z.array(z.number().int().nonnegative()).max(19),
+  deadline: DateValue.optional(),
+})
+export type TeamTreeStepAssignment = z.infer<typeof TeamTreeStepAssignment>
+
+export const ConfirmTeamTaskTree = z.strictObject({
+  preview: TeamTreePreview,
+  assignments: z.array(TeamTreeStepAssignment).min(1).max(20).optional(),
+})
+
+export const TeamTreeConfirmation = z.strictObject({
+  created: z.number().int().nonnegative(),
+  reused: z.number().int().nonnegative(),
+  taskIds: z.array(Id).min(1).max(20).optional(),
+})
+
+export const TeamHandoffLookup = z.strictObject({
+  options: TeamHandoffOptions.optional(),
+  receipt: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('draft'), created: z.number().int().nonnegative(), reused: z.number().int().nonnegative() }),
+    z.strictObject({ kind: z.literal('tasks'), tasks: z.array(z.strictObject({ id: Id, stepIndex: z.number().int().min(0).max(19) })).max(20) }),
+  ]).nullable(),
+})

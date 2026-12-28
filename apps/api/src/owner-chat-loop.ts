@@ -21,9 +21,15 @@ const inventoryRowBytes = 430
 const inventoryPageFramingBytes = 320
 const readOutput = z.strictObject({ kind: z.literal('read'), request: OwnerReadRequest })
 const answerOutput = z.strictObject({ kind: z.literal('answer'), answer: ModelReplyText })
+const readOnlyAnswer = z.strictObject({ kind: z.literal('reply').optional(), answer: ModelReplyText })
 const taskSelectionOutput = z.array(z.number().int().nonnegative()).max(20)
 const currentWorkInventory = /我(?:目前|现在|当前)?(?:还)?有(?:什么|哪些)(?:需要(?:执行|处理|完成)的?)?(?:个人)?(?:任务|待办)/u
 const normalizedQuery = (text:string) => text.normalize('NFKC').trim().toLocaleLowerCase()
+export function quotedOwnerTaskQuery(text: string, query: string) {
+  const subject = normalizedQuery(query), current = normalizedQuery(text)
+  return !!subject && [['「','」'],['『','』'],['“','”'],['‘','’'],['"','"'],["'","'"]]
+    .some(([left,right])=>current.includes(`${left}${subject}${right}`))
+}
 const callNames = ['owner_read', ...OwnerReadRequest.options.map(option => option.shape.kind.value)]
 const rawReadCall = new RegExp(`\\b(?:${callNames.join('|')})\\s*\\(\\s*(?:[{'\"]|(?:kind|id|query|scope)\\s*[=:])`, 'iu')
 
@@ -66,7 +72,11 @@ function parseOutput(text: string) {
   const read=readOutput.safeParse(parsed)
   if(read.success)return read.data
   const answer=answerOutput.safeParse(parsed)
-  return answer.success?answer.data:null
+  if(answer.success)return answer.data
+  // Some providers use the ordinary reply envelope even when this is the
+  // final, read-only synthesis. Accept only the exact answer-only equivalent.
+  const reply=readOnlyAnswer.safeParse(parsed)
+  return reply.success ? {kind:'answer' as const,answer:reply.data.answer} : null
 }
 
 function validAnswer(answer: string) {
@@ -76,6 +86,11 @@ function validAnswer(answer: string) {
     !/^\s*```/u.test(answer) &&
     !rawReadCall.test(answer) &&
     !/[{[]\s*["'](?:kind|request|actions|tool_calls|arguments|name|type|tool|method|(?:search|read)_[a-z_]+)["']\s*:/iu.test(answer)
+}
+
+export function readOnlyReplyProse(value: string) {
+  const text = value.trim()
+  return !/^[{[]/u.test(text) && validAnswer(text) ? text : undefined
 }
 
 const comparableQuote = (text: string) => text.normalize('NFC').replace(/\r\n/gu, '\n')
@@ -227,7 +242,7 @@ function inventoryPages(results: OwnerReadResult[]) {
 
 // Server counts describe the whole selected scope. Coverage describes distinct
 // rows actually read, including when the last page was reached from an offset.
-function authoritativeInventoryAnswer(inventory: NonNullable<ReturnType<typeof inventoryPages>>, answer: string) {
+function authoritativeInventoryAnswer(inventory: NonNullable<ReturnType<typeof inventoryPages>>, answer?: string) {
   const {query,scope,participation,totalCount,records} = inventory
   const remaining = Math.max(0,totalCount-records.length)
   const domain = scope === 'personal' ? '个人' : scope === 'lab' ? '课题组' : ''
@@ -236,8 +251,8 @@ function authoritativeInventoryAnswer(inventory: NonNullable<ReturnType<typeof i
   const count = `你当前共有 ${totalCount} 项${label}。`
   // An answer that consists only of an unqualified count can be rendered
   // directly from inventory data. Never change counts inside model prose.
-  const emptyClaim = /^(?:你)?(?:目前|当前|现在)?(?:没有|并无|暂无|无任何)(?:任何|未结束的?)?\s*(?:任务|待办|事项)[。！？]?$|^(?:you have )?(?:no|zero|0)\s+(?:pending\s+)?(?:tasks?|todos?|to-dos?)[.!?]?$/iu.test(answer)
-  const countClaim = /^(?:(?:你)?(?:目前|当前|现在)?(?:还)?有|(?:你)?(?:目前|当前|现在)?(?:共有|共计|总计|一共|总共|共))\s*([0-9０-９]+|[零一二两三四五六七八九十]+)\s*[条项个件](?:\s*(?:未结束|当前)?(?:任务|待办|事项))?\s*[。！？]?$/iu.exec(answer)
+  const emptyClaim = /^(?:你)?(?:目前|当前|现在)?(?:没有|并无|暂无|无任何)(?:任何|未结束的?)?\s*(?:任务|待办|事项)[。！？]?$|^(?:you have )?(?:no|zero|0)\s+(?:pending\s+)?(?:tasks?|todos?|to-dos?)[.!?]?$/iu.test(answer ?? '')
+  const countClaim = /^(?:(?:你)?(?:目前|当前|现在)?(?:还)?有|(?:你)?(?:目前|当前|现在)?(?:共有|共计|总计|一共|总共|共))\s*([0-9０-９]+|[零一二两三四五六七八九十]+)\s*[条项个件](?:\s*(?:未结束|当前)?(?:任务|待办|事项))?\s*[。！？]?$/iu.exec(answer ?? '')
   const numeral = countClaim?.[1]?.normalize('NFKC') ?? ''
   const digit = (text:string) => '零一二三四五六七八九'.indexOf(text === '两' ? '二' : text)
   const [tens,ones] = numeral.split('十')
@@ -245,7 +260,8 @@ function authoritativeInventoryAnswer(inventory: NonNullable<ReturnType<typeof i
     ones===undefined ? digit(tens!) : (tens ? digit(tens) : 1)*10+(ones ? digit(ones) : 0)
   const inaccurateCount = totalCount>0&&emptyClaim || claimedCount!==undefined&&claimedCount>=0&&claimedCount!==totalCount
   const coverage = remaining ? `本次读取了 ${records.length} 项，当前共有 ${totalCount} 项${label}。` : ''
-  if (!inaccurateCount) return coverage ? `${answer}\n\n${coverage}` : undefined
+  if (answer !== undefined && !inaccurateCount) return coverage ? `${answer}\n\n${coverage}` : undefined
+  if (totalCount === 0) return count
   const labels: Record<string,string> = {urgent_important:'重要且紧急', important_not_urgent:'重要但不紧急', urgent_not_important:'紧急但不重要', neither:'不重要且不紧急'}
   const lines = records.map(record => `- ${record.title}（${[record.statusMeaning,record.quadrant ? labels[record.quadrant] : '优先级待分类',record.priorityDueDate ? `截止 ${record.priorityDueDate}` : ''].filter(Boolean).join('，')}）`)
   return [`${count}本次读取了其中 ${records.length} 项。`, ...lines,
@@ -265,7 +281,7 @@ function approximateTaskAnswer(results: OwnerReadResult[]) {
 }
 
 function continuesPage(result:OwnerReadResult|undefined, request?:OwnerReadRequest) {
-  if (!result || !result.request.kind.startsWith('search_') || !result.data || typeof result.data!=='object') return false
+  if (!result || !(result.request.kind.startsWith('search_') || result.request.kind === 'read_lab_directory') || !result.data || typeof result.data!=='object') return false
   const page = result.data as {nextOffset?:number|null; candidateNextOffset?:number|null}
   const next = 'candidateNextOffset' in page ? page.candidateNextOffset : page.nextOffset
   if (typeof next!=='number') return false
@@ -281,6 +297,7 @@ export async function runOwnerReadLoop(opts: {
   taskSearchScope?: OwnerSemanticRoute['taskSearchScope'];
   taskDomain?: OwnerSemanticRoute['taskDomain']; taskParticipation?: OwnerSemanticRoute['taskParticipation'];
   requiredTaskRead?: boolean;
+  labDirectory?: OwnerSemanticRoute['labDirectory'];
   memorySearchScope?: OwnerSemanticRoute['memorySearchScope']; memoryVerbatim?: boolean;
   authorize: ()=>void | Promise<void>; read: (request: z.infer<typeof OwnerReadRequest>, activity: AgentTurnActivity)=>OwnerReadResult | Promise<OwnerReadResult>;
   activity: (activity: AgentTurnActivity)=>void | Promise<void>;
@@ -331,15 +348,14 @@ export async function runOwnerReadLoop(opts: {
   }
   const taskInventoryRequired = opts.taskSearchScope === 'inventory' ||
     !opts.taskSearchScope && !!opts.requiredTaskRead && (currentWorkInventory.test(currentText) || /(?:我的|我目前|我现在|我还有|目前|当前).{0,12}(?:待办|待执行|未完成)|(?:多少|几[条项个件]).{0,8}(?:待办|任务)/u.test(currentText))
-  const routedInventoryQuery = opts.taskSearchScope==='inventory'&&typeof base.suggestedSearchQuery==='string'
-    ? normalizedQuery(base.suggestedSearchQuery) : ''
+  const suggestedQuery = typeof base.suggestedSearchQuery === 'string' ? normalizedQuery(base.suggestedSearchQuery) : ''
+  const routedInventoryQuery = opts.taskSearchScope === 'inventory' ? suggestedQuery : ''
   // Ground a routed keyword filter in the current request before using it as
   // evidence. An arbitrary keyword search cannot establish the whole list.
   const normalizedCurrent = normalizedQuery(currentText)
   const keywordInventoryQuery = routedInventoryQuery&&!isOwnerTaskStatusQuery(routedInventoryQuery)&&normalizedCurrent.includes(routedInventoryQuery)
     ? routedInventoryQuery : undefined
-  const explicitInventoryLiteral = keywordInventoryQuery&&[['「','」'],['『','』'],['“','”'],['"','"'],["'","'"]]
-    .some(([left,right])=>normalizedCurrent.includes(`${left}${keywordInventoryQuery}${right}`))
+  const explicitInventoryLiteral = keywordInventoryQuery && quotedOwnerTaskQuery(currentText, keywordInventoryQuery)
   const hasTaskEvidence = () => {
     const keywordRead = keywordInventoryQuery&&results.some(result=>taskEvidence(result)&&result.request.kind==='search_tasks'&&
       normalizedQuery(result.request.query)===keywordInventoryQuery)
@@ -367,6 +383,16 @@ export async function runOwnerReadLoop(opts: {
     return {result}
   }
   try {
+  if (opts.labDirectory) {
+    const request = { kind: 'read_lab_directory' as const, view: opts.labDirectory, ...(opts.labDirectory === 'capabilities' ?
+      {query: typeof base.suggestedSearchQuery === 'string' ? base.suggestedSearchQuery.slice(0, 200) : currentText.slice(0, 200)} : {}) }
+    signal.throwIfAborted(); await opts.authorize(); signal.throwIfAborted()
+    errorReason='read_failure'
+    const directory = await opts.read(request, ownerReadProgress[request.kind])
+    results.push(directory)
+    seen.add(JSON.stringify(request))
+    finalSynthesis = !taskReadRequired && !opts.memorySearchScope && !continuesPage(directory)
+  }
   if (opts.memorySearchScope) {
     const { kind, memoryScope, exact, semantic } = relationshipRecallRequest(currentText, opts.memorySearchScope,
       typeof base.suggestedSearchQuery === 'string' ? base.suggestedSearchQuery : undefined)
@@ -389,7 +415,9 @@ export async function runOwnerReadLoop(opts: {
     const memoryInstructions = !opts.memorySearchScope ? '' : opts.memoryVerbatim ?
       '\nUse only readResults from memory management. If an originalQuote answers the request, copy only its exact relevant wording, with no comments. If the requested words are absent or ambiguous, say they could not be found. Never quote text when originalQuote is null.' :
       '\nUse only the returned saved records. For preferences and habits, use confirmed personal memory. An earlier plan describes what the owner planned at the time of the record. If the records do not answer the question, say so. Do not substitute later chat or recommend a next step.'
-    const protocolSystem=()=>initial.system+'\n'+ownerReadProtocol(initial,forceAnswer)+memoryInstructions+(correction&&(!forceAnswer||correction!=='invalid_output')?'\n'+ownerReadCorrections[correction]:'')
+    const directoryInstructions = opts.labDirectory || results.some(result=>result.request.kind==='read_lab_directory') ?
+      '\nUse directory evidence only. Roster gives names and hasPublishedCapability, omitting skill details. Distinguish missing profiles, partial pages and unavailable lab. Give any requested split as text. Recommend only with specific matching published skills. Availability and agreement are unknown. Suggestions cause no invitations, assignments or saved tasks.' : ''
+    const protocolSystem=()=>initial.system+'\n'+ownerReadProtocol(initial,forceAnswer)+memoryInstructions+directoryInstructions+(correction&&(!forceAnswer||correction!=='invalid_output')?'\n'+ownerReadCorrections[correction]:'')
     let system=protocolSystem()
     const renderPrompt=()=>JSON.stringify({...base,...(results.length?{readResults:readProjection(results,selected)}:{})})
     let prompt=renderPrompt()
@@ -431,7 +459,7 @@ export async function runOwnerReadLoop(opts: {
       if(timeoutMs<=0)return incomplete('budget','OUTPUT_LIMIT')
     }
     const answered=await invoke({...initial,system,prompt,maxTokens,timeoutMs,ownerReadSchema:nativeRead?ownerReadSchema:undefined,
-      ...(usesNativeOwnerRead(initial)&&(maxTokens<synthesisReserve||forceAnswer&&(opts.memorySearchScope||tightSynthesis))?{reasoningEffort:'off' as const}:{})})
+      ...(usesNativeOwnerRead(initial)&&(maxTokens<synthesisReserve||forceAnswer&&(opts.memorySearchScope||opts.labDirectory||tightSynthesis))?{reasoningEffort:'off' as const}:{})})
     if('failure' in answered)return answered.failure
     const {result}=answered
     const parsed=parseOutput(result.text)
@@ -452,7 +480,9 @@ export async function runOwnerReadLoop(opts: {
       return complete(inventoryAnswer ?? approximateTaskAnswer(results) ?? answer)
     }
     if (opts.memorySearchScope) return complete(memoryFallback())
-    const originalRequest=output?.kind==='read'?output.request:null
+    // Keep a rejected tool call available for comparison only. Forced
+    // synthesis still disallows executing any request.
+    const originalRequest=parsed?.kind==='read'?parsed.request:null
     // The server can supply a small semantic candidate page on the first
     // specific search, saving a second tool declaration and model round.
     let request = originalRequest
@@ -473,10 +503,28 @@ export async function runOwnerReadLoop(opts: {
     const outsideTaskScope = outsideSpecificScope || !!(taskDomain && taskDomain !== 'all' && request &&
       ((request.kind === 'read_task' || request.kind === 'read_deliveries') && request.scope !== taskDomain ||
         request.kind === 'read_plan' && taskDomain === 'personal'))
-    if(invalid||outsideTaskScope||key!==null&&seen.has(key)){
+    const repeatedRead = key !== null && seen.has(key)
+    if(invalid||outsideTaskScope||repeatedRead){
       const reason=invalid?'invalid_output':outsideTaskScope?'specific_task_scope':'repeated_read'
       const failureReason=reason==='specific_task_scope'?'invalid_output':reason
-      if(forceAnswer)return incomplete(failureReason)
+      if(forceAnswer) {
+        const inventoryRoute = opts.taskSearchScope === 'inventory' ||
+          !opts.taskSearchScope && (taskDomain || taskParticipation)
+        const previousInventory = previousTaskScopes.every(scope => !scope.query)
+        if (repeatedRead && inventoryRoute && !routedInventoryQuery && !quotedOwnerTaskQuery(currentText, suggestedQuery) &&
+            previousInventory && request?.kind === 'search_tasks' && !request.query) {
+          // A provider can repeat its previous call after tools are disabled.
+          // Render only the pages already read with that exact scope and filter.
+          const sameInventory = results.every(({request: previous}) => previous.kind === 'search_tasks' &&
+            !previous.query && previous.scope === request.scope && previous.participation === request.participation)
+          const inventory = sameInventory && inventoryPages(results)
+          if (inventory && Number.isSafeInteger(inventory.totalCount) && inventory.totalCount >= inventory.records.length) {
+            const fallback = authoritativeInventoryAnswer(inventory)
+            if (fallback) return complete(fallback)
+          }
+        }
+        return incomplete(failureReason)
+      }
       // Once any read has succeeded, let the model synthesize from those
       // authorized results without tools rather than retrying a duplicate
       // or spending another correction on malformed requests.
