@@ -56,6 +56,7 @@ test("private record uses existing task and direct complete/reopen actions", asy
   assert.match(source, /reopenPersonalTodo/);
   assert.match(source, /updatePersonalTodoProgress/);
   assert.match(source, /deletePersonalTodoProgress/);
+  assert.match(source, /<TaskExecutionRecords taskId=\{taskId\} scope="personal" label="查看任务链" showChain/);
   assert.match(source, /<Modal open centered/);
   assert.match(await read("personal-task-record.scss"), /max-height: min\(calc\(100dvh/);
   assert.doesNotMatch(source, /reviewPersonalWorkResult|activatePersonalWorkTask|submitPersonalWorkResult/);

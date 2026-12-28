@@ -2,9 +2,9 @@ import { describe, expect, it } from 'vitest'
 import { parseOwnerSemanticRoute, resolveOwnerReadIntent, ownerRouteUsesIntake, ownerRouteUsesRead, type OwnerSemanticRoute } from '../src/owner-semantic-route.js'
 import type { ModelResult } from '../src/execution-worker.js'
 
-function classify(value: object) {
+function classify(value: object, previousReadScopeAvailable = false) {
   const result: ModelResult = { text: JSON.stringify(value), failure: null, inputTokens: 100, outputTokens: 20, elapsedMs: 10 }
-  return parseOwnerSemanticRoute(result, [])
+  return parseOwnerSemanticRoute(result, [], [], [], false, [], [], previousReadScopeAvailable)
 }
 
 describe('semantic personal checklist routes', () => {
@@ -26,6 +26,32 @@ describe('semantic personal checklist routes', () => {
     const todo: OwnerSemanticRoute = {kind:'todo',evidence:'把光谱仪检查记入我的待办'}
     expect(resolveOwnerReadIntent(todo,'把光谱仪检查记入我的待办')).toBe(false)
     expect(ownerRouteUsesIntake(todo)).toBe(true)
+  })
+
+  it('trusts semantic chat intent for discussion and rejects invented mutation evidence', () => {
+    const chat: OwnerSemanticRoute = {kind:'chat'}
+    expect(resolveOwnerReadIntent(chat,'列出我的待办这句话翻译成日语')).toBe(false)
+    expect(chat.kind).toBe('chat')
+    const todo: OwnerSemanticRoute = {kind:'todo',evidence:'标记为完成'}
+    expect(resolveOwnerReadIntent(todo,'我目前有哪些待办？')).toBe(true)
+    expect(todo).toEqual({kind:'read'})
+  })
+
+  it('preserves domain and participation only on a classified task read', () => {
+    expect(classify({kind:'read',taskSearchScope:'inventory',taskDomain:'personal',taskParticipation:'actionable'}))
+      .toEqual({kind:'read',taskSearchScope:'inventory',taskDomain:'personal',taskParticipation:'actionable'})
+    expect(classify({kind:'chat',taskDomain:'lab',taskParticipation:'mine'})).toEqual({kind:'chat'})
+    expect(classify({kind:'read',query:'',taskDomain:'lab',taskParticipation:'mine'}))
+      .toEqual({kind:'read',taskSearchScope:'inventory',taskDomain:'lab',taskParticipation:'mine'})
+  })
+
+  it('normalizes a scoped mixed route with no specific task to an inventory', () => {
+    const route = {kind:'read',taskSearchScope:'mixed',taskDomain:'personal',taskParticipation:'actionable'}
+    expect(classify(route)).toEqual({...route,taskSearchScope:'inventory'})
+    expect(classify({...route,query:'核对光谱仪'})).toEqual({...route,query:'核对光谱仪'})
+    expect(classify({...route,usePreviousReadScope:true},true)).toEqual({...route,usePreviousReadScope:true})
+    expect(classify({...route,usePreviousReadScope:true})).toEqual({...route,taskSearchScope:'inventory',usePreviousReadScope:false})
+    expect(classify({kind:'read',taskSearchScope:'mixed'})).toEqual({kind:'read',taskSearchScope:'mixed'})
   })
 
   it('accepts only file, specialist and continuation identifiers actually offered to the classifier', () => {

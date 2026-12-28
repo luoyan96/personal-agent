@@ -31,7 +31,7 @@ import { chatDraftPublisher,currentTurnText,registerChatCall,saveChatDelta } fro
 import { personalMemoryContext } from './personal-memories.js'
 import { preferenceTopicKey } from './personal-preferences.js'
 import { personalAssistantSystem,PersonalAssistantOutput,assistantPeople,assistantTeamAgents,assistantCandidates,rankedAssistantCandidates,assistantComplexRequest,personalWorkRequest,delegateWork,AssistantBudgetError,assistantProjectSystem,assistantProjectCompactSystem,assistantProjectDecisionSystem,assistantProjectEntrySources,minimalProjectEntrySources,admitProjectEntrySources } from './personal-assistant.js'
-import { assistantTeamProposalSystem, legacyProjectMandate, ownerIntakeEvidence, ownerSemanticCommissionEvidence, projectAssignmentLines } from './assistant-intake.js'
+import { assistantTeamProposalSystem, declinesFile, legacyProjectMandate, ownerIntakeEvidence, ownerSemanticCommissionEvidence, projectAssignmentLines } from './assistant-intake.js'
 import { ownerAssistantSystem } from './personal-assistant-prompt.js'
 import {createAssistantProject,resolveAssistantProjectDecision} from './assistant-projects.js'
 import {ProjectCapabilityError,projectExecutionInput,projectExecutionSystem} from './assistant-project-actions.js'
@@ -177,10 +177,14 @@ function ordinaryOwnerPrompt(s: ChatService, group: Conversation, turn: AgentTur
   let system = rules ? ownerAssistantSystem(rules) : legacySystem
   let mode: 'owner_v1' | 'owner_legacy' = rules ? 'owner_v1' : 'owner_legacy'
   const activeSystem = () => system + (mode === 'owner_legacy' && addressPreferenceOmitted ? neutralAddressSystem : '')
+  const taskSearchFilter = semanticRoute?.kind === 'read' && (semanticRoute.taskDomain || semanticRoute.taskParticipation) ? {
+    scope: semanticRoute.taskDomain, participation: semanticRoute.taskParticipation,
+  } : undefined
   const serialize = () => JSON.stringify({
     currentRequest: { messageIds: currentIds }, requestedAgent, senderIds,
     ...(semanticRoute?.query && ownerRouteUsesRead(semanticRoute) ? { suggestedSearchQuery: semanticRoute.query } : {}),
     ...(semanticRoute?.kind==='read'&&semanticRoute.taskSearchScope ? { taskSearchScope: semanticRoute.taskSearchScope } : {}),
+    ...(taskSearchFilter ? { taskSearchFilter } : {}),
     ...(previousReadScope.length?{previousReadScope}:{}),
     ...(messages.some(message=>replyIds.has(message.id)) ? {replyToMessageIds:messages.filter(message=>replyIds.has(message.id)).map(message=>message.id)} : {}),
     messageColumns: ['id', 'origin', 'sender', 'text'],
@@ -543,6 +547,10 @@ export class ChatWorker {
       const consultation = input.consultationVersion !== undefined
       const semanticRoute = routePhase?.route ?? (explicitMemory ? { kind: 'read', memorySearchScope: 'open_thread',
         memoryVerbatim: explicitMemory.verbatim ? true : undefined, relevantDialogueIds: [] } satisfies OwnerSemanticRoute : undefined)
+      if (semanticRoute?.kind === 'collaborate' && declinesFile(workbenchText)) {
+        delete semanticRoute.format
+        delete semanticRoute.fileUsage
+      }
       // A live proposal is consumed before classification. Never reinterpret
       // an unmatched or repeated confirmation as a new task instruction.
       if (routePhase && semanticRoute?.kind === 'todo' && isTodoProposalConfirmation(workbenchText)) {
@@ -803,6 +811,11 @@ export class ChatWorker {
         if(allProjectSources&&projectSources)admitProjectEntrySources(allProjectSources,projectSources,()=>input.budget.maxTokens-chatInputTokenBound(contextSystem(layers),serialize())>=replyReserve)
         shownProjectSpecialistIds=shown.map(c=>c.id);shownProjectHumanIds=complex?assistantPeople(s).map(c=>c.id):[]
         system=contextSystem(layers);prompt=serialize();input.agentContextFingerprint=agentContext.fingerprint
+        // Optional guidance must never displace specialists, project decisions or reply capacity.
+        if (input.assistantProjectEntry && semanticRoute?.kind==='collaborate' && !workbenchRequest && !projectDecisionSuffix()) {
+          const guided=system+'\n'+PERSONAL_ASSISTANT_PROMPTS.projectEvidence
+          if(input.budget.maxTokens-chatInputTokenBound(guided,prompt)>=replyReserve)system=guided
+        }
         saveDialogueSelection(s,turn.id,input,layers,layers.messages.length<input.inputSequence)
         this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input),turn.id)
       } else if(ordinary) {
@@ -1263,6 +1276,7 @@ export class ChatWorker {
       input.ownerReadProgress={activity,revision:(input.ownerReadProgress?.revision??0)+1,updatedAt:instant()}
     }
     const multiRead = () => !ownerReadLoopFits(job.modelInput,job.input.budget) ? Promise.resolve<ModelResult>({ text:'',failure:'OUTPUT_LIMIT',inputTokens:0,outputTokens:0,elapsedMs:0,ownerReadOutcome:{status:'incomplete',reads:0,reason:'budget'} }) : runOwnerReadLoop({initial:job.modelInput,budget:job.input.budget,credential:job.credential,call:this.call,signal:controller.signal,taskSearchScope:job.semanticRoute?.kind==='read'?job.semanticRoute.taskSearchScope:undefined,requiredTaskRead:job.requiresTaskRead,
+      taskDomain:job.semanticRoute?.taskDomain,taskParticipation:job.semanticRoute?.taskParticipation,
       memorySearchScope:job.semanticRoute?.memorySearchScope,memoryVerbatim:job.semanticRoute?.memoryVerbatim,
       authorize:()=>ownerReadTransaction(()=>{liveOwnerRead()}),
       activity:value=>ownerReadTransaction(()=>{const {input}=liveOwnerRead();activity(input,value);this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input),job.id)}),
@@ -1384,7 +1398,8 @@ export class ChatWorker {
           const todoProposal = projectOutput?.kind === 'personal_todo'
           const coordinated=!fileProposal&&!todoProposal&&(['project','project_decision','reply','team','collaborate','delegate'].includes(projectOutput?.kind??'')||job.input.assistantMode==='coordinate'&&!job.todoOnly||job.semanticRoute?.kind==='collaborate')?PersonalAssistantOutput.parse(JSON.parse(result.text)):null
           const authorizes=(evidence:string,provenanceOnly=false)=>!job.todoOnly&&ownerIntakeEvidence(s,group,turn,job.input,evidence,provenanceOnly)
-          const semanticCommission=()=>!!job.semanticRoute?.evidence&&ownerSemanticCommissionEvidence(s,group,turn,job.input,job.semanticRoute.evidence)
+          const semanticCommission=()=>!!job.semanticRoute?.evidence&&ownerSemanticCommissionEvidence(s,group,turn,job.input,job.semanticRoute.evidence,
+            job.semanticRoute.kind==='collaborate' && coordinated?.kind==='project' && coordinated.requiredCapability==='text' && !coordinated.project.workbench)
           const ownerText=()=>currentTurnText(s,turn.id)
           const legacyTeam=()=>!job.semanticRoute&&job.input.assistantMode==='coordinate'&&assistantComplexRequest(ownerText())&&authorizes(ownerText())
           const delegationAuthority=(evidence?:string)=>evidence ? authorizes(evidence) :
@@ -1458,6 +1473,15 @@ export class ChatWorker {
             turn.status='succeeded';turn.outputMessageId=message.id;turn.failure=null
           }else if(coordinated?.kind==='project'){
             const p=coordinated.project,sources=job.input.projectEntryInventory,mandate=coordinated.mandate
+            // DeepSeek sometimes selects one sentence for evidence and quotes
+            // the outcome from the following sentence. Only join exact quotes
+            // from a single current, authorized user message, never history.
+            if(mandate && !artifact && job.semanticRoute?.kind==='collaborate' &&
+                (!p.authorizationEvidence.includes(mandate.instruction)||!p.authorizationEvidence.includes(mandate.outcome))){
+              const text=ownerText()
+              if(text.length<=1000 && text.includes(p.authorizationEvidence) && text.includes(mandate.instruction) &&
+                  text.includes(mandate.outcome) && authorizes(text))p.authorizationEvidence=text
+            }
             const validMandate=mandate && hasProjectMandate(coordinated,authorizes)
             if(!sources||!authorizes(p.authorizationEvidence,true)||
                 p.sourceMessageIds.some(id=>!sources.messageIds.includes(id))||p.sourceFileMessageIds.some(id=>!sources.fileMessageIds.includes(id))||p.existingTaskIds.some(id=>!sources.taskIds.includes(id))||p.commitments.some(c=>c.existingTaskId&&!sources.taskIds.includes(c.existingTaskId)))throw new Error('INVALID_MODEL_OUTPUT')

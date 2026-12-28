@@ -136,7 +136,7 @@ export function PersonalWorkDetail({
             <SafeMessageMarkdown text={task.goal || "尚未填写目标"} />
           </div>
         ))}
-      {!embedded && !task.personalTodo && <TaskExecutionRecords taskId={taskId} scope="personal" />}
+      {!embedded && <TaskExecutionRecords taskId={taskId} scope="personal" label="查看任务链" showChain refreshKey={String(task.version)} />}
       <h3>负责人和成员</h3>
       <div className="workspace-member-list">
         <p>

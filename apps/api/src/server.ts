@@ -390,7 +390,7 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
       const execute = () => {
         const actor = authenticate(connection, token)
         if (route.method !== 'GET') requireCsrf(actor, request.headers['x-csrf-token'])
-        if (name === 'confirmTeamTaskTree') return confirmTeamTree(new Collaboration(connection, actor, config.blobRoot), parsed.data as RequestFor<'confirmTeamTaskTree'>)
+        if (name === 'confirmTeamTaskTree') return confirmTeamTree(new ChatService(new Collaboration(connection, actor, config.blobRoot), config), parsed.data as RequestFor<'confirmTeamTaskTree'>)
         if (name === 'session') return routes.session.response.parse({ data: { member: new Collaboration(connection, actor).member(actor.id), csrfToken: csrfToken(connection, token), expiresAt: actor.expiresAt, isLabManager:isLabManager(connection,actor), spaceKind:connection.prepare('SELECT 1 FROM personal_spaces WHERE lab_id=?').get(teamLabId(actor))?'personal':'laboratory' } })
         if (route.stage === 'TASKCHAIN1') {
           const chat = new ChatService(new Collaboration(connection, actor, config.blobRoot), config)

@@ -148,7 +148,9 @@ test("a personal to-do uses the task page completion action and bypasses deliver
   });
   const before = render();
   assert.equal(before.props["aria-label"], "个人待办");
-  assert.equal(nodes(before).some(node => node.type === "TaskExecutionRecords"), false);
+  const chain = nodes(before).find(node => node.type === "TaskExecutionRecords");
+  assert.equal(chain.props.scope, "personal");
+  assert.equal(chain.props.showChain, true);
   assert.doesNotMatch(renderText(before), /交付成果|验收标准|在工作台继续/);
   const complete = (tree) => nodes(tree).find(node => node.type === "Button" && node.props.children === "标为完成");
   complete(before).props.onClick();
@@ -169,6 +171,7 @@ test("actual team and personal work task pages expose one task-scoped execution 
     assert.equal(record[0].props.scope, scope);
     assert.equal(record[0].props.taskId, "synthetic_task");
     assert.equal(record[0].props.teamHistory, kind === "research");
+    assert.equal(record[0].props.showChain, true);
   }
 });
 

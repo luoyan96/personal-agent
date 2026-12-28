@@ -85,18 +85,24 @@ export class Coordination {
   }
   dependenciesReady(task: TaskModel, bind = false) {
     const bindings: [string, string, number][] = []
+    let ready = true
     for (const d of task.dependencies) {
       if (d.kind !== 'accepted_deliverable') continue
       const latest = this.db.prepare(`SELECT d.revision,r.document,d.document delivery FROM tasks t JOIN deliverables d ON d.task_id=t.id JOIN reviews r ON r.deliverable_id=d.id
         WHERE t.id=? AND t.status='completed' AND d.revision=(SELECT MAX(revision) FROM deliverables WHERE task_id=t.id)`).get(d.taskId)
       const bound = this.db.prepare('SELECT revision FROM dependency_bindings WHERE task_id=? AND upstream_id=?').get(task.id,d.taskId)
       const revision = d.requiredRevision ?? (bound ? Number(bound.revision) : null)
-      if (!latest || JSON.parse(String(latest.document)).decision !== 'accepted' || (revision !== null && Number(latest.revision) !== revision)) continue
+      if (!latest || JSON.parse(String(latest.document)).decision !== 'accepted' || (revision !== null && Number(latest.revision) !== revision)) {
+        ready = false
+        continue
+      }
       let available = true
       for(const artifactId of JSON.parse(String(latest.delivery)).artifactRefs as string[]) if(!this.db.prepare("SELECT 1 FROM artifacts WHERE id=? AND task_id=? AND status='available'").get(artifactId,d.taskId)) { available = false; break }
+      if (!available) ready = false
       if (bind && !bound && available) bindings.push([task.id,d.taskId,Number(latest.revision)])
     }
     for (const binding of bindings) this.db.prepare('INSERT INTO dependency_bindings VALUES (?,?,?)').run(...binding)
+    return ready
   }
   runnable(task: TaskModel, bind = false) {
     this.dependenciesReady(task,bind)

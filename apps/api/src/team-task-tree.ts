@@ -119,6 +119,30 @@ export class TeamTaskTree {
         kind: row.kind as TeamTaskNodeModel['kind'], title: String(row.title), version: Number(row.version)}))
   }
 
+  chainProjectTaskIds(anchorTaskIds: string[], planId: string, limit: number): string[] {
+    if (!anchorTaskIds.length) return []
+    const labId = this.collaboration.labId
+    const visible = this.collaboration.visible('lab')
+    // A task belongs to its closest project, including through grouping directions.
+    return this.db.prepare(`
+      WITH RECURSIVE ancestors(id, parent_id, kind) AS (
+        SELECT id, parent_id, kind FROM team_task_nodes
+        WHERE lab_id=? AND task_id IN (SELECT value FROM json_each(?))
+        UNION
+        SELECT parent.id, parent.parent_id, parent.kind
+        FROM team_task_nodes parent JOIN ancestors child ON child.parent_id=parent.id
+        WHERE parent.lab_id=? AND child.kind!='project'
+      ), project_nodes(id, task_id) AS (
+        SELECT id, NULL FROM ancestors WHERE kind='project'
+        UNION
+        SELECT child.id, child.task_id FROM team_task_nodes child JOIN project_nodes parent ON child.parent_id=parent.id
+        WHERE child.lab_id=? AND child.kind!='project'
+      )
+      SELECT t.id ${visible.sql} AND t.plan_id!=? AND t.id IN (SELECT task_id FROM project_nodes WHERE task_id IS NOT NULL)
+      ORDER BY t.created_at,t.id LIMIT ?
+    `).all(labId, JSON.stringify(anchorTaskIds), labId, labId, ...visible.values, planId, limit).map(row => String(row.id))
+  }
+
   readonly handlers: { [K in TeamTaskTreeCommand]: (request: RequestFor<K>) => unknown } = {
     teamTaskTree: ({ params: { id: labId }, query }) => {
       const c = this.collaboration

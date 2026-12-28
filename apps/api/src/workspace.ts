@@ -172,6 +172,7 @@ export function createWork(s:ChatService,body:RequestFor<'createPersonalWorkTask
  const id=randomUUID(),at=instant(),doc:StoredWork={title:body.title,goal:body.goal,contactIds:body.contactIds,agentContactId:body.agentContactId??null,sourceConversationId:source?.conversationId??null,sourceMessageId:source?.messageId??null,messageId:null,turnId:null,resultMessageId:null,acceptedMessageId:null,...(source?.personalTodo?{personalTodo:true}:{})}
  s.db.prepare('INSERT INTO personal_work_tasks VALUES (?,?,?,?,?,?,?,?,?)').run(id,s.c.actor.id,source?.personalTodo?'active':'proposed',source?.turnId??null,null,1,at,at,JSON.stringify(doc))
  for(const contactId of new Set([s.human().id,...body.contactIds]))s.db.prepare('INSERT INTO personal_work_participants VALUES (?,?,?)').run(id,contactId,contactId===s.human().id?'accepted':'invited')
+ if(source?.personalTodo)recordPersonalTaskChain(s,id,'created',null,'ready','创建待办')
  return personalWork(s,id)
 }
 export function completePersonalTodo(s:ChatService,id:string,expectedVersion:number){
@@ -182,6 +183,7 @@ export function completePersonalTodo(s:ChatService,id:string,expectedVersion:num
  if(row.status==='completed')return personalWork(s,id)
  if(row.status!=='active')fail('INVALID_STATE')
  row.status='completed';save(s,row,doc)
+ recordPersonalTaskChain(s,id,'completed','ready','completed','完成待办')
  return personalWork(s,id)
 }
 export function reopenPersonalTodo(s:ChatService,id:string,expectedVersion:number){
@@ -191,6 +193,7 @@ export function reopenPersonalTodo(s:ChatService,id:string,expectedVersion:numbe
  s.c.checkVersion(Number(row.version),expectedVersion)
  if(row.status!=='completed')fail('INVALID_STATE')
  row.status='active';save(s,row,doc)
+ recordPersonalTaskChain(s,id,'reopened','completed','ready','重新打开待办')
  return personalWork(s,id)
 }
 export function createActiveAssistantWork(s:ChatService,body:RequestFor<'createPersonalWorkTask'>['body'],
@@ -321,6 +324,7 @@ export function workspaceHandle(s:ChatService,name:string,req:ChatRequest):unkno
   if(planItems!==undefined)doc.planItems=planItems
   if(references!==undefined)doc.references=references
   save(s,row,doc)
+  recordPersonalTaskChain(s,id,'edited','ready','ready','更新待办')
   return {data:todoDetail(s,id)}
  }
  if(['activatePersonalWorkTask','invitePersonalWorkContact','reviewPersonalWorkResult','cancelPersonalWorkTask'].includes(name)&&!owner)fail('FORBIDDEN')
@@ -384,7 +388,7 @@ export function workspaceHandle(s:ChatService,name:string,req:ChatRequest):unkno
  }else if(name==='cancelPersonalWorkTask'){
   if(['completed','cancelled'].includes(String(row.status)))fail('INVALID_STATE');row.status='cancelled';save(s,row,doc)
   for(const t of s.db.prepare("SELECT id FROM chat_turns WHERE json_extract(request_json,'$.workTaskId')=? AND status IN ('queued','running','waiting_input')").all(id)){abortChatCall(String(t.id));const turn=s.materializedTurn(s.db.prepare('SELECT * FROM chat_turns WHERE id=?').get(t.id!)!);turn.status='cancelled';turn.failure='AUTHORITY_CHANGED';turn.version++;turn.updatedAt=instant();s.saveTurn(turn);s.db.prepare('UPDATE chat_turns SET fence=fence+1,lease_owner=NULL,lease_until=NULL WHERE id=?').run(t.id!)}
-  chainEvent={action:'cancelled',detail:'取消个人任务'}
+  chainEvent={action:'cancelled',detail:doc.personalTodo?'取消待办':'取消个人任务'}
  }else fail('NOT_FOUND')
  const finalWork=personalWork(s,id)
  if(chainEvent&&chainBefore!==null)recordPersonalTaskChain(s,id,chainEvent.action,chainBefore,finalWork.status,chainEvent.detail,chainEvent.messageRef)

@@ -67,6 +67,26 @@ describe('bounded owner read protocol',()=>{
   if(coverage)expect(result.text).toBe(`${answer}\n\n本次读取了 8 项，当前共有 ${totalCount} 项未结束任务。`)
   if(!coverage)expect(result.text).not.toContain(answer)
  })
+ it('keeps the personal count distinct from the combined inventory total',async()=>{
+  const answer = '你目前有 1 项个人待办。课题组还有 2 项任务。'
+  const records = [{ id:'personal',scope:'personal' },{ id:'lab1',scope:'lab' },{ id:'lab2',scope:'lab' }]
+  const read = vi.fn((request:OwnerReadRequest):OwnerReadResult=>({request,data:{state:'available',totalCount:3,
+   countsByScope:{personal:1,lab:2},records},sources:[],fingerprint:hash('synthetic'),taskPageVersion:1}))
+  const call = vi.fn<ModelCall>().mockResolvedValueOnce(output(request(''))).mockResolvedValueOnce(output(answer))
+  const result = await runOwnerReadLoop({initial,budget:{maxTokens:16000,maxSeconds:90},call,signal:new AbortController().signal,
+   credential:{apiKey:'synthetic'},authorize:()=>{},read,activity:()=>{},taskSearchScope:'inventory',taskDomain:'all'})
+  expect(result).toMatchObject({failure:null,text:answer})
+ })
+ it('carries the classified domain and participation onto an unscoped or differently scoped tool request',async()=>{
+  const read = vi.fn((request:OwnerReadRequest):OwnerReadResult=>({request,data:{state:'available',totalCount:1,records:[{id:'personal'}]},
+   sources:[],fingerprint:hash('synthetic'),taskPageVersion:1}))
+  const call = vi.fn<ModelCall>().mockResolvedValueOnce(output(JSON.stringify({kind:'read',
+   request:{kind:'search_tasks',query:'',scope:'lab',participation:'mine'}}))).mockResolvedValueOnce(output('你有一项需要处理的个人待办。'))
+  const result = await runOwnerReadLoop({initial,budget:{maxTokens:16000,maxSeconds:90},call,signal:new AbortController().signal,
+   credential:{apiKey:'synthetic'},authorize:()=>{},read,activity:()=>{},taskSearchScope:'inventory',taskDomain:'personal',taskParticipation:'actionable'})
+  expect(result.failure).toBeNull()
+  expect(read).toHaveBeenCalledExactlyOnceWith({kind:'search_tasks',query:'',scope:'personal',participation:'actionable'},'tasks')
+ })
  it('can use more than three reads for consecutive authorized pages without claiming omitted coverage',async()=>{
   const read=vi.fn((request:OwnerReadRequest):OwnerReadResult=>{
    const offset=request.kind==='search_tasks'?request.offset??0:0
@@ -242,12 +262,12 @@ describe('bounded owner read protocol',()=>{
   expect(result.text).toContain('可能相关的候选：浏览器插件归档')
   expect(result.text).not.toContain('已经归档')
  })
- it('limits four provider calls and three distinct reads even when the model keeps requesting data',async()=>{
+ it('limits six provider calls and five distinct reads even when the model keeps requesting data',async()=>{
   let calls=0
   const value=run(async()=>output(request(`query ${++calls}`)))
-  expect(await value.result).toMatchObject({failure:'OWNER_READ_INCOMPLETE',inputTokens:400,outputTokens:400,text:'',ownerReadOutcome:{status:'incomplete',reads:3,reason:'read_limit'}})
-  expect(calls).toBe(4)
-  expect(value.read).toHaveBeenCalledTimes(3)
+  expect(await value.result).toMatchObject({failure:'OWNER_READ_INCOMPLETE',inputTokens:600,outputTokens:600,text:'',ownerReadOutcome:{status:'incomplete',reads:5,reason:'read_limit'}})
+  expect(calls).toBe(6)
+  expect(value.read).toHaveBeenCalledTimes(5)
   expect(value.activity).toHaveBeenCalledWith('composing')
  })
  it('stops before another call if the remaining budget cannot accommodate the prompt',async()=>{
@@ -560,7 +580,7 @@ describe('bounded owner read protocol',()=>{
  it('removes the native tool schema on the forced final call',async()=>{
   let calls=0
   const value=run(async input=>{
-   if(++calls<4){
+   if(++calls<6){
     expect(input.ownerReadSchema).toBeDefined()
     return output(request('query '+calls))
    }
@@ -568,8 +588,8 @@ describe('bounded owner read protocol',()=>{
    expect(input.system).toContain('No further read is permitted')
    return output('当前查询结果有限。')
   })
-  expect(await value.result).toMatchObject({failure:null,ownerReadOutcome:{status:'answered',reads:3}})
-  expect(value.read).toHaveBeenCalledTimes(3)
+  expect(await value.result).toMatchObject({failure:null,ownerReadOutcome:{status:'answered',reads:5}})
+  expect(value.read).toHaveBeenCalledTimes(5)
  })
  it('includes the native tool declaration in the first-call admission bound and output budget',async()=>{
   const bound=chatInputTokenBound(initial.system,initial.prompt)+ownerReadProtocolOverhead(initial)

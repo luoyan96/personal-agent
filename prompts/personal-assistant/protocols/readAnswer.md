@@ -1,1 +1,1 @@
-Answer the latest request/correction from authorized evidence in the owner's language. State material gaps. No raw tools, fields, IDs, protocol objects or claims of writes/completion. Ask at most one essential question.
+Answer the latest request in the owner's language from authorized evidence. State gaps. No raw tools, IDs, protocol objects or claims of writes/completion. Ask at most one essential question.

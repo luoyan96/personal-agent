@@ -70,7 +70,7 @@ type TaskChainRecordInput = TaskChainUnitInput & {
 function ensureTaskChain(db: DatabaseSync, input: TaskChainUnitInput): string {
   const existing = db.prepare('SELECT id FROM task_chains WHERE scope=? AND unit_id=?').get(input.scope, input.unitId) as { id: string } | undefined
   if (existing) return existing.id
-  const chainId = randomUUID()
+  const chainId = input.scope === 'personal' ? input.unitId : randomUUID()
   const at = new Date().toISOString()
   db.prepare(`INSERT INTO task_chains
     (id, scope, owner_id, lab_id, unit_id, source_version, version, created_at, updated_at)
@@ -126,7 +126,7 @@ export function recordTeamTaskChainPoint(db: DatabaseSync, input: TeamTaskChainP
   })
 }
 
-/** Personal work tasks are their own chain unit; manual to-dos never call this entry. */
+/** Personal work tasks and to-dos are their own chain units. */
 export function recordPersonalTaskChainPoint(db: DatabaseSync, input: PersonalTaskChainPointInput): string {
   return recordTaskChainPoint(db, {
     scope: 'personal',

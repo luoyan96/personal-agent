@@ -198,27 +198,16 @@ export function authorizeProjectFollowupDelivery(s:ChatService,messageId:string)
   }
  }
 }
-function consolidateCommitments(input:Commitment[],coordinator:string) {
- const seen=new Set<string>(),sections:Commitment[][]=[]
- for(const c of input){
-  if(c.kind==='agent'&&c.contactId===coordinator){
-   const identity=JSON.stringify(c)
-   if(seen.has(identity))continue
-   seen.add(identity)
-  }
-  const section=sections.at(-1),previous=section?.[0]
-  if(section&&previous&&previous.kind==='agent'&&c.kind==='agent'&&previous.contactId===coordinator&&c.contactId===coordinator&&previous.existingTaskId===c.existingTaskId&&previous.dueAt===c.dueAt&&previous.dueDate===c.dueDate)section.push(c)
-  else sections.push([c])
- }
- return sections.flatMap(section=>{
-  const first=section[0]!
-  if(section.length===1)return section
-  const instructions=section.map(c=>`「${c.title}」\n${c.instructions}`).join('\n\n')
-  const acceptanceCriteria=section.map(c=>`「${c.title}」${c.acceptanceCriteria}`).join('\n')
-  // The original items each passed the contract. Keep their scopes and
-  // criteria intact if one combined execution cannot carry all of them.
-  if(instructions.length>8000||acceptanceCriteria.length>1000)return section
-  return {...first,title:`${first.title.slice(0,180)}等 ${section.length} 项`,instructions,acceptanceCriteria}
+// Equal deadlines and executors do not imply equal outcomes. Keep the
+// individual steps so each gets its own source checks, result and blocker.
+function distinctCommitments(input:Commitment[],coordinator:string) {
+ const seen=new Set<string>()
+ return input.filter(c=>{
+  if(c.kind!=='agent'||c.contactId!==coordinator)return true
+  const identity=JSON.stringify(c)
+  if(seen.has(identity))return false
+  seen.add(identity)
+  return true
  })
 }
 export function assistantProjectEntryState(s:ChatService,id?:string) {
@@ -335,7 +324,7 @@ export function createAssistantProject(s:ChatService,raw:unknown,source:{turnId:
  for(const time of [projectCheck,...input.commitments.map(c=>checkpoint(c,input.timeZone))])if(time&&(Date.parse(time)<=now||Date.parse(time)>now+3*366*86400000))fail('VALIDATION_ERROR')
  input.dueAt=input.dueAt?new Date(input.dueAt).toISOString():null
  for(const commitment of input.commitments)commitment.dueAt=commitment.dueAt?new Date(commitment.dueAt).toISOString():null
- input.commitments=consolidateCommitments(input.commitments,coordinator)
+ input.commitments=distinctCommitments(input.commitments,coordinator)
  for(const c of input.commitments)if(c.kind==='agent')requireProjectTextExecutor(s,c.contactId!)
  const selectedAttachment=turnInput.fileSource?.messageId??turnInput.delegationSelection?.messageId??turnInput.fileDocument?.metadata.messageId
  if(route?.fileMessageId&&selectedAttachment&&route.fileMessageId!==selectedAttachment)fail('FORBIDDEN')

@@ -1,3 +1,4 @@
+import { assistantChainSteps } from '../src/assistant-chain-steps.js'
 import { randomUUID, randomBytes, createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -334,28 +335,40 @@ describe('durable assistant project coordination; synthetic local inputs',()=>{
   expect(assistantProject(t.s,project.id).commitments.filter(c=>c.phase==='review')).toHaveLength(2)
  })
 
- it('consolidates repeated coordinator scope and delivers a brief result with the full authorized draft in its task',async()=>{
+ it('deduplicates identical coordinator steps and preserves distinct outcomes and delivers a brief result with the full authorized draft in its task',async()=>{
   const t=await fixture(),commitment={...t.input.commitments[0]!,contactId:t.own.agent.id}
   t.input.commitments=[commitment,commitment,{...commitment,title:'补全说明',instructions:'根据原文补上原因。',acceptanceCriteria:'保留真正的修改原因。'}]
   const project=t.create()
-  expect(project.commitments).toHaveLength(1)
-  expect(project.commitments[0]?.acceptanceCriteria).toContain('保留真正的修改原因')
+  expect(project.commitments).toHaveLength(2)
+  expect(project.commitments[1]?.acceptanceCriteria).toContain('保留真正的修改原因')
+  const steps=()=>assistantChainSteps(t.s,project.workTaskId)
+  expect(steps().map(x=>x.title)).toEqual([commitment.title,'补全说明'])
   expect(await t.tick()).toBe(true)
   const output='原稿采用方法 B，因为它能分辨观察周期内的早期变化。\n\n'+('原稿详细段落和核对记录。'.repeat(120))
   await new ChatWorker(t.db,t.config,async call=>{
    const {instruction}=JSON.parse(call.prompt)
-   expect(instruction).toContain(commitment.instructions);expect(instruction).toContain('根据原文补上原因')
+   expect(instruction).toContain(commitment.instructions)
+   expect(instruction).not.toContain('根据原文补上原因')
+   return {text:'原稿采用方法 B。',failure:null,inputTokens:100,outputTokens:100,elapsedMs:10}
+  }).tick()
+  t.advance();await t.tick();await t.tick()
+  await new ChatWorker(t.db,t.config,async call=>{
+   const {instruction}=JSON.parse(call.prompt)
+   expect(instruction).toContain('根据原文补上原因')
+   expect(instruction).toContain('原稿采用方法 B。')
    return {text:output,failure:null,inputTokens:100,outputTokens:100,elapsedMs:10}
   }).tick()
   t.advance();await t.tick();await t.tick()
   const task=(await t.call('personalWorkTask',null,{id:project.workTaskId})).value.data
-  expect(task).toMatchObject({status:'awaiting_review',result:{summary:output,accepted:false}})
+  expect(task).toMatchObject({status:'awaiting_review',result:{summary:expect.stringContaining(output),accepted:false}})
   const reply=t.s.projectedMessage(task.result.messageId).text!
   expect(reply).toContain('方法 B，因为它能分辨观察周期内的早期变化')
   expect(reply.length).toBeLessThan(300)
   expect(reply).not.toContain('原稿详细段落')
-  expect(assistantProject(t.s,project.id).commitments).toHaveLength(1)
+  expect(assistantProject(t.s,project.id).commitments).toHaveLength(2)
+  expect(steps().map(x=>x.status)).toEqual(['ready','ready'])
   expect((await t.call('withdrawChatMessage',{expectedVersion:1},{id:t.own.conversation.id,messageId:t.source.message.id})).status).toBe(200)
+  expect(steps()).toEqual([])
   expect((await t.call('personalWorkTask',null,{id:project.workTaskId})).value.data.result).toBeNull()
  })
 

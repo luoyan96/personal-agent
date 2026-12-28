@@ -546,7 +546,9 @@
 }
 
 .task-chain-browser { margin-top: 10px; }
+.task-chain-scope h4 { margin: 14px 0 8px; }
 .task-chain-row .topic-actions { margin-top: 8px; }
+.task-chain-row { margin-bottom: 12px; }
 
 .task-chain-detail {
   display: grid;
@@ -562,5 +564,6 @@
   margin-top: 8px;
   padding-top: 8px;
   border-top: 1px solid #e6edf1;
-  > summary { cursor: pointer; overflow-wrap: anywhere; }
+  .task-chain-node-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px 8px; }
+  summary { cursor: pointer; overflow-wrap: anywhere; margin-top: 6px; }
 }

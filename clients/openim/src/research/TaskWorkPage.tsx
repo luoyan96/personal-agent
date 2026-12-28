@@ -176,10 +176,10 @@ export function TaskWorkPage({
   const todoTask = kind === "personal" && task && "personalTodo" in task && task.personalTodo
       ? task : undefined;
   const personalTodo = !!todoTask;
-  const executionRecords = task && !personalTodo && (
+  const executionRecords = task && (
     <TaskExecutionRecords taskId={taskId} scope={kind === "personal" ? "personal" : "lab"} memberNames={memberNames}
-      label={kind === "research" ? "查看任务链" : undefined} teamHistory={kind === "research"}
-      refreshKey={kind === "research" ? `${task.version}:${detail.data?.progressEntries?.map(entry => `${entry.id}:${entry.version}`).join("|") ?? ""}` : undefined} />
+      label="查看任务链" showChain teamHistory={kind === "research"}
+      refreshKey={`${task.version}:${detail.data?.progressEntries?.map(entry => `${entry.id}:${entry.version}`).join("|") ?? ""}`} />
   );
   const nativeStatusReady = !personalTodo && (kind === "research" || Boolean(task));
   const todoSourceConversation = todoTask?.sourceConversationId;
@@ -592,6 +592,7 @@ export function TaskWorkPage({
               </section>
             </>
           )}
+          {executionRecords}
           {todoSourceConversation && todoSourceMessage && (
             <section className="personal-todo-source" aria-label="来源">
               <h3>来源</h3>

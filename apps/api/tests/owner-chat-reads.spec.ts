@@ -410,6 +410,41 @@ it('labels a shared lexical fragment as an approximate named task match', async 
   })
 })
 
+it('scopes inventory counts and named candidates to authorized personal and lab work', async () => {
+  const f = await fixture()
+  const todo = f.call(f.owner, 'createPersonalTodo', {title:'合成个人检查'})
+  const foreign = f.call(f.other, 'createPersonalTodo', {title:'另一个账号的合成检查'})
+  const schedule = { suggested: null, hardDeadline: null, committed: null, estimatedHumanHours: null, checkpoint: null }
+  const draft = f.call(f.owner, 'createPlan', {
+    labId:'lab_synthetic',goal:'课题组安排',unresolvedQuestions:[],
+    proposedItems:['课题组工作甲','课题组工作乙'].map((title,index)=>({
+      id:`item_${index}`,title,goal:title,deliverable:'报告',acceptanceCriteria:'核验结果',
+      allocation:{kind:'self'},dependencies:index ? ['item_0'] : [],schedule,inputArtifactIds:[],budget:null,
+    })),
+  })
+  f.call(f.owner, 'confirmPlan', {expectedVersion:draft.version}, draft.id)
+  const inventory = {kind:'search_tasks',query:'',participation:'mine'} as const
+  const personal = f.own.read({...inventory, scope:'personal'})
+  expect(personal.data).toMatchObject({totalCount:1,countsByScope:{personal:1,lab:0},records:[{id:todo.id}]})
+  const lab = f.own.read({...inventory, scope:'lab'})
+  expect(lab.data).toMatchObject({totalCount:2,countsByScope:{personal:0,lab:2},records:[{scope:'lab'},{scope:'lab'}]})
+  expect(lab.data).toMatchObject({records:expect.arrayContaining([
+    expect.objectContaining({title:'课题组工作乙',dependenciesReady:false,statusMeaning:'已分配，前置事项尚未满足'}),
+  ])})
+  const actionable = f.own.read({...inventory,scope:'lab',participation:'actionable'})
+  expect(actionable.data).toMatchObject({totalCount:1,records:[{title:'课题组工作甲'}]})
+  expect(f.own.current(lab)).toBe(true)
+  f.own.turn.status = 'succeeded'
+  expect(f.own.current(lab)).toBe(true)
+  const combined = f.own.read({...inventory,scope:'all'})
+  expect(combined.data).toMatchObject({totalCount:3,countsByScope:{personal:1,lab:2}})
+  expect(combined.sources.map(source=>source.id)).not.toContain(foreign.id)
+  expect(f.peer.read({...inventory,scope:'lab'}).data).toMatchObject({totalCount:0,records:[]})
+  const labCandidate = f.own.read({kind:'search_tasks',query:'合成个人检查',scope:'lab',recall:true})
+  expect(labCandidate.data).toMatchObject({totalCount:0,records:[]})
+  expect(labCandidate.sources.map(source=>source.id)).not.toContain(todo.id)
+})
+
 it('keeps semantic task candidates separate from hits and excludes other accounts', async () => {
   const f = await fixture()
   const cover = f.call(f.owner, 'createPersonalTodo', {title:'核对封面色样',quadrant:'urgent_important'})
@@ -512,6 +547,9 @@ it('finds current personal and collaborative work ahead of newer closed tasks wh
   const peerSearch = f.peer.read({ kind: 'search_tasks', query: '' })
   expect(peerSearch.data).toMatchObject({ records: expect.arrayContaining([expect.objectContaining({ id: review.id, status: 'awaiting_review', myActions: expect.not.arrayContaining(['review']) })]) })
   expect(peerSearch.sources.some(source => source.id === todo.id)).toBe(false)
+  const actionable = {kind:'search_tasks',query:'',scope:'personal',participation:'actionable'} as const
+  expect(f.own.read(actionable).sources.some(source=>source.id === review.id)).toBe(true)
+  expect(f.peer.read(actionable).sources.some(source=>source.id === review.id)).toBe(false)
   expect(f.peer.current(peerSearch)).toBe(true)
   expect(f.call(f.other, 'personalWorkTask', null, review.id).allowedActions).not.toContain('review')
   const relationship = f.call(f.owner, 'chatContact', null, f.other.human().id).relationship
@@ -542,6 +580,8 @@ it('uses task, plan, chain and delivery authorities with summary and revocation 
   const chainId = String(f.db.prepare('SELECT id FROM task_chains WHERE unit_id=?').get(draft.id)!.id)
   const chain = f.own.read({ kind: 'read_task_chain', id: chainId })
   expect(JSON.stringify(chain.data)).toContain('Raman task')
+  expect(f.own.read({ kind: 'read_task_chain', id: chainId, scope: 'personal' }).data).toEqual({state:'unavailable'})
+  expect(f.own.read({ kind: 'search_task_chains', query:'Raman', scope:'personal' }).sources.map(source=>source.id)).not.toContain(chainId)
   expect(JSON.stringify(f.peer.read({ kind: 'read_task_chain', id: chainId }).data)).not.toContain('Private Raman plan')
   f.db.prepare("INSERT INTO task_access VALUES (?,'member_B','revoked') ON CONFLICT(task_id,member_id) DO UPDATE SET access='revoked'").run(taskId)
   expect(f.peer.current(summary)).toBe(false)

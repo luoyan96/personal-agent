@@ -1,7 +1,7 @@
 import type { ResponseFor } from "@research-agent-platform/contracts";
 import { Alert, App, Button, Input, Select, Space } from "antd";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
 import { researchApi, supportsTaskHandoffs } from "./api";
 import { teamNextStep } from "./research-team";
@@ -13,7 +13,7 @@ import { TaskDeliveryDownload } from "./TaskDeliveryDownload";
 import { TaskArtifactDownload } from "./TaskArtifactDownload";
 import { usePersonalOperation } from "./usePersonalOperation";
 import { useResearchRead } from "./useResearchRead";
-import { workbenchTaskPath } from "./workbench-links";
+import { workbenchChainTaskPath, workbenchTaskPath } from "./workbench-links";
 import { TaskExecutionRecords } from "./TaskExecutionRecords";
 
 export function ResearchTaskPanel({
@@ -43,7 +43,7 @@ export function ResearchTaskPanel({
     [inviteScope, setInviteScope] = useState("");
   const [transferToMemberId, setTransferToMemberId] = useState(""),
     [transferScope, setTransferScope] = useState("");
-  const [depTitles, setDepTitles] = useState<Record<string, string>>({});
+  const [dependencyTitles, setDependencyTitles] = useState<{ identity: string; titles: Map<string, string> }>();
   const members = useResearchRead(
     async (signal) => {
       const list: ResponseFor<"members">["data"] = [];
@@ -73,8 +73,8 @@ export function ResearchTaskPanel({
       ? data.data.task.dependencies.map((dep) => dep.taskId)
       : [],
   );
+  const dependencyIdentity = `${operation.scope}:${dependencyIds}`;
   useEffect(() => {
-    setDepTitles({});
     const controller = new AbortController(),
       { isCurrent } = operation.capture();
     void Promise.all(
@@ -89,15 +89,16 @@ export function ResearchTaskPanel({
             "task" in response.data ? response.data.task.title : response.data.title,
           ] as const;
         } catch {
-          return [id, id] as const;
+          return undefined;
         }
       }),
     ).then((pairs) => {
       if (!controller.signal.aborted && isCurrent())
-        setDepTitles(Object.fromEntries(pairs));
+        setDependencyTitles({ identity: dependencyIdentity, titles: new Map(pairs.flatMap(pair => pair ? [pair] : [])) });
     });
     return () => controller.abort();
-  }, [operation.scope, dependencyIds]);
+  }, [dependencyIdentity, dependencyIds]);
+  const depTitles = dependencyTitles?.identity === dependencyIdentity ? dependencyTitles.titles : undefined;
   const inFlight = useRef(false);
   const dialogs = useRef<ReturnType<typeof modal.confirm>[]>([]);
   useLayoutEffect(() => {
@@ -221,7 +222,8 @@ export function ResearchTaskPanel({
             </Button>
           )}
         </Space>
-        {!embedded && <TaskExecutionRecords taskId={taskId} scope="lab" memberNames={new Map(Object.entries(people))} />}
+        {!embedded && <TaskExecutionRecords taskId={taskId} scope="lab" memberNames={new Map(Object.entries(people))}
+          label="查看任务链" showChain teamHistory />}
       </div>
     );
   const { task, assignments, executions, deliverables, artifacts } = value;
@@ -270,7 +272,8 @@ export function ResearchTaskPanel({
             <strong>下一步</strong>
             <p>{teamNextStep(task, actor?.member.id)}</p>
           </div>
-          <TaskExecutionRecords taskId={taskId} scope="lab" memberNames={new Map(Object.entries(people))} />
+          <TaskExecutionRecords taskId={taskId} scope="lab" memberNames={new Map(Object.entries(people))}
+            label="查看任务链" showChain teamHistory refreshKey={String(task.version)} />
         </>
       )}
       <p>
@@ -292,12 +295,13 @@ export function ResearchTaskPanel({
             </strong>
           </div>
         ))}
-        {task.dependencies.length > 0 && (
-          <p className="research-task-deps">
-            前置：
-            {task.dependencies.map((d) => depTitles[d.taskId] ?? d.taskId).join("、")}
-          </p>
-        )}
+        {task.dependencies.length > 0 && <div className="research-task-deps">前置任务
+          <ul>{task.dependencies.map(({ taskId }) => {
+            const title = depTitles?.get(taskId);
+            return <li key={taskId}>{title ? <Link className="task-chain-link" to={workbenchChainTaskPath(taskId, "lab")}>{title}</Link>
+              : depTitles ? "任务暂不可查看" : "正在读取任务名称…"}</li>;
+          })}</ul>
+        </div>}
       </div>
       <p>
         真实承接：

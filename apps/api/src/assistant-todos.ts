@@ -251,7 +251,8 @@ export function applyTodoOutput(s: ChatService, turn: AgentTurn, input: TurnInpu
   const continuing = pending?.intent === intent && authority && priorClarification(s, turn,
     s.projectedMessage(input.continuous?.messageIds[0] ?? turn.inputMessageId).sequence)?.authorizationMessageId === pending.authorizationMessageId
   const explicit = intent !== 'reopen' && explicitTodoAuthority(command, intent)
-  const proposing = semanticTodo && !explicit && !continuing
+  const proposing = semanticTodo && !explicit && !continuing &&
+    todoClauses(command).some(({ body }) => directiveBody(body) !== undefined)
   const confirmation = intent === 'add' ? addConfirmation : intent === 'reopen' ? reopenConfirmation : completeConfirmation
   const saveAddition = (content: string) => {
     const task = createWork(s, { title: content.replace(/\s+/gu, ' ').slice(0, 200), goal: content, contactIds: [], agentContactId: null }, {

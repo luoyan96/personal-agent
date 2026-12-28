@@ -1,3 +1,2 @@
-Private chat read protocol: three reads, then page continuations within budget. No writes or external actions.
-Use distinguishing terms or exact IDs. suggestedSearchQuery is a hint; try alternate distinguishing terms or a different record domain if needed.
-Specific task scope forbids empty or status-only task or chain searches. Look past confirmations for the task name. Give verified facts only.
+Private chat read protocol: read within budget. No writes or external actions. Use distinguishing terms or exact IDs. suggestedSearchQuery is a hint; try alternate distinguishing terms or a different record domain.
+Specific tasks need a name or ID; empty or status-only task and chain searches are forbidden. Look past confirmations for names.

@@ -12,9 +12,9 @@ import { PERSONAL_ASSISTANT_PROMPTS } from './generated/personal-assistant-promp
 
 export { ownerReadProtocolOverhead } from './owner-chat-protocol.js'
 
-const maxReads = 3
-const maxCalls = maxReads + 1
+const maxReads = 5
 const maxPagedReads = 6
+const maxCalls = maxPagedReads + 2
 const minimumOutput = 128
 const synthesisReserve = 1200
 const inventoryRowBytes = 430
@@ -88,7 +88,16 @@ function verifiedMemoryQuote(answer: string, records: RelationshipReadRecord[]) 
   return matches.length === 1 ? matches[0]!.originalQuote : null
 }
 
-type TaskCandidate = {scope:string;id:string;title:string;status:string;myTask:boolean;pendingExecution?:boolean;quadrant?:string|null;priorityDueDate?:string|null;myActions?:string[]}
+type TaskCandidate = {scope:string;id:string;title:string;status:string;myTask:boolean;pendingExecution?:boolean;quadrant?:string|null;priorityDueDate?:string|null;myActions?:string[];dependenciesReady?:boolean}
+
+function candidateProjection(candidates: TaskCandidate[]) {
+  const showDependencies = candidates.some(candidate => candidate.dependenciesReady !== undefined)
+  return {
+    semanticCandidateColumns:['scope','id','title','status','myTask','pendingExecution','quadrant','dueDate','myActions',...(showDependencies?['dependenciesReady']:[])],
+    semanticCandidates:candidates.map(({scope,id,title,status,myTask,pendingExecution,quadrant,priorityDueDate,myActions,dependenciesReady})=>
+      [scope,id,title,status,myTask,pendingExecution===true,quadrant,priorityDueDate,myActions,...(showDependencies?[dependenciesReady]:[])]),
+  }
+}
 
 function readProjection(results: OwnerReadResult[], selected: ReadonlyMap<OwnerReadResult,TaskCandidate[]>) {
   // Keep the newest returned projection of duplicate search hits. Detail reads
@@ -116,8 +125,7 @@ function readProjection(results: OwnerReadResult[], selected: ReadonlyMap<OwnerR
       if(selection){
         const {candidateNextOffset,candidateLimited}=data as {candidateNextOffset?:number|null;candidateLimited?:boolean}
         return {request,data:{state:'available',candidateNextOffset,candidateLimited,semanticSelection:'evaluated',
-          semanticCandidateColumns:['scope','id','title','status','myTask','pendingExecution','quadrant','dueDate','myActions'],
-          semanticCandidates:selection.map(({scope,id,title,status,myTask,pendingExecution,quadrant,priorityDueDate,myActions})=>[scope,id,title,status,myTask,pendingExecution===true,quadrant,priorityDueDate,myActions])
+          ...candidateProjection(selection),
         }}
       }
       const verifiedCandidates=candidates?.filter(record=>verifiedTasks.has(`${record.scope}:${record.id}`))
@@ -128,8 +136,7 @@ function readProjection(results: OwnerReadResult[], selected: ReadonlyMap<OwnerR
         const {records:_,semanticCandidates:__,totalCount,exactMatchCount,approximateMatchCount,returnedCount,limited,offset,nextOffset,...candidateData}=data as Record<string,unknown>
         return {request,data:{
           ...candidateData,
-          semanticCandidateColumns:['scope','id','title','status','myTask','pendingExecution','quadrant','dueDate','myActions'],
-          semanticCandidates:projectedCandidates.map(({scope,id,title,status,myTask,pendingExecution,quadrant,priorityDueDate,myActions})=>[scope,id,title,status,myTask,pendingExecution===true,quadrant,priorityDueDate,myActions]),
+          ...candidateProjection(projectedCandidates),
           lexicalMatches:{records:compactRecords,totalCount,exactMatchCount,approximateMatchCount,returnedCount,limited,offset,nextOffset,...covered},
         }}
       }
@@ -170,10 +177,10 @@ type InventoryRecord = {id:string; scope?:string; title:string; statusMeaning:st
 type InventoryPage = {totalCount:number; records:InventoryRecord[]; offset?:number; returnedCount?:number; nextOffset?:number|null}
 
 const executionActions = new Set(['accept','activate','claim','complete','decide','review','run','start','submit'])
-function compactInventoryRecord({id,scope,title='',status,myTask,myActions,personalTodo,pendingExecution,quadrant,priorityDueDate}:InventoryRecord & {
-  status?:string; myTask?:boolean; myActions?:string[]; personalTodo?:boolean; pendingExecution?:boolean
+function compactInventoryRecord({id,scope,title='',status,myTask,myActions,personalTodo,pendingExecution,quadrant,priorityDueDate,dependenciesReady}:InventoryRecord & {
+  status?:string; myTask?:boolean; myActions?:string[]; personalTodo?:boolean; pendingExecution?:boolean; dependenciesReady?:boolean
 }) {
-  const index={id,scope,title,status,myTask,myActions,personalTodo,pendingExecution,quadrant,priorityDueDate}
+  const index={id,scope,title,status,myTask,myActions,personalTodo,pendingExecution,quadrant,priorityDueDate,dependenciesReady}
   if(Buffer.byteLength(JSON.stringify(index),'utf8')<=inventoryRowBytes)return index
   index.title=''
   index.myActions=myActions?.filter(action=>executionActions.has(action))
@@ -203,45 +210,42 @@ function inventoryContinuation(result:OwnerReadResult|undefined) {
 }
 
 function inventoryPages(results: OwnerReadResult[]) {
-  const inventories = results.filter(result => taskInventoryEvidence(result) && result.taskPageVersion === 1)
-  const queries = inventories.map(result=>result.request.kind==='search_tasks' ? result.request.query : undefined)
-  const query = queries.includes('') ? '' : queries[0]
-  const pages = inventories.filter(result => result.request.kind === 'search_tasks' && result.request.query === query)
-    .map(result => result.data as InventoryPage)
+  const inventories = results.flatMap(result => taskInventoryEvidence(result) && result.taskPageVersion === 1 && result.request.kind === 'search_tasks'
+    ? [{ request: result.request, data: result.data as InventoryPage }] : [])
+  const anchor = inventories.find(result => !result.request.query) ?? inventories[0]
+  if (!anchor) return undefined
+  const { query, scope, participation } = anchor.request
+  const pages = inventories.filter(result => result.request.query === query && result.request.scope === scope && result.request.participation === participation)
+    .map(result => result.data)
     .sort((a,b)=>(a.offset??0)-(b.offset??0))
   const first = pages[0]
-  if (!first || query===undefined) return undefined
+  if (!first) return undefined
   const records = [...new Map(pages.flatMap(page => page.records).map(record => [`${record.scope??''}:${record.id}`,record])).values()]
   const nextOffset = pages.at(-1)?.nextOffset
-  return { query, totalCount:first.totalCount, records, nextOffset }
+  return { query, scope, participation, totalCount:first.totalCount, records, nextOffset }
 }
 
 // Server counts describe the whole selected scope. Coverage describes distinct
 // rows actually read, including when the last page was reached from an offset.
 function authoritativeInventoryAnswer(inventory: NonNullable<ReturnType<typeof inventoryPages>>, answer: string) {
-  const {query,totalCount,records} = inventory
+  const {query,scope,participation,totalCount,records} = inventory
   const remaining = Math.max(0,totalCount-records.length)
-  const count = `你当前共有 ${totalCount} 项${query || '未结束'}任务。`
-  const emptyClaim = /(?:^|[。！？\n])\s*(?:你)?(?:目前|当前|现在)?(?:没有|并无|暂无|无任何)(?:任何|未结束的?)?\s*(?:任务|待办|事项)(?=$|[。！？\n])|(?:^|[.!?\n])\s*(?:you have )?(?:no|zero|0)\s+(?:pending\s+)?(?:tasks?|todos?|to-dos?)\b(?=$|[.!?\n])/iu.exec(answer)
-  const countClaim = /(?:^|[。！？\n])\s*(?:你(?:目前|当前|现在)?(?:还)?有|(?:你)?(?:目前有|当前有|共有|共计|总计|一共|总共|共))\s*([0-9０-９]+|[零一二两三四五六七八九十]+)\s*[条项个件](?=(?:未结束|当前|个人)?(?:任务|待办|事项)|\s*[。！？\n]*$)/iu.exec(answer)
+  const domain = scope === 'personal' ? '个人' : scope === 'lab' ? '课题组' : ''
+  const category = participation === 'actionable' ? '需要你处理的' : ''
+  const label = `${domain}${query || '未结束'}${category}任务`
+  const count = `你当前共有 ${totalCount} 项${label}。`
+  // An answer that consists only of an unqualified count can be rendered
+  // directly from inventory data. Never change counts inside model prose.
+  const emptyClaim = /^(?:你)?(?:目前|当前|现在)?(?:没有|并无|暂无|无任何)(?:任何|未结束的?)?\s*(?:任务|待办|事项)[。！？]?$|^(?:you have )?(?:no|zero|0)\s+(?:pending\s+)?(?:tasks?|todos?|to-dos?)[.!?]?$/iu.test(answer)
+  const countClaim = /^(?:(?:你)?(?:目前|当前|现在)?(?:还)?有|(?:你)?(?:目前|当前|现在)?(?:共有|共计|总计|一共|总共|共))\s*([0-9０-９]+|[零一二两三四五六七八九十]+)\s*[条项个件](?:\s*(?:未结束|当前)?(?:任务|待办|事项))?\s*[。！？]?$/iu.exec(answer)
   const numeral = countClaim?.[1]?.normalize('NFKC') ?? ''
   const digit = (text:string) => '零一二三四五六七八九'.indexOf(text === '两' ? '二' : text)
   const [tens,ones] = numeral.split('十')
   const claimedCount = !numeral ? undefined : /^\d+$/u.test(numeral) ? Number(numeral) :
     ones===undefined ? digit(tens!) : (tens ? digit(tens) : 1)*10+(ones ? digit(ones) : 0)
   const inaccurateCount = totalCount>0&&emptyClaim || claimedCount!==undefined&&claimedCount>=0&&claimedCount!==totalCount
-  const coverage = remaining ? `本次读取了 ${records.length} 项，当前共有 ${totalCount} 项${query || '未结束'}任务。` : ''
+  const coverage = remaining ? `本次读取了 ${records.length} 项，当前共有 ${totalCount} 项${label}。` : ''
   if (!inaccurateCount) return coverage ? `${answer}\n\n${coverage}` : undefined
-  const claim = totalCount>0&&emptyClaim ? emptyClaim : countClaim
-  if (claim) {
-    const end = claim.index+claim[0].length
-    const trailing = answer.slice(end).replace(/^(?:未结束|当前|个人)?(?:任务|待办|事项)/u,'').replace(/^[\s。！？，,.!?]+/u,'')
-    if (claim.index>0 || trailing) {
-      const correctedClaim = claim===countClaim ? claim[0].replace(claim[1]!,String(totalCount)) : claim[0].replace(/[^。！？\n.!?]+$/u,count.slice(0,-1))
-      const corrected = answer.slice(0,claim.index)+correctedClaim+answer.slice(end)
-      return [corrected,coverage].filter(Boolean).join('\n\n')
-    }
-  }
   const labels: Record<string,string> = {urgent_important:'重要且紧急', important_not_urgent:'重要但不紧急', urgent_not_important:'紧急但不重要', neither:'不重要且不紧急'}
   const lines = records.map(record => `- ${record.title}（${[record.statusMeaning,record.quadrant ? labels[record.quadrant] : '优先级待分类',record.priorityDueDate ? `截止 ${record.priorityDueDate}` : ''].filter(Boolean).join('，')}）`)
   return [`${count}本次读取了其中 ${records.length} 项。`, ...lines,
@@ -275,6 +279,7 @@ function continuesPage(result:OwnerReadResult|undefined, request?:OwnerReadReque
 export async function runOwnerReadLoop(opts: {
   initial: ModelInput; budget: {maxTokens:number;maxSeconds:number}; call: ModelCall; signal: AbortSignal; credential:{apiKey:string};
   taskSearchScope?: OwnerSemanticRoute['taskSearchScope'];
+  taskDomain?: OwnerSemanticRoute['taskDomain']; taskParticipation?: OwnerSemanticRoute['taskParticipation'];
   requiredTaskRead?: boolean;
   memorySearchScope?: OwnerSemanticRoute['memorySearchScope']; memoryVerbatim?: boolean;
   authorize: ()=>void | Promise<void>; read: (request: z.infer<typeof OwnerReadRequest>, activity: AgentTurnActivity)=>OwnerReadResult | Promise<OwnerReadResult>;
@@ -298,6 +303,15 @@ export async function runOwnerReadLoop(opts: {
   let callPending=false
   let errorReason='authorization_failure'
   const taskReadRequired = opts.requiredTaskRead || !!opts.taskSearchScope
+  const previousTaskScopes = Array.isArray(base.previousReadScope) ? base.previousReadScope.filter(scope => scope.kind === 'search_tasks') : []
+  const commonPreviousValue = (key: 'taskDomain' | 'taskParticipation') => {
+    const first = previousTaskScopes[0]?.[key]
+    return previousTaskScopes.every(scope => scope[key] === first) ? first : undefined
+  }
+  const taskDomain = opts.taskDomain ?? commonPreviousValue('taskDomain')
+  const taskParticipation = opts.taskParticipation ?? commonPreviousValue('taskParticipation')
+  const taskSearchFilter = { ...(taskDomain ? { scope: taskDomain } : {}), ...(taskParticipation ? { participation: taskParticipation } : {}) }
+  if (Object.keys(taskSearchFilter).length) base.taskSearchFilter = taskSearchFilter
   const currentIds = base.currentRequest && typeof base.currentRequest==='object' && 'messageIds' in base.currentRequest && Array.isArray(base.currentRequest.messageIds)
     ? new Set(base.currentRequest.messageIds) : undefined
   const currentText = typeof base.currentRequest === 'string' ? base.currentRequest :
@@ -331,7 +345,7 @@ export async function runOwnerReadLoop(opts: {
       normalizedQuery(result.request.query)===keywordInventoryQuery)
     if(keywordRead || explicitInventoryLiteral)return !!keywordRead
     const broad = results.some(result => taskInventoryEvidence(result) && result.request.kind === 'search_tasks' &&
-      (!result.request.query || currentText.includes(result.request.query)))
+      (!result.request.query || currentText.includes(result.request.query) || result.request.query === routedInventoryQuery))
     if (taskInventoryRequired) return broad
     if (opts.taskSearchScope === 'mixed') return results.some(result => taskInventoryEvidence(result) && result.request.kind === 'search_tasks' && !result.request.query) &&
       results.some(result => taskEvidence(result) && !(result.request.kind === 'search_tasks' && !result.request.query))
@@ -363,14 +377,14 @@ export async function runOwnerReadLoop(opts: {
     if (!memoryRows().length || opts.memoryVerbatim && !memoryEvidence().some(record => record.originalQuote)) return complete(memoryFallback())
     finalSynthesis=true
   }
-  for(let step=0;step<=maxPagedReads;step++){
+  for(let step=0;step<maxCalls;step++){
     errorReason='authorization_failure'
     signal.throwIfAborted()
     await opts.authorize()
     signal.throwIfAborted()
-    const extraRead=step>=maxCalls-1||results.length>=maxReads
-    const mayExtend=step<maxPagedReads&&results.length<maxPagedReads&&continuesPage(results.at(-1))
-    let forceAnswer=finalSynthesis||extraRead&&!mayExtend
+    const extraRead=results.length>=maxReads
+    const mayExtend=results.length<maxPagedReads&&continuesPage(results.at(-1))
+    let forceAnswer=finalSynthesis||step===maxCalls-1||extraRead&&!mayExtend
     let nativeRead=usesNativeOwnerRead(initial)&&!forceAnswer
     const memoryInstructions = !opts.memorySearchScope ? '' : opts.memoryVerbatim ?
       '\nUse only readResults from memory management. If an originalQuote answers the request, copy only its exact relevant wording, with no comments. If the requested words are absent or ambiguous, say they could not be found. Never quote text when originalQuote is null.' :
@@ -441,14 +455,24 @@ export async function runOwnerReadLoop(opts: {
     const originalRequest=output?.kind==='read'?output.request:null
     // The server can supply a small semantic candidate page on the first
     // specific search, saving a second tool declaration and model round.
-    const request=opts.taskSearchScope==='specific'&&originalRequest?.kind==='search_tasks'&&originalRequest.query&&
-      !isOwnerTaskStatusQuery(originalRequest.query)
-      ? {...originalRequest,recall:true as const} : originalRequest
+    let request = originalRequest
+    if (originalRequest?.kind === 'search_tasks') {
+      const { scope, participation, ...search } = originalRequest
+      const filter = opts.taskSearchScope === 'inventory' ? taskSearchFilter : {
+        ...(scope ? { scope } : {}), ...(participation ? { participation } : {}), ...taskSearchFilter,
+      }
+      request = { ...search, ...filter, ...(opts.taskSearchScope === 'specific' && search.query && !isOwnerTaskStatusQuery(search.query) ? { recall: true as const } : {}) }
+    }
+    if (request && (request.kind === 'search_task_chains' || request.kind === 'read_task_chain') && (taskDomain === 'personal' || taskDomain === 'lab'))
+      request = { ...request, scope: taskDomain }
     const key=request?JSON.stringify(request):null
     const invalid=!output||output.kind!=='read'
-    const outsideTaskScope=opts.taskSearchScope==='specific'&&output?.kind==='read'
+    const outsideSpecificScope=opts.taskSearchScope==='specific'&&output?.kind==='read'
       &&(output.request.kind==='search_tasks'||output.request.kind==='search_task_chains')
       &&(!output.request.query||isOwnerTaskStatusQuery(output.request.query.trim()))
+    const outsideTaskScope = outsideSpecificScope || !!(taskDomain && taskDomain !== 'all' && request &&
+      ((request.kind === 'read_task' || request.kind === 'read_deliveries') && request.scope !== taskDomain ||
+        request.kind === 'read_plan' && taskDomain === 'personal'))
     if(invalid||outsideTaskScope||key!==null&&seen.has(key)){
       const reason=invalid?'invalid_output':outsideTaskScope?'specific_task_scope':'repeated_read'
       const failureReason=reason==='specific_task_scope'?'invalid_output':reason
