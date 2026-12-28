@@ -30,4 +30,24 @@ describe('personal assistant prompt assembly', () => {
     expect(read).not.toContain(PERSONAL_ASSISTANT_PROMPTS.todo)
     expect(ownerReadProtocol({provider:'deepseek'},true)).not.toContain(PERSONAL_ASSISTANT_PROMPTS.readCatalog)
   })
+
+  it('specifies team preview shape without sample titles that can leak into proposals', () => {
+    const handoff = PERSONAL_ASSISTANT_PROMPTS.treeHandoff
+    expect(handoff).toContain('Use the language of currentRequest for titles and clarification')
+    expect(handoff).toContain('Preserve explicitly named project and task titles verbatim')
+    expect(handoff).toContain('No extra fields at any level')
+    expect(handoff).toContain('project = 0, first task = 1, second task = 2')
+    expect(handoff).toContain('set dependsOn to [1] on the second task')
+    expect(handoff).toContain('Omit dependsOn for independent work')
+    expect(handoff).not.toMatch(/new root project|organize source material|draft the notice/)
+  })
+
+  it('routes team splits with recommendations or dependencies to handoff even for preview only', () => {
+    expect(ownerSemanticRouteSystem).toContain('standalone skills or member recommendations')
+    expect(ownerSemanticRouteSystem).toContain('handoff: the user explicitly requests splitting specific team work with member recommendations, planned collaboration, or task dependencies')
+    expect(ownerSemanticRouteSystem).toContain('Use read + roster for names/counts, even when seeking help')
+    expect(ownerSemanticRouteSystem).toContain('"想找搭档，咱们课题组有哪些人？" -> {"kind":"read","labDirectory":"roster"}')
+    expect(ownerSemanticRouteSystem).toContain('Use handoff even for preview only or pending confirmation')
+    expect(ownerSemanticRouteSystem).toContain('tree: draft team hierarchy or task titles only')
+  })
 })

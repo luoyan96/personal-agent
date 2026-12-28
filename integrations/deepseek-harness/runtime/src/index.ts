@@ -6,7 +6,7 @@ import { CompatibleChatAdapter } from './compatible-provider.js'
 import { customModelCompletionsUrl, secureCustomModelFetch } from './model-transport.js'
 
 export const harnessVersion = '0.2.1-rc.2'
-export interface ModelInput { system: string; prompt: string; model: string; maxTokens: number; timeoutMs: number; provider?: 'deepseek' | 'qwen' | 'doubao' | 'custom'; baseUrl?: string; nativeTools?: boolean; streaming?: boolean; reasoningEffort?: 'off'; ownerReadSchema?: Record<string, unknown>; ownerSemanticRouting?: true }
+export interface ModelInput { system: string; prompt: string; model: string; maxTokens: number; timeoutMs: number; provider?: 'deepseek' | 'qwen' | 'doubao' | 'custom'; baseUrl?: string; nativeTools?: boolean; streaming?: boolean; reasoningEffort?: 'off'; ownerReadSchema?: Record<string, unknown>; ownerSemanticRouting?: true; teamTaskPreview?: true }
 export interface ModelResult { text: string; failure: string | null; inputTokens: number | null; outputTokens: number | null; elapsedMs: number; finishReason?:string }
 
 // A bounded official Harness composition. No shell, filesystem, discovery,
@@ -28,6 +28,7 @@ export async function generate(input: ModelInput, signal?: AbortSignal, onTextDe
       ctx.llm.registerAdapter([provider], new CompatibleChatAdapter(provider, process.env.MODEL_API_KEY ?? '', {
         endpoint, fetcher: provider === 'custom' ? secureCustomModelFetch : fetch, streaming: input.streaming !== false,
         ownerSemanticRouting: input.ownerSemanticRouting === true,
+        teamTaskPreview: input.teamTaskPreview === true,
       }))
     }
     else throw Object.assign(new Error('Unsupported provider'), {code: 'PROVIDER_UNAVAILABLE'})

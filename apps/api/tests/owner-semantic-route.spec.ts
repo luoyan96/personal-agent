@@ -91,3 +91,19 @@ describe('semantic personal checklist routes', () => {
     expect(classify({kind:'read',usePreviousReadScope:true})).toEqual({kind:'read',usePreviousReadScope:false})
   })
 })
+
+describe('selected lab directory and handoff routes', () => {
+  it.each(['roster', 'capabilities'] as const)('reduces conflicting collaboration to an authorized %s lookup only', labDirectory => {
+    const route = classify({ kind: 'collaborate', labDirectory, query: '核对实验图表', agentIds: ['unoffered'],
+      evidence: '找同伴协助', taskDomain: 'lab', taskSearchScope: 'mixed', fileUsage: 'create', format: 'pdf',
+      memorySearchScope: 'relationship', usePreviousReadScope: true }, true)
+    expect(route).toEqual({ kind: 'read', labDirectory, ...(labDirectory === 'capabilities' ? { query: '核对实验图表' } : {}) })
+  })
+
+  it('keeps specialist collaboration and both forms of the team handoff route distinct', () => {
+    expect(classify({ kind: 'collaborate', evidence: '让专员核对实验图表' })).toEqual({ kind: 'collaborate', evidence: '让专员核对实验图表' })
+    expect(classify({ kind: 'handoff' })).toEqual({ kind: 'tree', labDirectory: 'capabilities' })
+    expect(classify({ kind: 'tree', labDirectory: 'capabilities' })).toEqual({ kind: 'tree', labDirectory: 'capabilities' })
+    expect(classify({ kind: 'tree' })).toEqual({ kind: 'tree' })
+  })
+})

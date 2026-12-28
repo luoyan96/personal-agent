@@ -88,6 +88,7 @@ export type ChatRequest = { params: { id?: string; contactId?: string; messageId
 type Request = ChatRequest
 const decode = (value: unknown) => JSON.parse(String(value))
 const encode = JSON.stringify
+type TurnInputChecks = { ignoreModelSelection?: boolean }
 export class ChatService {
   constructor(readonly c: Collaboration, readonly config: Config,readonly clock:()=>number=Date.now,
     readonly client: { automaticWorkbenchEdit?: boolean; personalFileDelegation?: boolean; semanticFileDelegation?: boolean; agentProgressActivity?: boolean; chatBudgetReason?: boolean; chatModelReason?: boolean; readOnly?: boolean; legacyChatText?: boolean } = {}) {}
@@ -270,13 +271,13 @@ export class ChatService {
     if (group.kind === 'direct') fail('FORBIDDEN')
     if (exact) this.c.checkVersion(version, ref.ref.version)
   }
-  checkTurnInput(turnId: string, exact = true) {
+  checkTurnInput(turnId: string, exact = true, checks?: TurnInputChecks) {
     const row = this.db.prepare('SELECT * FROM chat_turns WHERE id=?').get(turnId); if (!row) fail('NOT_FOUND')
-    return this.checkTurnInputRow(row, exact)
+    return this.checkTurnInputRow(row, exact, checks)
   }
   // A row selected for this operation inside the current write transaction
   // can be checked without another lookup. No validated state survives it.
-  checkTurnInputRow(row: Record<string, SQLOutputValue>, exact = true) {
+  checkTurnInputRow(row: Record<string, SQLOutputValue>, exact = true, checks?: TurnInputChecks) {
     const turnId = String(row.id)
     const input = decode(row.request_json) as TurnInput, turn = this.materializedTurn(row, input)
     if(exact && (input.continuous?.messageIds ?? [turn.inputMessageId]).some(id=>isMessageRetracted(this,id)))fail('VERSION_CONFLICT')
@@ -338,7 +339,7 @@ export class ChatService {
     if(input.delegatedByTurnId)checkDelegatedAssistantTurn(this,turn,input)
     if(input.fileSource)this.fileDocument(input.fileSource.messageId,group.id)
     if (exact) this.c.checkVersion(group.version, input.conversationVersion)
-    if (exact && input.modelSelectionFingerprint) {
+    if (exact && !checks?.ignoreModelSelection && input.modelSelectionFingerprint) {
       const local = personalModelRuntime(this.db,this.c.actor,this.config).fingerprint
       if (input.modelSelectionFingerprint !== (consultation ? local : chatModelFingerprint(this,turn.agentContactId,local))) fail('VERSION_CONFLICT')
     }

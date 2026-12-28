@@ -3,9 +3,97 @@ import { createHash } from 'node:crypto'
 import { setupAssistantProject, projectModelResult as result } from './helpers/assistant-project-fixture.js'
 import { ChatWorker } from '../src/chat-worker.js'
 import type { OwnerSemanticRoute } from '../src/owner-semantic-route.js'
-import type { ModelInput } from '../src/execution-worker.js'
+import type { ModelCall, ModelInput } from '../src/execution-worker.js'
+import { personalModelCapabilityHeader, personalModelCapabilityVersion } from '@research-agent-platform/contracts'
 
 const headers = {'X-AcceptCat-File-Delegation':'files-v1','X-AcceptCat-Owner-File-Routing':'semantic-v1','X-AcceptCat-Workbench-Edit':'html-v1','X-AcceptCat-Task-Files':'files-v1','X-AcceptCat-Workbench-Jobs':'jobs-v1'}
+
+it.each(['success', 'unknown usage', 'invalid prerequisite'] as const)('shares the exact remaining GLM preview budget and records %s', async outcome => {
+  const a = await setupAssistantProject({ ...headers, [personalModelCapabilityHeader]: personalModelCapabilityVersion, 'x-acceptcat-team-tree': 'preview-v1' })
+  const model = 'ZHIPU/GLM-5.3-Flash'
+  const baseUrl = 'https://synthetic.cn-beijing.maas.aliyuncs.com/compatible-mode/v1'
+  const created = await a.call('createPersonalModel', { name: '合成测试模型', provider: 'custom', model, baseUrl, enabled: true, apiKey: 'synthetic-compatible-only' })
+  expect(created.status).toBe(201)
+  const settings = (await a.call('personalModels')).value.data
+  expect((await a.call('defaultPersonalModel', { configurationId: created.value.data.id, expectedVersion: settings.version })).status).toBe(200)
+  const lab = (await a.call('createLab', { name: '合成课题组' })).value.data
+  expect((await a.call('selectLab', { labId: lab.id })).status).toBe(200)
+  const request = '请在当前课题组把“秋季读书会”拆成两项团队任务。第一项整理两条阅读礼仪，第二项用第一项的成果撰写群通知，明确第二项依赖第一项。根据组员公开能力推荐同伴，没资料就说没资料。只生成分工预览，等我确认再分配。'
+  const sent = await a.call('agentChatMessage', { text: request, continuous: true }, { id: a.own.conversation.id })
+  expect(sent.status).toBe(201)
+  const turnId = sent.value.data.turn.id
+  const classify = vi.fn(async (input: ModelInput) => {
+    expect(input).toMatchObject({ provider: 'custom', model, baseUrl, ownerSemanticRouting: true, maxTokens: 2048, timeoutMs: 45000 })
+    expect(JSON.parse(input.prompt).currentRequest).toBe(request)
+    const route = outcome === 'success' ? { kind: 'tree', labDirectory: 'capabilities' } : { kind: 'handoff' }
+    return { ...result(JSON.stringify(route)), elapsedMs: 18_425 }
+  })
+  const preview = vi.fn<ModelCall>(async (input, _signal, _credential, onTextDelta) => {
+    expect(input).toMatchObject({ provider: 'custom', model, baseUrl, teamTaskPreview: true, maxTokens: 4096, timeoutMs: 71_575 })
+    expect(input.ownerSemanticRouting).toBeUndefined()
+    expect(onTextDelta).toBeUndefined()
+    expect(JSON.parse(input.prompt)).toMatchObject({ currentRequest: request, selectedTeam: { name: '合成课题组' } })
+    if (outcome === 'unknown usage') return { text: '', failure: 'TIMEOUT', inputTokens: null, outputTokens: null, elapsedMs: input.timeoutMs }
+    const nodes = [
+      { kind: 'project', title: '秋季读书会', parent: null },
+      { kind: 'task', title: '整理两条阅读礼仪', parent: 0 },
+      { kind: 'task', title: '撰写群通知', parent: 0, dependsOn: [outcome === 'invalid prerequisite' ? 0 : 1] },
+    ]
+    return { ...result(JSON.stringify({ nodes, recommendations: [] })), elapsedMs: 71_500 }
+  })
+  await new ChatWorker(a.db, a.config, preview, undefined, () => Date.now() + 2000, undefined, classify).tick()
+  expect(classify).toHaveBeenCalledOnce()
+  expect(preview).toHaveBeenCalledOnce()
+  const live = await a.call('chatTurnLive', null, { id: turnId })
+  expect(live.status).toBe(200)
+  const { turn, progress } = live.value.data
+  expect(turn.budget).toEqual({ maxTokens: 16_000, maxSeconds: 90 })
+  if (outcome === 'unknown usage') {
+    expect(turn).toMatchObject({ status: 'failed', failure: 'MODEL_FAILED', allowedActions: [], remainingBudget: null,
+      outputMessageId: null, usage: { inputTokens: null, outputTokens: null, elapsedMs: 90_000 } })
+    expect(turn).not.toHaveProperty('assistantReceipt')
+    expect(progress).toMatchObject({ phase: 'stopped', text: '', finalMessageId: null })
+  } else if (outcome === 'invalid prerequisite') {
+    expect(turn).toMatchObject({ status: 'failed', failure: 'INVALID_MODEL_OUTPUT', outputMessageId: null,
+      usage: { inputTokens: 200, outputTokens: 200, elapsedMs: 89_925 } })
+    expect(turn).not.toHaveProperty('assistantReceipt')
+    expect(progress).toMatchObject({ phase: 'stopped', text: '', finalMessageId: null })
+  } else {
+    expect(turn).toMatchObject({ status: 'succeeded', assistantReceipt: { kind: 'team_tree', preview: { labId: lab.id, nodes: [
+      { title: '秋季读书会' }, { title: '整理两条阅读礼仪' }, { title: '撰写群通知' },
+    ] } },
+      usage: { inputTokens: 200, outputTokens: 200, elapsedMs: 89_925 } })
+    expect(progress).toMatchObject({ phase: 'final', finalMessageId: turn.outputMessageId })
+  }
+  expect(a.db.prepare('SELECT count(*) AS n FROM team_task_nodes').get()?.n).toBe(0)
+})
+
+it('reads the human roster when collaboration conflicts with a directory lookup', async () => {
+  const a = await setupAssistantProject(headers)
+  const lab = (await a.call('createLab', { name: '合成课题组' })).value.data
+  expect((await a.call('selectLab', { labId: lab.id })).status).toBe(200)
+  const request = '想请人搭把手，可以先告诉我本课题组有哪些人吗？'
+  const sent = await a.send(request)
+  const classify = vi.fn(async () => result(JSON.stringify({ kind: 'collaborate', labDirectory: 'roster',
+    evidence: '请人搭把手', agentIds: [a.specialist.id] })))
+  const answer = vi.fn(async (input: ModelInput) => {
+    const prompt = JSON.parse(input.prompt)
+    expect(prompt).not.toHaveProperty('localSpecialists')
+    expect(prompt.readResults).toMatchObject([{ request: { kind: 'read_lab_directory', view: 'roster' },
+      data: { labName: '合成课题组', totalCount: 1, records: [['合成项目负责人', 'No published description']] } }])
+    return result(JSON.stringify({ kind: 'delegate', contactId: a.specialist.id, authorizationEvidence: request }))
+  })
+  await new ChatWorker(a.db, a.config, answer, undefined, Date.now, undefined, classify).tick()
+  expect(classify).toHaveBeenCalledOnce()
+  expect(answer).toHaveBeenCalledOnce()
+  const turn = (await a.call('chatTurn', null, { id: sent.turn.id })).value.data
+  expect(turn).toMatchObject({ status: 'succeeded', failure: null })
+  expect(turn).not.toHaveProperty('assistantReceipt')
+  const message = (await a.call('chatMessageDetails', null, { id: a.own.conversation.id, messageId: turn.outputMessageId })).value.data.message
+  expect(message.text).toContain('合成项目负责人')
+  expect(message.text).not.toContain(a.specialist.displayName)
+  expect(a.db.prepare('SELECT count(*) AS n FROM chat_turns').get()?.n).toBe(1)
+})
 
 it.each(['qwen','doubao'] as const)('classifies private dialogue and bounded delegation with the selected %s runtime', async provider=>{
   const a=await setupAssistantProject(headers)

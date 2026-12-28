@@ -1,4 +1,5 @@
 import { rewindCompanionMigrations } from './helpers/legacy-companion-migrations.js'
+import { assertLabRecommendation } from './helpers/lab-recommendation.js'
 import { FeedbackWorker } from '../src/feedback-worker.js'
 import { agentRoles, roleDefaults } from '@research-agent-platform/research-skills/role-catalog'
 import { randomBytes, randomUUID,createHash } from 'node:crypto'
@@ -181,7 +182,7 @@ describe('personal assistant actual HTTP/SQLite; model callbacks are synthetic',
   await s.own(1)
   const memberId=s.clients[1]!.id
   s.db.prepare("INSERT INTO lab_memberships (lab_id,member_id,status,joined_at) VALUES (?,?,'active',?)").run(lab.id,memberId,new Date().toISOString())
-  const capabilityDescription='擅长核对多智能体实验结果，也擅长撰写汇报提纲、绘制协作流程图和校对星图'
+  const capabilityDescription='擅长核对多智能体实验结果，也擅长撰写汇报提纲、绘制协作流程图、校对星图和现场礼仪'
   s.db.prepare(`UPDATE chat_contact_profiles SET capability_description=?,introduction='INTRO_CANARY',personality='PERSONALITY_CANARY'
     WHERE contact_id=(SELECT id FROM chat_contacts WHERE kind='human' AND owner_id=?)`).run(capabilityDescription,memberId)
   const roster='看看 找同伴协助，你能看到我的课题组里有谁吗？'
@@ -203,37 +204,70 @@ describe('personal assistant actual HTTP/SQLite; model callbacks are synthetic',
   expect(rosterMessage.text).toContain('合成创建者1（已发布能力描述）')
   expect(rosterMessage.text).not.toContain('hasPublishedCapability')
   const recommendation=await s.send(id,'谁比较适合帮我校对星图？只从当前课题组里推荐。')
-  await new ChatWorker(s.db,s.config,async input=>{
+  const recommend = vi.fn<ModelCall>(async input=>{
    const prompt=JSON.parse(input.prompt)
    expect(input.ownerReadSchema).toBeUndefined()
    expect(prompt).not.toHaveProperty('taskSearchFilter')
-   expect(prompt.readResults).toMatchObject([{request:{kind:'read_lab_directory',view:'capabilities',query:'校对星图'}}])
-   return modelResult('合成创建者1的公开能力包括校对星图。')
-  },undefined,Date.now,undefined,async()=>modelResult(JSON.stringify({kind:'read',labDirectory:'capabilities',query:'校对星图',taskSearchScope:'specific',taskDomain:'lab'}))).tick()
-  expect(await s.turn(recommendation.turn.id)).toMatchObject({status:'succeeded',failure:null})
+   expect(input.prompt).not.toMatch(/INTRO_CANARY|PERSONALITY_CANARY/u)
+   const directory = prompt.readResults.at(-1)
+   if (directory.request.view === 'roster') {
+    expect(input.system).toContain('Read the published descriptions first.')
+    expect(input.prompt).not.toContain(capabilityDescription)
+    return modelResult(JSON.stringify({kind:'read',request:{kind:'read_lab_directory',view:'capabilities',query:'星图复核'}}))
+   }
+   expect(directory).toMatchObject({request:{kind:'read_lab_directory',view:'capabilities',query:'星图复核'},
+    data:{records:expect.arrayContaining([['合成创建者1',capabilityDescription],['合成创建者0','No published description','Requester']])}})
+   return modelResult('可以考虑合成创建者1，他在公开能力中写明了「校对星图」。')
+  })
+  // Reproduce the compatible model routing a recommendation to the roster.
+  await new ChatWorker(s.db,s.config,recommend,undefined,Date.now,undefined,async()=>modelResult(JSON.stringify({kind:'read',labDirectory:'roster'}))).tick()
+  expect(recommend).toHaveBeenCalledTimes(2)
+  const recommendationReply = await s.turn(recommendation.turn.id)
+  expect(recommendationReply).toMatchObject({status:'succeeded',failure:null})
+  const recommendationText = (await s.call('chatMessageDetails',null,{id,messageId:recommendationReply.outputMessageId})).value.data.message.text
+  assertLabRecommendation(recommendationText, {name:'合成创建者1',labMembers:['合成创建者0','合成创建者1'],skill:/校对星图/u})
+  const expandedDescription = capabilityDescription + '。这是本课题组合成能力说明。'.repeat(18) + '擅长检查采购金额。'
+  const offeredDescription = expandedDescription.slice(0,240)
+  s.db.prepare(`UPDATE chat_contact_profiles SET capability_description=?,version=version+1
+    WHERE contact_id=(SELECT id FROM chat_contacts WHERE kind='human' AND owner_id=?)`).run(expandedDescription,memberId)
   const split='下周五汇报多智能体协作，帮我拆分任务，看看课题组里谁比较适合一起做。'
   const sent=await s.send(id,split)
   await new ChatWorker(s.db,s.config,async input=>{
-   expect(JSON.parse(input.prompt).selectedTeam.publicCapabilities).toEqual([{profileRef:'P1',displayName:'合成创建者1',capabilityDescription}])
+   expect(JSON.parse(input.prompt).selectedTeam.publicCapabilities).toEqual([{profileRef:'P1',displayName:'合成创建者1',capabilityDescription:offeredDescription}])
+   expect(input.prompt).not.toContain('检查采购金额')
    expect(input.prompt).not.toContain('INTRO_CANARY')
    expect(input.prompt).not.toContain('PERSONALITY_CANARY')
-   return modelResult(JSON.stringify({nodes:[{kind:'project',title:'多智能体协作汇报',parent:null},{kind:'task',title:'核对多智能体实验结果',parent:0},{kind:'task',title:'撰写汇报提纲',parent:0},{kind:'task',title:'绘制协作流程图',parent:0},{kind:'task',title:'核对预算',parent:0}],
+   return modelResult(JSON.stringify({nodes:[{kind:'project',title:'多智能体协作汇报',parent:null},{kind:'task',title:'整理两条阅读礼仪',parent:0},{kind:'task',title:'核对多智能体实验结果',parent:0},{kind:'task',title:'撰写汇报提纲',parent:0},{kind:'task',title:'绘制协作流程图',parent:0},{kind:'task',title:'检查采购金额',parent:0}],
     recommendations:[{taskTitle:'核对多智能体实验结果',profileRef:'P1'},
      {taskTitle:'撰写汇报提纲',memberId,evidence:'擅长汇报写作'}, {taskTitle:'撰写汇报提纲',memberId,evidence:'擅长撰写汇报提纲'},
      {taskTitle:'绘制协作流程图',memberId:'P1',evidence:'绘制协作流程图'},
-     {taskTitle:'核对预算',profileRef:'P2'}, {taskTitle:'核对预算',memberId:'P1',evidence:'擅长核对预算'}, {taskTitle:'没有这个任务',profileRef:'P1'}]}))
+     {taskTitle:'检查采购金额',profileRef:'P2'}, {taskTitle:'检查采购金额',memberId:'P1',evidence:'擅长检查采购金额'}, {taskTitle:'没有这个任务',profileRef:'P1'}]}))
   },undefined,Date.now,undefined,async()=>modelResult(JSON.stringify({kind:'handoff'}))).tick()
   const reply=(await s.call('chatTurn',null,{id:sent.turn.id},0,'',randomUUID(),{'x-acceptcat-team-tree':'preview-v1'})).value.data
-  expect(reply).toMatchObject({status:'succeeded',assistantReceipt:{kind:'team_tree',preview:{labId:lab.id,nodes:[{title:'多智能体协作汇报'},{title:'核对多智能体实验结果'},{title:'撰写汇报提纲'},{title:'绘制协作流程图'},{title:'核对预算'}]}}})
+  expect(reply).toMatchObject({status:'succeeded',assistantReceipt:{kind:'team_tree',preview:{labId:lab.id,nodes:[{title:'多智能体协作汇报'},{title:'整理两条阅读礼仪'},{title:'核对多智能体实验结果'},{title:'撰写汇报提纲'},{title:'绘制协作流程图'},{title:'检查采购金额'}]}}})
   const message=(await s.call('chatMessageDetails',null,{id,messageId:reply.outputMessageId})).value.data.message
-  expect(message.text).toContain(`核对多智能体实验结果：可考虑合成创建者1，其公开能力写有「${capabilityDescription}」`)
+  expect(message.text).toContain(`整理两条阅读礼仪：可向合成创建者1核对能否协助，其公开专长写有「${capabilityDescription}」。`)
+  expect(message.text.indexOf('- 整理两条阅读礼仪')).toBeLessThan(message.text.indexOf('- 核对多智能体实验结果'))
+  expect(message.text).toContain(`核对多智能体实验结果：可考虑合成创建者1，其公开能力写有「${offeredDescription}」`)
   expect(message.text).toContain('撰写汇报提纲：可考虑合成创建者1，其公开能力写有「擅长撰写汇报提纲」')
   expect(message.text).toContain('绘制协作流程图：可考虑合成创建者1，其公开能力写有「绘制协作流程图」')
   expect(message.text).not.toContain('擅长汇报写作')
-  expect(message.text).not.toContain('核对预算：可考虑')
+  expect(message.text).toContain('检查采购金额：当前公开能力资料不足以推荐人选。')
+  expect(message.text).not.toContain('擅长检查采购金额')
   expect(message.text).not.toContain('没有这个任务')
   expect(s.count('team_task_nodes')).toBe(0)
   expect(s.count('assignments')).toBe(0)
+
+  s.db.prepare(`UPDATE chat_contact_profiles SET capability_description='',version=version+1
+    WHERE contact_id=(SELECT id FROM chat_contacts WHERE kind='human' AND owner_id=?)`).run(memberId)
+  const noEvidence = await s.send(id,'我们课题组里，有合适的人可以复核观测图吗？')
+  const noSynthesis = vi.fn<ModelCall>(async()=>modelResult('猜测合成创建者1可以帮忙。'))
+  await new ChatWorker(s.db,s.config,noSynthesis,undefined,Date.now,undefined,async()=>modelResult(JSON.stringify({kind:'read',labDirectory:'capabilities',query:'复核观测图'}))).tick()
+  expect(noSynthesis).not.toHaveBeenCalled()
+  const noEvidenceReply = await s.turn(noEvidence.turn.id)
+  expect(noEvidenceReply).toMatchObject({status:'succeeded',failure:null})
+  expect((await s.call('chatMessageDetails',null,{id,messageId:noEvidenceReply.outputMessageId})).value.data.message.text)
+   .toBe('已查阅的成员还没有发布能力描述。')
  })
 
  it('routes a novel file commission to explicit format confirmation and the existing workbench workflow', async () => {

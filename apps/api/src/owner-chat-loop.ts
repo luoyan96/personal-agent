@@ -120,6 +120,7 @@ function candidateProjection(candidates: TaskCandidate[]) {
 
 type DirectoryRecord = {displayName:string;hasPublishedCapability?:boolean;capabilityDescription?:string|null;isRequester?:boolean}
 type DirectoryPage = {state:'available';labId:string;labName:string;totalCount:number;offset:number;nextOffset:number|null;records:DirectoryRecord[]}
+type DirectoryResult = DirectoryPage | {state:'unavailable'}
 
 function directoryProjection({labId: _id, ...page}: DirectoryPage, records: DirectoryRecord[]) {
   return {...page,records:records.map(record => {
@@ -131,23 +132,23 @@ function directoryProjection({labId: _id, ...page}: DirectoryPage, records: Dire
 
 function directoryFallback(results: OwnerReadResult[], chinese: boolean) {
   // A directory summary cannot stand in for another requested read domain.
-  const first = results[0]
+  const first = results.find(result => result.request.kind === 'read_lab_directory' && result.request.view === 'capabilities') ?? results[0]
   if (!first || first.request.kind !== 'read_lab_directory' || results.some(result => result.request.kind !== 'read_lab_directory')) return
-  const firstPage = first.data as DirectoryPage | {state:'unavailable'}
+  const firstPage = first.data as DirectoryResult
   if (firstPage.state === 'unavailable') return chinese ? '暂时无法读取当前课题组的成员目录。' : 'I couldn’t read the selected lab’s member directory.'
   const {view, query} = first.request
   const {labName, totalCount} = firstPage
   const covered = new Map<number, DirectoryRecord>()
   for (const {request,data} of results) {
     if (request.kind !== 'read_lab_directory' || request.view !== view || request.query !== query) continue
-    const page = data as DirectoryPage | {state:'unavailable'}
+    const page = data as DirectoryResult
     if (page.state === 'available' && page.labId === firstPage.labId) page.records.forEach((record,index) => covered.set(page.offset+index,record))
   }
   const records = [...covered.values()]
   if (view === 'capabilities') {
     const coverage = records.length < totalCount ? (chinese ? `本次只查阅了 ${totalCount} 名成员中的 ${records.length} 名。` :
       `I checked ${records.length} of ${totalCount} members. `) : ''
-    if (records.length && !records.some(record => record.capabilityDescription)) return coverage + (chinese ?
+    if (!records.some(record => record.capabilityDescription)) return coverage + (chinese ?
       '已查阅的成员还没有发布能力描述。' : 'The members I checked haven’t published capability descriptions.')
     return coverage + (chinese ? '这次没能根据已查阅的公开资料核实合适的人选。' : 'I couldn’t verify a suitable match from the published information I checked.')
   }
@@ -394,6 +395,7 @@ export async function runOwnerReadLoop(opts: {
   const taskInventoryRequired = opts.taskSearchScope === 'inventory' ||
     !opts.taskSearchScope && !!opts.requiredTaskRead && (currentWorkInventory.test(currentText) || /(?:我的|我目前|我现在|我还有|目前|当前).{0,12}(?:待办|待执行|未完成)|(?:多少|几[条项个件]).{0,8}(?:待办|任务)/u.test(currentText))
   const suggestedQuery = typeof base.suggestedSearchQuery === 'string' ? normalizedQuery(base.suggestedSearchQuery) : ''
+  const capabilityQuery = (typeof base.suggestedSearchQuery === 'string' ? base.suggestedSearchQuery : currentText).slice(0, 200)
   const routedInventoryQuery = opts.taskSearchScope === 'inventory' ? suggestedQuery : ''
   // Ground a routed keyword filter in the current request before using it as
   // evidence. An arbitrary keyword search cannot establish the whole list.
@@ -430,7 +432,7 @@ export async function runOwnerReadLoop(opts: {
   try {
   if (opts.labDirectory) {
     const request = { kind: 'read_lab_directory' as const, view: opts.labDirectory, ...(opts.labDirectory === 'capabilities' ?
-      {query: typeof base.suggestedSearchQuery === 'string' ? base.suggestedSearchQuery.slice(0, 200) : currentText.slice(0, 200)} : {}) }
+      {query: capabilityQuery} : {}) }
     signal.throwIfAborted(); await opts.authorize(); signal.throwIfAborted()
     errorReason='read_failure'
     const directory = await opts.read(request, ownerReadProgress[request.kind])
@@ -453,6 +455,15 @@ export async function runOwnerReadLoop(opts: {
     signal.throwIfAborted()
     await opts.authorize()
     signal.throwIfAborted()
+    const directory = results.at(-1)
+    if (!taskReadRequired && !opts.memorySearchScope && directory?.request.kind === 'read_lab_directory' &&
+        directory.request.view === 'capabilities' && !directory.request.offset) {
+      const page = directory.data as DirectoryResult
+      if (page.state === 'unavailable' || page.nextOffset === null && page.records.every(record => !record.capabilityDescription)) {
+        const fallback = directoryFallback(results, chinese)
+        if (fallback) return complete(fallback)
+      }
+    }
     const extraRead=results.length>=maxReads
     const mayExtend=results.length<maxPagedReads&&continuesPage(results.at(-1))
     let forceAnswer=finalSynthesis||step===maxCalls-1||extraRead&&!mayExtend
@@ -461,9 +472,14 @@ export async function runOwnerReadLoop(opts: {
       '\nUse only readResults from memory management. If an originalQuote answers the request, copy only its exact relevant wording, with no comments. If the requested words are absent or ambiguous, say they could not be found. Never quote text when originalQuote is null.' :
       '\nUse only the returned saved records. For preferences and habits, use confirmed personal memory. An earlier plan describes what the owner planned at the time of the record. If the records do not answer the question, say so. Do not substitute later chat or recommend a next step.'
     const hasDirectoryRead = results.some(result=>result.request.kind==='read_lab_directory')
+    // A classifier can return a roster for a question about suitability. Give
+    // synthesis one chance to obtain the published evidence without opening
+    // other reads once the ordinary read loop is otherwise complete.
+    const canReadCapabilities = opts.labDirectory === 'roster' && !extraRead && step < maxCalls - 1 &&
+      !results.some(result => result.request.kind === 'read_lab_directory' && result.request.view === 'capabilities')
     const directoryInstructions = hasDirectoryRead ?
-      '\nUse the directory for lab facts. Rows give names and publication status (roster), or published skills and any requester label (capabilities). Explain unpublished descriptions, partial pages and an unavailable lab plainly. Omit field labels, flags and IDs. Recommend only peers with specific matching published skills. Give requested splits as text. Availability and agreement are unknown. Suggestions create no invitations, assignments or tasks.' : ''
-    const protocolSystem=()=>initial.system+'\n'+ownerReadProtocol(initial,forceAnswer)+memoryInstructions+directoryInstructions+(correction&&(!forceAnswer||correction!=='invalid_output')?'\n'+ownerReadCorrections[correction]:'')
+      '\nUse readResults for current lab facts. Rows give names and publication status (roster), or published skills and any requester label (capabilities). For a recommendation, name the matching peer and cite the specific published skill that supports the choice. If the published descriptions give no basis for a match, say so. Explain missing descriptions, partial pages and an unavailable lab plainly. Never infer skills from a name or publication status. Omit field labels, flags and IDs. Availability and agreement are unknown. Give suggestions in text; no invitations, assignments or tasks are created.' : ''
+    const protocolSystem=()=>initial.system+'\n'+ownerReadProtocol(initial,forceAnswer,canReadCapabilities)+memoryInstructions+directoryInstructions+(correction&&(!forceAnswer||correction!=='invalid_output')?'\n'+ownerReadCorrections[correction]:'')
     let system=protocolSystem()
     const renderPrompt=()=>JSON.stringify({...base,...(results.length?{readResults:readProjection(results,selected)}:{})})
     let prompt=renderPrompt()
@@ -510,6 +526,8 @@ export async function runOwnerReadLoop(opts: {
     const {result}=answered
     const parsed=parseOutput(result.text)
     const output=result.finishReason==='tool-calls'&&(!nativeRead||parsed?.kind!=='read')?null:parsed
+    const upgradeRequest = output?.kind === 'read' && output.request.kind === 'read_lab_directory' &&
+      output.request.view === 'capabilities' && output.request.offset === undefined && canReadCapabilities ? output.request : undefined
     const answer=output&&output.kind!=='read'?output.answer.trim():null
     const directoryText = hasDirectoryRead && parsed?.kind !== 'read' ? (answer ?? result.text).normalize('NFKC') : ''
     const leaksDirectoryFields = directoryProtocolField.test(directoryText) || directoryProtocolValue.test(directoryText)
@@ -528,7 +546,7 @@ export async function runOwnerReadLoop(opts: {
       return complete(inventoryAnswer ?? approximateTaskAnswer(results) ?? answer)
     }
     if (opts.memorySearchScope) return complete(memoryFallback())
-    if (hasDirectoryRead && !taskReadRequired && (leaksDirectoryFields || forceAnswer)) {
+    if (hasDirectoryRead && !taskReadRequired && !upgradeRequest && (leaksDirectoryFields || forceAnswer)) {
       const fallback = directoryFallback(results, chinese)
       if (fallback) return complete(fallback)
     }
@@ -537,7 +555,7 @@ export async function runOwnerReadLoop(opts: {
     const originalRequest=parsed?.kind==='read'?parsed.request:null
     // The server can supply a small semantic candidate page on the first
     // specific search, saving a second tool declaration and model round.
-    let request = originalRequest
+    let request = upgradeRequest ? {...upgradeRequest, query: upgradeRequest.query || capabilityQuery} : originalRequest
     if (originalRequest?.kind === 'search_tasks') {
       const { scope, participation, ...search } = originalRequest
       const filter = opts.taskSearchScope === 'inventory' ? taskSearchFilter : {
@@ -592,7 +610,7 @@ export async function runOwnerReadLoop(opts: {
       corrected=true
       continue
     }
-    if(forceAnswer)return incomplete('read_limit')
+    if(forceAnswer&&!upgradeRequest)return incomplete('read_limit')
     if(!request||key===null)return incomplete('invalid_output')
     if(extraRead&&!continuesPage(results.at(-1),request)){
       finalSynthesis=true
@@ -603,6 +621,7 @@ export async function runOwnerReadLoop(opts: {
     errorReason='read_failure'
     const value=await opts.read(request,ownerReadProgress[request.kind])
     results.push(value)
+    if (upgradeRequest) finalSynthesis = !taskReadRequired && !opts.memorySearchScope && !continuesPage(value)
     if(opts.taskSearchScope==='specific'&&request.kind==='search_tasks'){
       const candidates=taskSelectionCandidates(value)
       if(candidates.length){
