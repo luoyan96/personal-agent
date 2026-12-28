@@ -17,6 +17,7 @@ import {extendContinuous,startContinuous} from '../src/continuous-chat.js'
 import {arxivRecommendationRequest, parseArxivRecommendations, type ArxivSearch} from '../src/arxiv-recommendations.js'
 import type {ModelCall,ModelInput,ModelResult} from '../src/execution-worker.js'
 import {ownerReadProtocolOverhead} from '../src/owner-chat-loop.js'
+import {ownerReadSchemaOverhead} from '../src/owner-chat-protocol.js'
 import {DatabaseSync} from 'node:sqlite'
 import {ChatService} from '../src/chat.js'
 import {serviceFor} from '../src/execution-worker.js'
@@ -407,14 +408,18 @@ describe('semantic owner routing', {timeout: 20000}, () => {
   expect(metadata.modelInputDiagnostic.budgetMaxTokens).toBe(15680)
  })
 
- it('keeps a classified specific task lookup scoped after an empty search', async()=>{
+ it.each(['specific','omitted'] as const)('keeps a %s task lookup scoped after an empty search', async scope=>{
   const s=await setup({ownerPrompt:true,desktopFiles:true})
   expect((await s.call('createPersonalTodo',{title:'UNRELATED_ACTIVE_TASK_CANARY'})).status).toBe(201)
   const sent=await s.send('查一下「短视频插件」这个任务详情')
   const route:ModelCall=async input=>{
    expect(input.system).toContain('taskSearchScope')
-   return result(JSON.stringify({kind:'read',query:'短视频插件',taskSearchScope:'specific'}))
+   return result(JSON.stringify({kind:'read',query:'短视频插件',
+    ...(scope==='specific'?{taskSearchScope:'specific'}:{taskDomain:'personal',taskParticipation:'mine'}),
+   }))
   }
+  const scopedRead={kind:'search_tasks',query:'短视频插件',recall:true,
+   ...(scope==='omitted'?{scope:'personal',participation:'mine'}:{})}
   let calls=0
   const answer='没有查到短视频插件任务的记录。'
   const model:ModelCall=async input=>{
@@ -428,7 +433,7 @@ describe('semantic owner routing', {timeout: 20000}, () => {
     expect(prompt.candidateTitles).toEqual([[0,'UNRELATED_ACTIVE_TASK_CANARY']])
     return result('[]')
    }
-   expect(prompt.readResults).toEqual([{request:{kind:'search_tasks',query:'短视频插件',recall:true},data:expect.objectContaining({
+   expect(prompt.readResults).toEqual([{request:scopedRead,data:expect.objectContaining({
     state:'available',semanticSelection:'evaluated',semanticCandidates:[]
    })}])
    expect(input.ownerReadSchema).toBeUndefined()
@@ -440,8 +445,45 @@ describe('semantic owner routing', {timeout: 20000}, () => {
   expect(await s.progress(sent.turn.id)).toMatchObject({phase:'final',text:answer})
   const stored=JSON.parse(String(s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(sent.turn.id)!.request_json))
   expect(stored.ownerSemanticRouteDiagnostic).toMatchObject({taskSearchScope:'specific'})
-  expect(stored.ownerReadReceipts).toEqual([expect.objectContaining({request:{kind:'search_tasks',query:'短视频插件',recall:true},
+  expect(stored.ownerReadReceipts).toEqual([expect.objectContaining({request:scopedRead,
    sources:[expect.objectContaining({kind:'personal_task',projection:'task_candidate_v1'})]})])
+  expect(stored.modelOutputDiagnostic.ownerReadOutcome).toEqual({status:'answered',reads:1})
+ })
+
+ it('publishes the authorized actionable inventory when forced synthesis repeats the tool call', async()=>{
+  const s=await setup({ownerPrompt:true,desktopFiles:true})
+  const owned=await s.call('createPersonalTodo',{title:'核对合成实验记录'})
+  expect(owned.status).toBe(201)
+  expect((await s.call('createPersonalTodo',{title:'FOREIGN_ACTIONABLE_CANARY'},undefined,1)).status).toBe(201)
+  const sent=await s.send('我目前有什么需要执行的任务')
+  const storedRequest=()=>JSON.parse(String(s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(sent.turn.id)!.request_json))
+  const budget=storedRequest().budget.maxTokens
+  const classify:ModelCall=async()=>result('{"kind":"read","query":"需要执行的任务","taskDomain":"all","taskParticipation":"actionable"}')
+  const read={kind:'search_tasks',query:'',scope:'all',participation:'actionable'}
+  const duplicate=JSON.stringify({kind:'read',request:read})
+  const model=vi.fn<ModelCall>(async input=>{
+   const prompt=JSON.parse(input.prompt)
+   expect(prompt.taskSearchScope).toBeUndefined()
+   if(model.mock.calls.length===1){
+    expect(input.ownerReadSchema).toBeDefined()
+    const inputTokens=budget-300-chatInputTokenBound(input.system,input.prompt)-ownerReadSchemaOverhead
+    expect(inputTokens).toBeGreaterThan(0)
+    return result(duplicate,{finishReason:'tool-calls',inputTokens})
+   }
+   expect(input.ownerReadSchema).toBeUndefined()
+   expect(prompt.readResults).toHaveLength(1)
+   expect(prompt.readResults[0].data.records).toMatchObject([{id:owned.value.data.id}])
+   expect(input.prompt).not.toContain('FOREIGN_ACTIONABLE_CANARY')
+   return result(duplicate,{finishReason:'tool-calls'})
+  })
+  expect(await new ChatWorker(s.db,s.config,model,undefined,()=>Date.now()+10000,undefined,classify).tick()).toBe(true)
+  expect(model).toHaveBeenCalledTimes(2)
+  expect(await s.turn(sent.turn.id)).toMatchObject({status:'succeeded',failure:null,outputMessageId:expect.any(String)})
+  expect(await s.progress(sent.turn.id)).toMatchObject({phase:'final',text:expect.stringContaining('核对合成实验记录')})
+  const stored=storedRequest()
+  expect(stored.ownerReadReceipts).toEqual([expect.objectContaining({
+   request:read,taskPageVersion:1,sources:[expect.objectContaining({id:owned.value.data.id,kind:'personal_task'})],
+  })])
   expect(stored.modelOutputDiagnostic.ownerReadOutcome).toEqual({status:'answered',reads:1})
  })
 
@@ -466,7 +508,7 @@ describe('semantic owner routing', {timeout: 20000}, () => {
    if(++calls===1){
     expect(input.ownerReadSchema).toBeDefined()
     expect(input.system).toContain('For current personal work (including awaiting review), use query=""')
-    expect(input.system).toContain('even if suggestedSearchQuery contains a task-status phrase')
+    expect(input.system).toContain('even if suggestedSearchQuery has a status phrase')
     expect(JSON.parse(input.prompt).suggestedSearchQuery).toBe('待执行任务')
     if(lockStage==='before_read')lock()
     return result(JSON.stringify({kind:'read',request:{kind:'search_tasks',query:''}}),{finishReason:'tool-calls'})

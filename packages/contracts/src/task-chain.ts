@@ -1,4 +1,4 @@
-import { TeamTreePreview } from './team-task-tree.js'
+import { TeamHandoffOptions, TeamTreePreview } from './team-task-tree.js'
 import { z } from 'zod'
 import { Id, Instant, Text, Title, Version, ErrorResponse, errorStatus, data } from './models.js'
 import { TaskProgressEntry } from './task-progress.js'
@@ -132,6 +132,7 @@ export type TaskChainIndex = z.infer<typeof TaskChainIndex>
 export const TaskChainDetail = TaskChainIndex.extend({
   route: TaskChainRoute,
   teamDraft: TeamTreePreview.optional(),
+  teamHandoff: TeamHandoffOptions.optional(),
   assistantSteps: z.array(z.strictObject({
     id: Id,
     title: Title,
@@ -152,6 +153,7 @@ const taskChainDetailQuery = z.strictObject({
   taskScope: TaskChainScope.optional(),
   view: z.literal('chain').optional(),
   prepareTeamDraft: z.literal('1').optional(),
+  teamDraftMode: z.literal('handoff').optional(),
   beforeSeq: z.number().int().positive().optional(),
   limit: z.number().int().min(1).max(200).default(200),
   teamHistory: z.literal('v2').optional(),
@@ -160,6 +162,7 @@ const taskChainDetailQuery = z.strictObject({
     return !rest.length && Instant.safeParse(at).success && Id.safeParse(id).success
   }).optional(),
 }).refine(query => !query.prepareTeamDraft || query.taskScope === 'personal' && query.view === 'chain')
+  .refine(query => !query.teamDraftMode || query.prepareTeamDraft === '1')
   .refine(query => (!query.beforePoint || ((query.teamHistory === 'v2' || query.view === 'chain') && query.taskScope !== 'personal')) && !(query.beforePoint && query.beforeSeq))
 export type TaskChainDetailQuery = z.input<typeof taskChainDetailQuery>
 
@@ -186,7 +189,7 @@ export const taskChainRoutes = {
     access: 'session',
     implemented: true,
     idempotent: false,
-    rule: 'Current session and current source authority. With taskScope, id identifies a task and history defaults to that task. With view=chain, eligible team tasks include the original plan and visible tasks under the same team project, with nodesTruncated if additional project tasks are available. Points are paged newest first and returned in ascending order. Team plan title and goal are plan-owner-only; task ACL filters nodes, edges, points and referenced content before pagination. For teamHistory=v2 or team view=chain, authoritative progress, actions, proposals, submissions and decisions share a stable beforePoint cursor. Progress remains restricted to current full-access participants. Personal goals and results are hidden for summary-only participation, and owner-authorized assistant steps may appear with personal view=chain. With taskScope=personal and view=chain, prepareTeamDraft=1 may return a signed title-only team-tree draft requiring explicit confirmation. Missing visibility is NOT_FOUND.',
+    rule: 'Current session and current source authority. With taskScope, id identifies a task and history defaults to that task. With view=chain, eligible team tasks include the original plan and visible tasks under the same team project, with nodesTruncated if additional project tasks are available. Points are paged newest first and returned in ascending order. Team plan title and goal are plan-owner-only; task ACL filters nodes, edges, points and referenced content before pagination. For teamHistory=v2 or team view=chain, authoritative progress, actions, proposals, submissions and decisions share a stable beforePoint cursor. Progress remains restricted to current full-access participants. Personal goals and results are hidden for summary-only participation, and owner-authorized assistant steps may appear with personal view=chain. With taskScope=personal and view=chain, prepareTeamDraft=1 may return a signed title-only team-tree draft requiring explicit confirmation. Opt-in teamDraftMode=handoff includes current lab members and step suggestions based on published capability matches. Missing visibility is NOT_FOUND.',
     request: z.strictObject({ params: taskChainParams, query: taskChainDetailQuery, headers: empty, body: z.null() }),
     response: data(TaskChainDetail),
     errors: ErrorResponse,

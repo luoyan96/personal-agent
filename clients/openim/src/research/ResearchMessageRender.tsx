@@ -64,7 +64,7 @@ export default function ResearchMessageRender({
   onReplyAgent,
   onDetails,
 }: IMessageItemProps) {
-  const history = useContext(AgentProgressHistory);
+  const { messageIds, latestOwnId, handoff: pendingHandoff } = useContext(AgentProgressHistory);
   const imID = useConversationStore((s) => s.currentConversation?.conversationID);
   const manager = useResearchStore((s) => s.actor?.isLabManager || false);
   const actorGeneration = useResearchStore((s) => s.generation);
@@ -141,9 +141,9 @@ export default function ResearchMessageRender({
     if (session?.user?.userID === message.sendID) return "owner";
   });
   const ownAssistantMessage = ownAssistantSide === "assistant";
-  const handoff = ownAssistantSide && pointer && history.handoff?.generation === actorGeneration &&
-    history.handoff.imID === imID && history.handoff.conversationId === pointer.conversationId
-    ? history.handoff : undefined;
+  const handoff = ownAssistantSide && pointer && pendingHandoff?.generation === actorGeneration &&
+    pendingHandoff.imID === imID && pendingHandoff.conversationId === pointer.conversationId
+    ? pendingHandoff : undefined;
   const acknowledgedInput = handoff && ownAssistantSide === "owner" && pointer
     ? handoff.inputs.get(pointer.messageId)?.receipt?.message : undefined;
   const finalReply = handoff && ownAssistantMessage && pointer
@@ -239,11 +239,11 @@ export default function ResearchMessageRender({
       currentTurn &&
       (isPendingAgentReply(currentTurn.status) ||
         (read.data.fact.origin === "human" &&
-          read.data.fact.id === history.latestOwnId &&
+          read.data.fact.id === latestOwnId &&
           currentTurn.outputMessageId &&
           (ownAssistantSide === "owner"
-            ? recentUnseenReply(currentTurn, history.messageIds)
-            : !history.messageIds.has(currentTurn.outputMessageId))))
+            ? recentUnseenReply(currentTurn, messageIds)
+            : !messageIds.has(currentTurn.outputMessageId))))
     )
       registerAgentProgress(
         actorGeneration,
@@ -266,7 +266,8 @@ export default function ResearchMessageRender({
     currentTurn?.status,
     currentTurn?.outputMessageId,
     ownAssistantSide,
-    history,
+    latestOwnId,
+    messageIds,
   ]);
   const source = read.data?.details?.replyTo;
   const sourceCoordinator = useResearchStore((state) =>

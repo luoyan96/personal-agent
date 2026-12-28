@@ -186,3 +186,50 @@ it.each(['', '取消吧。'])('keeps separately quoted text steps independent of
   if(!suffix)expect(turn).toMatchObject({status:'succeeded',assistantReceipt:{kind:'work_task'}})
   expect(a.db.prepare('SELECT count(*) n FROM assistant_project_commitments').get()!.n).toBe(suffix?0:2)
 })
+
+it.each(['matching','conflicting','invented'] as const)('validates %s repeated evidence in a two-step project envelope',async mode=>{
+  const a=await setupAssistantProject(headers)
+  const instruction='由你全程负责，分两步按顺序自己完成'
+  const outcome='先整理两条现场阅读礼仪，再把这两条写成一则八十字左右的群通知'
+  const request=`这回的读书会通知${instruction}，做完给我验收。${outcome}。只给文字，不用生成文件。`
+  const sent=await a.send(request)
+  const nested=mode==='invented'?`${request}额外委托未发送给你的安排。`:request
+  const project={title:'读书会通知',goal:outcome,dueAt:null,timeZone:'Asia/Shanghai',authorizationEvidence:nested,sourceMessageIds:[sent.message.id],
+    commitments:['整理两条现场阅读礼仪','写成八十字左右的群通知'].map(title=>({title,kind:'agent',contactId:null,instructions:title,acceptanceCriteria:'核对文字说明',dueAt:null}))}
+  const first=JSON.stringify({kind:'project',requiredCapability:'text',authorizationEvidence:mode==='conflicting'?`${request}另一条指令。`:nested,
+    mandate:{kind:'continuing_ownership',instruction,outcome},project})
+  const reply=`${first.slice(0,-1)},"project":${JSON.stringify({...project,coordinatorFallbackReason:'用户明确要求个人助理执行'})}}`
+  const classify=async()=>result(JSON.stringify({kind:'collaborate',evidence:request}))
+  await new ChatWorker(a.db,a.config,async()=>result(reply),undefined,Date.now,undefined,classify).tick()
+  const turn=(await a.call('chatTurn',null,{id:sent.turn.id})).value.data
+  if(mode==='matching')expect(turn).toMatchObject({status:'succeeded',assistantReceipt:{kind:'work_task'}})
+  else expect(turn).toMatchObject({status:'failed',failure:'INVALID_MODEL_OUTPUT',outputMessageId:null})
+  expect(a.db.prepare('SELECT count(*) n FROM assistant_project_commitments').get()!.n).toBe(mode==='matching'?2:0)
+})
+
+it('accepts either outer coordinator explanation spelling and repeated evidence without loosening the project envelope',async()=>{
+  const a=await setupAssistantProject(headers)
+  const instruction='由你全程负责并按顺序执行'
+  const outcome='先整理读书会礼仪，再写一则群通知'
+  const request=`本次${instruction}。${outcome}。完成后给我验收，只给文字。`
+  const reason='用户明确要求个人助理执行两个步骤'
+  const expectedCount=()=>a.db.prepare('SELECT count(*) n FROM assistant_project_commitments').get()!.n
+  for(const variant of ['conflicting reason','unlisted field','compatible','compatible qualified'] as const){
+    const sent=await a.send(request)
+    const project={title:'读书会通知',goal:outcome,dueAt:null,timeZone:'Asia/Shanghai',authorizationEvidence:request,sourceMessageIds:[sent.message.id],
+      ...(variant==='conflicting reason'?{coordinatorFallbackReason:'不同的项目说明'}:{}),
+      commitments:['整理读书会礼仪','写一则群通知'].map(title=>({title,kind:'agent',contactId:null,instructions:title,acceptanceCriteria:'核对文字交付',dueAt:null}))}
+    const reasonProperty=variant==='compatible qualified'?'project.coordinatorFallbackReason':'coordinatorFallbackReason'
+    const answer={kind:'project',requiredCapability:'text',authorizationEvidence:request,[reasonProperty]:reason,
+      mandate:{kind:'continuing_ownership',instruction,outcome},project,...(variant==='unlisted field'?{actions:[]}:{} )}
+    const classify=async()=>result(JSON.stringify({kind:'collaborate',evidence:request,agentIds:[a.specialist.id]}))
+    await new ChatWorker(a.db,a.config,async input=>{
+      expect(JSON.parse(input.prompt).localSpecialists).toContainEqual(expect.objectContaining({id:a.specialist.id}))
+      return result(JSON.stringify(answer))
+    },undefined,Date.now,undefined,classify).tick()
+    const turn=(await a.call('chatTurn',null,{id:sent.turn.id})).value.data
+    if(variant.startsWith('compatible'))expect(turn).toMatchObject({status:'succeeded',assistantReceipt:{kind:'work_task'}})
+    else expect(turn).toMatchObject({status:'failed',failure:'INVALID_MODEL_OUTPUT',outputMessageId:null})
+    expect(expectedCount()).toBe(variant==='compatible qualified'?4:variant==='compatible'?2:0)
+  }
+})

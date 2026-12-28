@@ -21,7 +21,7 @@ const flatten = node => Array.isArray(node) ? node.flatMap(flatten) : node && ty
 async function fixture(name) {
   const code = await readFile(new URL(`../src/research/${name}.tsx`, import.meta.url), "utf8");
   let states = [], refs = [], effects = [], scheduled = [], stateIndex = 0, refIndex = 0, effectIndex = 0;
-  let currentActor = actor(), generation = 1, scope = "session";
+  let currentActor = actor(), generation = 1, scope = "session", lookupData, runLookup;
   const calls = [], pending = [];
   const jsx = (type, props) => ({ type, props });
   const store = Object.assign(selector => selector({ actor: currentActor }), { getState: () => ({ actor: currentActor }) });
@@ -37,11 +37,18 @@ async function fixture(name) {
       },
     },
     "react/jsx-runtime": { jsx, jsxs: jsx },
+    "react-router-dom": { Link: "Link" },
     antd: { Button: "Button", Alert: "Alert", Input: { TextArea: "TextArea" } },
     "./api": { researchApi: (...args) => { calls.push(args); return new Promise((resolve, reject) => pending.push({ resolve, reject })); } },
     "./store": { useResearchStore: store },
     "./team-task-tree": { teamNodeLabel: { direction: "方向", project: "项目", task: "任务" } },
-    "./TeamTreePreviewCard": { TeamTreePreviewCard: "TeamTreePreviewCard" },
+    "./TeamTreePreviewCard": { TeamTreePreviewCard: "TeamTreePreviewCard", teamTreeSavedLabel: () => "已保存草稿" },
+    "./TaskChainHandoff": { TaskChainHandoff: "TaskChainHandoff" },
+    "./useResearchRead": { useResearchRead: (reader, _key, enabled) => {
+      runLookup = enabled ? reader : undefined;
+      return { data: enabled && lookupData };
+    } },
+    "./workbench-links": { workbenchChainTaskPath: id => `/workbench?task=${id}` },
     "./usePersonalOperation": { usePersonalOperation: (active, panel) => ({
       scope: `${scope}:${generation}:${panel}:${active}`, generation,
       capture() { const snapshot = [scope, generation, currentActor]; return { isCurrent: () => active && snapshot[0] === scope && snapshot[1] === generation && snapshot[2] === currentActor }; },
@@ -54,6 +61,8 @@ async function fixture(name) {
   const draw = props => { stateIndex = 0; refIndex = 0; effectIndex = 0; return flatten(module.exports[name](props)); };
   const render = props => { const result = draw(props); if (!scheduled.length) return result; for (const effect of scheduled.splice(0)) effect(); return draw(props); };
   return { calls, pending, render, exports: module.exports,
+    lookup() { return runLookup?.(new AbortController().signal); },
+    readResult(value) { lookupData = value; },
     switchLab(labId) { currentActor = actor(labId); generation++; },
     remount() { for (const effect of effects) effect.cleanup?.(); states = []; refs = []; effects = []; scheduled = []; scope += ":next"; },
   };
@@ -126,4 +135,32 @@ test("cancelling a chat preview sends no mutation and a different lab cannot con
   ui.switchLab("lab-2");
   assert.equal(button(ui.render(props), "确认添加草稿"), undefined);
   assert.ok(ui.render(props).some(node => node.type === "Alert" && node.props.type === "warning"));
+});
+
+test("a reopened chat handoff shows authorized receipt links instead of offering dispatch again", async () => {
+  const ui = await fixture("ChatTeamTreePreview");
+  const props = { preview: {
+    ...preview,
+    token: `${Buffer.from(JSON.stringify({ handoff: { turnId: "turn-1" } })).toString("base64url")}.synthetic`,
+    nodes: [{ kind: "project", title: "样本项目", parent: null, existingId: null },
+      { kind: "task", title: "核对样本", parent: 0, existingId: null }],
+  } };
+  let view = ui.render(props);
+  assert.equal(view.find(node => node.type === "TeamTreePreviewCard").props.checking, true);
+  const pending = ui.lookup();
+  assert.equal(ui.calls[0][0], "prepareTeamTaskHandoff");
+  assert.deepEqual(ui.calls[0][1].body, { preview: props.preview, receiptOnly: true });
+  const result = { data: { receipt: { kind: "tasks", tasks: [{ id: "confirmed-task", stepIndex: 0 }] } } };
+  ui.pending[0].resolve(result);
+  await pending;
+  ui.readResult(result);
+  view = ui.render(props);
+  assert.equal(view.some(node => node.type === "TeamTreePreviewCard"), false);
+  const description = view.find(node => node.type === "Alert").props.description;
+  assert.deepEqual(flatten(description).find(node => node.type === "Link").props,
+    { className: "task-chain-link", to: "/workbench?task=confirmed-task", children: "核对样本" });
+  ui.switchLab("other-lab");
+  assert.equal(ui.render(props).some(node => node.props?.description), false);
+  assert.equal(ui.lookup(), undefined);
+  assert.equal(ui.calls.length, 1);
 });

@@ -1,5 +1,5 @@
 import { PERSONAL_ASSISTANT_PROMPTS } from './generated/personal-assistant-prompts.js'
-import { AssistantMemory, AssistantTopicWithEntries, type AgentTurn, type AgentTurnActivity, type ResearchCitation } from '@research-agent-platform/contracts'
+import { AssistantMemory, AssistantTopicWithEntries, type AgentTurn, type AgentTurnActivity, type ResearchCitation, type TaskStatus } from '@research-agent-platform/contracts'
 import { z } from 'zod'
 import type { ChatService, TurnInput } from './chat.js'
 import { hash } from './auth.js'
@@ -16,6 +16,7 @@ import { priorityReview } from './personal-priority.js'
 import { listTaskChains, readTaskChain } from './task-chain-read.js'
 import { ResearchLibraryService } from './research-library.js'
 import { interleaveCandidates, spreadByRecency } from './retrieval-candidates.js'
+import { assistantLabDirectory } from './assistant-lab-directory.js'
 
 const query = z.string().trim().max(200)
 const id = z.string().trim().min(1).max(128)
@@ -28,8 +29,10 @@ const memoryScope = z.enum(['relationship', 'open_thread'])
 export type RelationshipReadScope = z.infer<typeof memoryScope>
 const memoryRead = z.strictObject({ kind: z.literal('search_memories'), query, ids: z.array(id).min(1).max(8).optional(),
   offset: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(), memoryScope: memoryScope.optional(), exact: z.literal(true).optional() })
+export const LabDirectoryView = z.enum(['roster', 'capabilities'])
 export const OwnerReadRequest = z.discriminatedUnion('kind', [
   memoryRead,
+  z.strictObject({ kind: z.literal('read_lab_directory'), view: LabDirectoryView, query: query.optional(), offset: z.number().int().nonnegative().max(500).optional() }),
   z.strictObject({ kind: z.literal('search_topics'), query }),
   z.strictObject({ kind: z.literal('search_history'), query, offset: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional() }),
   z.strictObject({ kind: z.literal('search_library'), query, offset: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional() }),
@@ -52,6 +55,7 @@ export const ownerReadProgress: Record<OwnerReadRequest['kind'], AgentTurnActivi
   search_memories: 'memory', search_topics: 'topics', read_topic: 'topics',
   search_history: 'history', search_tasks: 'tasks', read_task: 'tasks',
   search_library: 'memory',
+  read_lab_directory: 'tasks',
   read_plan: 'tasks', search_task_chains: 'tasks', read_task_chain: 'tasks',
   read_deliveries: 'delivery',
 }
@@ -447,6 +451,10 @@ const teamTaskStatus = {
   changes_requested: '未完成，等待修改', completed: '已完成', cancelled: '已取消',
 }
 
+export function teamTaskStatusMeaning(status: TaskStatus, claimable = false) {
+  return claimable && (status === 'awaiting_acceptance' || status === 'unassigned') ? '开放认领，尚未分配' : teamTaskStatus[status]
+}
+
 function taskStatusMeaning(record: object) {
   if (!('scope' in record) || !('status' in record)) return record
   if (record.scope === 'personal') {
@@ -455,7 +463,7 @@ function taskStatusMeaning(record: object) {
     return { ...record, statusMeaning: activeTodo ? '本人未完成的待办，等待执行，仍在待执行清单中。' : personalTaskStatus[status], ...(activeTodo ? { pendingExecution: true } : {}) }
   }
   const waiting = 'dependenciesReady' in record && record.dependenciesReady === false && record.status === 'ready'
-  return record.scope === 'lab' ? { ...record, statusMeaning: waiting ? '已分配，前置事项尚未满足' : teamTaskStatus[record.status as keyof typeof teamTaskStatus] } : record
+  return record.scope === 'lab' ? { ...record, statusMeaning: waiting ? '已分配，前置事项尚未满足' : teamTaskStatusMeaning(record.status as TaskStatus) } : record
 }
 
 function labTask(s: ChatService, id: string, detail = false, search = false, mine?: boolean, includeReadiness = false) {
@@ -725,9 +733,25 @@ function deliveries(s: ChatService, taskId: string, scope: 'personal' | 'lab'): 
   return one({ taskId, taskVersion: task.version, limited: rows.length > records.length, deliveries: results }, source('lab_task', task), ...records.map(delivery => source('deliverable', delivery)), ...artifactSources)
 }
 
+function labDirectory(s: ChatService, request: Extract<OwnerReadRequest, {kind:'read_lab_directory'}>): ReadData {
+  const directory = assistantLabDirectory(s.db, s.c.labId, s.c.actor.id, request.view === 'capabilities' ? request.query : '')
+  if (!directory) return unavailable()
+  const { labId, labName, members } = directory
+  const offset = request.offset ?? 0
+  const records = fitRecords(members.slice(offset, offset + (request.view === 'roster' ? 40 : 12)).map(member => ({ displayName: member.displayName,
+    ...(request.view === 'capabilities' ? { capabilityDescription: clip(member.capabilityDescription, 240), isRequester: member.id === s.c.actor.id } :
+      { hasPublishedCapability: member.capabilityDescription !== null }) })), 3400, 40)
+  return {
+    data: { state: 'available', labId, labName, totalCount: members.length, offset,
+      nextOffset: offset + records.length < members.length ? offset + records.length : null, records },
+    sources: members.slice(offset,offset + records.length).map(member => source('lab_member', member)),
+  }
+}
+
 function read(s: ChatService, turn: AgentTurn, input: TurnInput, request: OwnerReadRequest): ReadData {
   switch (request.kind) {
     case 'search_memories': return memories(s, turn.agentContactId, request)
+    case 'read_lab_directory': return labDirectory(s, request)
     case 'search_topics': return topics(s, turn.agentContactId, request.query)
     case 'search_history': return history(s, turn, input, request.query, request.offset)
     case 'search_library': return librarySearch(s, turn, request.query, request.offset)
@@ -783,7 +807,8 @@ export function ownerPreviousReadScope(s: ChatService, group: { id:string; kind:
     ...(receipt.request.kind==='search_memories'&&receipt.request.memoryScope?{memoryScope:receipt.request.memoryScope}:{}),
     ...(receipt.request.kind === 'search_tasks' && receipt.request.scope ? { taskDomain: receipt.request.scope } : {}),
     ...(receipt.request.kind === 'search_tasks' && receipt.request.participation ? { taskParticipation: receipt.request.participation } : {}),
-    ids:receipt.sources.filter(source=>source.projection!=='task_candidate_v1'&&source.projection!=='task_candidate_v2').map(source=>source.id).slice(0,8),
+    ...(receipt.request.kind === 'read_lab_directory' ? { labDirectory: receipt.request.view, ids: [] } :
+      { ids:receipt.sources.filter(source=>source.projection!=='task_candidate_v1'&&source.projection!=='task_candidate_v2').map(source=>source.id).slice(0,8) }),
   }))
 }
 

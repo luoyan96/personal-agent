@@ -8780,6 +8780,41 @@
         }
       }
     },
+    "prepareTeamTaskHandoff": {
+      "contractVersion": "0.75.0",
+      "synthetic": true,
+      "method": "POST",
+      "path": "/api/v1/labs/{id}/team-task-tree/handoff-options",
+      "stage": "B2a",
+      "status": 200,
+      "request": {
+        "params": {
+          "id": "synthetic"
+        },
+        "query": {},
+        "headers": {},
+        "body": {
+          "preview": {
+            "labId": "synthetic",
+            "labName": "synthetic",
+            "nodes": [
+              {
+                "kind": "direction",
+                "title": "synthetic",
+                "parent": null,
+                "existingId": null
+              }
+            ],
+            "token": "synthetic"
+          }
+        }
+      },
+      "response": {
+        "data": {
+          "receipt": null
+        }
+      }
+    },
     "confirmTeamTaskTree": {
       "contractVersion": "0.75.0",
       "synthetic": true,

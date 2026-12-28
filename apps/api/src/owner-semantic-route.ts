@@ -11,18 +11,19 @@ import { topicReference } from './topic-context.js'
 import { chatInputTokenBound } from './chat-model-input.js'
 import { PERSONAL_ASSISTANT_PROMPTS } from './generated/personal-assistant-prompts.js'
 import { ownerContinuationCandidates } from './assistant-continuation.js'
-import { OwnerTaskDomain, OwnerTaskParticipation, ownerPreviousReadScope, relationshipRecallLabels } from './owner-chat-reads.js'
-import { wantsOwnerTaskRead } from './owner-chat-loop.js'
+import { LabDirectoryView, OwnerTaskDomain, OwnerTaskParticipation, ownerPreviousReadScope, relationshipRecallLabels } from './owner-chat-reads.js'
+import { quotedOwnerTaskQuery, wantsOwnerTaskRead } from './owner-chat-loop.js'
 import { unquotedOwnerText } from './assistant-workbench-intent.js'
 import type { ModelInput, ModelResult } from './execution-worker.js'
 import { parseModelJson } from './model-json.js'
 
 const Route = z.strictObject({
-  kind: z.enum(['chat', 'read', 'library', 'todo', 'tree', 'file', 'continue', 'stop', 'collaborate', 'sticker']),
+  kind: z.enum(['chat', 'read', 'library', 'todo', 'tree', 'handoff', 'file', 'continue', 'stop', 'collaborate', 'sticker']),
   query: z.string().trim().max(500).optional(),
   taskSearchScope: z.enum(['specific', 'inventory', 'mixed']).optional(),
   taskDomain: OwnerTaskDomain.optional(),
   taskParticipation: OwnerTaskParticipation.optional(),
+  labDirectory: LabDirectoryView.optional(),
   memorySearchScope: z.enum(['relationship', 'open_thread']).optional(),
   quoteInstructionEvidence: z.string().trim().min(1).max(500).optional(),
   // Older classifiers may still emit this field. The worker derives it from the owner instruction.
@@ -80,7 +81,19 @@ export function ownerReadScopeFingerprint(scope: ReturnType<typeof ownerPrevious
 export function resolveOwnerReadIntent(route: OwnerSemanticRoute | undefined, current: string, hasAuthorizedFile = false) {
   if (!route) return wantsOwnerTaskRead(current)
   const unavailableFile = route.fileUsage === 'read' && !hasAuthorizedFile
-  if (route.kind === 'read' && route.memorySearchScope && !route.taskSearchScope) return false
+  // A directory query can name a skill or prospective work. A stray specific
+  // task scope in that case does not require a second read for stored tasks.
+  if (route.kind === 'read' && route.labDirectory && route.taskSearchScope === 'specific' &&
+      !route.taskParticipation && !wantsOwnerTaskRead(current)) {
+    delete route.taskSearchScope
+    delete route.taskDomain
+    delete route.taskParticipation
+    return false
+  }
+  const scopedTaskRead = route.kind === 'read' && !!(route.taskDomain || route.taskParticipation)
+  if (scopedTaskRead && !route.taskSearchScope && route.query && quotedOwnerTaskQuery(current, route.query))
+    route.taskSearchScope = 'specific'
+  if (route.kind === 'read' && (route.memorySearchScope || route.labDirectory) && !route.taskSearchScope && !scopedTaskRead) return false
   if (route.kind === 'todo' && route.evidence) {
     const evidence = unquotedOwnerText(route.evidence)
     if (!evidence || !unquotedOwnerText(current).includes(evidence)) {
@@ -90,7 +103,7 @@ export function resolveOwnerReadIntent(route: OwnerSemanticRoute | undefined, cu
   }
   if (route.kind === 'chat' && route.usePreviousReadScope) route.kind = 'read'
   if (route.kind === 'file' && route.fileUsage === 'read') route.kind = 'chat'
-  const requiresTaskRead = route.kind === 'read' ? !!route.taskSearchScope || wantsOwnerTaskRead(current) :
+  const requiresTaskRead = route.kind === 'read' ? !!route.taskSearchScope || scopedTaskRead || wantsOwnerTaskRead(current) :
     route.kind === 'chat' && unavailableFile && wantsOwnerTaskRead(current)
   if (requiresTaskRead) {
     route.kind = 'read'
@@ -241,6 +254,10 @@ export function parseOwnerSemanticRoute(result: ModelResult, availableAgentIds: 
   availableFileIds: string[] = [], availableContinuationIds: string[] = [], previousReadScopeAvailable = false): OwnerSemanticRoute | undefined {
   try {
     const route = Route.parse(parseModelJson(result.text))
+    if (route.kind === 'handoff') {
+      route.kind = 'tree'
+      route.labDirectory = 'capabilities'
+    }
     if (!route.query) delete route.query
     if (route.agentIds?.some(id => !availableAgentIds.includes(id))) return undefined
     if (route.agentIds) route.agentIds = [...new Set(route.agentIds)]
@@ -252,18 +269,22 @@ export function parseOwnerSemanticRoute(result: ModelResult, availableAgentIds: 
     if (route.useActiveTopic && !activeTopicAvailable) route.useActiveTopic = false
     if (route.usePreviousReadScope && (!previousReadScopeAvailable || !['read','chat','library'].includes(route.kind))) route.usePreviousReadScope = false
     if (route.kind !== 'read' || route.taskSearchScope === 'specific' && !route.query) delete route.taskSearchScope
+    if (route.labDirectory && !route.taskSearchScope && !route.taskParticipation) delete route.taskDomain
     if (route.kind === 'read' && (route.taskDomain || route.taskParticipation)) {
-      if (!route.taskSearchScope) route.taskSearchScope = route.query ? 'specific' : 'inventory'
+      // A classifier query may describe the desired inventory or a named
+      // task. Preserve the omitted scope when it supplied a query.
+      if (!route.taskSearchScope && !route.query) route.taskSearchScope = 'inventory'
       // Mixed needs both an inventory and a specific subject. A scoped list
       // with no named or contextual subject needs only the inventory read.
       else if (route.taskSearchScope === 'mixed' && !route.query && !route.usePreviousReadScope &&
           !route.relevantDialogueIds?.length && !route.useActiveTopic) route.taskSearchScope = 'inventory'
     }
-    if (!route.taskSearchScope) {
+    if (route.kind !== 'read') {
       delete route.taskDomain
       delete route.taskParticipation
     }
-    if (route.kind !== 'read' || route.taskSearchScope) delete route.memorySearchScope
+    if (route.kind !== 'read' || route.taskSearchScope || route.taskDomain || route.taskParticipation) delete route.memorySearchScope
+    if (route.kind !== 'read' && !(route.kind === 'tree' && route.labDirectory === 'capabilities')) delete route.labDirectory
     if (!route.memorySearchScope) delete route.quoteInstructionEvidence
     delete route.memoryVerbatim
     // Exact confirmations are handled before semantic classification. An

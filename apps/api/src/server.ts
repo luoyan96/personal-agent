@@ -66,7 +66,7 @@ import { refreshPersonalPriorities } from './personal-priority.js'
 import { registerAndroidPushDevice, unregisterAndroidPushDevice } from './android-push-devices.js'
 import { readScopedMemory, writeScopedMemory } from './scoped-memory-context.js'
 import { previewTeamTree } from './team-tree-model.js'
-import { confirmTeamTree } from './team-tree-proposal.js'
+import { confirmTeamTree, prepareTeamHandoff } from './team-tree-proposal.js'
 import { teamTreeReceiptProjection } from './team-tree-compat.js'
 import { turnProgress } from './continuous-chat.js'
 import { prepareLiveTurnRevision, readLiveTurn, waitForLiveTurn } from './live-chat-turn.js'
@@ -414,6 +414,7 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         const actor = authenticate(connection, token)
         if (route.method !== 'GET') requireCsrf(actor, request.headers['x-csrf-token'])
         if (name === 'confirmTeamTaskTree') return confirmTeamTree(new ChatService(new Collaboration(connection, actor, config.blobRoot), config), parsed.data as RequestFor<'confirmTeamTaskTree'>)
+        if (name === 'prepareTeamTaskHandoff') return prepareTeamHandoff(new ChatService(new Collaboration(connection, actor, config.blobRoot), config), parsed.data as RequestFor<'prepareTeamTaskHandoff'>)
         if (name === 'session') return routes.session.response.parse({ data: { member: new Collaboration(connection, actor).member(actor.id), csrfToken: csrfToken(connection, token), expiresAt: actor.expiresAt, isLabManager:isLabManager(connection,actor), spaceKind:connection.prepare('SELECT 1 FROM personal_spaces WHERE lab_id=?').get(teamLabId(actor))?'personal':'laboratory' } })
         if (route.stage === 'TASKCHAIN1') {
           const chat = new ChatService(new Collaboration(connection, actor, config.blobRoot), config)

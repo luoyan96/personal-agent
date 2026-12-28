@@ -54,12 +54,18 @@ export function TeamTreePreviewCard({
   onSaved,
   onCancel,
   onEdit,
+  onArrange,
+  arranging = false,
+  checking = false,
   showBranches = true,
 }: {
   preview: TeamTreePreview;
   onSaved?: (result: TeamTreeSaveResult) => void;
   onCancel?: () => void;
   onEdit?: () => void;
+  onArrange?: () => void;
+  arranging?: boolean;
+  checking?: boolean;
   showBranches?: boolean;
 }) {
   const actor = useResearchStore(s => s.actor);
@@ -87,7 +93,7 @@ export function TeamTreePreviewCard({
       const current = useResearchStore.getState().actor;
       return current?.spaceKind === "laboratory" && current.member.labId === preview.labId;
     };
-    if (ticket.current || result || cancelled || !isCurrent() || !inLab()) return;
+    if (ticket.current || result || cancelled || arranging || checking || !isCurrent() || !inLab()) return;
     const flight = Symbol();
     ticket.current = flight;
     setBusy(true);
@@ -125,7 +131,7 @@ export function TeamTreePreviewCard({
     </div>
     {showBranches && <TeamTreePreviewBranches preview={preview} />}
     {result ? <Alert type="success" showIcon message={teamTreeSavedLabel(result)} /> : <>
-      <p className="team-tree-preview-note">请核对新增节点与归属，确认后保存为草稿，分工及验收另行安排。</p>
+      <p className="team-tree-preview-note">{onArrange ? "请先核对项目和步骤，再选择保存草稿或安排团队任务。" : "请核对新增节点与归属，确认后保存为草稿，分工及验收另行安排。"}</p>
       {error && <Alert type="error" showIcon message={error} />}
       <div className="team-tree-preview-actions">
         {onEdit && <Button disabled={busy} onClick={onEdit}>重新整理</Button>}
@@ -137,7 +143,8 @@ export function TeamTreePreviewCard({
             onCancel?.();
           }
         }}>取消</Button>
-        <Button type="primary" loading={busy} disabled={busy} onClick={() => void confirm()}>确认添加草稿</Button>
+        <Button type={onArrange ? "default" : "primary"} loading={busy} disabled={busy || arranging || checking} onClick={() => void confirm()}>确认添加草稿</Button>
+        {onArrange && <Button type="primary" disabled={busy || arranging || checking} loading={arranging} onClick={onArrange}>安排团队任务</Button>}
       </div>
     </>}
   </section>;

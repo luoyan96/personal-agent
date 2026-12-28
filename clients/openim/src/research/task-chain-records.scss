@@ -75,6 +75,28 @@
 }
 .task-chain-history-heading { margin: 12px 0 6px; font-size: 13px; }
 .task-chain-team-draft { display: grid; justify-items: start; gap: 8px; margin-top: 10px; }
+.task-chain-handoff {
+  display: grid;
+  gap: 12px;
+  max-height: min(62vh, 620px);
+  overflow: auto;
+  padding: 0 4px;
+  overflow-wrap: anywhere;
+  p, dl, dd { margin: 0; }
+  fieldset {
+    display: grid;
+    min-width: 0;
+    gap: 10px;
+    border: 1px solid #d9e7f7;
+    border-radius: 8px;
+    padding: 12px;
+  }
+  legend { float: none; width: auto; padding: 0 5px; margin: 0; font-weight: 600; font-size: 14px; }
+  label { display: grid; gap: 4px; }
+  dt { font-weight: 600; }
+  dd { white-space: pre-wrap; }
+  dd + dt { margin-top: 8px; }
+}
 
 .team-task-chain {
   .task-execution-records-toggle {

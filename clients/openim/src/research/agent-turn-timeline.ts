@@ -35,9 +35,12 @@ export function projectTurnTimeline<M, A, P extends TurnPlacement>(
 ): TimelineRow<M, A, P>[] {
   type Row = TimelineRow<M, A, P>;
   const byOutput = new Map<string, TurnPlacement>();
+  const deliveredTurns = new Set<string>();
   for (const turn of turns) {
     const output = turn.progress?.finalMessageId || turn.finalMessageId;
-    if (output) byOutput.set(output, turn);
+    if (!output) continue;
+    byOutput.set(output, turn);
+    if (canonicalIds.has(output)) deliveredTurns.add(turn.turnId);
   }
   const pointers = new Map<string, MessagePointer>();
   const base: Row[] = [];
@@ -85,7 +88,8 @@ export function projectTurnTimeline<M, A, P extends TurnPlacement>(
   for (const progress of visibleProgress) {
     const anchor = turnAnchor(progress);
     const output = progress.progress?.finalMessageId || progress.finalMessageId;
-    if (!anchor || !seen.has(anchor) || (output && canonicalIds.has(output)) ||
+    if (!anchor || !seen.has(anchor) || deliveredTurns.has(progress.turnId) ||
+      (output && canonicalIds.has(output)) ||
       progress.progress?.phase === "superseded") continue;
     const group = after.get(anchor) || [];
     group.push({ key: `turn:${progress.turnId}`, progress });

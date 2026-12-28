@@ -8,6 +8,7 @@ import {
   type ScheduleModel,
   type TeamTaskDraftModel,
   type TeamTaskNodeModel,
+  type TeamTreeStepAssignment,
 } from '@research-agent-platform/contracts'
 import type { Collaboration } from './collaboration.js'
 import { fail } from './errors.js'
@@ -24,6 +25,16 @@ const emptyDraft: TeamTaskDraftModel = {
   acceptanceCriteria: null,
   memberId: null,
   deadline: null,
+}
+
+function taskSchedule(deadline: TeamTaskDraftModel['deadline']): ScheduleModel {
+  return {
+    suggested: null,
+    hardDeadline: deadline && { value: deadline, source: 'user', confirmed: true },
+    committed: null,
+    estimatedHumanHours: null,
+    checkpoint: null,
+  }
 }
 
 export class TeamTaskTree {
@@ -143,6 +154,37 @@ export class TeamTaskTree {
     `).all(labId, JSON.stringify(anchorTaskIds), labId, labId, ...visible.values, planId, limit).map(row => String(row.id))
   }
 
+  private activateNodes(body: RequestFor<'createPlan'>['body']) {
+    const c = this.collaboration
+    const { data: plan } = routes.createPlan.response.parse(c.handlers.createPlan({ params: {}, query: {}, headers: {}, body }))
+    const { data: { taskIds } } = routes.confirmPlan.response.parse(c.handlers.confirmPlan({
+      params: { id: plan.id }, query: {}, headers: {}, body: { expectedVersion: plan.version },
+    }))
+    const link = this.db.prepare('UPDATE team_task_nodes SET title=NULL, draft=NULL, task_id=?, version=version+1 WHERE lab_id=? AND id=? AND task_id IS NULL')
+    body.proposedItems.forEach((item, index) => {
+      if (link.run(taskIds[index]!, body.labId, item.id).changes !== 1) fail('VERSION_CONFLICT')
+    })
+    return taskIds
+  }
+
+  /** The caller verifies the signed personal-step preview and owns the transaction. */
+  activateProject(labId: string, goal: string, steps: { id: string; title: string }[], assignments: TeamTreeStepAssignment[]) {
+    this.authorizeLab(labId)
+    if (steps.length !== assignments.length) fail('VALIDATION_ERROR')
+    const proposedItems: RequestFor<'createPlan'>['body']['proposedItems'] = steps.map(({ id, title }, index) => {
+      const { deliverable, acceptanceCriteria, allocation, dependsOn, goal, deadline } = assignments[index]!
+      if (dependsOn.some(dependency => dependency >= index) || new Set(dependsOn).size !== dependsOn.length) fail('VALIDATION_ERROR')
+      if (allocation.kind === 'invitation' && !hasLabMembership(this.db, allocation.memberId, labId)) fail('NOT_FOUND')
+      return {
+        id, title, goal: goal ?? title, deliverable, acceptanceCriteria,
+        allocation: allocation.kind === 'claim' ? { kind: 'claim', audience: 'lab_members', summary: deliverable } : allocation,
+        dependencies: dependsOn.map(dependency => steps[dependency]!.id),
+        schedule: taskSchedule(deadline ?? null), inputArtifactIds: [], budget: null,
+      }
+    })
+    return this.activateNodes({ labId, goal, unresolvedQuestions: [], proposedItems })
+  }
+
   readonly handlers: { [K in TeamTaskTreeCommand]: (request: RequestFor<K>) => unknown } = {
     teamTaskTree: ({ params: { id: labId }, query }) => {
       const c = this.collaboration
@@ -204,31 +246,16 @@ export class TeamTaskTree {
         : draft.memberId === this.actorId
           ? { kind: 'self' as const }
           : { kind: 'invitation' as const, memberId: draft.memberId }
-      const schedule: ScheduleModel = {
-        suggested: null,
-        hardDeadline: draft.deadline && { value: draft.deadline, source: 'user', confirmed: true },
-        committed: null,
-        estimatedHumanHours: null,
-        checkpoint: null,
-      }
       const title = String(row.title)
       const goal = draft.goal ?? title
-      const { data: plan } = routes.createPlan.response.parse(c.handlers.createPlan({
-        params: {}, query: {}, headers: {},
-        body: {
-          labId, goal, unresolvedQuestions: [],
-          proposedItems: [{
-            id: nodeId, title, goal, allocation, schedule,
-            deliverable: draft.deliverable, acceptanceCriteria: draft.acceptanceCriteria,
-            dependencies: [], inputArtifactIds: [], budget: null,
-          }],
-        },
-      }))
-      const { data: { taskIds: [taskId] } } = routes.confirmPlan.response.parse(c.handlers.confirmPlan({
-        params: { id: plan.id }, query: {}, headers: {}, body: { expectedVersion: plan.version },
-      }))
-      this.db.prepare('UPDATE team_task_nodes SET title=NULL, draft=NULL, task_id=?, version=version+1 WHERE id=?')
-        .run(taskId!, nodeId)
+      this.activateNodes({
+        labId, goal, unresolvedQuestions: [],
+        proposedItems: [{
+          id: nodeId, title, goal, allocation, schedule: taskSchedule(draft.deadline),
+          deliverable: draft.deliverable, acceptanceCriteria: draft.acceptanceCriteria,
+          dependencies: [], inputArtifactIds: [], budget: null,
+        }],
+      })
       return { data: this.current(labId, nodeId) }
     },
 

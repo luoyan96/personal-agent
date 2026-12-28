@@ -562,6 +562,50 @@ describe('bounded owner read protocol',()=>{
   expect(value.activity).toHaveBeenCalledWith('composing')
  })
  it.each([
+  {totalCount:0,current:'我目前有什么需要执行的任务',query:'需要执行的任务'},
+  {totalCount:3,current:'手头要我出力的还有啥？',query:'要我出力的'},
+  {totalCount:3,current:'查一下标题含「核对合成文档」的待执行任务',query:'核对合成文档',literalTitle:true, taskSearchScope:'inventory' as const},
+  {totalCount:3,current:'查一下标题含「核对合成文档」的待执行任务',query:'核对合成文档',literalTitle:true},
+  {totalCount:3,current:'查一下标题含「核对合成文档」的待执行任务，也列出待办',query:'核对合成文档',literalTitle:true,taskSearchScope:'mixed' as const},
+  {totalCount:3,current:'这件还要我做吗？',query:'',previousTitle:'核对合成文档'},
+ ])('handles a repeated tool response during forced synthesis ($totalCount, $taskSearchScope, $current)',async ({totalCount,current,query,literalTitle,taskSearchScope,previousTitle})=>{
+  const taskRequest={kind:'search_tasks' as const,query:'',scope:'all' as const,participation:'actionable' as const}
+  const task={id:'todo',scope:'personal',title:'核对合成文档',status:'ready',myTask:true,myActions:['complete'],quadrant:null,priorityDueDate:null}
+  const records=totalCount?[task]:[]
+  const data={state:'available',records,totalCount,offset:0,returnedCount:records.length,nextOffset:totalCount?1:null}
+  const read=vi.fn((request:OwnerReadRequest):OwnerReadResult=>({
+   request,data,sources:[],fingerprint:hash('inventory'),taskPageVersion:1,
+  }))
+  const context={currentRequest:current,suggestedSearchQuery:query,
+   ...(previousTitle&&{previousReadScope:[{kind:'search_tasks',query:previousTitle,taskDomain:'all',taskParticipation:'actionable'}]})}
+  const input={...initial,prompt:JSON.stringify(context)}
+  const finalPrompt=JSON.stringify({...context,taskSearchFilter:{scope:'all',participation:'actionable'},readResults:[{request:taskRequest,data}]})
+  const budget={maxTokens:16000,maxSeconds:90}
+  const firstUsage=budget.maxTokens-chatInputTokenBound(input.system+'\n'+ownerReadProtocol(input,true),finalPrompt)-900
+  const duplicate={...output(JSON.stringify({kind:'read',request:taskRequest})),finishReason:'tool-calls'}
+  const call=vi.fn<ModelCall>(async next=>{
+   if(call.mock.calls.length===1)return {...duplicate,inputTokens:firstUsage}
+   expect(next.ownerReadSchema).toBeUndefined()
+   return duplicate
+  })
+  const result=await runOwnerReadLoop({initial:input,budget,call,signal:new AbortController().signal,
+   credential:{apiKey:'synthetic'},authorize:()=>{},read,activity:()=>{},
+   taskDomain:'all',taskParticipation:'actionable',taskSearchScope})
+  expect(read).toHaveBeenCalledExactlyOnceWith(taskRequest,'tasks')
+  expect(call).toHaveBeenCalledTimes(2)
+  expect(result).toMatchObject({inputTokens:firstUsage+100,outputTokens:200,ownerReadOutcome:{reads:1}})
+  if(literalTitle||previousTitle){
+   expect(result).toMatchObject({failure:'OWNER_READ_INCOMPLETE',text:'',ownerReadOutcome:{reason:'invalid_output'}})
+   return
+  }
+  expect(result).toMatchObject({failure:null,ownerReadOutcome:{status:'answered',reads:1}})
+  expect(result.text).toContain(`共有 ${totalCount} 项`)
+  if(totalCount){
+   expect(result.text).toContain(task.title)
+   expect(result.text).toContain('还有 2 项未展开')
+  }
+ })
+ it.each([
   {retry:request('合成任务'),final:'查到合成任务正在进行。',failure:null},
   {retry:'{"kind":"invalid"}',final:'查到合成任务正在进行。',failure:null},
   {retry:request('合成任务'),final:'{"kind":"invalid"}',failure:'OWNER_READ_INCOMPLETE'},

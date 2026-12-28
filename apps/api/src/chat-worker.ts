@@ -1,6 +1,9 @@
 import { currentHabit } from './feedback-queue.js'
-import {assistantReplyText,assistantStickerFallback,GroupAssistantOutput,type LiteratureRecommendationItem} from '@research-agent-platform/contracts'
-import {groupAssistantSystem,groupPublicContext} from './group-assistant-context.js'
+import {assistantReplyText,assistantStickerFallback,type LiteratureRecommendationItem} from '@research-agent-platform/contracts'
+import {groupAssistantSystem,groupPublicContext,parseGroupAssistantReply} from './group-assistant-context.js'
+import {assistantLabDirectory} from './assistant-lab-directory.js'
+import {hash} from './auth.js'
+import {projectExecutionReplyText} from './assistant-project-result.js'
 import {queueGroupNotice} from './group-notices.js'
 import { skillContext,skillSystem } from './skills.js'
 import { lifecycleReceipt } from '@research-agent-platform/constitution'
@@ -30,7 +33,7 @@ import { callExternalAgent, externalAgentSystem, type ExternalAgentCall } from '
 import { chatDraftPublisher,currentTurnText,registerChatCall,saveChatDelta } from './continuous-chat.js'
 import { personalMemoryContext } from './personal-memories.js'
 import { preferenceTopicKey } from './personal-preferences.js'
-import { personalAssistantSystem,PersonalAssistantOutput,assistantPeople,assistantTeamAgents,assistantCandidates,rankedAssistantCandidates,assistantComplexRequest,personalWorkRequest,delegateWork,AssistantBudgetError,assistantProjectSystem,assistantProjectCompactSystem,assistantProjectDecisionSystem,assistantProjectEntrySources,minimalProjectEntrySources,admitProjectEntrySources } from './personal-assistant.js'
+import { personalAssistantSystem,PersonalAssistantOutput,parsePersonalAssistantOutput,assistantPeople,assistantTeamAgents,assistantCandidates,rankedAssistantCandidates,assistantComplexRequest,personalWorkRequest,delegateWork,AssistantBudgetError,assistantProjectSystem,assistantProjectCompactSystem,assistantProjectDecisionSystem,assistantProjectEntrySources,minimalProjectEntrySources,admitProjectEntrySources } from './personal-assistant.js'
 import { assistantTeamProposalSystem, declinesFile, legacyProjectMandate, ownerIntakeEvidence, ownerSemanticCommissionEvidence, projectAssignmentLines } from './assistant-intake.js'
 import { ownerAssistantSystem } from './personal-assistant-prompt.js'
 import {createAssistantProject,resolveAssistantProjectDecision} from './assistant-projects.js'
@@ -101,6 +104,20 @@ const neutralAddressSystem = '\nIf addressPreferenceOmitted, use neutral address
 const libraryRequest = /(?:查找|查询|查一下|检索|搜索|阅读|查看|总结|概括|梳理|根据|基于|结合|引用|(?:从|用)\s*(?:已绑定的?)?)\s*(?:我(?:的|绑定的)|已绑定的?)?\s*(?:资料库|文献库|馆藏)|\b(?:find|search|look up|read|summarize|quote|using|from)\b[^.!?\n]{0,40}\b(?:my library|bound collection|research library)\b/iu
 
 type ProjectProposal = Extract<z.infer<typeof PersonalAssistantOutput>, { kind: 'project' }>
+const teamHandoffOutput = TeamTreePlan.extend({
+  recommendations: z.array(z.unknown()).max(20).default([]),
+}).refine(({nodes}) => nodes.length >= 2 && nodes.length <= 21 && nodes[0]?.kind === 'project' && nodes[0].parent === null &&
+  nodes.slice(1).every(node => node.kind === 'task' && node.parent === 0))
+const teamHandoffRecommendation = z.union([
+  z.strictObject({ taskTitle: Title, profileRef: z.string().regex(/^P(?:[1-9]|1[0-2])$/) }),
+  z.strictObject({ taskTitle: Title, memberId: Id, evidence: z.string().trim().min(2).max(160) }),
+])
+
+function teamHandoffCandidates(s: ChatService, labId: string, request: string) {
+  return assistantLabDirectory(s.db, labId, s.c.actor.id, request)?.members.filter(member => member.id !== s.c.actor.id && member.capabilityDescription)
+    .slice(0,12).map((member,index) => ({ profileRef:`P${index+1}`, id:member.id, displayName:member.displayName,
+      capabilityDescription:member.capabilityDescription!.slice(0,240) })) ?? []
+}
 
 function hasProjectMandate({ project, mandate }: ProjectProposal, authorizes: (evidence: string) => boolean) {
   return mandate ? mandate.instruction !== mandate.outcome && project.authorizationEvidence.includes(mandate.instruction) &&
@@ -724,6 +741,8 @@ export class ChatWorker {
       const projectDecisionSuffix=()=> (input.assistantMode==='coordinate'||input.fileSource)&&projectSources?.projects.some(p=>p.commitments.some(c=>['blocked','waiting'].includes(c.status)))?'\n'+assistantProjectDecisionSystem:''
       const useScopedMemory = ownerDialogue && !ordinary && !workbenchRequest
       let system:string,prompt:string,assistantStickers=false,detailedPersona:string|undefined,expandedRoleProfile=false,todoOnly=false,todoProtocolRequired=false
+      let groupContextFingerprint:string|undefined
+      let treeHandoff: { count: number; fingerprint: string } | undefined
       let promptMode: 'owner_v1' | 'owner_legacy' | 'coordinate' | undefined
       const external=input.externalAgent?externalForChat(s,turn.agentContactId):null
       if(input.externalAgent&&!external)throw new ApiError('FORBIDDEN')
@@ -732,8 +751,20 @@ export class ChatWorker {
         const current=s.projectedMessage(turn.inputMessageId);if(current.origin!=='human'||current.senderContactId!==s.human().id)throw new ApiError('FORBIDDEN')
         system=externalAgentSystem;prompt=current.text!
       } else if (treeContext) {
-        system = teamTreeSystem + rulesSuffix
-        prompt = JSON.stringify({ currentRequest: workbenchText, selectedTeam: { name: treeContext.labName, hierarchy: treeContext.hierarchy, truncated: treeContext.truncated } })
+        const handoff = semanticRoute?.labDirectory === 'capabilities'
+        system = (handoff ? PERSONAL_ASSISTANT_PROMPTS.treeHandoff : teamTreeSystem) + rulesSuffix
+        const selectedTeam = { name: treeContext.labName, hierarchy: treeContext.hierarchy, truncated: treeContext.truncated }
+        if (handoff) {
+          const publicCapabilities: ReturnType<typeof teamHandoffCandidates> = []
+          const serialize = () => JSON.stringify({ currentRequest: workbenchText, selectedTeam: {...selectedTeam,
+            publicCapabilities:publicCapabilities.map(({profileRef,displayName,capabilityDescription}) => ({profileRef,displayName,capabilityDescription}))} })
+          for (const member of teamHandoffCandidates(s,treeContext.labId,semanticRoute.query ?? workbenchText)) {
+            publicCapabilities.push(member)
+            if (input.budget.maxTokens-chatInputTokenBound(system,serialize()) < 768) { publicCapabilities.pop(); break }
+          }
+          treeHandoff = {count:publicCapabilities.length,fingerprint:hash(JSON.stringify(publicCapabilities))}
+          prompt = serialize()
+        } else prompt = JSON.stringify({ currentRequest: workbenchText, selectedTeam })
         delete input.ordinaryOwnerPrompt; delete input.projectEntryInventory; delete input.librarySnapshot; delete input.libraryRead
         delete input.memoryContextSources; delete input.scopedMemoryRefs; delete input.relationshipMemorySources; delete input.relationshipTopicIds
         delete input.personalTodoClarification
@@ -832,9 +863,9 @@ export class ChatWorker {
         try { const m = s.projectedMessage(String(r.id));if(legacyOwnerReadFallback(m)||(m.text?.length??0)>remainingText||!scopedMemoryReferencesCurrent(s,scopedMemoryMessageRefs(s,m.id)))return [];remainingText-=m.text?.length??0;return [{ id:m.id,sequence:m.sequence,origin: m.origin, text: m.text, senderContactId: m.senderContactId,mentions:m.mentions,resources:m.resources }] } catch { return [] }
       }).reverse()
       let context: unknown[]
-      try { context = input.context.map(ref => {
+      try { context = group.kind==='group' ? [] : input.context.map(ref => {
         s.checkResource(ref, group.id, true)
-        if (ref.kind === 'task') {const task=s.c.task(ref.ref.id);return {...ref,data:group.kind==='group'?{title:task.title,status:task.status}:task}}
+        if (ref.kind === 'task') return {...ref,data:s.c.task(ref.ref.id)}
         if (ref.kind === 'plan') return { ...ref, data: s.c.plan(ref.ref.id) }
         if (ref.kind === 'artifact') return { ...ref, data: s.ai.readTexts(s.ai.inputRefs([ref.ref.id]))[0] }
         if (ref.kind === 'run') return { ...ref, data: s.ai.projectedRun(ref.ref.id) }
@@ -880,6 +911,11 @@ export class ChatWorker {
       const selectedSkill=input.skill?skillContext(s,input.skill,turn.agentContactId):undefined
       if(selectedSkill)system+=skillSystem
       const question = currentTurnText(s, turn.id)
+      const groupContext = group.kind==='group' ? groupPublicContext(s,group,question) : undefined
+      if (groupContext) groupContextFingerprint = hash(JSON.stringify(groupContext))
+      delete input.groupReplyLabSource
+      if (group.labId && groupContext?.labDirectoryState === 'available')
+        input.groupReplyLabSource = {labId:group.labId,taskIds:groupContext.taskDirectory.map(task=>task.id)}
       const page = input.pageContext
       // File jobs take reacquired references. Their planner never sees page snippets.
       const pageEvidence = page && !workbenchRequest ? assistantPageEvidence(s, page, question) : []
@@ -904,13 +940,14 @@ export class ChatWorker {
       // trim a retained message/profile/memory. Collaboration keeps its window.
       const serialize=(selected:typeof messages,earlierMessagesOmitted=false,read=document?fileReadMetadata(document):undefined,fileExcerpts:unknown[]=[],selection=layers)=>{
         const senderIds=[...new Set([...group.members.map(m=>m.contactId),...selected.map(m=>m.senderContactId).filter((id):id is string=>id!==null)])]
-        const conversation={kind:group.kind,title:group.title,memberColumns:['sender','role','status'],members:group.members.map(m=>[senderIds.indexOf(m.contactId),m.role,m.status]),...(group.taskIds.length?{taskIds:group.taskIds}:{})}
+        const taskIds=groupContext ? groupContext.taskDirectory.map(task => task.id) : group.taskIds
+        const conversation={kind:group.kind,title:group.title,memberColumns:['sender','role','status'],members:group.members.map(m=>[senderIds.indexOf(m.contactId),m.role,m.status]),...(taskIds.length?{taskIds}:{})}
         const currentIds=input.continuous?.messageIds??[turn.inputMessageId]
-        const messageColumns=[...(input.dailyChat?['id']:[]),'origin','sender','text',...(selected.some(m=>m.mentions.length)?['mentions']:[]),...(selected.some(m=>m.resources.length)?['resources']:[])]
+        const messageColumns=[...(input.dailyChat?['id']:[]),'origin','sender','text',...(selected.some(m=>m.mentions.length)?['mentions']:[]),...(!groupContext&&selected.some(m=>m.resources.length)?['resources']:[])]
         // IDs locate the complete current batch; optional old rows need no
         // duplicate UUIDs. Source quotes carry their own durable provenance.
         const messageRows=selected.map(m=>messageColumns.map(key=>key==='id'?currentIds.includes(m.id)?m.id:null:key==='sender'?m.senderContactId===null?null:senderIds.indexOf(m.senderContactId):m[key as keyof typeof m]))
-        return JSON.stringify({...(page ? { pageContext: { label: page.label, evidence: pageExcerpts } } : {}),...(workbenchRequest?{workbenchRequest}:{}),...(input.assistantProjectEntry?{projectEntrySources:projectSources}:{}),...(habits ? { senderWorkPreferences: habits } : {}),...(group.kind==='group'?{groupContext:groupPublicContext(s,group)}:{}),...(input.dailyChat?{currentRequest:{messageIds:currentIds}}:{}),...(selectedSkill?{selectedSkill}:{}),...(library?{researchLibrary:{retrieval:library.retrieval,limitation:library.limitation,excerpts:libraryExcerpts.map((e,i)=>({label:`R${i+1}`,...e}))}}:{}),...(!input.dailyChat||selectedSkill?{ownerId:s.c.actor.id,labId:s.c.actor.labId}:{}),requestedAgent,conversation,contactColumns,contacts:contacts.map(c=>contactColumns.map(key=>c[key as keyof typeof c])),senderIds,messageColumns,messages:messageRows,...(agentContext.memories.length?{memories:agentContext.memories}:{}),...(personal.records.length?{personalMemories:personal.records}:{}),...(personal.omitted?{personalMemoriesOmitted:true}:{}),...(personal.addressPreferenceOmitted?{addressPreferenceOmitted:true}:{}),...(context.length?{context}:{}),...(earlierMessagesOmitted?{earlierMessagesOmitted:true}:{}),...(read?{fileRead:read,fileExcerpts}:{}),...(selection.notes.summary.length||selection.notes.recalled.length?{dialogueContext:selection.notes}:{}),...(selection.tasks.length?{taskState:selection.tasks.map(t=>t.value)}:{})})
+        return JSON.stringify({...(page ? { pageContext: { label: page.label, evidence: pageExcerpts } } : {}),...(workbenchRequest?{workbenchRequest}:{}),...(input.assistantProjectEntry?{projectEntrySources:projectSources}:{}),...(habits ? { senderWorkPreferences: habits } : {}),...(groupContext?{groupContext}:{}),...(input.dailyChat?{currentRequest:{messageIds:currentIds}}:{}),...(selectedSkill?{selectedSkill}:{}),...(library?{researchLibrary:{retrieval:library.retrieval,limitation:library.limitation,excerpts:libraryExcerpts.map((e,i)=>({label:`R${i+1}`,...e}))}}:{}),...(!input.dailyChat||selectedSkill?{ownerId:s.c.actor.id,labId:s.c.actor.labId}:{}),requestedAgent,conversation,contactColumns,contacts:contacts.map(c=>contactColumns.map(key=>c[key as keyof typeof c])),senderIds,messageColumns,messages:messageRows,...(agentContext.memories.length?{memories:agentContext.memories}:{}),...(personal.records.length?{personalMemories:personal.records}:{}),...(personal.omitted?{personalMemoriesOmitted:true}:{}),...(personal.addressPreferenceOmitted?{addressPreferenceOmitted:true}:{}),...(context.length?{context}:{}),...(earlierMessagesOmitted?{earlierMessagesOmitted:true}:{}),...(read?{fileRead:read,fileExcerpts}:{}),...(selection.notes.summary.length||selection.notes.recalled.length?{dialogueContext:selection.notes}:{}),...(selection.tasks.length?{taskState:selection.tasks.map(t=>t.value)}:{})})
       }
       prompt=serialize(messages)
       if(input.dailyChat){
@@ -1160,7 +1197,7 @@ export class ChatWorker {
       const modelInput:ModelInput={...modelRoute(selected),system,prompt,model:external?.model??selected.model,
         maxTokens:maxOutputTokens,timeoutMs:input.budget.maxSeconds*1000,...(directGeneration?{reasoningEffort:'off'}:{})}
       dispatched = true
-      return { kind: 'model' as const, id: turn.id, conversationId: group.id, ownerId: String(row.owner_id), fence, input,semanticRoute,readEligible,requiresTaskRead,assistantStickers,workbenchRequest,shownTeamAgentIds,todoOnly,treeContext,promptMode:todoOnly?'owner_legacy' as const:promptMode,ownerFallback:todoOnly?'todo':ownerFallback,externalEndpoint:external?.endpoint, modelInput, credential: { apiKey } }
+      return { kind: 'model' as const, id: turn.id, conversationId: group.id, ownerId: String(row.owner_id), fence, input,semanticRoute,readEligible,requiresTaskRead,assistantStickers,workbenchRequest,shownTeamAgentIds,todoOnly,treeContext,treeHandoff,groupContextFingerprint,promptMode:todoOnly?'owner_legacy' as const:promptMode,ownerFallback:todoOnly?'todo':ownerFallback,externalEndpoint:external?.endpoint, modelInput, credential: { apiKey } }
       } finally {
         if (routePhase) {
           this.db.prepare("UPDATE chat_turns SET request_json=json_set(request_json,'$.budget',json(?)) WHERE id=?").run(JSON.stringify(originalBudget), turn.id)
@@ -1254,7 +1291,7 @@ export class ChatWorker {
     // verified owner-read loop do not have a public text callback.
     const structuredRoute=job.semanticRoute&&ownerRouteUsesIntake(job.semanticRoute)&&
       !(job.semanticRoute.kind==='file'&&job.semanticRoute.fileUsage==='read')
-    const drafts=!structuredRoute&&!job.treeContext&&!ownerReadLoop&&job.input.continuous&&job.input.dailyChat&&
+    const drafts=!structuredRoute&&!job.treeContext&&!ownerReadLoop&&!job.groupContextFingerprint&&job.input.continuous&&job.input.dailyChat&&
       !job.input.purpose&&!job.input.assistantMode&&!job.input.externalAgent&&!job.input.delegatedByTurnId&&
       !job.input.assistantTopicResume&&!job.input.projectExecution&&!job.input.intakeOutputLimitRecovery&&
       !job.workbenchRequest&&!job.todoOnly?chatDraftPublisher(controller,text=>transaction(this.db,()=>
@@ -1277,7 +1314,7 @@ export class ChatWorker {
     const activity = (input: TurnInput, activity:AgentTurnActivity) => {
       input.ownerReadProgress={activity,revision:(input.ownerReadProgress?.revision??0)+1,updatedAt:instant()}
     }
-    const multiRead = () => !ownerReadLoopFits(job.modelInput,job.input.budget) ? Promise.resolve<ModelResult>({ text:'',failure:'OUTPUT_LIMIT',inputTokens:0,outputTokens:0,elapsedMs:0,ownerReadOutcome:{status:'incomplete',reads:0,reason:'budget'} }) : runOwnerReadLoop({initial:job.modelInput,budget:job.input.budget,credential:job.credential,call:this.call,signal:controller.signal,taskSearchScope:job.semanticRoute?.kind==='read'?job.semanticRoute.taskSearchScope:undefined,requiredTaskRead:job.requiresTaskRead,
+    const multiRead = () => !ownerReadLoopFits(job.modelInput,job.input.budget) ? Promise.resolve<ModelResult>({ text:'',failure:'OUTPUT_LIMIT',inputTokens:0,outputTokens:0,elapsedMs:0,ownerReadOutcome:{status:'incomplete',reads:0,reason:'budget'} }) : runOwnerReadLoop({initial:job.modelInput,budget:job.input.budget,credential:job.credential,call:this.call,signal:controller.signal,taskSearchScope:job.semanticRoute?.kind==='read'?job.semanticRoute.taskSearchScope:undefined,requiredTaskRead:job.requiresTaskRead,labDirectory:job.semanticRoute?.labDirectory,
       taskDomain:job.semanticRoute?.taskDomain,taskParticipation:job.semanticRoute?.taskParticipation,
       memorySearchScope:job.semanticRoute?.memorySearchScope,memoryVerbatim:job.semanticRoute?.memoryVerbatim,
       authorize:()=>ownerReadTransaction(()=>{liveOwnerRead()}),
@@ -1328,7 +1365,10 @@ export class ChatWorker {
         intakeReply=true;turn.status='succeeded';turn.outputMessageId=message.id;turn.failure=null
       }
       turn.usage = usage
-      if (ownerReadLoop && result.ownerReadOutcome?.status==='incomplete') {
+      if (job.groupContextFingerprint && hash(JSON.stringify(groupPublicContext(s,group,currentTurnText(s,turn.id)))) !== job.groupContextFingerprint) {
+        turn.status='failed'; turn.failure='INPUT_CHANGED'; diagnostic('group_context_changed')
+      }
+      else if (ownerReadLoop && result.ownerReadOutcome?.status==='incomplete') {
         const reason=result.ownerReadOutcome.reason
         turn.status='failed'
         turn.failure=reason==='budget'||result.failure==='OUTPUT_LIMIT'?'BUDGET_EXCEEDED':
@@ -1360,12 +1400,34 @@ export class ChatWorker {
             if (z.strictObject({ kind: z.literal('clarify'), question: z.string().trim().min(1).max(1000) }).safeParse(parsed).success) {
               saveIntakeReply('请明确要添加的团队任务、所属方向或项目，并核对当前选择的课题组。')
             } else {
-              const plan = TeamTreePlan.parse(parsed)
+              const handoff = job.treeHandoff ? teamHandoffOutput.parse(parsed) : undefined
+              const plan = handoff ? { nodes: handoff.nodes } : TeamTreePlan.parse(parsed)
               try {
-                const preview = makeTeamTreePreview(s.c, job.treeContext.labId, plan, job.treeContext.fingerprint)
+                const candidates = job.treeHandoff ? teamHandoffCandidates(s,job.treeContext.labId,job.semanticRoute?.query ?? currentTurnText(s,turn.id))
+                  .slice(0,job.treeHandoff.count) : []
+                if (job.treeHandoff && hash(JSON.stringify(candidates)) !== job.treeHandoff.fingerprint) {
+                  saveIntakeReply('课题组公开档案在整理期间已有变化，请重新提出这次安排。')
+                } else {
+                const preview = makeTeamTreePreview(s.c, job.treeContext.labId, plan, job.treeContext.fingerprint, undefined,
+                  handoff ? {turnId:turn.id} : undefined)
                 turn.assistantReceipt = { kind: 'team_tree', preview }
                 const added = preview.nodes.filter(node => node.existingId === null).length
-                saveIntakeReply(`已整理团队任务树草稿，待添加 ${added} 项。请核对层级和标题并确认保存，当前尚未创建或分工。`)
+                const recommendations = new Map<string,string>()
+                for (const proposal of handoff?.recommendations ?? []) {
+                  const item = teamHandoffRecommendation.safeParse(proposal).data
+                  if (!item) continue
+                  const task = plan.nodes.find(node => node.kind === 'task' && node.title === item.taskTitle)
+                  const member = 'profileRef' in item ? candidates.find(member => member.profileRef === item.profileRef) :
+                    candidates.find(member => member.id === item.memberId) ?? candidates.find(member => member.profileRef === item.memberId)
+                  if (!task || !member || recommendations.has(task.title)) continue
+                  const evidence = 'evidence' in item ? item.evidence : member.capabilityDescription
+                  if (!member.capabilityDescription.includes(evidence)) continue
+                  recommendations.set(task.title, `- ${task.title}：可考虑${member.displayName}，其公开能力写有「${evidence}」。`)
+                }
+                const text = handoff ? `已整理「${plan.nodes[0]!.title}」的团队任务拆分草稿。\n\n${[...recommendations.values()].join('\n') || '现有公开能力资料不足以推荐具体成员。'}\n\n请在草稿里核对任务和分工，再确认保存。` :
+                  `已整理团队任务树草稿，待添加 ${added} 项。请核对层级和标题并确认保存，当前尚未创建或分工。`
+                saveIntakeReply(text)
+                }
               } catch (error) {
                 if (!(error instanceof ApiError) || error.code !== 'VERSION_CONFLICT') throw error
                 saveIntakeReply('团队任务树在整理期间已有变化，请重新提出这次安排，生成新的草稿。')
@@ -1406,7 +1468,7 @@ export class ChatWorker {
           }
           const fileProposal = acceptsFileProposal && projectKind === 'file_delegation'
           const todoProposal = projectKind === 'personal_todo'
-          const coordinated=!fileProposal&&!todoProposal&&(['project','project_decision','reply','team','collaborate','delegate'].includes(projectKind??'')||job.input.assistantMode==='coordinate'&&!job.todoOnly||job.semanticRoute?.kind==='collaborate')?PersonalAssistantOutput.parse(projectOutput??parseModelJson(result.text)):null
+          const coordinated=!fileProposal&&!todoProposal&&(['project','project_decision','reply','team','collaborate','delegate'].includes(projectKind??'')||job.input.assistantMode==='coordinate'&&!job.todoOnly||job.semanticRoute?.kind==='collaborate')?parsePersonalAssistantOutput(projectOutput??parseModelJson(result.text)):null
           const authorizes=(evidence:string,provenanceOnly=false)=>!job.todoOnly&&ownerIntakeEvidence(s,group,turn,job.input,evidence,provenanceOnly)
           const semanticCommission=()=>!!job.semanticRoute?.evidence&&ownerSemanticCommissionEvidence(s,group,turn,job.input,job.semanticRoute.evidence,
             job.semanticRoute.kind==='collaborate' && coordinated?.kind==='project' && coordinated.requiredCapability==='text' && !coordinated.project.workbench)
@@ -1554,8 +1616,10 @@ export class ChatWorker {
             }
           }else{
           const delegated=job.input.delegatedByTurnId?delegatedAssistantResponse(result.text):undefined
-          const groupOutput=group.kind==='group'?GroupAssistantOutput.parse(parseModelJson(result.text)):null
-          const output = groupOutput?{answer:groupOutput.answer,waitingInput:false,group:null,actions:[]}:coordinated?.kind==='reply'?{answer:coordinated.answer,waitingInput:false,group:null,actions:[]}:coordinated?.kind==='collaborate'?{answer:coordinated.answer,waitingInput:false,group:coordinated.group,actions:[]}:job.input.dailyChat?{answer:ModelReplyText.parse(delegated?.text??stickerText??(job.input.assistantProjectEntry?assistantReplyText(result.text):result.text)),waitingInput:false,group:null,actions:[]}:ChatModelOutput.parse(parseModelJson(result.text))
+          const groupOutput=group.kind==='group'?parseGroupAssistantReply(result.text):null
+          const plainReply = job.input.projectExecution ? projectExecutionReplyText(result.text) :
+            job.input.assistantProjectEntry ? assistantReplyText(result.text) : result.text
+          const output = groupOutput?{answer:groupOutput.answer,waitingInput:false,group:null,actions:[]}:coordinated?.kind==='reply'?{answer:coordinated.answer,waitingInput:false,group:null,actions:[]}:coordinated?.kind==='collaborate'?{answer:coordinated.answer,waitingInput:false,group:coordinated.group,actions:[]}:job.input.dailyChat?{answer:ModelReplyText.parse(delegated?.text??stickerText??plainReply),waitingInput:false,group:null,actions:[]}:ChatModelOutput.parse(parseModelJson(result.text))
           if(job.input.dailyChat&&!output.answer.trim())throw new Error('INVALID_MODEL_OUTPUT')
           if(job.input.libraryRead){
             const allowed=new Set(job.input.libraryRead.sources.map(source=>source.label))
