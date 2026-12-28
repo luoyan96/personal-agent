@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useRef } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef } from "react";
 import { create } from "zustand";
 import type { AgentTurn, AgentTurnProgress } from "@research-agent-platform/contracts";
 import { useConversationStore } from "@/store";
@@ -168,7 +168,10 @@ export function useAgentReplyProgress(history: { messageIds: Set<string>; resolv
   const mapping = useResearchStore((s) => progressMapping(s, imID));
   const entries = useProgress((s) => s.entries);
   const submissions = useChatOutbox(s => s.items);
-  const receipts = submissions.filter(item => item.generation === generation && item.conversationID === imID && item.state === "acknowledged" && item.receipt?.message.conversationId === mapping?.researchConversationId);
+  const conversationId = mapping?.researchConversationId;
+  const receipts = useMemo(() => submissions.filter(item => item.generation === generation &&
+    item.conversationID === imID && item.state === "acknowledged" &&
+    item.receipt?.message.conversationId === conversationId), [submissions, generation, imID, conversationId]);
   const settledIds = anchored ? history.resolvedMessageIds : history.messageIds;
   useEffect(() => {
     for (const item of receipts) for (const turn of item.receipt!.turns)
@@ -362,28 +365,31 @@ export function useAgentReplyProgress(history: { messageIds: Set<string>; resolv
         }));
     };
   }, [scope, generation, imID, token, anchored]);
-  const scoped = entries.filter(entry => entry.generation === generation && entry.imID === imID &&
-    entry.conversationId === mapping?.researchConversationId);
-  const visible = recentProgress(scoped, generation, imID, mapping?.researchConversationId).filter(
-    (entry) => !history.messageIds.has(entry.progress?.finalMessageId || entry.finalMessageId || "") &&
-      entry.validation === token,
-  );
-  let handoff: MessageHandoff | undefined;
-  if (anchored && mapping) {
-    const inputs = new Map(receipts.flatMap(item => {
-      const id = item.receipt!.message.id;
-      return history.messageIds.has(id) ? [[id, item] as const] : [];
-    }));
-    const replies = new Map(scoped.flatMap(entry => {
-      const progress = entry.progress;
-      return !entry.canonicalSeen && !entry.error && entry.validation === token &&
-        progress?.phase === "final" && progress.finalMessageId && history.messageIds.has(progress.finalMessageId)
-        ? [[progress.finalMessageId, entry] as const] : [];
-    }));
-    if (inputs.size || replies.size)
-      handoff = { generation, imID, conversationId: mapping.researchConversationId, inputs, replies };
-  }
-  return { entries: scoped, visible: anchored ? visible : visible.slice(-progressLimit), receipts: receipts.filter(item => !history.messageIds.has(item.receipt!.message.id)), handoff };
+  const messageIds = history.messageIds;
+  return useMemo(() => {
+    const scoped = entries.filter(entry => entry.generation === generation && entry.imID === imID &&
+      entry.conversationId === conversationId);
+    const visible = recentProgress(scoped, generation, imID, conversationId).filter(
+      (entry) => !messageIds.has(entry.progress?.finalMessageId || entry.finalMessageId || "") &&
+        entry.validation === token,
+    );
+    let handoff: MessageHandoff | undefined;
+    if (anchored && conversationId) {
+      const inputs = new Map(receipts.flatMap(item => {
+        const id = item.receipt!.message.id;
+        return messageIds.has(id) ? [[id, item] as const] : [];
+      }));
+      const replies = new Map(scoped.flatMap(entry => {
+        const progress = entry.progress;
+        return !entry.canonicalSeen && !entry.error && entry.validation === token &&
+          progress?.phase === "final" && progress.finalMessageId && messageIds.has(progress.finalMessageId)
+          ? [[progress.finalMessageId, entry] as const] : [];
+      }));
+      if (inputs.size || replies.size)
+        handoff = { generation, imID, conversationId, inputs, replies };
+    }
+    return { entries: scoped, visible: anchored ? visible : visible.slice(-progressLimit), receipts: receipts.filter(item => !messageIds.has(item.receipt!.message.id)), handoff };
+  }, [entries, generation, imID, conversationId, messageIds, token, anchored, receipts]);
 }
 
 /** Render ephemeral content only; history and copying use the actual SDK rows. */

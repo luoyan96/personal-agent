@@ -5,6 +5,11 @@
   "no": "否",
   "confirm": "确认",
   "retry": "重试",
+  "chatRecovery": {
+    "unavailable": "聊天页面暂时无法显示",
+    "backToConversations": "返回会话列表",
+    "openContacts": "打开通讯录"
+  },
   "cancel": "取消",
   "canceled": "已取消",
   "pieces": "条",
@@ -414,6 +419,7 @@
     "atYouPrefix": "[有人@你]",
     "unreadCount": "[{{count}}条]",
     "catchMessage": "[暂未支持的消息类型]",
+    "renderFailed": "这条消息暂时无法显示",
     "forwardMessage": "[转发] {{additional}}",
     "addtionalCardMessage": "[名片] {{additional}}",
     "quoteMessageRevoke": "引用内容已被删除",

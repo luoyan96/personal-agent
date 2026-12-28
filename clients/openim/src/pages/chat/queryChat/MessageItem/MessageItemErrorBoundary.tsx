@@ -1,39 +1,50 @@
-import { MessageItem } from "@openim/wasm-client-sdk/lib/types/entity";
-import { Component, ErrorInfo, ReactNode } from "react";
+import { Component, type ErrorInfo, type ReactNode } from "react";
 
 import CatchMessageRender from "./CatchMsgRenderer";
 
 type MessageItemErrorBoundaryProps = {
   children: ReactNode;
-  message: MessageItem;
+  messageId?: string;
+  source?: object;
 };
 
 type MessageItemErrorBoundaryState = {
   hasError: boolean;
-  message: MessageItem;
+  source?: object;
 };
 
 class MessageItemErrorBoundary extends Component<
   MessageItemErrorBoundaryProps,
   MessageItemErrorBoundaryState
 > {
-  constructor(props: MessageItemErrorBoundaryProps) {
-    super(props);
-    this.state = { hasError: false, message: props.message };
+  state: MessageItemErrorBoundaryState = { hasError: false, source: this.props.source };
+
+  static getDerivedStateFromProps(
+    props: MessageItemErrorBoundaryProps,
+    state: MessageItemErrorBoundaryState,
+  ) {
+    return props.source !== state.source ? { hasError: false, source: props.source } : null;
   }
 
-  componentDidCatch(error: Error, errorInfo: ErrorInfo) {
-    console.error("MessageItemErrorBoundary:::");
-    console.error(this.state.message);
-    console.error(error);
-    console.error(errorInfo.componentStack);
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
 
-    this.setState({ hasError: true });
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error("Chat message render failed", error instanceof Error ? error.name : typeof error, info.componentStack);
   }
 
   render() {
     if (this.state.hasError) {
-      return <CatchMessageRender />;
+      return (
+        <div
+          id={this.props.messageId && `chat_${this.props.messageId}`}
+          className="desktop-message-row relative flex px-5 py-3"
+          role="status"
+        >
+          <CatchMessageRender renderFailed />
+        </div>
+      );
     }
 
     return this.props.children;

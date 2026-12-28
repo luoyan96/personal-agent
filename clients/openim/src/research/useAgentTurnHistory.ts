@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { MessageItem } from "@openim/wasm-client-sdk";
 import { useResearchStore } from "./store";
 import { researchPointer } from "./chat-timeline";
@@ -82,6 +82,10 @@ export function useAgentTurnHistory(
     })();
     return () => controller.abort();
   }, [scope, messages, conversationId, peerUserID, selfUserID, generation, imID, connectionState]);
-  // Keep a fresh reference when the index updates so the projection rerenders.
-  return { placements: [...indexed.current.placements.values()], resolvedMessageIds: indexed.current.resolved };
+  const { placements, resolved } = indexed.current;
+  // Each completed indexing batch publishes a fresh set of resolved pointers.
+  return useMemo(() => ({
+    placements: [...placements.values()],
+    resolvedMessageIds: resolved,
+  }), [placements, resolved]);
 }

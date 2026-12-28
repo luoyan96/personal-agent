@@ -38,7 +38,6 @@ import { formatMessageTime } from "@/utils/imCommon";
 import CatchMessageRender from "./CatchMsgRenderer";
 import MediaMessageRender from "./MediaMessageRender";
 import styles from "./message-item.module.scss";
-import MessageItemErrorBoundary from "./MessageItemErrorBoundary";
 import MessageSuffix from "./MessageSuffix";
 import TextMessageRender from "./TextMessageRender";
 import FileMessageRender from "./FileMessageRender";
@@ -295,30 +294,28 @@ const MessageItem: FC<IMessageItemProps> = ({
                   );
                 }}
               >
-                <MessageItemErrorBoundary message={message}>
-                  <MessageRenderComponent
-                    message={message}
-                    previousMessage={previousMessage}
-                    isSender={isSender}
-                    disabled={disabled}
-                    onReadableText={setCanonicalText}
-                    onReplyAgent={setReplyAgent}
-                    onDetails={setDetails}
-                    messageMenu={messageMenu}
-                    onReply={
-                      !disabled && text
-                        ? () =>
-                            selectChatReply(
-                              message,
-                              text,
-                              conversationID,
-                              generation,
-                              replyAgent,
-                            )
-                        : undefined
-                    }
-                  />
-                </MessageItemErrorBoundary>
+                <MessageRenderComponent
+                  message={message}
+                  previousMessage={previousMessage}
+                  isSender={isSender}
+                  disabled={disabled}
+                  onReadableText={setCanonicalText}
+                  onReplyAgent={setReplyAgent}
+                  onDetails={setDetails}
+                  messageMenu={messageMenu}
+                  onReply={
+                    !disabled && text
+                      ? () =>
+                          selectChatReply(
+                            message,
+                            text,
+                            conversationID,
+                            generation,
+                            replyAgent,
+                          )
+                      : undefined
+                  }
+                />
 
                 <MessageSuffix
                   message={message}

@@ -7,11 +7,44 @@ import HistorySearch from "@/pages/chat/queryChat/ChatHeader/HistorySearch";
 import { ChatMessageActions } from "@/research/ChatMessageActions";
 import { GroupChatRoster } from "@/research/GroupChatRoster";
 import { useChatTimeline, locateMessage } from "@/research/chat-timeline";
+import type { ChatHistoryBridge, ChatHistoryPage } from "@/types/chatHistory";
 import emitter from "@/utils/events";
 import { useConversationStore } from "./mock-state";
 import { nativeMessages, sdkCalls, sdkBehavior, seedTimeline } from "./timeline-data";
 import { messages } from "./mock-api";
+
+function installFixtureHistory() {
+  const pages = new Map<string, Map<string, ChatHistoryPage>>();
+  const records = new Map<string, unknown>();
+  const key = (conversation: string, kind: string, id: string) =>
+    JSON.stringify([conversation, kind, id]);
+  const chatHistory: Partial<ChatHistoryBridge> = {
+    open: async () => ({ lease: "synthetic_history", memberId: "me" }),
+    page: async (_lease, conversation, before = "") =>
+      structuredClone(pages.get(conversation)?.get(before) ||
+        { messages: [], hasMore: false, reachedStart: false, incomplete: true }),
+    savePage: async (_lease, conversation, messages, { before = "", reachedStart = false } = {}) => {
+      const history = pages.get(conversation) || new Map<string, ChatHistoryPage>();
+      history.set(before, {
+        messages: structuredClone(messages), hasMore: !reachedStart, reachedStart, incomplete: !reachedStart,
+      });
+      pages.set(conversation, history);
+    },
+    readRecord: async (_lease, conversation, kind, id) => records.get(key(conversation, kind, id)),
+    saveRecord: async (_lease, conversation, kind, id, value) => {
+      records.set(key(conversation, kind, id), value);
+      return value;
+    },
+    remove: async (_lease, ids) => {
+      for (const history of pages.values()) for (const page of history.values())
+        page.messages = page.messages.filter(message => !ids.includes(message.clientMsgID));
+    },
+  };
+  Object.assign(window, { electronAPI: { ...window.electronAPI, chatHistory } });
+}
+
 function initialize() {
+  installFixtureHistory();
   seedTimeline();
   const fact = (id: string, sequence: number, origin: string, text: string) => ({
     id,

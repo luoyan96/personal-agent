@@ -51,7 +51,7 @@ function modelGuidance(turn: AgentTurn, manager: boolean): Guidance {
 }
 
 /** Present only the actual turn state; never infer a reply or successful task. */
-export function turnGuidance(turn: AgentTurn, manager = false): Guidance {
+export function turnGuidance(turn: AgentTurn, manager = false, retryAllowed = false): Guidance {
   if (turn.memoryReceipt?.operation === "clarify") return {
     title: "确认一下你想记住的内容", nextStep: turn.memoryReceipt.question || "你想记住哪条偏好？", tone: "info",
   };
@@ -159,12 +159,24 @@ export function turnGuidance(turn: AgentTurn, manager = false): Guidance {
         nextStep: "原需求已保留，可以重试这次请求；协作建议没有执行。",
         tone: "error",
       };
-    case "MODEL_FAILED":
+    case "MODEL_FAILED": {
+      const quota = turn.modelFailureReason === "quota";
+      const usageUnconfirmed =
+        turn.usage?.inputTokens == null || turn.usage.outputTokens == null;
+      const retryAdvice = retryAllowed
+        ? "可以核对本轮剩余预算后重试。"
+        : usageUnconfirmed
+          ? "本次模型用量尚未确认，当前无法重试这条请求。系统不会自动重发。"
+          : "当前无法重试这条请求。系统不会自动重发。";
+      const serviceAdvice = quota
+        ? "请在“我的 → 模型设置”核对当前服务，并到服务商控制台检查账户余额或用量限额。"
+        : "如果反复出现，请到“我的 → 模型设置”检查当前服务。";
       return {
-        title: "这次没能收到模型回复",
-        nextStep: "可以先重试；若仍失败，到“我的 → 模型设置”检查当前服务。",
+        title: quota ? "模型服务额度不足" : "本次回复未完成",
+        nextStep: `${retryAdvice}${serviceAdvice}`,
         tone: "error",
       };
+    }
     case "LEASE_EXPIRED_USAGE_UNCERTAIN":
       return {
         title: "AI 处理已中断，用量尚无法确认",

@@ -62,6 +62,7 @@ import { teamTreeContext, teamTreeSystem, makeTeamTreePreview } from './team-tre
 import type { AgentTurnActivity } from '@research-agent-platform/contracts'
 import { authorizeMemoryQuote, explicitOpenThreadRead, ownerSemanticRouteInput, parseOwnerSemanticRoute, resolveOwnerReadIntent, ownerReadScopeFingerprint, ownerRouteUsesIntake, ownerRouteUsesRead, type OwnerSemanticRoute } from './owner-semantic-route.js'
 import { PERSONAL_ASSISTANT_PROMPTS } from './generated/personal-assistant-prompts.js'
+import { modelTerminalDiagnostic } from './model-diagnostics.js'
 export { reconcileChat } from './chat-reconciliation.js'
 
 // Local model protocol: validated JSON, no model-side tools or business authority.
@@ -461,7 +462,7 @@ export class ChatWorker {
         const selected = personalModelRuntime(this.db, s.c.actor, this.config)
         const routing = selected.enabled ? ownerSemanticRouteInput(s, turn, group, input, selected.model, selected.provider) : undefined
         if (routing?.failure) {
-          input.ownerSemanticRouteDiagnostic = { status: 'failed', inputTokens: 0, outputTokens: 0, elapsedMs: 0 }
+          input.ownerSemanticRouteDiagnostic = { status: 'failed', stage: 'admission', inputTokens: 0, outputTokens: 0, elapsedMs: 0 }
           this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input), turn.id)
           turn.status = 'failed'; turn.failure = routing.failure; turn.version++; turn.updatedAt = instant(); s.saveTurn(turn)
           finishedLocally = true
@@ -509,10 +510,14 @@ export class ChatWorker {
         }
         const usedTokens = usage.inputTokens === null || usage.outputTokens === null ? null : usage.inputTokens + usage.outputTokens
         const failed = !!result.failure || usedTokens === null
-        input.ownerSemanticRouteDiagnostic = { status: failed ? 'failed' : valid ? 'routed' : 'invalid', kind: route.kind, ...(route.taskSearchScope?{taskSearchScope:route.taskSearchScope}:{}),
-          inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, elapsedMs: usage.elapsedMs }
+        const stage = result.failure === 'OUTPUT_LIMIT' ? 'output_limit' : result.failure && result.failure !== 'USAGE_UNCERTAIN' ? 'provider_error' :
+          usedTokens === null ? 'usage_missing' : !valid ? 'invalid_output' : undefined
+        const terminal = modelTerminalDiagnostic(result)
+        const status = failed ? 'failed' : valid ? 'routed' : 'invalid'
+        input.ownerSemanticRouteDiagnostic = { status, kind: route.kind, ...(route.taskSearchScope?{taskSearchScope:route.taskSearchScope}:{}),
+          inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, elapsedMs: usage.elapsedMs, ...(stage ? {stage} : {}), ...terminal }
         this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input), turn.id)
-        console.log(`CHAT_OWNER_ROUTE kind=${route.kind} status=${input.ownerSemanticRouteDiagnostic.status} conversation=${group.id} turn=${turn.id}`)
+        console.log(`CHAT_OWNER_ROUTE kind=${route.kind} status=${status} conversation=${group.id} turn=${turn.id}${stage ? ` stage=${stage}` : ''}${terminal.failure ? ` failure=${terminal.failure}` : ''}`)
         const remaining = { maxTokens: originalBudget.maxTokens - (usedTokens ?? originalBudget.maxTokens), maxSeconds: Math.floor(originalBudget.maxSeconds - usage.elapsedMs / 1000) }
         if (failed || !valid || remaining.maxTokens <= 0 || remaining.maxSeconds <= 0) {
           turn.status = 'failed'; turn.failure = result.failure === 'OUTPUT_LIMIT' || remaining.maxTokens <= 0 && usedTokens !== null || remaining.maxSeconds <= 0 ? 'BUDGET_EXCEEDED' : failed ? 'MODEL_FAILED' : 'INVALID_MODEL_OUTPUT'
@@ -1285,7 +1290,7 @@ export class ChatWorker {
         // Private operational metadata only: never retain provider text or keys.
         const input=JSON.parse(String(this.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(job.id)!.request_json))
         const text=typeof result.text==='string'?result.text:''
-        input.modelOutputDiagnostic={stage,returnedTextLength:text.length,trimEmpty:!text.trim(),maxOutputTokens:job.modelInput.maxTokens,reasoningEffort:job.modelInput.reasoningEffort??'default',...(result.finishReason?{finishReason:result.finishReason}:{}),...(result.failure?{failure:result.failure}:{}),...(errorCategory?{errorCategory}:{}),...(ownerReadLoop&&result.ownerReadOutcome?{ownerReadOutcome:result.ownerReadOutcome}:{})}
+        input.modelOutputDiagnostic={stage,returnedTextLength:text.length,trimEmpty:!text.trim(),maxOutputTokens:job.modelInput.maxTokens,reasoningEffort:job.modelInput.reasoningEffort??'default',...modelTerminalDiagnostic(result),...(errorCategory?{errorCategory}:{}),...(ownerReadLoop&&result.ownerReadOutcome?{ownerReadOutcome:result.ownerReadOutcome}:{})}
         this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input),job.id)
       }
       diagnostic('returned')

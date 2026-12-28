@@ -40,8 +40,8 @@ async function setup({ownerPrompt=false,desktopFiles=false,provider='deepseek'}:
  mkdirSync(config.blobRoot);const db=openDatabase(config.databasePath,true);migrate(db);clean.push(()=>db.close())
  let app=createServer(config),url=await app.listen({host:'127.0.0.1',port:0});clean.push(()=>app.close())
  const actors:{cookie:string;csrf:string;id:string;username:string}[]=[]
- const call=async(name:RouteName,body:unknown=null,id?:string,actor=0,key:string=randomUUID(),query?:URLSearchParams,messageId?:string,activity=false,longText=false,budgetReason=false)=>{
-  const route=routes[name],response=await fetch(url+route.path.replace('{id}',id??'').replace('{messageId}',messageId??'')+(query?`?${query}`:''),{method:route.method,headers:{origin:config.origin,'content-type':'application/json','idempotency-key':key,...(activity?{'x-acceptcat-agent-progress':'activity-v1'}:{}),...(longText?{'x-acceptcat-chat-text':'long-v1'}:{}),...(budgetReason?{'x-acceptcat-chat-budget':'reason-v1'}:{}),...(desktopFiles?{'x-acceptcat-file-delegation':'files-v1'}:{}),...(actors[actor]?{cookie:actors[actor]!.cookie,'x-csrf-token':actors[actor]!.csrf}:{})},...(route.method==='GET'?{}:{body:JSON.stringify(body)})})
+ const call=async(name:RouteName,body:unknown=null,id?:string,actor=0,key:string=randomUUID(),query?:URLSearchParams,messageId?:string,activity=false,longText=false,budgetReason=false,modelReason?:string)=>{
+  const route=routes[name],response=await fetch(url+route.path.replace('{id}',id??'').replace('{messageId}',messageId??'')+(query?`?${query}`:''),{method:route.method,headers:{origin:config.origin,'content-type':'application/json','idempotency-key':key,...(activity?{'x-acceptcat-agent-progress':'activity-v1'}:{}),...(longText?{'x-acceptcat-chat-text':'long-v1'}:{}),...(budgetReason?{'x-acceptcat-chat-budget':'reason-v1'}:{}),...(modelReason?{'x-acceptcat-chat-model':modelReason}:{}),...(desktopFiles?{'x-acceptcat-file-delegation':'files-v1'}:{}),...(actors[actor]?{cookie:actors[actor]!.cookie,'x-csrf-token':actors[actor]!.csrf}:{})},...(route.method==='GET'?{}:{body:JSON.stringify(body)})})
   return {status:response.status,value:await response.json() as any,cookie:response.headers.get('set-cookie')?.split(';')[0]??''}
  }
  const password='12345678'
@@ -78,6 +78,78 @@ function captureChatLogs() {
 }
 
 describe('semantic owner routing', {timeout: 20000}, () => {
+ it.each([
+  {providerFailure:'AUTH', finishReason:'error', stage:'provider_error', failure:'AUTH', terminal:'error'},
+  {providerFailure:'USAGE_UNCERTAIN', finishReason:'stop', stage:'usage_missing', failure:'USAGE_UNCERTAIN', terminal:'stop'},
+  {providerFailure:'SYNTHETIC_PRIVATE_PROVIDER_ERROR', finishReason:'synthetic-private-finish', stage:'provider_error', failure:'UNKNOWN_MODEL_ERROR', terminal:undefined},
+ ])('records safe diagnostics for classifier $failure before any reply call', async ({providerFailure,finishReason,stage,failure,terminal})=>{
+  const s=await setup({ownerPrompt:true,desktopFiles:true}), sent=await s.send('你好')
+  const log=captureChatLogs()
+  const classify=vi.fn(async()=>result('SYNTHETIC_PRIVATE_PROVIDER_BODY',{failure:providerFailure,finishReason,inputTokens:null,outputTokens:null,elapsedMs:800}))
+  const answer=vi.fn(async()=>result('这里不应发出答复。'))
+  const worker=new ChatWorker(s.db,s.config,answer,undefined,()=>Date.now()+10000,undefined,classify)
+
+  expect(await worker.tick()).toBe(true)
+  expect(await worker.tick()).toBe(false)
+  expect(classify).toHaveBeenCalledOnce()
+  expect(answer).not.toHaveBeenCalled()
+  expect(s.count('chat_attempts')).toBe(1)
+  const turn=await s.turn(sent.turn.id)
+  expect(turn).toMatchObject({status:'failed',failure:'MODEL_FAILED',outputMessageId:null,remainingBudget:null,allowedActions:[],usage:{inputTokens:null,outputTokens:null,elapsedMs:expect.any(Number)}})
+  expect(turn).not.toHaveProperty('ownerSemanticRouteDiagnostic')
+  const request=JSON.parse(String(s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(sent.turn.id)!.request_json))
+  expect(request.ownerSemanticRouteDiagnostic).toMatchObject({status:'failed',stage,failure,inputTokens:null,outputTokens:null})
+  expect(request.ownerSemanticRouteDiagnostic.finishReason).toBe(terminal)
+  expect(request).not.toHaveProperty('modelOutputDiagnostic')
+  expect(JSON.stringify([request.ownerSemanticRouteDiagnostic,log.mock.calls])).not.toMatch(/SYNTHETIC_PRIVATE_PROVIDER|synthetic-private-finish|synthetic-no-live-key|你好/)
+
+  await s.restart()
+  const restored=await s.turn(sent.turn.id)
+  expect(restored).toMatchObject({status:'failed',failure:'MODEL_FAILED',remainingBudget:null,allowedActions:[]})
+  const optedIn=await s.call('chatTurn',null,restored.id,0,undefined,undefined,undefined,false,false,false,'reason-v1')
+  expect(optedIn.value.data).not.toHaveProperty('modelFailureReason')
+  const retry=await s.call('retryChatTurn',{expectedVersion:restored.version,budget:{maxTokens:4000,maxSeconds:10}},restored.id)
+  expect(retry.status).toBe(409)
+  expect(retry.value.error.code).toBe('INVALID_STATE')
+  expect(s.count('chat_turns')).toBe(1)
+  expect(s.count('chat_attempts')).toBe(1)
+ })
+
+ it.each(['classifier','answer'] as const)('projects provider quota from the %s only for opted-in requester reads', async phase=>{
+  const s=await setup({ownerPrompt:true,desktopFiles:true}), sent=await s.send('你好')
+  const quota=result('',{failure:'QUOTA',finishReason:'error',inputTokens:null,outputTokens:null,elapsedMs:786})
+  const classify=vi.fn(async()=>phase==='classifier'?quota:result('{"kind":"chat"}'))
+  const answer=vi.fn(async()=>quota)
+  expect(await new ChatWorker(s.db,s.config,answer,undefined,()=>Date.now()+10000,undefined,classify).tick()).toBe(true)
+  expect(classify).toHaveBeenCalledOnce()
+  expect(answer).toHaveBeenCalledTimes(phase==='answer'?1:0)
+
+  const legacy=await s.turn(sent.turn.id)
+  expect(LegacyTurn.safeParse(legacy).success).toBe(true)
+  const persisted=JSON.parse(String(s.db.prepare('SELECT document FROM chat_turns WHERE id=?').get(sent.turn.id)!.document))
+  expect(LegacyTurn.safeParse(persisted).success).toBe(true)
+  const read=(name:'chatTurn'|'chatTurnLive', version:string, actor=0)=>s.call(name,null,sent.turn.id,actor,undefined,undefined,undefined,false,false,false,version)
+  const optedIn=(await read('chatTurn','reason-v1')).value.data
+  expect(optedIn).toEqual({...legacy,modelFailureReason:'quota'})
+  expect(optedIn).toMatchObject({status:'failed',failure:'MODEL_FAILED',remainingBudget:null,allowedActions:[],usage:{inputTokens:null,outputTokens:null}})
+  expect((await read('chatTurn','unknown')).value.data).toEqual(legacy)
+  expect((await read('chatTurnLive','reason-v1')).value.data.turn).toEqual(optedIn)
+  expect((await s.call('chatTurnLive',null,sent.turn.id)).value.data.turn).toEqual(legacy)
+  expect((await read('chatTurn','reason-v1',1)).status).toBe(404)
+  expect((await read('chatTurnLive','reason-v1',1)).status).toBe(404)
+
+  const transcript=async(revision:string|null,version?:string)=>{
+   const query=new URLSearchParams({known:JSON.stringify([{messageId:sent.message.id,revision}])})
+   return (await s.call('chatTranscriptSync',null,sent.turn.conversationId,0,undefined,query,undefined,false,false,false,version)).value.data.changes
+  }
+  const [before]=await transcript(null)
+  expect(before.turns).toEqual([legacy])
+  const [after]=await transcript(before.revision,'reason-v1')
+  expect(after.turns).toEqual([optedIn])
+  expect(after.revision).not.toBe(before.revision)
+  expect(await transcript(after.revision,'reason-v1')).toEqual([])
+ })
+
  it('streams a long plain answer before completion within the turn budget shared with classification',async()=>{
   const s=await setup({ownerPrompt:true,desktopFiles:true})
   const sent=await s.send('请用 1800 字介绍海洋环流。')
