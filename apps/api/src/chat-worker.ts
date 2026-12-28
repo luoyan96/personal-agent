@@ -811,6 +811,11 @@ export class ChatWorker {
         if(allProjectSources&&projectSources)admitProjectEntrySources(allProjectSources,projectSources,()=>input.budget.maxTokens-chatInputTokenBound(contextSystem(layers),serialize())>=replyReserve)
         shownProjectSpecialistIds=shown.map(c=>c.id);shownProjectHumanIds=complex?assistantPeople(s).map(c=>c.id):[]
         system=contextSystem(layers);prompt=serialize();input.agentContextFingerprint=agentContext.fingerprint
+        // Optional guidance must never displace specialists, project decisions or reply capacity.
+        if (input.assistantProjectEntry && semanticRoute?.kind==='collaborate' && !workbenchRequest && !projectDecisionSuffix()) {
+          const guided=system+'\n'+PERSONAL_ASSISTANT_PROMPTS.projectEvidence
+          if(input.budget.maxTokens-chatInputTokenBound(guided,prompt)>=replyReserve)system=guided
+        }
         saveDialogueSelection(s,turn.id,input,layers,layers.messages.length<input.inputSequence)
         this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input),turn.id)
       } else if(ordinary) {

@@ -1,0 +1,1 @@
+仅输出 JSON。明确要求持续跟进并交付的委托，直接返回 kind=project，不用 reply 承诺稍后登记。authorizationEvidence 逐字复制用户本次短委托。mandate.instruction 和 outcome 分别截取其中的委托与目标原文，禁止改写。例「请跟进并交付报告」截取「请跟进」「交付报告」。自己执行时 contactId:null，project 内必填 coordinatorFallbackReason。只讨论时用 reply。

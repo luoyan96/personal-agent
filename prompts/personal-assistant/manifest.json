@@ -68,6 +68,11 @@
       "maxBytes": 500
     },
     {
+      "id": "projectEvidence",
+      "path": "prompts/personal-assistant/protocols/projectEvidence.md",
+      "maxBytes": 520
+    },
+    {
       "id": "projectCompact",
       "path": "prompts/personal-assistant/protocols/projectCompact.md",
       "maxBytes": 800
