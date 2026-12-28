@@ -61,9 +61,10 @@ describe('semantic personal checklist routes', () => {
       expect(resolveOwnerReadIntent(mixed,recommendation)).toBe(true)
       expect(mixed).toEqual(scope)
     }
-    const participation=classify({...directory,taskDomain:'lab',taskParticipation:'mine'})!
+    const scopedDirectory={...directory,taskDomain:'lab',taskParticipation:'mine'} as const
+    const participation=classify(scopedDirectory)!
     expect(resolveOwnerReadIntent(participation,recommendation)).toBe(true)
-    expect(participation).toEqual({...specific,taskParticipation:'mine'})
+    expect(participation).toEqual(scopedDirectory)
     const named=classify(specific)!
     expect(resolveOwnerReadIntent(named,'查一下这项校对星图任务的进度，再看看谁适合协助。')).toBe(true)
     expect(named).toEqual(specific)
