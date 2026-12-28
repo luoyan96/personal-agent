@@ -398,3 +398,9 @@
 [桌面消息测试](../clients/openim/tests/chat-experience-ui/reply-progress-interaction.cjs)覆盖双倍缩放、失败回执和消息行恢复，10 项通过。[群聊测试](../clients/openim/tests/chat-experience-ui/timeline-interaction.cjs)早期缺少本地历史缓存模拟，原版和候选均无法恢复旧位置。补齐模拟并调整菜单操作后 12 项通过。[路由测试](../clients/openim/tests/chat-experience-ui/chat-route-recovery.cjs)验证恢复过程中只加载一次文档、未卸载登录布局。Edge 使用模拟传输，未在修改前稳定复现 #185。首次桌面全测 908/909，修正新测试的 ESM 加载后，聊天历史 41 项、独立复核 39 项均通过。桌面类型检查通过。保留本地测试日志和失败截图，仍需用可用模型额度和真实安装版验证。
 
 本地全量检查 pnpm run ci 通过，124 个文件、1803 项通过、1 项跳过，OpenIM 生产检查 3 项及进程冒烟通过。真实模型额度不足的验证独立于这些自动检查。
+
+## 2026-12-28 · 发布 1.0.47
+
+#432 和 #433 均通过检查并合入主线。[正式版](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.47)与广州 API、worker 对应 `7112e6cf`。[Windows 构建](https://github.com/luoyan96/personal-agent/actions/runs/52206976650)与主线文件树一致。未签名 x64 安装包 425284729 字节，SHA-256 为 `dc43b9c4c3859d3776e8763720b939914b096fbae5cfce138c1e55be8cbea6e0`。隔离启动、7 项更新器测试及从 1.0.46 差分重建通过。官网两个域名各抽查四段通过，旧版和安卓下载仍可用。
+
+广州云助手 deepchat-147 系列执行记录显示，178 项定向测试通过，迁移保持 059。独立备份后核对 156 张表，数据一致，完整性与外键检查通过。API 健康，worker 运行，内外各 50 次探测通过。首次获取发布资源时遇到 404，重试及公网复核通过。本地 DeepSeek 测试返回额度不足，无法据此确定此前线上问候失败原因。未覆盖真实安装升级和有额度时的完整对话。
