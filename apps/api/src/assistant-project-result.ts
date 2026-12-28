@@ -1,4 +1,19 @@
+import { z } from 'zod'
+import { ModelReplyText } from '@research-agent-platform/contracts'
+
 type Blocker = {title:string;reason:string}
+
+const workTextEnvelope = z.strictObject({kind:z.literal('work'),content:ModelReplyText})
+
+export function projectExecutionReplyText(text: string) {
+ const body=text.trim().replace(/^```(?:json)?[^\S\r\n]*\r?\n([\s\S]*?)\r?\n```$/iu,'$1')
+ if (!body.startsWith('{')) return text
+ try {
+  return workTextEnvelope.safeParse(JSON.parse(body)).data?.content ?? text
+ } catch {
+  return text
+ }
+}
 
 const inlineResultLimit=500
 const internalDiagnostic=/\b(?:BUDGET_EXCEEDED|OUTPUT_LIMIT|MODEL_UNAVAILABLE|INVALID_MODEL_OUTPUT|MODEL_FAILED|LEASE_EXPIRED_USAGE_UNCERTAIN|AUTHORITY_CHANGED|INPUT_CHANGED|INVALID_REVIEW|OWNER_DECISION|CORRECTION_LIMIT|FORBIDDEN|NOT_FOUND|INVALID_STATE|RATE_LIMITED)\b|<\/?untrusted_result>|```(?:json\s|\s*\{)/i

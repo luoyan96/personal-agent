@@ -27,6 +27,23 @@ const progress = {
   inputMessageIds: [turn.inputMessageId], revision: 1, phase: "streaming", text: privateText,
   finalMessageId: null, supersededByTurnId: null, updatedAt: now,
 };
+const ownAssistantMessage = (id, sequence, origin, text, turnId = turn.id) => ({
+  id, conversationId: turn.conversationId, sequence, origin, text, turnId,
+  senderContactId: origin === "human" ? "human_me" : turn.agentContactId,
+  mentions: [], actionIds: [], resources: [], createdAt: now,
+});
+const details = message => ({ message, withdrawn: false, version: 1, allowedActions: [], replyTo: null });
+const sdkPointer = message => ({
+  clientMsgID: "sdk_" + message.id,
+  sendID: message.origin === "human" ? "im_me" : "im_agent_mine",
+  recvID: message.origin === "human" ? "im_agent_mine" : "im_me",
+  groupID: "", senderNickname: "合成聊天", contentType: 110, status: 2,
+  sendTime: Date.now(), seq: message.sequence,
+  customElem: { data: JSON.stringify({
+    type: "research_message", bridgeVersion: "1.0.0", conversationId: message.conversationId,
+    messageId: message.id, sequence: message.sequence,
+  }) },
+});
 
 (async () => {
   const browser = await chromium.launch({
@@ -69,7 +86,9 @@ const progress = {
       const request = route.request();
       const pathname = new URL(request.url()).pathname;
       const cursor = new URL(request.url()).searchParams.get("cursor");
-      const kind = pathname === `/api/v1/chat/conversations/personal/messages/${turn.inputMessageId}/details` ? "message" :
+      const messageId = /^\/api\/v1\/chat\/conversations\/personal\/messages\/([^/]+)\/details$/.exec(pathname)?.[1];
+      const message = messageId === turn.inputMessageId ? modes.messageData : modes.messages?.[messageId];
+      const kind = messageId && (messageId === turn.inputMessageId || message) ? "message" :
         pathname === "/api/v1/chat/conversations/personal/transcript-sync" ? "transcript" :
         pathname === `/api/v1/chat/turns/${turn.id}/live` ? "live" :
         pathname === `/api/v1/chat/turns/${turn.id}/progress` ? "progress" :
@@ -81,11 +100,12 @@ const progress = {
       requests.push({ scenario, method: request.method(), pathname, kind, cursor, status, time: Date.now(), budgetCapability: request.headers()["x-acceptcat-chat-budget"] });
       if (cursor && cursor === modes.cursor && status === 200)
         await new Promise(resolve => setTimeout(resolve, 500));
+      if (messageId && messageId === modes.delayedMessageId) await modes.messageGate;
       const data = {
         live: { cursor: modes.cursor, progress: modes.progressData, turn: modes.turnData },
         progress: modes.progressData,
         detail: modes.turnData,
-        message: modes.messageData,
+        message,
         transcript: { changes: [], unavailableIds: [] },
       };
       const value = status === 200 ? { data: data[kind] } : {
@@ -104,7 +124,102 @@ const progress = {
     await expect(reply()).toBeVisible({ timeout });
     await expect(detailButton()).toBeVisible({ timeout });
   };
+  async function verifyOverlappingHandoffs() {
+    const replyFact = ownAssistantMessage("synthetic_final", 2, "model", "合成历史回复已经送达");
+    const nextInput = ownAssistantMessage("synthetic_next", 3, "human", "合成下一条消息等待同步", null);
+    const finalTurn = { ...turn, version: 2, status: "succeeded", outputMessageId: replyFact.id, allowedActions: [] };
+    let releaseMessage;
+    const messageGate = new Promise(resolve => { releaseMessage = resolve; });
+    try {
+      await open("overlapping-canonical-handoffs", {
+        message: 200, transcript: 200, turnData: finalTurn,
+        messages: { [replyFact.id]: details(replyFact), [nextInput.id]: details(nextInput) },
+        delayedMessageId: nextInput.id, messageGate,
+      }, true);
+      const list = page.locator("#chat-list");
+      await expect(list).toBeVisible();
+      await page.evaluate(pointer => window.fixture.pushMessage(pointer), sdkPointer(replyFact));
+      await expect(list.getByText(replyFact.text, { exact: true })).toBeInViewport();
+      await page.evaluate(message => window.fixture.acknowledgeInput({ message, turns: [] }), nextInput);
+      await expect(list.locator("[data-acknowledged-message]")).toBeVisible();
+      await page.evaluate(pointer => window.fixture.pushMessage(pointer), sdkPointer(nextInput));
+      await expect(list.locator("#chat_sdk_synthetic_next")).toBeVisible();
+      await expect(list.getByText(nextInput.text, { exact: true })).toHaveCount(1);
+      await expect(list.getByText(replyFact.text, { exact: true })).toHaveCount(1);
+      assert.deepEqual(errors, []);
+      releaseMessage();
+      await expect(list.locator('[data-canonical-message="synthetic_next"]')).toBeVisible();
+      assert.deepEqual(errors, []);
+      checks.push("An old canonical answer can remain visible while a new accepted input waits for its canonical read");
+    } finally {
+      releaseMessage();
+    }
+    await page.close();
+  }
+  async function verifyStreamingTimeline() {
+    const input = ownAssistantMessage(turn.inputMessageId, 53, "human", "合成任务查询");
+    const finalReply = ownAssistantMessage("synthetic_final", 54, "model", "");
+    let releaseReply;
+    const messageGate = new Promise(resolve => { releaseReply = resolve; });
+    try {
+      const modes = await open("streaming-virtual-timeline", {
+        message: 200, messageData: details(input), transcript: 200,
+        messages: { [finalReply.id]: details(finalReply) },
+        delayedMessageId: finalReply.id, messageGate,
+      }, true);
+      const list = page.locator("#chat-list");
+      await expect(list).toBeVisible();
+      await page.evaluate(pointer => {
+        for (let i = 1; i <= 52; i++) window.fixture.pushMessage({
+          ...pointer, clientMsgID: `history_${i}`, contentType: 101,
+          seq: i, textElem: { content: `较早的消息 ${i}` }, customElem: undefined,
+        });
+        window.fixture.pushMessage(pointer);
+      }, sdkPointer(input));
+      await expect(list.getByText(input.text, { exact: true })).toBeInViewport();
+      await expect(list.getByText(privateText, { exact: true })).toBeInViewport();
+
+      let text = privateText;
+      for (let revision = 2; revision <= 9; revision++) {
+        const marker = `可见增量 ${revision}`;
+        text += `\n\n${"合成段落，核对请求上下文。".repeat(48)}\n\n${marker}`;
+        modes.cursor = revision.toString(16).repeat(64);
+        modes.progressData = { ...progress, revision, text };
+        await expect(list.getByText(marker, { exact: true })).toBeInViewport({ timeout });
+      }
+
+      await list.press("Home");
+      const returnToLatest = page.getByRole("button", { name: "回到最新消息" });
+      await expect(returnToLatest).toBeVisible();
+      await expect(list.getByText("较早的消息 1", { exact: true })).toBeInViewport();
+      await page.setViewportSize({ width: 950, height: 645 });
+      finalReply.text = text + "\n\n正式回复已完成";
+      modes.cursor = "a".repeat(64);
+      modes.turnData = { ...turn, version: 2, status: "succeeded", outputMessageId: finalReply.id, allowedActions: [] };
+      modes.progressData = { ...progress, revision: 10, phase: "final", finalMessageId: finalReply.id, text: finalReply.text };
+      await expect.poll(() => requests.some(request => request.scenario === "streaming-virtual-timeline" && request.cursor === modes.cursor)).toBe(true);
+      await expect(list.getByText("较早的消息 1", { exact: true })).toBeInViewport();
+      await expect(list.getByText("正式回复已完成", { exact: true })).toHaveCount(0);
+      await returnToLatest.click();
+      await expect(list.getByText("正式回复已完成", { exact: true })).toBeInViewport();
+
+      await page.evaluate(pointer => window.fixture.pushMessage(pointer), sdkPointer(finalReply));
+      await expect(list.locator("#chat_sdk_synthetic_final").getByText("正式回复已完成", { exact: true })).toBeInViewport();
+      await expect(list.getByText("正式回复已完成", { exact: true })).toHaveCount(1);
+      releaseReply();
+      await expect(list.locator('[data-canonical-message="synthetic_final"]')).toBeVisible();
+      await expect(list.getByText("正式回复已完成", { exact: true })).toHaveCount(1);
+      assert.deepEqual(errors, []);
+      checks.push("The virtualized transcript follows eight measured streaming updates, preserves history across resize and finalization, and renders exactly one answer during canonical handoff");
+    } finally {
+      releaseReply();
+    }
+    await page.close();
+  }
   try {
+    await verifyOverlappingHandoffs();
+    if (process.argv.includes("--handoff-only")) return;
+    await verifyStreamingTimeline();
     const modes = await open("live", { live: [503, 200] });
     await ready();
     await expect(page.getByRole("button", { name: "停止回复" })).toBeVisible();
@@ -263,7 +378,7 @@ const progress = {
     await open("failed-privately", {
       message: 200, messageData: { message: input, withdrawn: false, version: 1, allowedActions: [], replyTo: null },
       transcript: 200,
-      turnData: failedTurn, progressData: stopped,
+      turnData: failedTurn, progressData: { ...stopped, text: "未完成的段落不能作为回复显示" },
     }, true);
     const list = page.locator("#chat-list");
     await expect(list).toBeVisible();
@@ -284,6 +399,7 @@ const progress = {
     await expect(list.getByText("请求已保存 · 等待聊天记录同步")).toHaveCount(0);
     await expect(list.locator("[data-ai-turn-status]")).toBeVisible();
     await expect(list.getByRole("button", { name: "核对并重试" })).toBeVisible();
+    await expect(list.getByText("未完成的段落不能作为回复显示")).toHaveCount(0);
     await screenshot("04-failed-private-timeline");
     assert.deepEqual(errors, []);
     checks.push("A short own-assistant conversation keeps the accepted message and failed-turn controls across the OpenIM handoff");
@@ -299,7 +415,7 @@ const progress = {
     await expect(list.getByRole("button", { name: "核对并重试" })).toBeVisible();
     await screenshot("05-single-row-failure");
     // Development React can report a caught render error on window.onerror.
-    assert(errors.every(error => /objects are not valid as a react child/i.test(error)), errors.join("\n"));
+    assert(errors.every(error => /objects are not valid as a react child|React error #31\b/i.test(error)), errors.join("\n"));
     errors.length = 0;
     await page.evaluate(message => window.fixture.updateMessage(message), {
       ...broken, senderNickname: "测试老师",

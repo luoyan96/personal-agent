@@ -174,6 +174,44 @@ describe('personal assistant actual HTTP/SQLite; model callbacks are synthetic',
   expect(s.count('team_task_nodes')).toBe(0)
  })
 
+ it('reads the actual selected lab roster and proposes an evidence-based task split without writing tasks', async () => {
+  const s=await setup(true,{constitutionRules:true}), {conversation:{id}}=await s.own()
+  const lab=(await s.call('createLab',{name:'合成课题组'})).value.data
+  expect((await s.call('selectLab',{labId:lab.id})).status).toBe(200)
+  await s.own(1)
+  const memberId=s.clients[1]!.id
+  s.db.prepare("INSERT INTO lab_memberships (lab_id,member_id,status,joined_at) VALUES (?,?,'active',?)").run(lab.id,memberId,new Date().toISOString())
+  s.db.prepare(`UPDATE chat_contact_profiles SET capability_description='擅长核对多智能体实验结果',introduction='INTRO_CANARY',personality='PERSONALITY_CANARY'
+    WHERE contact_id=(SELECT id FROM chat_contacts WHERE kind='human' AND owner_id=?)`).run(memberId)
+  const roster='看看 找同伴协助，你能看到我的课题组里有谁吗？'
+  const lookup=await s.send(id,roster)
+  await new ChatWorker(s.db,s.config,async input=>{
+   const directory=JSON.parse(input.prompt).readResults[0]
+   expect(directory).toMatchObject({request:{kind:'read_lab_directory',view:'roster'},data:{labName:'合成课题组',totalCount:2}})
+   expect(directory.data.records).toEqual(expect.arrayContaining([{displayName:'合成创建者1'}]))
+   expect(input.prompt).not.toContain('擅长核对多智能体实验结果')
+   return modelResult(JSON.stringify({kind:'reply',answer:'组内成员包括合成创建者0和合成创建者1。'}))
+  },undefined,Date.now,undefined,async()=>modelResult(JSON.stringify({kind:'read',labDirectory:'roster'}))).tick()
+  expect(await s.turn(lookup.turn.id)).toMatchObject({status:'succeeded',failure:null})
+  const split='下周五汇报多智能体协作，帮我拆分任务，看看课题组里谁比较适合一起做。'
+  const sent=await s.send(id,split)
+  await new ChatWorker(s.db,s.config,async input=>{
+   expect(JSON.parse(input.prompt).selectedTeam.publicCapabilities).toEqual([{id:memberId,displayName:'合成创建者1',capabilityDescription:'擅长核对多智能体实验结果'}])
+   expect(input.prompt).not.toContain('INTRO_CANARY')
+   expect(input.prompt).not.toContain('PERSONALITY_CANARY')
+   return modelResult(JSON.stringify({nodes:[{kind:'project',title:'多智能体协作汇报',parent:null},{kind:'task',title:'核对多智能体实验结果',parent:0},{kind:'task',title:'撰写汇报提纲',parent:0}],
+    recommendations:[{taskTitle:'核对多智能体实验结果',memberId,evidence:'擅长核对多智能体实验结果'},
+     {taskTitle:'撰写汇报提纲',memberId,evidence:'擅长汇报写作'},{taskTitle:'没有这个任务',memberId,evidence:'擅长核对多智能体实验结果'}]}))
+  },undefined,Date.now,undefined,async()=>modelResult(JSON.stringify({kind:'handoff'}))).tick()
+  const reply=(await s.call('chatTurn',null,{id:sent.turn.id},0,'',randomUUID(),{'x-acceptcat-team-tree':'preview-v1'})).value.data
+  expect(reply).toMatchObject({status:'succeeded',assistantReceipt:{kind:'team_tree',preview:{labId:lab.id,nodes:[{title:'多智能体协作汇报'},{title:'核对多智能体实验结果'},{title:'撰写汇报提纲'}]}}})
+  const message=(await s.call('chatMessageDetails',null,{id,messageId:reply.outputMessageId})).value.data.message
+  expect(message.text).toContain('可考虑合成创建者1')
+  expect(message.text).not.toContain('擅长汇报写作')
+  expect(s.count('team_task_nodes')).toBe(0)
+  expect(s.count('assignments')).toBe(0)
+ })
+
  it('routes a novel file commission to explicit format confirmation and the existing workbench workflow', async () => {
   const s=await setup(true,{constitutionRules:true}), {conversation:{id}}=await s.own()
   const headers={'x-acceptcat-file-delegation':'files-v1'}

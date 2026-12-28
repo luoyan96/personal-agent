@@ -12,7 +12,7 @@ import { AssistantWorkTaskButton } from "./AssistantWorkTaskButton";
 import { workbenchJobLabel } from "./workbench-job-status";
 import { workbenchTaskPath } from "./workbench-links";
 import { NativeWorkbenchTaskButton } from "./NativeWorkbenchTaskButton";
-import { TeamTreePreviewCard } from "./TeamTreePreviewCard";
+import { ChatTeamTreePreview } from "./ChatTeamTreePreview";
 
 function DelegateCard({ receipt }: { receipt: Extract<PersonalAssistantReceipt, { kind: "delegate" }> }) {
   const read = useResearchRead(() => researchApi("chatTurn", { params: { id: receipt.turnId } }), `delegated:${receipt.conversationId}:${receipt.turnId}`);
@@ -74,7 +74,7 @@ export function PersonalReceiptCard({ turn, compact = false }: { turn: AgentTurn
   </div>;
   if (arrangement?.kind === "team_tree") return compact
     ? <p className="text-xs text-slate-600">请在助理回复中核对任务树预览。</p>
-    : <TeamTreePreviewCard key={arrangement.preview.token} preview={arrangement.preview} />;
+    : <ChatTeamTreePreview key={arrangement.preview.token} preview={arrangement.preview} />;
   return <>
     {compact ? <div className="flex min-w-0 items-center justify-between gap-2 text-xs"><span className="truncate text-slate-600">{title}</span><Button type="link" size="small" onClick={() => setDetails(true)}>查看</Button></div> : content}
     <Modal title="这次的安排" open={details} footer={null} onCancel={() => setDetails(false)} centered styles={{ body: { maxHeight: "calc(100dvh - 180px)", overflowY: "auto" } }}>{content}</Modal>

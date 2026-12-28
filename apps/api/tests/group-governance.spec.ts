@@ -141,6 +141,61 @@ it('injects only platform/group lab rules, same-group memory and title/status; m
   expect(conversationRulesContext(s.db,{id:g.id,kind:'group',labId:null},'member_A').rules.map(r=>r.layer)).toEqual(['system'])
 })
 
+it('reads only linked group work in the joined audience ACL and accepts a plain suggestion without writing', async()=>{
+  const s=await setup(),chat=s.chat(),g=await s.create('lab_synthetic'),agentContactId=`group_assistant_${g.id}`
+  expect((await s.call('updateLabAiSettings',{expectedVersion:0,enabled:true,model:'deepseek-flash',apiKey:'sk-synthetic-group-only-no-live-key'},'lab_synthetic')).status).toBe(200)
+  const schedule={suggested:null,hardDeadline:null,committed:null,estimatedHumanHours:null,checkpoint:null}
+  const input={labId:'lab_synthetic',goal:'PRIVATE_PLAN_CANARY',unresolvedQuestions:[],
+    proposedItems:['公开测试任务','RESTRICTED_TASK_CANARY','UNLINKED_TASK_CANARY'].map((title,index)=>({
+      id:`item_${index}`,title,goal:'PRIVATE_GOAL_CANARY',deliverable:'合成测试报告',acceptanceCriteria:'核对记录',
+      allocation:index===1?{kind:'self'}:{kind:'claim',audience:'lab_members',summary:'公开测试信息'},dependencies:[],schedule,inputArtifactIds:[],budget:null,
+    }))}
+  const plan=await s.call('createPlan',input)
+  expect(plan.status,plan.raw).toBe(201)
+  const confirmed=await s.call('confirmPlan',{expectedVersion:plan.data.version},plan.data.id)
+  expect(confirmed.status,confirmed.raw).toBe(200)
+  const [shared,restricted]=confirmed.data.taskIds as string[]
+  expect(shared).toBeTruthy();expect(restricted).toBeTruthy()
+  const projectId=randomUUID(),createdAt=new Date().toISOString()
+  transaction(s.db,()=>{
+    const current=chat.rawConversation(g.id)
+    current.taskIds=[shared!,restricted!]
+    chat.saveConversation(current)
+    const node=s.db.prepare('INSERT INTO team_task_nodes (id,lab_id,parent_id,kind,title,draft,task_id,created_by,created_at,version) VALUES (?,?,?,?,?,?,?,?,?,?)')
+    node.run(projectId,'lab_synthetic',null,'project','合成公开项目',null,null,'member_A',createdAt,1)
+    node.run(randomUUID(),'lab_synthetic',projectId,'task',null,null,shared!,'member_A',createdAt,1)
+    s.db.prepare(`UPDATE chat_contact_profiles SET capability_description='整理测试报告',introduction='PERSONAL_PROFILE_CANARY'
+      WHERE contact_id=?`).run(s.human('B').id)
+  })
+  const send=()=>s.call('sendChatMessage',{text:'@群助理 这个项目有哪些任务，谁可以协助整理报告？',intent:'ask_agent',agentContactId,
+    mentions:[{contactId:agentContactId,start:0,end:4}],budget:{maxTokens:25000,maxSeconds:30}},g.id)
+  const sent=await send();expect(sent.status,sent.raw).toBe(201)
+  const worker=new ChatWorker(s.db,s.config,async (input,_signal,_key,delta)=>{
+    expect(delta).toBeUndefined()
+    expect(JSON.parse(input.prompt).groupContext).toMatchObject({
+      taskDirectory:[{id:shared,title:'公开测试任务',statusMeaning:'开放认领，尚未分配'}],projectDirectory:[{id:projectId,title:'合成公开项目',linkedTaskId:shared}],
+      requester:{memberId:'member_A',displayName:s.human('A').displayName},
+      labMembers:expect.arrayContaining([{displayName:s.human('B').displayName,expertise:'整理测试报告'}]),
+    })
+    expect(input.prompt).not.toMatch(/(?:PRIVATE_PLAN|PRIVATE_GOAL|RESTRICTED_TASK|UNLINKED_TASK|PERSONAL_PROFILE)_CANARY/u)
+    return {text:'公开测试任务属于合成公开项目。可请擅长整理测试报告的成员协助。',failure:null,inputTokens:100,outputTokens:20,elapsedMs:1}
+  })
+  expect(await worker.tick()).toBe(true)
+  expect((await s.call('chatTurn',null,sent.data.turn.id)).data).toMatchObject({status:'succeeded',failure:null})
+  expect(s.db.prepare('SELECT count(*) n FROM group_notices').get()!.n).toBe(0)
+  const next=await send();expect(next.status,next.raw).toBe(201)
+  const revoking=new ChatWorker(s.db,s.config,async()=>{
+    s.db.prepare("INSERT INTO lab_memberships VALUES ('lab_synthetic','member_B','removed',?,1)").run(createdAt)
+    return {text:'先前范围下的答复。',failure:null,inputTokens:100,outputTokens:20,elapsedMs:1}
+  })
+  expect(await revoking.tick()).toBe(true)
+  expect((await s.call('chatTurn',null,next.data.turn.id)).data).toMatchObject({status:'cancelled',failure:'INPUT_CHANGED',outputMessageId:null})
+  const history=await s.call('chatMessages',null,g.id)
+  expect(history.status,history.raw).toBe(200)
+  expect(history.raw).not.toContain('公开测试任务属于合成公开项目')
+  expect(history.raw).toContain('这条回复所用的课题组记录已不可读取')
+})
+
 it('keeps personal workbench phrases in group chat without creating a private task',async()=>{
   const s=await setup(),group=await s.create(null),agentContactId=`group_assistant_${group.id}`
   for(const phrase of ['我想在工作台做一个网页修改','弄到工作台里面去']){

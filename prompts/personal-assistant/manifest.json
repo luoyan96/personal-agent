@@ -48,6 +48,11 @@
       "maxBytes": 1300
     },
     {
+      "id": "treeHandoff",
+      "path": "prompts/personal-assistant/protocols/treeHandoff.md",
+      "maxBytes": 1500
+    },
+    {
       "id": "delegated",
       "path": "prompts/personal-assistant/protocols/delegated.md",
       "maxBytes": 800
@@ -105,7 +110,7 @@
     {
       "id": "route",
       "path": "prompts/personal-assistant/protocols/route.md",
-      "maxBytes": 3300
+      "maxBytes": 4100
     },
     {
       "id": "routeRetry",

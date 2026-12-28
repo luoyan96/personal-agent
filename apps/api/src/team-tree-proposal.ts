@@ -1,5 +1,8 @@
 import type { ChatService } from './chat.js'
 import { teamDraftSource } from './assistant-chain-steps.js'
+import { assistantLabDirectory } from './assistant-lab-directory.js'
+import { isMessageRetracted } from './chat-message-actions.js'
+import { contextTerms, relatedScore } from './dialogue-context.js'
 import { PERSONAL_ASSISTANT_PROMPTS } from './generated/personal-assistant-prompts.js'
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
 import { TeamTreePlan, TeamTreePreview, routes, type RequestFor } from '@research-agent-platform/contracts'
@@ -10,6 +13,7 @@ import { fail } from './errors.js'
 export const teamTreeSystem = PERSONAL_ASSISTANT_PROMPTS.tree
 
 const inventoryContextBytes = 3600
+const confirmationCommand = 'confirmTeamTaskTree'
 
 function inventory(c: Collaboration, labId: string) {
   const rows = c.teamTaskTree.visibleTitles(labId)
@@ -61,6 +65,7 @@ function previewSignature(c: Collaboration, payload: string, approved: Omit<Team
 }
 
 type DraftBinding = { taskId:string; sourceHash:string }
+type ChatHandoffBinding = { turnId: string }
 
 export function previewAssistantSteps(s: ChatService, taskId: string) {
   const labId=s.c.labId
@@ -83,7 +88,31 @@ export function previewAssistantSteps(s: ChatService, taskId: string) {
   return makeTeamTreePreview(s.c,labId,{nodes},undefined,{taskId,sourceHash:hash(JSON.stringify(source))})
 }
 
-export function makeTeamTreePreview(c: Collaboration, labId: string, plan: TeamTreePlan, expectedFingerprint?: string, draft?:DraftBinding): TeamTreePreview {
+export function teamHandoffOptions(s: ChatService, preview: TeamTreePreview) {
+  const viewerId = s.c.actor.id
+  const directory = assistantLabDirectory(s.db, preview.labId, viewerId)
+  if (!directory) fail('NOT_FOUND')
+  const candidates = directory.members.flatMap(member => member.id !== viewerId && member.capabilityDescription
+    ? [{ memberId: member.id, capability: member.capabilityDescription.normalize('NFKC').toLocaleLowerCase() }] : [])
+  return {
+    members: directory.members.map(({ id, displayName }) => ({ id, displayName })),
+    suggestions: preview.nodes.slice(1).map(({ title }) => candidates
+      .map(({ memberId, capability }) => ({ memberId, score: relatedScore(capability, title),
+        matchingTerms: contextTerms(title).filter(term => capability.includes(term)).slice(0, 3) }))
+      .filter(candidate => candidate.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 3)
+      .map(({ memberId, matchingTerms }) => ({ memberId, matchingTerms }))),
+  }
+}
+
+function isNewProject(nodes: TeamTreePreview['nodes']) {
+  const [project, ...tasks] = nodes
+  return project?.kind === 'project' && project.parent === null && project.existingId === null && tasks.length >= 1 && tasks.length <= 20 &&
+    tasks.every(task => task.kind === 'task' && task.parent === 0 && task.existingId === null)
+}
+
+export function makeTeamTreePreview(c: Collaboration, labId: string, plan: TeamTreePlan, expectedFingerprint?: string, draft?: DraftBinding, handoff?: ChatHandoffBinding): TeamTreePreview {
   const valid = TeamTreePlan.safeParse(plan)
   if (!valid.success) fail('VALIDATION_ERROR')
   const { rows, labName, fingerprint } = inventory(c, labId)
@@ -100,8 +129,9 @@ export function makeTeamTreePreview(c: Collaboration, labId: string, plan: TeamT
     if (matches.length > 1) fail('INVALID_STATE')
     nodes.push({ ...node, existingId: matches[0]?.id ?? null })
   }
+  if (handoff && !isNewProject(nodes)) fail('VALIDATION_ERROR')
   const approved = { labId, labName, nodes }
-  const payload = Buffer.from(JSON.stringify({ nonce: randomUUID(), fingerprint, draft })).toString('base64url')
+  const payload = Buffer.from(JSON.stringify({ nonce: randomUUID(), fingerprint, draft, handoff })).toString('base64url')
   return TeamTreePreview.parse({ ...approved, token: `${payload}.${previewSignature(c, payload, approved)}` })
 }
 
@@ -111,7 +141,7 @@ function verifiedFingerprint(c: Collaboration, preview: TeamTreePreview) {
   if (!payload || !signature || extra !== undefined || !/^[a-f0-9]{64}$/.test(signature)) fail('VALIDATION_ERROR')
   const expected = previewSignature(c, payload, approved)
   if (!timingSafeEqual(Buffer.from(signature, 'hex'), Buffer.from(expected, 'hex'))) fail('FORBIDDEN')
-  const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { nonce: string; fingerprint: string; draft?: DraftBinding }
+  const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { nonce: string; fingerprint: string; draft?: DraftBinding; handoff?: ChatHandoffBinding }
   return data
 }
 
@@ -129,17 +159,54 @@ export function teamTreePreviewVisible(c: Collaboration, preview: TeamTreePrevie
   } catch { return false }
 }
 
-/** Caller owns the write transaction. No assignments, plan or execution are created. */
+function assertChatHandoff(s: ChatService, preview: TeamTreePreview, handoff: ChatHandoffBinding) {
+  if (!isNewProject(preview.nodes)) fail('VALIDATION_ERROR')
+  const turn = s.turn(handoff.turnId)
+  if (turn.status !== 'succeeded' || !turn.outputMessageId || isMessageRetracted(s, turn.outputMessageId) || turn.assistantReceipt?.kind !== 'team_tree' ||
+      turn.assistantReceipt.preview.token !== preview.token) fail('FORBIDDEN')
+  const { group } = s.checkTurnInput(turn.id, true)
+  if (group.kind !== 'personal' || group.ownerMemberId !== s.c.actor.id) fail('FORBIDDEN')
+}
+
+function appliedTeamTree(c: Collaboration, labId: string, token: string) {
+  return c.db.prepare('SELECT request_hash,response_json FROM idempotency_results WHERE actor_id=? AND command=? AND resource_id=? AND key=?')
+    .get(c.actor.id, `${confirmationCommand}:proposal`, labId, hash(token))
+}
+
+export function prepareTeamHandoff(s: ChatService, input: RequestFor<'prepareTeamTaskHandoff'>) {
+  const labId = input.params.id
+  const { preview } = input.body
+  s.c.teamTaskTree.authorizeLab(labId)
+  if (preview.labId !== labId) fail('FORBIDDEN')
+  const signed = verifiedFingerprint(s.c, preview)
+  if (!signed.handoff) fail('VALIDATION_ERROR')
+  const applied = appliedTeamTree(s.c, labId, preview.token)
+  if (applied) {
+    const { data: { created, reused, taskIds } } = routes.confirmTeamTaskTree.response.parse(JSON.parse(String(applied.response_json)))
+    if (!taskIds) return routes.prepareTeamTaskHandoff.response.parse({ data: { receipt: { kind: 'draft', created, reused } } })
+    const visible = s.c.visible('lab')
+    const permitted = s.db.prepare(`SELECT t.id ${visible.sql} AND t.id=?`)
+    const tasks = taskIds.flatMap((id, stepIndex) => permitted.get(...visible.values, id) ? [{ id, stepIndex }] : [])
+    return routes.prepareTeamTaskHandoff.response.parse({ data: { receipt: { kind: 'tasks', tasks } } })
+  }
+  if (inventory(s.c, labId).fingerprint !== signed.fingerprint) fail('VERSION_CONFLICT')
+  assertChatHandoff(s, preview, signed.handoff)
+  const options = input.body.receiptOnly ? undefined : teamHandoffOptions(s, preview)
+  return routes.prepareTeamTaskHandoff.response.parse({ data: { receipt: null, ...(options && { options }) } })
+}
+
+/** Caller owns the transaction for the tree, optional plan, and source links. */
 export function confirmTeamTree(s: ChatService, input: RequestFor<'confirmTeamTaskTree'>) {
   const c=s.c
   const labId = input.params.id
   c.teamTaskTree.authorizeLab(labId)
-  const preview = input.body.preview
+  const { preview, assignments } = input.body
   if (preview.labId !== labId) fail('FORBIDDEN')
   const signed = verifiedFingerprint(c, preview)
-  const command = 'confirmTeamTaskTree'
+  if (assignments && !signed.draft && !signed.handoff) fail('VALIDATION_ERROR')
+  const command = confirmationCommand
   const key = input.headers['Idempotency-Key']!
-  const requestHash = hash(JSON.stringify(preview))
+  const requestHash = hash(JSON.stringify(assignments ? { preview, assignments } : preview))
   const cached = c.db.prepare('SELECT request_hash,response_json FROM idempotency_results WHERE actor_id=? AND command=? AND resource_id=? AND key=?')
   const previous = cached.get(c.actor.id, command, labId, key)
   if (previous) {
@@ -148,18 +215,21 @@ export function confirmTeamTree(s: ChatService, input: RequestFor<'confirmTeamTa
   }
   // A confirmed preview is exactly-once even with a new transport key.
   const proposalKey = hash(preview.token)
-  const applied = cached.get(c.actor.id, `${command}:proposal`, labId, proposalKey)
+  const applied = appliedTeamTree(c, labId, preview.token)
   const save = c.db.prepare('INSERT INTO idempotency_results VALUES (?,?,?,?,?,?,?,?)')
   const at = new Date().toISOString()
   if (applied) {
+    if (applied.request_hash !== requestHash) fail('IDEMPOTENCY_CONFLICT')
     save.run(c.actor.id, command, labId, key, requestHash, applied.response_json!, 200, at)
     return routes.confirmTeamTaskTree.response.parse(JSON.parse(String(applied.response_json)))
   }
   if (inventory(c, labId).fingerprint !== signed.fingerprint) fail('VERSION_CONFLICT')
   if (!teamTreePreviewVisible(c, preview)) fail('VERSION_CONFLICT')
+  if (signed.handoff) assertChatHandoff(s, preview, signed.handoff)
   const source = signed.draft && teamDraftSource(s,signed.draft.taskId,labId)
   if (signed.draft && (!source || hash(JSON.stringify(source))!==signed.draft.sourceHash ||
       source.steps.length+1!==preview.nodes.length || preview.nodes.some(node=>node.existingId!==null))) fail('VERSION_CONFLICT')
+  if (assignments && (!isNewProject(preview.nodes) || assignments.length !== preview.nodes.length - 1)) fail('VALIDATION_ERROR')
   const ids: string[] = []
   let created = 0
   for (const node of preview.nodes) {
@@ -181,7 +251,9 @@ export function confirmTeamTree(s: ChatService, input: RequestFor<'confirmTeamTa
     source.steps.forEach((step,i)=>link.run(randomUUID(),source.projectId,step.id,
       'team-draft:'+labId+':'+step.id,JSON.stringify({labId,nodeId:ids[i+1]}),at))
   }
-  const response = routes.confirmTeamTaskTree.response.parse({ data: { created, reused: ids.length - created } })
+  const taskIds = assignments && c.teamTaskTree.activateProject(labId, preview.nodes[0]!.title,
+    preview.nodes.slice(1).map((node, index) => ({ id: ids[index + 1]!, title: node.title })), assignments)
+  const response = routes.confirmTeamTaskTree.response.parse({ data: { created, reused: ids.length - created, ...(taskIds && { taskIds }) } })
   save.run(c.actor.id, command, labId, key, requestHash, JSON.stringify(response), 200, at)
   save.run(c.actor.id, `${command}:proposal`, labId, proposalKey, requestHash, JSON.stringify(response), 200, at)
   c.changed()

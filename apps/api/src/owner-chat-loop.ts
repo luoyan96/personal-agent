@@ -21,6 +21,7 @@ const inventoryRowBytes = 430
 const inventoryPageFramingBytes = 320
 const readOutput = z.strictObject({ kind: z.literal('read'), request: OwnerReadRequest })
 const answerOutput = z.strictObject({ kind: z.literal('answer'), answer: ModelReplyText })
+const readOnlyAnswer = z.strictObject({ kind: z.literal('reply').optional(), answer: ModelReplyText })
 const taskSelectionOutput = z.array(z.number().int().nonnegative()).max(20)
 const currentWorkInventory = /我(?:目前|现在|当前)?(?:还)?有(?:什么|哪些)(?:需要(?:执行|处理|完成)的?)?(?:个人)?(?:任务|待办)/u
 const normalizedQuery = (text:string) => text.normalize('NFKC').trim().toLocaleLowerCase()
@@ -66,7 +67,11 @@ function parseOutput(text: string) {
   const read=readOutput.safeParse(parsed)
   if(read.success)return read.data
   const answer=answerOutput.safeParse(parsed)
-  return answer.success?answer.data:null
+  if(answer.success)return answer.data
+  // Some providers use the ordinary reply envelope even when this is the
+  // final, read-only synthesis. Accept only the exact answer-only equivalent.
+  const reply=readOnlyAnswer.safeParse(parsed)
+  return reply.success ? {kind:'answer' as const,answer:reply.data.answer} : null
 }
 
 function validAnswer(answer: string) {
@@ -76,6 +81,11 @@ function validAnswer(answer: string) {
     !/^\s*```/u.test(answer) &&
     !rawReadCall.test(answer) &&
     !/[{[]\s*["'](?:kind|request|actions|tool_calls|arguments|name|type|tool|method|(?:search|read)_[a-z_]+)["']\s*:/iu.test(answer)
+}
+
+export function readOnlyReplyProse(value: string) {
+  const text = value.trim()
+  return !/^[{[]/u.test(text) && validAnswer(text) ? text : undefined
 }
 
 const comparableQuote = (text: string) => text.normalize('NFC').replace(/\r\n/gu, '\n')
@@ -265,7 +275,7 @@ function approximateTaskAnswer(results: OwnerReadResult[]) {
 }
 
 function continuesPage(result:OwnerReadResult|undefined, request?:OwnerReadRequest) {
-  if (!result || !result.request.kind.startsWith('search_') || !result.data || typeof result.data!=='object') return false
+  if (!result || !(result.request.kind.startsWith('search_') || result.request.kind === 'read_lab_directory') || !result.data || typeof result.data!=='object') return false
   const page = result.data as {nextOffset?:number|null; candidateNextOffset?:number|null}
   const next = 'candidateNextOffset' in page ? page.candidateNextOffset : page.nextOffset
   if (typeof next!=='number') return false
@@ -281,6 +291,7 @@ export async function runOwnerReadLoop(opts: {
   taskSearchScope?: OwnerSemanticRoute['taskSearchScope'];
   taskDomain?: OwnerSemanticRoute['taskDomain']; taskParticipation?: OwnerSemanticRoute['taskParticipation'];
   requiredTaskRead?: boolean;
+  labDirectory?: OwnerSemanticRoute['labDirectory'];
   memorySearchScope?: OwnerSemanticRoute['memorySearchScope']; memoryVerbatim?: boolean;
   authorize: ()=>void | Promise<void>; read: (request: z.infer<typeof OwnerReadRequest>, activity: AgentTurnActivity)=>OwnerReadResult | Promise<OwnerReadResult>;
   activity: (activity: AgentTurnActivity)=>void | Promise<void>;
@@ -367,6 +378,16 @@ export async function runOwnerReadLoop(opts: {
     return {result}
   }
   try {
+  if (opts.labDirectory) {
+    const request = { kind: 'read_lab_directory' as const, view: opts.labDirectory, ...(opts.labDirectory === 'capabilities' ?
+      {query: typeof base.suggestedSearchQuery === 'string' ? base.suggestedSearchQuery.slice(0, 200) : currentText.slice(0, 200)} : {}) }
+    signal.throwIfAborted(); await opts.authorize(); signal.throwIfAborted()
+    errorReason='read_failure'
+    const directory = await opts.read(request, ownerReadProgress[request.kind])
+    results.push(directory)
+    seen.add(JSON.stringify(request))
+    finalSynthesis = !taskReadRequired && !opts.memorySearchScope && !continuesPage(directory)
+  }
   if (opts.memorySearchScope) {
     const { kind, memoryScope, exact, semantic } = relationshipRecallRequest(currentText, opts.memorySearchScope,
       typeof base.suggestedSearchQuery === 'string' ? base.suggestedSearchQuery : undefined)
@@ -389,7 +410,9 @@ export async function runOwnerReadLoop(opts: {
     const memoryInstructions = !opts.memorySearchScope ? '' : opts.memoryVerbatim ?
       '\nUse only readResults from memory management. If an originalQuote answers the request, copy only its exact relevant wording, with no comments. If the requested words are absent or ambiguous, say they could not be found. Never quote text when originalQuote is null.' :
       '\nUse only the returned saved records. For preferences and habits, use confirmed personal memory. An earlier plan describes what the owner planned at the time of the record. If the records do not answer the question, say so. Do not substitute later chat or recommend a next step.'
-    const protocolSystem=()=>initial.system+'\n'+ownerReadProtocol(initial,forceAnswer)+memoryInstructions+(correction&&(!forceAnswer||correction!=='invalid_output')?'\n'+ownerReadCorrections[correction]:'')
+    const directoryInstructions = opts.labDirectory || results.some(result=>result.request.kind==='read_lab_directory') ?
+      '\nUse the lab directory read for member names and published capabilities. Distinguish missing profiles, a partial page, and an unavailable lab. Give any requested split as text. Recommend names only with specific matching capabilities from the record. Availability and agreement are unknown. No invitations, assignments, or saved tasks result from these suggestions.' : ''
+    const protocolSystem=()=>initial.system+'\n'+ownerReadProtocol(initial,forceAnswer)+memoryInstructions+directoryInstructions+(correction&&(!forceAnswer||correction!=='invalid_output')?'\n'+ownerReadCorrections[correction]:'')
     let system=protocolSystem()
     const renderPrompt=()=>JSON.stringify({...base,...(results.length?{readResults:readProjection(results,selected)}:{})})
     let prompt=renderPrompt()
@@ -431,7 +454,7 @@ export async function runOwnerReadLoop(opts: {
       if(timeoutMs<=0)return incomplete('budget','OUTPUT_LIMIT')
     }
     const answered=await invoke({...initial,system,prompt,maxTokens,timeoutMs,ownerReadSchema:nativeRead?ownerReadSchema:undefined,
-      ...(usesNativeOwnerRead(initial)&&(maxTokens<synthesisReserve||forceAnswer&&(opts.memorySearchScope||tightSynthesis))?{reasoningEffort:'off' as const}:{})})
+      ...(usesNativeOwnerRead(initial)&&(maxTokens<synthesisReserve||forceAnswer&&(opts.memorySearchScope||opts.labDirectory||tightSynthesis))?{reasoningEffort:'off' as const}:{})})
     if('failure' in answered)return answered.failure
     const {result}=answered
     const parsed=parseOutput(result.text)

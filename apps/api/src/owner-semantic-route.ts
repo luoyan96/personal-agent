@@ -11,17 +11,18 @@ import { topicReference } from './topic-context.js'
 import { chatInputTokenBound } from './chat-model-input.js'
 import { PERSONAL_ASSISTANT_PROMPTS } from './generated/personal-assistant-prompts.js'
 import { ownerContinuationCandidates } from './assistant-continuation.js'
-import { OwnerTaskDomain, OwnerTaskParticipation, ownerPreviousReadScope, relationshipRecallLabels } from './owner-chat-reads.js'
+import { LabDirectoryView, OwnerTaskDomain, OwnerTaskParticipation, ownerPreviousReadScope, relationshipRecallLabels } from './owner-chat-reads.js'
 import { wantsOwnerTaskRead } from './owner-chat-loop.js'
 import { unquotedOwnerText } from './assistant-workbench-intent.js'
 import type { ModelInput, ModelResult } from './execution-worker.js'
 
 const Route = z.strictObject({
-  kind: z.enum(['chat', 'read', 'library', 'todo', 'tree', 'file', 'continue', 'stop', 'collaborate', 'sticker']),
+  kind: z.enum(['chat', 'read', 'library', 'todo', 'tree', 'handoff', 'file', 'continue', 'stop', 'collaborate', 'sticker']),
   query: z.string().trim().max(500).optional(),
   taskSearchScope: z.enum(['specific', 'inventory', 'mixed']).optional(),
   taskDomain: OwnerTaskDomain.optional(),
   taskParticipation: OwnerTaskParticipation.optional(),
+  labDirectory: LabDirectoryView.optional(),
   memorySearchScope: z.enum(['relationship', 'open_thread']).optional(),
   quoteInstructionEvidence: z.string().trim().min(1).max(500).optional(),
   // Older classifiers may still emit this field. The worker derives it from the owner instruction.
@@ -79,7 +80,7 @@ export function ownerReadScopeFingerprint(scope: ReturnType<typeof ownerPrevious
 export function resolveOwnerReadIntent(route: OwnerSemanticRoute | undefined, current: string, hasAuthorizedFile = false) {
   if (!route) return wantsOwnerTaskRead(current)
   const unavailableFile = route.fileUsage === 'read' && !hasAuthorizedFile
-  if (route.kind === 'read' && route.memorySearchScope && !route.taskSearchScope) return false
+  if (route.kind === 'read' && (route.memorySearchScope || route.labDirectory) && !route.taskSearchScope) return false
   if (route.kind === 'todo' && route.evidence) {
     const evidence = unquotedOwnerText(route.evidence)
     if (!evidence || !unquotedOwnerText(current).includes(evidence)) {
@@ -241,6 +242,10 @@ export function parseOwnerSemanticRoute(result: ModelResult, availableAgentIds: 
   try {
     const body = result.text.trim().replace(/^```(?:json)?[^\S\r\n]*\r?\n([\s\S]*?)\r?\n```$/iu, '$1').trim()
     const route = Route.parse(JSON.parse(body))
+    if (route.kind === 'handoff') {
+      route.kind = 'tree'
+      route.labDirectory = 'capabilities'
+    }
     if (!route.query) delete route.query
     if (route.agentIds?.some(id => !availableAgentIds.includes(id))) return undefined
     if (route.agentIds) route.agentIds = [...new Set(route.agentIds)]
@@ -252,6 +257,10 @@ export function parseOwnerSemanticRoute(result: ModelResult, availableAgentIds: 
     if (route.useActiveTopic && !activeTopicAvailable) route.useActiveTopic = false
     if (route.usePreviousReadScope && (!previousReadScopeAvailable || !['read','chat','library'].includes(route.kind))) route.usePreviousReadScope = false
     if (route.kind !== 'read' || route.taskSearchScope === 'specific' && !route.query) delete route.taskSearchScope
+    if (route.labDirectory && !route.taskSearchScope) {
+      delete route.taskDomain
+      delete route.taskParticipation
+    }
     if (route.kind === 'read' && (route.taskDomain || route.taskParticipation)) {
       if (!route.taskSearchScope) route.taskSearchScope = route.query ? 'specific' : 'inventory'
       // Mixed needs both an inventory and a specific subject. A scoped list
@@ -264,6 +273,7 @@ export function parseOwnerSemanticRoute(result: ModelResult, availableAgentIds: 
       delete route.taskParticipation
     }
     if (route.kind !== 'read' || route.taskSearchScope) delete route.memorySearchScope
+    if (route.kind !== 'read' && !(route.kind === 'tree' && route.labDirectory === 'capabilities')) delete route.labDirectory
     if (!route.memorySearchScope) delete route.quoteInstructionEvidence
     delete route.memoryVerbatim
     // Exact confirmations are handled before semantic classification. An

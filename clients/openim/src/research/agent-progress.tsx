@@ -124,14 +124,18 @@ export function acknowledgeAgentReply(
   turnId: string,
   messageId: string,
 ) {
-  useProgress.setState((s) => ({
-    entries: s.entries.map((e) =>
-      e.generation === generation && e.imID === imID && e.turnId === turnId
+  useProgress.setState(s => {
+    const entry = s.entries.find(e => e.generation === generation && e.imID === imID && e.turnId === turnId);
+    // A mounted canonical row can acknowledge again during another turn's
+    // handoff. Publishing an unchanged acknowledgement restarts that render.
+    if (!entry || entry.canonicalSeen === messageId) return s;
+    return {
+      entries: s.entries.map(e => e === entry
         ? { ...e, canonicalSeen: messageId, inputMessageId: e.progress?.inputMessageIds.at(-1) || e.inputMessageId,
           finalMessageId: messageId, progress: undefined, turn: undefined, cursor: undefined, error: undefined }
-        : e,
-    ),
-  }));
+        : e),
+    };
+  });
 }
 export function completeAgentMessageHandoff(generation: number, imID: string, conversationId: string, messageId: string) {
   const actor = useResearchStore.getState();
@@ -429,7 +433,8 @@ export function AgentReplyProgress({ visible, receipts, workCard = false, onResi
         const groupContact = roster.data?.data.find(c => c.id === agentContactId);
         const group = mapping?.kind === "group";
         const name = groupContact?.displayName || displayName || contact?.contact.displayName || (group ? "助手" : conversation?.showName) || "助手";
-        const text = p?.phase === "final" ? coordinatorChatText(p.text, agentContactId) : p?.text;
+        const text = p?.phase === "final" ? coordinatorChatText(p.text, agentContactId)
+          : p?.phase === "streaming" ? p.text : undefined;
         const active = p?.phase === "queued" || p?.phase === "streaming";
         const typing = active && !text?.trim();
         const activity = mapping?.kind === "personal" ?

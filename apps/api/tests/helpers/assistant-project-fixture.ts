@@ -41,10 +41,10 @@ export async function setupAssistantProject(clientHeaders:Record<string,string>=
  let now=Date.now()
  const advance=()=>{now+=31000}
  const projectTick=()=>new AssistantProjectWorker(db,config,()=>now).tick()
- const create=async(fileIds:string[]=[])=>{
+ const create=async(fileIds:string[]=[],titles=['核对方案变更理由'])=>{
   const source=await send('这次项目由你持续跟进：比较方案原稿与任务说明，核对变更依据，能修正就请方案助理修正，必须我定的事情再来问。')
   await tick(async()=>projectModelResult('收到，这次以提供的材料为准。'))
-  const input={title:'合成研究方案核对',goal:'比较方案原稿与任务说明并核对每项变更依据。',dueAt:null,timeZone:'Asia/Shanghai',authorizationEvidence:'这次项目由你持续跟进',sourceMessageIds:[],sourceFileMessageIds:fileIds,existingTaskIds:[],commitments:[{title:'核对方案变更理由',contactId:specialist.id,kind:'agent',instructions:'比较所选任务说明与方案原稿，指出所有变更及依据。',acceptanceCriteria:'解释为什么将方法A改为方法B；真实资料缺失需要明确区分。',dueAt:null,existingTaskId:null}]}
+  const input={title:'合成研究方案核对',goal:'比较方案原稿与任务说明并核对每项变更依据。',dueAt:null,timeZone:'Asia/Shanghai',authorizationEvidence:'这次项目由你持续跟进',sourceMessageIds:[],sourceFileMessageIds:fileIds,existingTaskIds:[],commitments:titles.map(title=>({title,contactId:specialist.id,kind:'agent' as const,instructions:'比较所选任务说明与方案原稿，指出所有变更及依据。',acceptanceCriteria:'解释为什么将方法A改为方法B；真实资料缺失需要明确区分。',dueAt:null,existingTaskId:null}))}
   const project=transaction(db,()=>createAssistantProject(s,input,{turnId:source.turn.id,conversationId:own.conversation.id,messageId:source.message.id},now))
   return {source,project}
  }
@@ -53,5 +53,5 @@ export async function setupAssistantProject(clientHeaders:Record<string,string>=
   return {...doc,id:projectId,conversationId:String(row.conversation_id),sourceMessageId:String(row.source_message_id)} as ProjectActionContext
  }
  const commitment=(projectId:string)=>{const row=db.prepare('SELECT * FROM assistant_project_commitments WHERE project_id=? ORDER BY position LIMIT 1').get(projectId)!;return {...JSON.parse(String(row.document)),id:String(row.id),turnId:row.turn_id,messageId:row.message_id} as ProjectCommitmentContext}
- return {db,config,call,own,s,specialist,tick,send,file,create,projectTick,advance,context,commitment}
+ return {db,config,call,own,s,specialist,tick,send,file,create,projectTick,advance,context,commitment,url}
 }

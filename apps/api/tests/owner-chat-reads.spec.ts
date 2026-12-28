@@ -72,6 +72,23 @@ it('reads only current owner memory, checks source versions, and ignores unrelat
   expect(OwnerReadRequest.safeParse({ kind: 'read_task', id: 'task', scope: 'personal', ownerId: 'member_B' }).success).toBe(false)
 })
 
+it('reads published human lab capabilities and revokes the earlier roster when membership changes', async () => {
+  const f = await fixture()
+  f.db.prepare(`UPDATE chat_contact_profiles SET capability_description='核对合成星图',personality='PRIVATE_CANARY' WHERE contact_id=?`)
+    .run(f.other.human().id)
+  const request = {kind:'read_lab_directory',view:'capabilities',query:'星图'} as const
+  const read = f.own.read(request)
+  expect(read.data).toMatchObject({state:'available',records:expect.arrayContaining([{displayName:f.other.human().displayName,
+    capabilityDescription:'核对合成星图',isRequester:false}])})
+  expect(JSON.stringify(read.data)).not.toContain('PRIVATE_CANARY')
+  expect(f.own.current(read)).toBe(true)
+  expect(OwnerReadRequest.safeParse({...request,labId:'foreign-lab'}).success).toBe(false)
+  f.db.prepare("INSERT INTO lab_memberships VALUES ('lab_synthetic','member_B','removed',?,1)").run(new Date().toISOString())
+  expect(f.own.current(read)).toBe(false)
+  expect(f.own.read(request).sources.map(source=>source.id)).not.toContain('member_B')
+  expect(f.peer.read(request).data).toEqual({state:'unavailable'})
+})
+
 it('reads historical topics and owner messages with source withdrawal enforced at read and replay', async () => {
   const f = await fixture()
   const message = transaction(f.db, () => f.owner.message(f.own.conversation.id, { senderContactId: f.owner.human().id, origin: 'human', text: 'Raman HISTORY_CANARY', mentions: [], resources: [], actionIds: [], turnId: null }))

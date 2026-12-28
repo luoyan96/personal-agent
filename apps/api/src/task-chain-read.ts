@@ -8,7 +8,7 @@ import { fail } from './errors.js'
 import { personalWork } from './workspace.js'
 import { isMessageRetracted } from './chat-message-actions.js'
 import { teamHistoryPage, teamHistorySummary } from './team-task-chain-history.js'
-import { previewAssistantSteps } from './team-tree-proposal.js'
+import { previewAssistantSteps, teamHandoffOptions } from './team-tree-proposal.js'
 import { assistantChainSteps } from './assistant-chain-steps.js'
 
 type ChainRow = {
@@ -327,7 +327,8 @@ export function readTaskChain(s: ChatService, id: string, query: TaskChainDetail
   const assistantSteps = query.view === 'chain' && visible.scope === 'personal' && !nodes[0]?.summaryOnly
     ? assistantChainSteps(s, index.unitId) : undefined
   const teamDraft = query.prepareTeamDraft && assistantSteps?.length ? previewAssistantSteps(s,index.unitId) : undefined
-  return {...index, ...(teamDraft ? {teamDraft} : {}), ...(assistantSteps?.length ? {assistantSteps} : {}), route: {nodes, edges, ...historyPage(s, history, query, contentRefs)}}
+  const teamHandoff = teamDraft && query.teamDraftMode === 'handoff' ? teamHandoffOptions(s, teamDraft) : undefined
+  return {...index, ...(teamDraft && {teamDraft}), ...(teamHandoff && {teamHandoff}), ...(assistantSteps?.length ? {assistantSteps} : {}), route: {nodes, edges, ...historyPage(s, history, query, contentRefs)}}
 }
 
 export function listTaskChains(s: ChatService, query: { scope?: 'personal' | 'lab'; limit?: number; teamHistory?: 'v2' }): TaskChainIndex[] {
