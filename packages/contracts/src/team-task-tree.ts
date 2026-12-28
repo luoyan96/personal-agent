@@ -1,6 +1,9 @@
 import { z } from 'zod'
 import { DateValue, Id, Version } from './models.js'
 
+export const teamHandoffCapabilityHeader = 'X-AcceptCat-Team-Handoff' as const
+export const teamHandoffCapabilityVersion = 'dependencies-v1' as const
+
 const NodeTitle = z.string().trim().min(1).max(200)
 const DraftText = z.string().trim().min(1).max(8000).nullable()
 const TeamTaskNodeKind = z.enum(['direction', 'project', 'task'])
@@ -38,24 +41,35 @@ export const EditTeamTaskNode = z.strictObject({
   draft: TeamTaskDraft.partial().optional(),
 })
 
-const TeamTreePlanNode = z.strictObject({
+const TeamTreeNode = z.strictObject({
   kind: TeamTaskNodeKind,
   title: NodeTitle,
   parent: z.number().int().nonnegative().nullable(),
 })
 
-const validTreeOrder = (nodes: z.infer<typeof TeamTreePlanNode>[]) => nodes.every((node, index) =>
+const StepDependencies = z.array(z.number().int().nonnegative()).max(19)
+const TeamTreePlanNode = TeamTreeNode.extend({ dependsOn: StepDependencies.optional() })
+
+const validTreeOrder = (nodes: z.infer<typeof TeamTreeNode>[]) => nodes.every((node, index) =>
   node.parent === null || (node.parent < index && nodes[node.parent]?.kind !== 'task'))
 
+const validTaskDependencies = (nodes: z.infer<typeof TeamTreePlanNode>[]) => nodes.every(({ dependsOn, kind, parent }, index) => {
+  if (!dependsOn?.length) return true
+  return kind === 'task' && new Set(dependsOn).size === dependsOn.length && dependsOn.every(dependency =>
+    dependency < index && nodes[dependency]?.kind === 'task' && nodes[dependency]?.parent === parent)
+})
+
 export const TeamTreePlan = z.strictObject({
-  nodes: z.array(TeamTreePlanNode).min(1).max(40).refine(validTreeOrder, 'Parents must precede their children and cannot be tasks'),
+  nodes: z.array(TeamTreePlanNode).min(1).max(40)
+    .refine(validTreeOrder, 'Parents must precede their children and cannot be tasks')
+    .refine(validTaskDependencies, 'Dependencies must reference distinct preceding sibling tasks'),
 })
 export type TeamTreePlan = z.infer<typeof TeamTreePlan>
 
 export const TeamTreePreview = z.strictObject({
   labId: Id,
   labName: z.string().min(1).max(200),
-  nodes: z.array(TeamTreePlanNode.extend({ existingId: Id.nullable() })).min(1).max(40).refine(validTreeOrder, 'Parents must precede their children and cannot be tasks'),
+  nodes: z.array(TeamTreeNode.extend({ existingId: Id.nullable() })).min(1).max(40).refine(validTreeOrder, 'Parents must precede their children and cannot be tasks'),
   token: z.string().min(1).max(2048),
 })
 export type TeamTreePreview = z.infer<typeof TeamTreePreview>
@@ -63,6 +77,7 @@ export type TeamTreePreview = z.infer<typeof TeamTreePreview>
 export const TeamHandoffOptions = z.strictObject({
   members: z.array(z.strictObject({ id: Id, displayName: NodeTitle })).max(500),
   suggestions: z.array(z.array(z.strictObject({ memberId: Id, matchingTerms: z.array(NodeTitle).min(1).max(3) })).max(3)).max(20),
+  suggestedDependencies: z.array(StepDependencies).min(1).max(20).optional(),
 })
 export type TeamHandoffOptions = z.infer<typeof TeamHandoffOptions>
 
@@ -76,7 +91,7 @@ export const TeamTreeStepAssignment = z.strictObject({
     z.strictObject({ kind: z.literal('invitation'), memberId: Id }),
     z.strictObject({ kind: z.literal('claim') }),
   ]),
-  dependsOn: z.array(z.number().int().nonnegative()).max(19),
+  dependsOn: StepDependencies,
   deadline: DateValue.optional(),
 })
 export type TeamTreeStepAssignment = z.infer<typeof TeamTreeStepAssignment>

@@ -28,6 +28,8 @@
 
 对 `/{nodeId}/activate` 的 POST 使用对应版本建立已有协作流程中的执行任务。须先填交付物和验收条件，并选择本人承接、邀请一位成员或显式开放认领。成功后节点与任务关联，交接与验收仍使用原任务接口。写请求沿用 Origin、CSRF 和幂等键，完全相同的重试返回原结果。
 
+契约 0.76.0 支持从个人助理聊天分工预览读取建议的前置步骤。`POST /api/v1/labs/{id}/team-task-tree/handoff-options` 接受 `X-AcceptCat-Team-Handoff: dependencies-v1`。验证预览签名、来源和当前权限后，响应可包含 `options.suggestedDependencies`。数组按步骤排列，每项列出前置步骤的零起始索引，项目根节点不计入。客户端可预填并允许用户修改，确认时以 `assignments[].dependsOn` 为准。前置步骤继续作为执行提示。旧客户端、历史预览、仅查回执以及无建议的预览沿用原响应。数据库继续使用迁移 060。
+
 ## 个人待办完成
 
 契约 0.73.0 使用迁移 059。团队任务链详情可传入 `taskScope=lab&teamHistory=v2`，按当前任务读取经权限过滤的操作、进展、交付与审阅记录。使用响应中的 `nextBeforePoint` 作为下一次读取的 `beforePoint`。日常进展展示现存内容，修改或删除不会保留旧正文。未声明该能力时仍使用原有序号分页。

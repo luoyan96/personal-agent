@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Research Agent Platform B0 contract",
-    "version": "0.75.0"
+    "version": "0.76.0"
   },
   "paths": {
     "/api/v1/library/repository": {
@@ -71755,6 +71755,20 @@
                                   "additionalProperties": false
                                 }
                               }
+                            },
+                            "suggestedDependencies": {
+                              "minItems": 1,
+                              "maxItems": 20,
+                              "type": "array",
+                              "items": {
+                                "maxItems": 19,
+                                "type": "array",
+                                "items": {
+                                  "type": "integer",
+                                  "minimum": 0,
+                                  "maximum": 9007199254740991
+                                }
+                              }
                             }
                           },
                           "required": [
@@ -109083,7 +109097,7 @@
                         },
                         "contractVersion": {
                           "type": "string",
-                          "const": "0.75.0"
+                          "const": "0.76.0"
                         },
                         "checks": {
                           "type": "object",
@@ -109142,7 +109156,7 @@
                 "example": {
                   "data": {
                     "status": "ok",
-                    "contractVersion": "0.75.0",
+                    "contractVersion": "0.76.0",
                     "checks": {
                       "database": "ok",
                       "storage": "ok",
@@ -109316,7 +109330,7 @@
                         },
                         "contractVersion": {
                           "type": "string",
-                          "const": "0.75.0"
+                          "const": "0.76.0"
                         },
                         "checks": {
                           "type": "object",
@@ -109375,7 +109389,7 @@
                 "example": {
                   "data": {
                     "status": "ok",
-                    "contractVersion": "0.75.0",
+                    "contractVersion": "0.76.0",
                     "checks": {
                       "database": "ok",
                       "storage": "ok",
@@ -109527,7 +109541,7 @@
                         },
                         "contractVersion": {
                           "type": "string",
-                          "const": "0.75.0"
+                          "const": "0.76.0"
                         },
                         "checks": {
                           "type": "object",
@@ -109586,7 +109600,7 @@
                 "example": {
                   "data": {
                     "status": "ok",
-                    "contractVersion": "0.75.0",
+                    "contractVersion": "0.76.0",
                     "checks": {
                       "database": "ok",
                       "storage": "ok",
@@ -115817,7 +115831,7 @@
     "/api/v1/labs/{id}/team-task-tree/handoff-options": {
       "post": {
         "operationId": "prepareTeamTaskHandoff",
-        "description": "Current selected laboratory member. Verify an owned chat handoff preview. Return an applied receipt with linked tasks filtered by live ACL, or validate the source and return current member choices with published capability matches. Receipt-only lookup skips member options. Read-only.",
+        "description": "Current selected laboratory member. Verify an owned chat handoff preview. Return an applied receipt with linked tasks filtered by live ACL, or validate the source and return current member choices with published capability matches. X-AcceptCat-Team-Handoff: dependencies-v1 also requests any proposed step dependencies. Receipt-only lookup skips options. Read-only.",
         "x-stage": "B2a",
         "x-implemented": true,
         "security": [
@@ -116026,6 +116040,20 @@
                                     "matchingTerms"
                                   ],
                                   "additionalProperties": false
+                                }
+                              }
+                            },
+                            "suggestedDependencies": {
+                              "minItems": 1,
+                              "maxItems": 20,
+                              "type": "array",
+                              "items": {
+                                "maxItems": 19,
+                                "type": "array",
+                                "items": {
+                                  "type": "integer",
+                                  "minimum": 0,
+                                  "maximum": 9007199254740991
                                 }
                               }
                             }

@@ -3,6 +3,8 @@ import {
   personalModelCapabilityHeader,
   personalModelCapabilityVersion,
   routes,
+  teamHandoffCapabilityHeader,
+  teamHandoffCapabilityVersion,
 } from "@research-agent-platform/contracts";
 import { observeServiceVersion, scopedMemoryHeader } from "./service-version";
 import type {
@@ -122,6 +124,7 @@ async function requestResearchApi<K extends RouteName>(
   headers['X-AcceptCat-Personal-Todo-Editing'] = 'todo-v2';
   headers['X-AcceptCat-Task-Progress'] = 'progress-v1';
   headers['X-AcceptCat-Team-Tree'] = 'preview-v1';
+  if (name === "prepareTeamTaskHandoff") headers[teamHandoffCapabilityHeader] = teamHandoffCapabilityVersion;
   if (personalModelRoute) headers[personalModelCapabilityHeader] = personalModelCapabilityVersion;
   if (name === "chatTurnProgress") headers["X-AcceptCat-Agent-Progress"] = "activity-v1";
   if (name === "chatTurn" || name === "chatTurnLive" || name === "chatTranscriptSync") {

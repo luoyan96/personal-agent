@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { routes, type RouteName } from '@research-agent-platform/contracts'
+import { routes, TeamTreePlan, teamHandoffCapabilityHeader, teamHandoffCapabilityVersion, type RouteName } from '@research-agent-platform/contracts'
 import { expect, it } from 'vitest'
 import { projectModelResult, setupAssistantProject } from './helpers/assistant-project-fixture.js'
 import { ChatWorker } from '../src/chat-worker.js'
@@ -198,4 +198,77 @@ it('rechecks the owned chat source and recovers a confirmed receipt after the pr
   expect((await read(current.preview, true)).status).toBe(404)
   expect((await a.call('selectLab', { labId: lab.id })).status).toBe(200)
   expect((await read(current.preview, true)).value.data).toEqual(receipt)
+})
+
+it('prepares explicit chat handoff dependencies and applies only the confirmed edits', async () => {
+  const headers: Record<string, string> = { 'x-acceptcat-team-tree': 'preview-v1' }
+  const a = await setupAssistantProject(headers)
+  a.config.constitutionRules = true
+  const { value: { data: lab } } = await a.call('createLab', { name: '合成礼仪课题组' })
+  const labParams = { id: lab.id }
+  const sent = await a.send('帮我拆分合成会务项目的团队任务，先整理礼仪，再写通知和会务稿。另核对通讯录。')
+  const nodes = [
+    { kind: 'project', title: '合成会务项目', parent: null },
+    { kind: 'task', title: '整理礼仪', parent: 0 },
+    { kind: 'task', title: '写通知', parent: 0, dependsOn: [1] },
+    { kind: 'task', title: '写会务稿', parent: 0, dependsOn: [1] },
+    { kind: 'task', title: '核对通讯录', parent: 0 },
+  ]
+  await new ChatWorker(a.db, a.config, async () => projectModelResult(JSON.stringify({ nodes, recommendations: [] })),
+    undefined, Date.now, undefined, async () => projectModelResult(JSON.stringify({ kind: 'handoff' }))).tick()
+  const turn = (await a.call('chatTurn', null, { id: sent.turn.id })).value.data
+  expect(turn).toMatchObject({ status: 'succeeded', assistantReceipt: { kind: 'team_tree' } })
+  const { preview } = turn.assistantReceipt
+  expect(preview.nodes).toEqual(nodes.map(({ kind, title, parent }) => ({ kind, title, parent, existingId: null })))
+  const lookup = (proposal = preview, receiptOnly = false) => a.call('prepareTeamTaskHandoff', { preview: proposal, receiptOnly }, labParams)
+  const legacy = await lookup()
+  expect(legacy.status).toBe(200)
+  expect(legacy.value.data.options).not.toHaveProperty('suggestedDependencies')
+
+  headers[teamHandoffCapabilityHeader] = teamHandoffCapabilityVersion
+  const prepared = await lookup()
+  expect(prepared.status).toBe(200)
+  expect(prepared.value.data.options.suggestedDependencies).toEqual([[], [0], [0], []])
+  expect((await lookup(preview, true)).value.data).toEqual({ receipt: null })
+  expect(a.db.prepare('SELECT count(*) AS n FROM team_task_nodes').get()?.n).toBe(0)
+  expect(a.db.prepare('SELECT count(*) AS n FROM tasks').get()?.n).toBe(0)
+
+  const [payload, signature] = preview.token.split('.')
+  const tampered = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'))
+  tampered.handoff.suggestedDependencies[2] = [1]
+  const changedToken = `${Buffer.from(JSON.stringify(tampered)).toString('base64url')}.${signature}`
+  expect((await lookup({ ...preview, token: changedToken })).status).toBe(403)
+
+  const assignments = [[], [0], [], []].map(dependsOn => ({
+    deliverable: '合成材料', acceptanceCriteria: '检查完整性', allocation: { kind: 'self' }, dependsOn,
+  }))
+  const confirmed = await a.call('confirmTeamTaskTree', { preview, assignments }, labParams)
+  expect(confirmed.status).toBe(200)
+  const [etiquette, notice, script, directory] = confirmed.value.data.taskIds
+  const dependencies = async (id: string) => (await a.call('task', null, { id })).value.data.task.dependencies
+  expect(await dependencies(notice)).toEqual([{ taskId: etiquette, kind: 'accepted_deliverable', requiredRevision: null }])
+  expect(await dependencies(script)).toEqual([])
+  expect(await dependencies(directory)).toEqual([])
+})
+
+it('accepts only distinct prerequisite tasks that precede the dependent task in the same branch', () => {
+  const nodes = [
+    { kind: 'project', title: '甲项目', parent: null },
+    { kind: 'task', title: '甲任务', parent: 0 },
+    { kind: 'project', title: '乙项目', parent: null },
+    { kind: 'task', title: '乙任务', parent: 2 },
+    { kind: 'task', title: '丙任务', parent: 2 },
+  ]
+  expect(TeamTreePlan.safeParse({ nodes }).success).toBe(true)
+  const withDependencies = (index: number, dependsOn: number[]) => TeamTreePlan.safeParse({
+    nodes: nodes.map((node, position) => index === position ? { ...node, dependsOn } : node),
+  }).success
+  expect(withDependencies(4, [3])).toBe(true)
+  expect(withDependencies(2, [1])).toBe(false) // Dependent is a project.
+  expect(withDependencies(4, [1])).toBe(false) // Cross-project.
+  expect(withDependencies(4, [2])).toBe(false) // Prerequisite is a project.
+  expect(withDependencies(4, [3, 3])).toBe(false)
+  expect(withDependencies(3, [4])).toBe(false)
+  expect(withDependencies(4, [4])).toBe(false)
+  expect(withDependencies(4, [9])).toBe(false)
 })

@@ -174,7 +174,6 @@ export function ownerSemanticRouteInput(s: ChatService, turn: AgentTurn, group: 
   const activeCandidate = topicReference(s, turn.agentContactId, group.kind, {now:s.clock()})
   let active: typeof activeCandidate = undefined
   const agents: ReturnType<typeof assistantTeamAgents> = []
-  const maxTokens = 512
   const lastTurn = s.db.prepare(`SELECT json_type(request_json,'$.personalTodoClarification') pending FROM chat_turns
     WHERE conversation_id=? AND owner_id=? AND id<>? AND status='succeeded' ORDER BY rowid DESC LIMIT 1`).get(group.id, s.c.actor.id, turn.id)
   const pendingTodoClarification = lastTurn?.pending === 'object'
@@ -191,7 +190,12 @@ export function ownerSemanticRouteInput(s: ChatService, turn: AgentTurn, group: 
   // If even the minimal request cannot be admitted, the caller must fail the
   // eligible turn instead of taking an unclassified conversational route.
   const requiredTokens = chatInputTokenBound(system, serialize())
-  const inputLimit = Math.min(Math.max(8000, requiredTokens),input.budget.maxTokens-maxTokens-1200)
+  const replyReserve = 1200
+  // Compatible providers may charge private reasoning against the same output
+  // limit. Give it bounded room after the required prompt and reply reserve.
+  const maxTokens = provider === 'deepseek' ? 512 : Math.max(512, Math.min(2048,
+    Math.floor(input.budget.maxTokens / 6), input.budget.maxTokens - requiredTokens - replyReserve))
+  const inputLimit = Math.min(Math.max(8000, requiredTokens), input.budget.maxTokens - maxTokens - replyReserve)
   const fits = () => chatInputTokenBound(system, serialize()) <= inputLimit
   if (!fits()) relationshipMemories = []
   if (!fits()) return { failure: 'BUDGET_EXCEEDED' as const }
@@ -241,9 +245,16 @@ export function ownerSemanticRouteInput(s: ChatService, turn: AgentTurn, group: 
     if(file){files.push(file);if(!fits())files.pop()}
     if(i<otherLanes)remainingBytes=inputLimit-chatInputTokenBound(system,serialize())
   }
-  const modelInput: ModelInput = { provider, model, system, prompt: serialize(),
-    ...(provider === 'deepseek' ? { reasoningEffort: 'off' as const } : {}), maxTokens, timeoutMs: Math.min(15000, (input.budget.maxSeconds - 5) * 1000) }
-  return { modelInput, sources: dialogueSources(s, prior.map(message => message.id)), agentIds: agents.map(agent => agent.id),
+  const turnTimeoutMs = input.budget.maxSeconds * 1000
+  // Compatible providers can spend part of the call on private reasoning.
+  // Reserve at least half the turn for reply generation and any reads it needs.
+  const routingTimeoutMs = provider === 'deepseek' ? Math.min(30_000, turnTimeoutMs - 5000) :
+    Math.min(45_000, Math.floor(turnTimeoutMs / 2))
+  const modelInput: ModelInput = { provider, model, system, prompt: serialize(), maxTokens,
+    ...(provider === 'deepseek' ? { reasoningEffort: 'off' as const } : {}),
+    ...(provider === 'qwen' || provider === 'custom' ? { ownerSemanticRouting: true as const } : {}),
+    timeoutMs: provider === 'deepseek' ? Math.min(15_000, routingTimeoutMs) : routingTimeoutMs }
+  return { modelInput, routingTimeoutMs, sources: dialogueSources(s, prior.map(message => message.id)), agentIds: agents.map(agent => agent.id),
     dialogueIds: prior.map(message => message.id), replyIds: prior.filter(message=>replyTargets.has(message.id)).map(message=>message.id),
     memoryIds: memories.map(memory => memory.id), activeTopicSnapshot: active?.entrySnapshot,
     fileIds:files.map(file=>file.id),continuationIds:continuations.map(candidate=>candidate.id),

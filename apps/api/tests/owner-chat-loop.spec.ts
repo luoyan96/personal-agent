@@ -18,6 +18,44 @@ function run(call:ModelCall,maxTokens=16000,signal=new AbortController().signal,
 }
 
 describe('bounded owner read protocol',()=>{
+ it('uses authorized roster facts when the model echoes directory fields', async () => {
+  const records = [{displayName:'甲',hasPublishedCapability:false},{displayName:'乙',hasPublishedCapability:false}]
+  const read = vi.fn((request:OwnerReadRequest):OwnerReadResult=>({request,
+   data:{state:'available',labId:'lab_private_id',labName:'合成课题组',offset:0,nextOffset:2,totalCount:4,records},
+   sources:[],fingerprint:hash('synthetic')}))
+  const call = vi.fn<ModelCall>(async (input,_signal,_credential,onDelta) => {
+   const {data} = JSON.parse(input.prompt).readResults[0]
+   expect(data).toMatchObject({labName:'合成课题组',totalCount:4,nextOffset:2,records:[['甲','No published description'],['乙','No published description']]})
+   expect(input.prompt).not.toMatch(/hasPublishedCapability|lab_private_id/u)
+   expect(onDelta).toBeUndefined()
+   return output('甲和乙还没有发布能力描述（hasPublishedCapability 都是 false）。')
+  })
+  const result = await runOwnerReadLoop({initial:{...initial,prompt:JSON.stringify({currentRequest:'我们组里有谁？'})},
+   budget:{maxTokens:16000,maxSeconds:90},call,signal:new AbortController().signal,credential:{apiKey:'synthetic'},authorize:()=>{},
+   read,activity:()=>{},labDirectory:'roster'})
+  expect(result).toMatchObject({failure:null,text:'合成课题组共有 4 名成员。本次查到 2 名：甲（暂无公开能力描述）、乙（暂无公开能力描述）。',
+   ownerReadOutcome:{status:'answered',reads:1}})
+  expect(call).toHaveBeenCalledTimes(1)
+ })
+ it.each([true,false])('keeps recommendations scoped to published skill evidence (%s)', async clean => {
+  const records = [{displayName:'甲',capabilityDescription:'星图校对',isRequester:false},
+   {displayName:'乙',capabilityDescription:null,isRequester:true}]
+  const read = vi.fn((request:OwnerReadRequest):OwnerReadResult=>({request,
+   data:{state:'available',labId:'lab_private_id',labName:'合成课题组',offset:0,nextOffset:null,totalCount:2,records},
+   sources:[],fingerprint:hash('synthetic')}))
+  const call = vi.fn<ModelCall>(async input => {
+   expect(input.ownerReadSchema).toBeUndefined()
+   expect(JSON.parse(input.prompt).readResults[0].data.records).toEqual([['甲','星图校对'],['乙','No published description','Requester']])
+   expect(input.prompt).not.toMatch(/isRequester|capabilityDescription|lab_private_id/u)
+   return output(clean ? '可以考虑甲，公开能力描述写有星图校对。' : '甲的 capabilityDescription 是星图校对，乙的 isRequester 是 true。')
+  })
+  const result = await runOwnerReadLoop({initial:{...initial,prompt:JSON.stringify({currentRequest:'谁适合校对星图？',suggestedSearchQuery:'校对星图'})},
+   budget:{maxTokens:16000,maxSeconds:90},call,signal:new AbortController().signal,credential:{apiKey:'synthetic'},authorize:()=>{},
+   read,activity:()=>{},labDirectory:'capabilities'})
+  expect(read).toHaveBeenCalledExactlyOnceWith({kind:'read_lab_directory',view:'capabilities',query:'校对星图'},'tasks')
+  expect(result).toMatchObject({failure:null,text:clean ? '可以考虑甲，公开能力描述写有星图校对。' : '这次没能根据已查阅的公开资料核实合适的人选。'})
+  expect(call).toHaveBeenCalledTimes(1)
+ })
  it.each([true, false])('uses the saved native tool capability for custom reads (%s)', async nativeTools => {
   const route = {...initial,provider:'custom' as const,baseUrl:'https://provider.example/v1',nativeTools}
   const read = vi.fn((request:OwnerReadRequest):OwnerReadResult=>({request,data:{state:'available',records:[]},sources:[],fingerprint:hash('synthetic')}))

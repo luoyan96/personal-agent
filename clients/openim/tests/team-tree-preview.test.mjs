@@ -27,7 +27,11 @@ async function fixture(name) {
   const store = Object.assign(selector => selector({ actor: currentActor }), { getState: () => ({ actor: currentActor }) });
   const imports = {
     react: {
-      useState(initial) { const index = stateIndex++; if (!(index in states)) states[index] = initial; return [states[index], value => { states[index] = value; }]; },
+      useState(initial) {
+        const index = stateIndex++;
+        if (!(index in states)) states[index] = typeof initial === "function" ? initial() : initial;
+        return [states[index], value => { states[index] = typeof value === "function" ? value(states[index]) : value; }];
+      },
       useRef(value) { const index = refIndex++; return refs[index] ||= { current: value }; },
       useLayoutEffect(effect, deps) {
         const index = effectIndex++, previous = effects[index];
@@ -38,11 +42,12 @@ async function fixture(name) {
     },
     "react/jsx-runtime": { jsx, jsxs: jsx },
     "react-router-dom": { Link: "Link" },
-    antd: { Button: "Button", Alert: "Alert", Input: { TextArea: "TextArea" } },
+    antd: { Button: "Button", Alert: "Alert", Input: { TextArea: "TextArea" }, Modal: "Modal", Select: "Select" },
     "./api": { researchApi: (...args) => { calls.push(args); return new Promise((resolve, reject) => pending.push({ resolve, reject })); } },
     "./store": { useResearchStore: store },
     "./team-task-tree": { teamNodeLabel: { direction: "方向", project: "项目", task: "任务" } },
-    "./TeamTreePreviewCard": { TeamTreePreviewCard: "TeamTreePreviewCard", teamTreeSavedLabel: () => "已保存草稿" },
+    "./TeamTreePreviewCard": { TeamTreePreviewCard: "TeamTreePreviewCard", teamTreeSavedLabel: () => "已保存草稿",
+      teamTreeConfirmationKey: async () => "synthetic-handoff-key" },
     "./TaskChainHandoff": { TaskChainHandoff: "TaskChainHandoff" },
     "./useResearchRead": { useResearchRead: (reader, _key, enabled) => {
       runLookup = enabled ? reader : undefined;
@@ -71,6 +76,37 @@ async function fixture(name) {
 function button(view, label) {
   return view.find(node => node.type === "Button" && node.props.children === label)?.props;
 }
+
+test("handoff prefills earlier steps only and keeps manual edits across renders", async () => {
+  const ui = await fixture("TaskChainHandoff");
+  const props = {
+    preview: { ...preview, nodes: preview.nodes.slice(1) },
+    handoff: { members: [], suggestions: [], suggestedDependencies: [[], [0, 1, -1]] },
+  };
+  const selector = () => ui.render(props).find(node => node.props?.["aria-label"] === "技术路线图前置步骤").props;
+  assert.deepEqual([...selector().value], [0]);
+  selector().onChange([]);
+  assert.deepEqual([...selector().value], []);
+  const footer = () => flatten(ui.render(props)[0].props.footer);
+  for (const node of ui.render(props)) {
+    if (node.type === "Select" && node.props["aria-label"].endsWith("承接方式")) node.props.onChange("self");
+    if (node.type === "TextArea") node.props.onChange({ target: { value: "核对说明" } });
+  }
+  button(footer(), "核对分工").onClick();
+  button(footer(), "返回修改").onClick();
+  assert.deepEqual([...selector().value], []);
+  assert.equal(ui.calls.length, 0);
+  button(footer(), "核对分工").onClick();
+  await button(footer(), "确认创建团队任务").onClick();
+  await flush();
+  assert.equal(ui.calls.length, 1);
+  assert.deepEqual([...ui.calls[0][1].body.assignments[1].dependsOn], []);
+  ui.remount();
+  delete props.handoff.suggestedDependencies;
+  assert.deepEqual([...selector().value], []);
+  selector().onChange([0]);
+  assert.deepEqual([...selector().value], [0]);
+});
 
 test("the inline meeting editor calls only the preview route, and discards a stale lab response", async () => {
   const ui = await fixture("TeamTreeAssistPanel"), props = { labId: "lab-1", onClose() {}, onSaved() {}, onPreview(value) { props.preview = value; } };
