@@ -739,7 +739,8 @@ function labDirectory(s: ChatService, request: Extract<OwnerReadRequest, {kind:'
   const { labId, labName, members } = directory
   const offset = request.offset ?? 0
   const records = fitRecords(members.slice(offset, offset + (request.view === 'roster' ? 40 : 12)).map(member => ({ displayName: member.displayName,
-    ...(request.view === 'capabilities' ? { capabilityDescription: clip(member.capabilityDescription, 240), isRequester: member.id === s.c.actor.id } : {}) })), 3400, 40)
+    ...(request.view === 'capabilities' ? { capabilityDescription: clip(member.capabilityDescription, 240), isRequester: member.id === s.c.actor.id } :
+      { hasPublishedCapability: member.capabilityDescription !== null }) })), 3400, 40)
   return {
     data: { state: 'available', labId, labName, totalCount: members.length, offset,
       nextOffset: offset + records.length < members.length ? offset + records.length : null, records },

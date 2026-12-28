@@ -77,6 +77,9 @@ it('reads published human lab capabilities and revokes the earlier roster when m
   f.db.prepare(`UPDATE chat_contact_profiles SET capability_description='核对合成星图',personality='PRIVATE_CANARY' WHERE contact_id=?`)
     .run(f.other.human().id)
   const request = {kind:'read_lab_directory',view:'capabilities',query:'星图'} as const
+  const roster = f.own.read({kind:'read_lab_directory',view:'roster'})
+  expect(roster.data).toMatchObject({state:'available',records:expect.arrayContaining([{displayName:f.other.human().displayName,hasPublishedCapability:true}])})
+  expect(JSON.stringify(roster.data)).not.toContain('核对合成星图')
   const read = f.own.read(request)
   expect(read.data).toMatchObject({state:'available',records:expect.arrayContaining([{displayName:f.other.human().displayName,
     capabilityDescription:'核对合成星图',isRequester:false}])})

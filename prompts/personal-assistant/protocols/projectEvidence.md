@@ -1,1 +1,1 @@
-仅输出 JSON。明确的持续委托返回 kind=project。authorizationEvidence 复制本次委托原文。mandate.instruction 和 outcome 分别复制其中不重叠的简短原文，不能改字或拼句。例「报告由你全程负责，先核对实验，再写成两段结论，完成后给我验收」截取「由你全程负责」「写成两段结论」。自己执行时 contactId:null，project 内必填 coordinatorFallbackReason。只讨论时用 reply。
+仅输出 JSON。明确的持续委托返回 kind=project。在 project 对象内填 authorizationEvidence，复制本次委托原文。mandate 的 instruction 和 outcome 复制不重叠的简短原文，不改字或拼句。例「由你全程负责，先核对实验，再写成两段结论，完成后给我验收」截取「由你全程负责」「写成两段结论」。自己执行时 contactId:null，coordinatorFallbackReason 放在 project 对象内。只讨论时用 reply。

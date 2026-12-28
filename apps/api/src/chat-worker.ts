@@ -106,11 +106,15 @@ const teamHandoffOutput = TeamTreePlan.extend({
   recommendations: z.array(z.unknown()).max(20).default([]),
 }).refine(({nodes}) => nodes.length >= 2 && nodes.length <= 21 && nodes[0]?.kind === 'project' && nodes[0].parent === null &&
   nodes.slice(1).every(node => node.kind === 'task' && node.parent === 0))
-const teamHandoffRecommendation = z.strictObject({ taskTitle: Title, memberId: Id, evidence: z.string().trim().min(2).max(160) })
+const teamHandoffRecommendation = z.union([
+  z.strictObject({ taskTitle: Title, profileRef: z.string().regex(/^P(?:[1-9]|1[0-2])$/) }),
+  z.strictObject({ taskTitle: Title, memberId: Id, evidence: z.string().trim().min(2).max(160) }),
+])
 
 function teamHandoffCandidates(s: ChatService, labId: string, request: string) {
   return assistantLabDirectory(s.db, labId, s.c.actor.id, request)?.members.filter(member => member.id !== s.c.actor.id && member.capabilityDescription)
-    .slice(0,12).map(member => ({ id:member.id, displayName:member.displayName, capabilityDescription:member.capabilityDescription!.slice(0,240) })) ?? []
+    .slice(0,12).map((member,index) => ({ profileRef:`P${index+1}`, id:member.id, displayName:member.displayName,
+      capabilityDescription:member.capabilityDescription!.slice(0,240) })) ?? []
 }
 
 function hasProjectMandate({ project, mandate }: ProjectProposal, authorizes: (evidence: string) => boolean) {
@@ -750,7 +754,8 @@ export class ChatWorker {
         const selectedTeam = { name: treeContext.labName, hierarchy: treeContext.hierarchy, truncated: treeContext.truncated }
         if (handoff) {
           const publicCapabilities: ReturnType<typeof teamHandoffCandidates> = []
-          const serialize = () => JSON.stringify({ currentRequest: workbenchText, selectedTeam: {...selectedTeam,publicCapabilities} })
+          const serialize = () => JSON.stringify({ currentRequest: workbenchText, selectedTeam: {...selectedTeam,
+            publicCapabilities:publicCapabilities.map(({profileRef,displayName,capabilityDescription}) => ({profileRef,displayName,capabilityDescription}))} })
           for (const member of teamHandoffCandidates(s,treeContext.labId,semanticRoute.query ?? workbenchText)) {
             publicCapabilities.push(member)
             if (input.budget.maxTokens-chatInputTokenBound(system,serialize()) < 768) { publicCapabilities.pop(); break }
@@ -1409,11 +1414,13 @@ export class ChatWorker {
                 for (const proposal of handoff?.recommendations ?? []) {
                   const item = teamHandoffRecommendation.safeParse(proposal).data
                   if (!item) continue
-                  const member = candidates.find(member => member.id === item.memberId)
                   const task = plan.nodes.find(node => node.kind === 'task' && node.title === item.taskTitle)
-                  if (task && member?.capabilityDescription.includes(item.evidence) && !recommendations.has(task.title)) {
-                    recommendations.set(task.title, `- ${task.title}：可考虑${member.displayName}，其公开能力写有「${item.evidence}」。`)
-                  }
+                  const member = 'profileRef' in item ? candidates.find(member => member.profileRef === item.profileRef) :
+                    candidates.find(member => member.id === item.memberId) ?? candidates.find(member => member.profileRef === item.memberId)
+                  if (!task || !member || recommendations.has(task.title)) continue
+                  const evidence = 'evidence' in item ? item.evidence : member.capabilityDescription
+                  if (!member.capabilityDescription.includes(evidence)) continue
+                  recommendations.set(task.title, `- ${task.title}：可考虑${member.displayName}，其公开能力写有「${evidence}」。`)
                 }
                 const text = handoff ? `已整理「${plan.nodes[0]!.title}」的团队任务拆分草稿。\n\n${[...recommendations.values()].join('\n') || '现有公开能力资料不足以推荐具体成员。'}\n\n请在草稿里核对任务和分工，再确认保存。` :
                   `已整理团队任务树草稿，待添加 ${added} 项。请核对层级和标题并确认保存，当前尚未创建或分工。`

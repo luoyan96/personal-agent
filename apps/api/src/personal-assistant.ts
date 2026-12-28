@@ -55,7 +55,12 @@ const intakeCapability=z.enum(['text','workbench','external'])
 const projectOutput = z.strictObject({kind:z.literal('project'),project:PersonalAssistantProjectInput,
  mandate:z.strictObject({kind:z.enum(['continuing_ownership','coordinated_outcomes']),instruction:intakeQuote,outcome:intakeQuote}).optional(),
  requiredCapability:intakeCapability.optional()})
-const projectWithRepeatedEvidence = projectOutput.extend({authorizationEvidence:intakeQuote})
+const projectWithOuterMetadata = projectOutput.extend({
+ authorizationEvidence:intakeQuote.optional(),
+ 'project.authorizationEvidence':intakeQuote.optional(),
+ coordinatorFallbackReason:PersonalAssistantProjectInput.shape.coordinatorFallbackReason,
+ 'project.coordinatorFallbackReason':PersonalAssistantProjectInput.shape.coordinatorFallbackReason,
+})
 export const PersonalAssistantOutput=z.discriminatedUnion('kind',[
  z.strictObject({kind:z.literal('project_decision'),projectId:Id,commitmentId:Id,instructions:Text,authorizationEvidence:intakeQuote}),
  projectOutput,
@@ -67,14 +72,16 @@ export const PersonalAssistantOutput=z.discriminatedUnion('kind',[
 export function parsePersonalAssistantOutput(value: unknown): z.infer<typeof PersonalAssistantOutput> {
  const canonical = PersonalAssistantOutput.safeParse(value)
  if (canonical.success) return canonical.data
- // Some providers echo the project's evidence at the top level. The same
- // canonical nested evidence must still pass the current-owner checks.
- const repeated = projectWithRepeatedEvidence.safeParse(value)
- if (repeated.success && repeated.data.authorizationEvidence === repeated.data.project.authorizationEvidence) {
-  const {authorizationEvidence: _repeated, ...output} = repeated.data
-  return output
- }
- throw canonical.error
+ // Accept only known names for the two misplaced metadata fields. Evidence
+ // must already exist in the canonical project and match every outer copy.
+ const compatible = projectWithOuterMetadata.safeParse(value)
+ if (!compatible.success) throw canonical.error
+ const {authorizationEvidence, 'project.authorizationEvidence':qualifiedEvidence, coordinatorFallbackReason,
+  'project.coordinatorFallbackReason':qualifiedReason, project, ...output} = compatible.data
+ const evidenceCopies = [authorizationEvidence, qualifiedEvidence].filter(copy=>copy!==undefined)
+ const reasonCopies = [project.coordinatorFallbackReason, coordinatorFallbackReason, qualifiedReason].filter(copy=>copy!==undefined)
+ if (evidenceCopies.some(copy=>copy!==project.authorizationEvidence) || reasonCopies.some(copy=>copy!==reasonCopies[0])) throw canonical.error
+ return {...output, project: {...project, coordinatorFallbackReason:reasonCopies[0]}}
 }
 export const personalAssistantSystem= PERSONAL_ASSISTANT_PROMPTS.coordinate + ' ' + researchConversationPolicy
 
