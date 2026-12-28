@@ -548,7 +548,8 @@ describe('bounded owner read protocol',()=>{
   {totalCount:3,current:'查一下标题含「核对合成文档」的待执行任务',query:'核对合成文档',literalTitle:true, taskSearchScope:'inventory' as const},
   {totalCount:3,current:'查一下标题含「核对合成文档」的待执行任务',query:'核对合成文档',literalTitle:true},
   {totalCount:3,current:'查一下标题含「核对合成文档」的待执行任务，也列出待办',query:'核对合成文档',literalTitle:true,taskSearchScope:'mixed' as const},
- ])('handles a repeated tool response during forced synthesis ($totalCount, $taskSearchScope, $current)',async ({totalCount,current,query,literalTitle,taskSearchScope})=>{
+  {totalCount:3,current:'这件还要我做吗？',query:'',previousTitle:'核对合成文档'},
+ ])('handles a repeated tool response during forced synthesis ($totalCount, $taskSearchScope, $current)',async ({totalCount,current,query,literalTitle,taskSearchScope,previousTitle})=>{
   const taskRequest={kind:'search_tasks' as const,query:'',scope:'all' as const,participation:'actionable' as const}
   const task={id:'todo',scope:'personal',title:'核对合成文档',status:'ready',myTask:true,myActions:['complete'],quadrant:null,priorityDueDate:null}
   const records=totalCount?[task]:[]
@@ -556,7 +557,8 @@ describe('bounded owner read protocol',()=>{
   const read=vi.fn((request:OwnerReadRequest):OwnerReadResult=>({
    request,data,sources:[],fingerprint:hash('inventory'),taskPageVersion:1,
   }))
-  const context={currentRequest:current,suggestedSearchQuery:query}
+  const context={currentRequest:current,suggestedSearchQuery:query,
+   ...(previousTitle&&{previousReadScope:[{kind:'search_tasks',query:previousTitle,taskDomain:'all',taskParticipation:'actionable'}]})}
   const input={...initial,prompt:JSON.stringify(context)}
   const finalPrompt=JSON.stringify({...context,taskSearchFilter:{scope:'all',participation:'actionable'},readResults:[{request:taskRequest,data}]})
   const budget={maxTokens:16000,maxSeconds:90}
@@ -573,7 +575,7 @@ describe('bounded owner read protocol',()=>{
   expect(read).toHaveBeenCalledExactlyOnceWith(taskRequest,'tasks')
   expect(call).toHaveBeenCalledTimes(2)
   expect(result).toMatchObject({inputTokens:firstUsage+100,outputTokens:200,ownerReadOutcome:{reads:1}})
-  if(literalTitle){
+  if(literalTitle||previousTitle){
    expect(result).toMatchObject({failure:'OWNER_READ_INCOMPLETE',text:'',ownerReadOutcome:{reason:'invalid_output'}})
    return
   }

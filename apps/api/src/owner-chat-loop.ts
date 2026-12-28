@@ -510,8 +510,9 @@ export async function runOwnerReadLoop(opts: {
       if(forceAnswer) {
         const inventoryRoute = opts.taskSearchScope === 'inventory' ||
           !opts.taskSearchScope && (taskDomain || taskParticipation)
+        const previousInventory = previousTaskScopes.every(scope => !scope.query)
         if (repeatedRead && inventoryRoute && !routedInventoryQuery && !quotedOwnerTaskQuery(currentText, suggestedQuery) &&
-            request?.kind === 'search_tasks' && !request.query) {
+            previousInventory && request?.kind === 'search_tasks' && !request.query) {
           // A provider can repeat its previous call after tools are disabled.
           // Render only the pages already read with that exact scope and filter.
           const sameInventory = results.every(({request: previous}) => previous.kind === 'search_tasks' &&
