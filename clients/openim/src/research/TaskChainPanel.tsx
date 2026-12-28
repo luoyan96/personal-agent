@@ -1,25 +1,17 @@
 import { Alert, Button } from "antd";
 import { Suspense, useState } from "react";
 import type {
-  TaskChainDisplayStatus,
-  TaskChainIndex,
+  TaskChainScope,
   TaskChainStatusCounts,
 } from "@research-agent-platform/contracts";
-import { researchApi } from "./api";
+import { ResearchApiError, researchApi } from "./api";
 import { useResearchRead } from "./useResearchRead";
 import { useTaskChainHistory } from "./task-chain-history";
 import { TaskChainPoints } from "./TaskExecutionRecords";
+import { AssistantChainSteps, TaskChainConnections, TaskChainTaskLink, taskChainConnections } from "./TaskChainRoute";
 import "./personal-memory.scss";
 
-const statusLabel: Record<TaskChainDisplayStatus, string> = {
-  pending: "待开始",
-  active: "进行中",
-  blocked: "阻塞",
-  in_review: "待审阅",
-  changes_requested: "待修改",
-  completed: "已完成",
-  cancelled: "已取消",
-};
+const scopeLabels = { personal: "个人任务", lab: "团队任务" } as const;
 
 const countKeys: [keyof TaskChainStatusCounts, string][] = [
   ["pending", "待开始"],
@@ -40,8 +32,8 @@ function statusSummary(counts: TaskChainStatusCounts) {
   return parts.length ? parts.join(" · ") : "暂无节点";
 }
 
-function TaskChainDetailView({ id }: { id: string }) {
-  const detail = useTaskChainHistory(id);
+function TaskChainDetailView({ id, scope }: { id: string; scope: TaskChainScope }) {
+  const detail = useTaskChainHistory(id, undefined, scope === "lab", "chain");
   if (detail.error) {
     return (
       <Alert
@@ -64,52 +56,56 @@ function TaskChainDetailView({ id }: { id: string }) {
     );
   }
   const chain = detail.data;
-  const nodeTitle = new Map(chain.route.nodes.map((node) => [node.id, node.title]));
-  const edgeText = chain.route.edges
-    .map((edge) => `${nodeTitle.get(edge.from) ?? "任务名称暂不可读"} → ${nodeTitle.get(edge.to) ?? "任务名称暂不可读"}`)
-    .join("；");
+  const connections = taskChainConnections(chain);
+  const teamHistory = Boolean(chain.header.teamSummary);
   return (
     <div className="task-chain-detail" aria-label="任务链详情">
       {chain.header.goal ? <p className="task-chain-goal">{chain.header.goal}</p> : null}
       <p className="habit-row-meta">
         {statusSummary(chain.header.statusCounts)} · 更新 {localTime(chain.header.updatedAt)}
       </p>
-      {edgeText ? <p className="habit-row-meta">依赖：{edgeText}</p> : null}
-      <div className="task-chain-page-actions">
-        {chain.route.nextBeforeSeq != null && <Button size="small" loading={detail.loading} onClick={detail.loadOlder}>更早记录</Button>}
+      {chain.route.nodesTruncated && <p className="habit-row-meta">此处最多显示 100 项，更多任务可在团队任务页查看。</p>}
+      {chain.scope === "personal" && chain.route.nodes.some(node => node.id === chain.unitId && !node.summaryOnly) &&
+        <AssistantChainSteps taskId={chain.unitId} steps={chain.assistantSteps} onSaved={detail.refresh} />}
+      {(detail.hasOlder || detail.hasNewer) && <div className="task-chain-page-actions">
+        {detail.hasOlder && <Button size="small" loading={detail.loading} onClick={detail.loadOlder}>更早记录</Button>}
         {detail.hasNewer && <Button size="small" loading={detail.loading} onClick={detail.loadNewer}>较新记录</Button>}
-      </div>
+      </div>}
       {chain.route.nodes.map((node) => (
-        <details key={node.id} className="task-chain-node">
-          <summary>
-            <strong>{node.title}</strong> · {statusLabel[node.displayStatus]}
-            {node.summaryOnly ? " · 摘要" : ""}
-          </summary>
+        <article key={node.id} className="task-chain-node">
+          <div className="task-chain-node-heading"><TaskChainTaskLink node={node} scope={chain.scope} /></div>
           {node.summaryOnly ? (
             <p className="habit-row-meta">当前账号仅有摘要权限，节点详情和历史记录不展示。</p>
           ) : (
             <>
-              {node.dependsOn.length ? (
-                <p className="habit-row-meta">
-                  依赖任务：{node.dependsOn.map((taskId) => nodeTitle.get(taskId) ?? "任务名称暂不可读").join("、")}
-                </p>
-              ) : null}
-              <Suspense fallback={<p role="status" className="habit-row-meta">正在显示执行记录…</p>}>
-                <TaskChainPoints points={chain.route.points.filter(point => point.nodeRef === node.id)} />
-              </Suspense>
+              <TaskChainConnections groups={connections.get(node.id)} scope={chain.scope} />
+              <details>
+                <summary>执行记录</summary>
+                <Suspense fallback={<p role="status" className="habit-row-meta">正在显示执行记录…</p>}>
+                  <TaskChainPoints points={chain.route.points.filter(point => point.nodeRef === node.id)} teamHistory={teamHistory} />
+                </Suspense>
+              </details>
             </>
           )}
-        </details>
+        </article>
       ))}
     </div>
   );
 }
 
-function TaskChainBrowser() {
+export function TaskChainBrowser({ initialScope }: { initialScope?: TaskChainScope }) {
   const [selected, setSelected] = useState<string>();
   const list = useResearchRead(
-    async (signal) => (await researchApi("taskChains", { signal, query: { limit: 100 } })).data,
-    "task-chains",
+    async (signal) => {
+      const query = { scope: initialScope, limit: 100 };
+      try {
+        return (await researchApi("taskChains", { signal, query: { ...query, ...(initialScope !== "personal" && { teamHistory: "v2" }) } })).data;
+      } catch (failure) {
+        if (initialScope === "personal" || !(failure instanceof ResearchApiError) || failure.status !== 400) throw failure;
+        return (await researchApi("taskChains", { signal, query })).data;
+      }
+    },
+    `task-chains${initialScope ? `:${initialScope}` : ""}`,
   );
   return (
     <div className="task-chain-browser">
@@ -133,26 +129,30 @@ function TaskChainBrowser() {
       {list.data && !list.data.length ? (
         <p className="habit-row-meta">当前账号还没有可查看的任务链。</p>
       ) : null}
-      {list.data?.map((chain: TaskChainIndex) => {
-        const open = selected === chain.id;
-        return (
-          <article key={chain.id} className="assistant-habit-row task-chain-row">
-            <strong>{chain.header.title ?? (chain.scope === "lab" ? "科研计划任务链" : "个人任务链")}</strong>
-            <span className="text-xs text-slate-500"> · {chain.scope === "lab" ? "团队计划" : "个人任务"}</span>
-            <p className="habit-row-meta">{statusSummary(chain.header.statusCounts)}</p>
-            <p className="habit-row-meta">最近更新 {localTime(chain.header.updatedAt)}</p>
-            <div className="topic-actions">
-              <Button
-                size="small"
-                aria-expanded={open}
-                onClick={() => setSelected(open ? undefined : chain.id)}
-              >
-                {open ? "收起路线" : "查看路线"}
-              </Button>
-            </div>
-            {open ? <TaskChainDetailView key={chain.id} id={chain.id} /> : null}
-          </article>
-        );
+      {list.data?.length === 100 && <p className="habit-row-meta">显示最近更新的 100 条任务链。</p>}
+      {(["personal", "lab"] as const).map(scope => {
+        const chains = list.data?.filter(chain => chain.scope === scope);
+        if (!chains?.length) return null;
+        return <section key={scope} aria-label={scopeLabels[scope]} className="task-chain-scope">
+          {!initialScope && <h4>{scopeLabels[scope]}</h4>}
+          {chains.map(chain => {
+            const key = `${chain.scope}:${chain.id}`;
+            const open = selected === key;
+            return (
+              <article key={key} className="assistant-habit-row task-chain-row">
+                <strong>{chain.header.title ?? (chain.scope === "lab" ? "团队任务链" : "个人任务链")}</strong>
+                <p className="habit-row-meta">{statusSummary(chain.header.statusCounts)}</p>
+                <p className="habit-row-meta">最近更新 {localTime(chain.header.updatedAt)}</p>
+                <div className="topic-actions">
+                  <Button size="small" aria-expanded={open} onClick={() => setSelected(open ? undefined : key)}>
+                    {open ? "收起路线" : "查看路线"}
+                  </Button>
+                </div>
+                {open ? <TaskChainDetailView key={key} id={chain.id} scope={chain.scope} /> : null}
+              </article>
+            );
+          })}
+        </section>;
       })}
     </div>
   );
@@ -161,11 +161,11 @@ function TaskChainBrowser() {
 export function TaskChainPanel() {
   const [open, setOpen] = useState(false);
   return (
-    <section className="task-chain-card" aria-label="任务链（只读）">
+    <section className="task-chain-card" aria-label="任务链">
       <div className="task-chain-card-heading">
         <div>
-          <h4>任务链（只读）</h4>
-          <p className="habit-row-meta">查看当前账号有权读取的科研计划与个人工作任务记录。</p>
+          <h4>任务链</h4>
+          <p className="habit-row-meta">浏览个人待办、个人协作和有权查看的团队任务。</p>
         </div>
         <Button size="small" aria-expanded={open} onClick={() => setOpen(!open)}>
           {open ? "收起任务链" : "查看任务链"}

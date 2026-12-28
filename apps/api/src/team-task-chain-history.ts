@@ -90,7 +90,11 @@ function proposalPoint(s: ChatService, row: HistorySource, base: TaskChainPoint)
 }
 
 function historyPoint(s: ChatService, scope: TaskHistoryScope, row: HistorySource): TaskChainPoint {
-  const saved = s.db.prepare('SELECT from_status,to_status FROM task_chain_points WHERE chain_id=? AND node_ref=? AND action=? AND source_kind=? AND source_id=? ORDER BY seq DESC LIMIT 1').get(scope.chainId,row.task_id,row.action,row.source_kind,row.source_id) as {from_status:string|null;to_status:string|null}|undefined
+  const saved = s.db.prepare(`SELECT p.from_status,p.to_status FROM tasks t
+    JOIN task_chains c ON c.scope='lab' AND c.unit_id=t.plan_id
+    JOIN task_chain_points p ON p.chain_id=c.id AND p.node_ref=t.id
+    WHERE t.id=? AND p.action=? AND p.source_kind=? AND p.source_id=? ORDER BY p.seq DESC LIMIT 1`)
+    .get(row.task_id,row.action,row.source_kind,row.source_id) as {from_status:string|null;to_status:string|null}|undefined
   const base: TaskChainPoint = {id:row.id,chainId:scope.chainId,seq:row.seq,occurredAt:row.occurred_at,actorId:null,action:row.action,nodeRef:row.task_id,fromStatus:saved?.from_status??null,toStatus:saved?.to_status??null,sourceKind:row.source_kind,sourceId:row.source_id,sourceVersion:null,detail:row.action}
   if (row.source_kind === 'task_event') return eventPoint(s,row,base)
   if (row.source_kind === 'deliverable') return deliveryPoint(s,row,base)

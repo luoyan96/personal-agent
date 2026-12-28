@@ -20,6 +20,10 @@ import { interleaveCandidates, spreadByRecency } from './retrieval-candidates.js
 const query = z.string().trim().max(200)
 const id = z.string().trim().min(1).max(128)
 const scope = z.enum(['personal', 'lab'])
+export const OwnerTaskDomain = z.enum(['personal', 'lab', 'all'])
+export const OwnerTaskParticipation = z.enum(['mine', 'actionable'])
+type OwnerTaskDomain = z.infer<typeof OwnerTaskDomain>
+type OwnerTaskParticipation = z.infer<typeof OwnerTaskParticipation>
 const memoryScope = z.enum(['relationship', 'open_thread'])
 export type RelationshipReadScope = z.infer<typeof memoryScope>
 const memoryRead = z.strictObject({ kind: z.literal('search_memories'), query, ids: z.array(id).min(1).max(8).optional(),
@@ -30,16 +34,17 @@ export const OwnerReadRequest = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('search_history'), query, offset: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional() }),
   z.strictObject({ kind: z.literal('search_library'), query, offset: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional() }),
   z.strictObject({ kind: z.literal('read_topic'), id }),
-  z.strictObject({ kind: z.literal('search_tasks'), query, offset: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(), recall: z.literal(true).optional() }),
+  z.strictObject({ kind: z.literal('search_tasks'), query, offset: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(), recall: z.literal(true).optional(),
+    scope: OwnerTaskDomain.optional(), participation: OwnerTaskParticipation.optional() }),
   z.strictObject({ kind: z.literal('read_task'), id, scope }),
   z.strictObject({ kind: z.literal('read_plan'), id }),
-  z.strictObject({ kind: z.literal('search_task_chains'), query }),
-  z.strictObject({ kind: z.literal('read_task_chain'), id, beforeSeq: z.number().int().positive().optional() }),
+  z.strictObject({ kind: z.literal('search_task_chains'), query, scope: scope.optional() }),
+  z.strictObject({ kind: z.literal('read_task_chain'), id, beforeSeq: z.number().int().positive().optional(), scope: scope.optional() }),
   z.strictObject({ kind: z.literal('read_deliveries'), id, scope }),
 ])
 export type OwnerReadRequest = z.infer<typeof OwnerReadRequest>
-export type OwnerReadSource = { kind: string; id: string; version: number | null; fingerprint?: string; citation?: ResearchCitation; bindingVersion?: number; projection?: 'task_search_v2' | 'task_candidate_v1' | 'memory_full_v2' | 'history_full_v2' }
-export type OwnerReadReceipt = { request: OwnerReadRequest; sources: OwnerReadSource[]; fingerprint: string; taskPageVersion?: 1 }
+export type OwnerReadSource = { kind: string; id: string; version: number | null; fingerprint?: string; citation?: ResearchCitation; bindingVersion?: number; projection?: 'task_search_v2' | 'task_search_v3' | 'task_candidate_v1' | 'task_candidate_v2' | 'memory_full_v2' | 'history_full_v2' }
+export type OwnerReadReceipt = { request: OwnerReadRequest; sources: OwnerReadSource[]; fingerprint: string; taskPageVersion?: 1; scopeCountFingerprint?: string }
 export type OwnerReadResult = OwnerReadReceipt & { data: unknown }
 
 export const ownerReadCatalog = PERSONAL_ASSISTANT_PROMPTS.readCatalog
@@ -64,7 +69,7 @@ const clip = (text: string | null | undefined, limit = 600) => {
   return chars.length > limit ? chars.slice(0, limit).join('') + '…' : text
 }
 type RecordRead = { value: object; source: OwnerReadSource }
-type ReadData = { data: unknown; sources: OwnerReadSource[] }
+type ReadData = { data: unknown; sources: OwnerReadSource[]; countsByScope?: { personal: number; lab: number } }
 const source = (kind: string, record: { id: string; version: number | null }): OwnerReadSource => ({ kind, id: record.id, version: record.version })
 const unavailable = (): ReadData => ({ data: { state: 'unavailable' }, sources: [] })
 function visible<T>(read: () => T): T | undefined {
@@ -449,10 +454,11 @@ function taskStatusMeaning(record: object) {
     const activeTodo = 'personalTodo' in record && record.personalTodo === true && status === 'ready'
     return { ...record, statusMeaning: activeTodo ? '本人未完成的待办，等待执行，仍在待执行清单中。' : personalTaskStatus[status], ...(activeTodo ? { pendingExecution: true } : {}) }
   }
-  return record.scope === 'lab' ? { ...record, statusMeaning: teamTaskStatus[record.status as keyof typeof teamTaskStatus] } : record
+  const waiting = 'dependenciesReady' in record && record.dependenciesReady === false && record.status === 'ready'
+  return record.scope === 'lab' ? { ...record, statusMeaning: waiting ? '已分配，前置事项尚未满足' : teamTaskStatus[record.status as keyof typeof teamTaskStatus] } : record
 }
 
-function labTask(s: ChatService, id: string, detail = false, search = false, mine?: boolean) {
+function labTask(s: ChatService, id: string, detail = false, search = false, mine?: boolean, includeReadiness = false) {
   const access = visible(() => s.c.access(id))
   if (!access) return undefined
   if (access === 'summary') {
@@ -463,7 +469,8 @@ function labTask(s: ChatService, id: string, detail = false, search = false, min
   const task = s.c.task(id)
   const common = { id, scope: 'lab', title: task.title, status: task.status, version: task.version, summaryOnly: false, updatedAt: task.updatedAt }
   const value = detail ? { ...common, planId: task.planId, planVersion: task.planVersion, goal: clip(task.goal), acceptanceCriteria: clip(task.acceptanceCriteria), schedule: task.schedule, blocker: task.blocker, leadId: task.leadId } : common
-  return search ? { ...value, myTask: mine ?? mineLabTask(s, id), myActions: s.c.actions(task).allowedActions } : value
+  return search ? { ...value, myTask: mine ?? mineLabTask(s, id), myActions: s.c.actions(task).allowedActions,
+    ...(includeReadiness && task.dependencies.length ? { dependenciesReady: s.c.coordination.dependenciesReady(task) } : {}) } : value
 }
 
 function mineLabTask(s: ChatService, id: string) {
@@ -471,11 +478,11 @@ function mineLabTask(s: ChatService, id: string) {
   return !!s.db.prepare(`SELECT t.id ${mine.sql} AND t.id=?`).get(...mine.values, id)
 }
 
-function readTask(s: ChatService, id: string, scope: 'personal' | 'lab', withActions = true): ReadData {
-  const value = scope === 'personal' ? personalTask(s, id, true, withActions) : labTask(s, id, true, withActions)
+function readTask(s: ChatService, id: string, scope: 'personal' | 'lab', withActions = true, includeReadiness = withActions): ReadData {
+  const value = scope === 'personal' ? personalTask(s, id, true, withActions) : labTask(s, id, true, withActions, undefined, includeReadiness)
   if (!value) return unavailable()
   const ref = source(scope === 'personal' ? 'personal_task' : 'lab_task', value)
-  if (withActions) ref.projection = 'task_search_v2'
+  if (withActions) ref.projection = 'dependenciesReady' in value ? 'task_search_v3' : 'task_search_v2'
   return one(value, ref)
 }
 
@@ -500,7 +507,15 @@ type TaskPage = {
   exactMatchCount?: number; approximateMatchCount?: number; scope?: string; statusQuery?: string
 }
 
-function rankTasks(s: ChatService, records: RecordRead[], query: string, offset: number): { data: TaskPage; sources: OwnerReadSource[] } {
+const workActions = new Set(['accept', 'activate', 'claim', 'complete', 'decide', 'run', 'start', 'submit'])
+function actionableTask(task: object, actions: readonly string[]) {
+  const status = 'status' in task ? task.status : null
+  if (status === 'awaiting_review' || status === 'in_review') return actions.includes('review')
+  if ('dependenciesReady' in task && task.dependenciesReady === false) return false
+  return actions.some(action => workActions.has(action))
+}
+
+function rankTasks(s: ChatService, records: RecordRead[], query: string, offset: number, participation?: OwnerTaskParticipation): ReadData & { data: TaskPage } {
   const normalized = query.normalize('NFKC').toLocaleLowerCase()
   const statuses = statusQueries.get(normalized)
   const hasCurrentTasks = records.some(({value}) => 'myTask' in value && value.myTask === true && 'status' in value && !['completed','cancelled'].includes(String(value.status)))
@@ -515,16 +530,19 @@ function rankTasks(s: ChatService, records: RecordRead[], query: string, offset:
     const actions = 'myActions' in value && Array.isArray(value.myActions) ? value.myActions : []
     const waitingOnMe = actions.some(action => ['review', 'accept', 'decide', 'claim', 'activate'].includes(action))
     const matchesStatus = 'status' in value && statuses?.includes(String(value.status))
-    return { record, mine, current, exact: statuses ? !!matchesStatus : named, score: relatedScore([fields.title,fields.goal,fields.summary].join(' '), query),
+    return { record, mine, current, actionable: mine && actionableTask(value, actions),
+      exact: statuses ? !!matchesStatus : named, score: relatedScore([fields.title,fields.goal,fields.summary].join(' '), query),
       quadrant: priority?.quadrant ?? null, dueDate: priority?.dueDate ?? null, deadlineAt: priority?.deadlineAt ?? null, waitingOnMe }
   })
   // Empty queries are the protocol's broad current-task inventory. Named and
   // status searches remain lexical, including completed and cancelled history.
   // A failed named search must not silently substitute unrelated current tasks.
   const quadrantRank = (quadrant: string | null) => quadrant === null ? quadrantOrder.length : quadrantOrder.indexOf(quadrant)
-  const ordered = query && !statuses ? scored.filter(item => item.score > 0 || item.exact)
+  const eligible = participation === 'actionable' ? scored.filter(item => item.actionable) :
+    participation === 'mine' ? scored.filter(item => item.mine) : scored
+  const ordered = query && !statuses ? eligible.filter(item => item.score > 0 || item.exact)
     .sort((a, b) => Number(b.exact) - Number(a.exact) || b.score - a.score || Number(b.mine) - Number(a.mine)) :
-    scored.filter(item => item.mine && (statuses ? item.exact : item.current)).sort((a, b) => quadrantRank(a.quadrant) - quadrantRank(b.quadrant) ||
+    eligible.filter(item => item.mine && (statuses ? item.exact : item.current)).sort((a, b) => quadrantRank(a.quadrant) - quadrantRank(b.quadrant) ||
       Number(b.waitingOnMe) - Number(a.waitingOnMe) || (a.deadlineAt ?? Number.MAX_SAFE_INTEGER) - (b.deadlineAt ?? Number.MAX_SAFE_INTEGER))
   const projected = ordered.slice(offset, offset + itemLimit).map(item => {
     const priority = { quadrant: item.quadrant, priorityDueDate: item.dueDate }
@@ -533,22 +551,26 @@ function rankTasks(s: ChatService, records: RecordRead[], query: string, offset:
     if (Buffer.byteLength(JSON.stringify(value), 'utf8') <= resultBytes) return value
     // A search page must always make progress. Large detail fields can be
     // recovered through the existing task/plan detail operations.
-    const summary = item.record.value as {id:string; scope:string; title?:string; goal?:string; status:string; myTask?:boolean; myActions?:string[]}
-    return { id:summary.id, scope:summary.scope, title:summary.title ?? clip(summary.goal, 200), status:summary.status, myTask:summary.myTask, myActions:summary.myActions, ...metadata, detailOmitted:true }
+    const summary = item.record.value as {id:string; scope:string; title?:string; goal?:string; status:string; myTask?:boolean; myActions?:string[]; dependenciesReady?:boolean}
+    return { id:summary.id, scope:summary.scope, title:summary.title ?? clip(summary.goal, 200), status:summary.status, myTask:summary.myTask, myActions:summary.myActions,
+      dependenciesReady:summary.dependenciesReady, ...metadata, detailOmitted:true }
   })
   const page = fitRecords(projected, resultBytes, itemLimit)
   const selected = ordered.slice(offset, offset + page.length)
   const nextOffset = offset + page.length < ordered.length && page.length ? offset + page.length : null
   const exactMatchCount = ordered.filter(item => item.exact).length
+  const personalCount = ordered.filter(item => item.record.source.kind === 'personal_task').length
   return {
     data: { state: 'available', records: page, totalCount: ordered.length, returnedCount: page.length,
       offset, nextOffset, limited: offset > 0 || offset + page.length < ordered.length,
       ...(statuses ? { scope: 'my_status_tasks', statusQuery: normalized } : query ? { exactMatchCount, approximateMatchCount: ordered.length - exactMatchCount } : { scope: 'my_current_tasks' }) },
     sources: selected.map(({record}) => ({ ...record.source, fingerprint: hash(JSON.stringify(record.value)) })),
+    ...(!query || statuses ? { countsByScope: { personal: personalCount, lab: ordered.length - personalCount } } : {}),
   }
 }
 
-function tasks(s: ChatService, query: string, offset = 0, recall = false): ReadData {
+function tasks(s: ChatService, request: Extract<OwnerReadRequest, { kind: 'search_tasks' }>): ReadData {
+  const { query, offset = 0, recall = false, scope, participation } = request
   const workScope = `FROM personal_work_tasks t LEFT JOIN personal_work_participants p ON p.task_id=t.id
     LEFT JOIN chat_contacts c ON c.id=p.contact_id WHERE (t.owner_id=? OR (c.kind='human' AND c.owner_id=?))`
   const statuses = statusQueries.get(query.normalize('NFKC').toLocaleLowerCase())
@@ -556,7 +578,7 @@ function tasks(s: ChatService, query: string, offset = 0, recall = false): ReadD
   // Personal status is derived from the current execution and review records.
   // Use the persisted lifecycle only to exclude definitely unrelated rows.
   const workStatuses = statuses?.includes('completed') ? ['completed'] : statuses?.includes('cancelled') ? ['active','cancelled'] : ['active','proposed']
-  const visiblePersonal = named ? s.db.prepare(`SELECT DISTINCT t.id,t.status,json_extract(t.document,'$.title') title,
+  const visiblePersonal = scope === 'lab' ? [] : named ? s.db.prepare(`SELECT DISTINCT t.id,t.status,json_extract(t.document,'$.title') title,
     CASE WHEN t.owner_id=? OR p.status='accepted' THEN json_extract(t.document,'$.goal') ELSE NULL END goal ${workScope}
     ORDER BY t.updated_at DESC,t.id DESC`).all(s.c.actor.id,s.c.actor.id,s.c.actor.id) :
     s.db.prepare(`SELECT DISTINCT t.id ${workScope} AND t.status IN (SELECT value FROM json_each(?))
@@ -567,7 +589,7 @@ function tasks(s: ChatService, query: string, offset = 0, recall = false): ReadD
     const value = personalTask(s, id, true, true)
     return value ? [{ value, source: { ...source('personal_task', value), projection: 'task_search_v2' } }] : []
   })
-  const visibility = visible(() => s.c.visible('lab'))
+  const visibility = scope === 'personal' ? undefined : visible(() => s.c.visible('lab'))
   let visibleLabIds: string[] = []
   if (visibility) {
     const mine = s.c.visible('mine')
@@ -583,19 +605,19 @@ function tasks(s: ChatService, query: string, offset = 0, recall = false): ReadD
     const myLabIds = new Set(named && labIds.length ? s.db.prepare(`SELECT t.id ${mine.sql} AND t.id IN (SELECT value FROM json_each(?))`)
       .all(...mine.values,JSON.stringify(labIds)).map(row=>String(row.id)) : labIds)
     for (const id of labIds) {
-      const value = labTask(s, id, true, true, myLabIds.has(id))
-      if (value) records.push({ value, source: { ...source('lab_task', value), projection: 'task_search_v2' } })
+      const value = labTask(s, id, true, true, myLabIds.has(id), true)
+      if (value) records.push({ value, source: { ...source('lab_task', value), projection: 'dependenciesReady' in value ? 'task_search_v3' : 'task_search_v2' } })
     }
-    const plans = named ? s.db.prepare("SELECT id,json_extract(document,'$.goal') goal FROM plans WHERE owner_id=? AND lab_id=? ORDER BY rowid DESC").all(s.c.actor.id, s.c.labId)
+    const plans = named && !participation ? s.db.prepare("SELECT id,json_extract(document,'$.goal') goal FROM plans WHERE owner_id=? AND lab_id=? ORDER BY rowid DESC").all(s.c.actor.id, s.c.labId)
       .filter(row=>searchableTaskName(query,[row.goal])) : []
     for (const row of plans) {
       const plan = visible(() => s.c.plan(String(row.id)))
       if (plan) records.push({ value: { id: plan.id, scope: 'plan', goal: clip(plan.goal), status: plan.status, version: plan.version }, source: source('plan', plan) })
     }
   }
-  const result = rankTasks(s, records, query, offset)
+  const result = rankTasks(s, records, query, offset, participation)
   if (!recall || !named || result.data.exactMatchCount) return result
-  const candidates = semanticTaskCandidates(s, taskCandidateIds(visiblePersonal), visibleLabIds, result.sources, offset)
+  const candidates = semanticTaskCandidates(s, taskCandidateIds(visiblePersonal), visibleLabIds, result.sources, offset, participation)
   return { data: { ...result.data, ...candidates.data }, sources: [...result.sources, ...candidates.sources] }
 }
 
@@ -605,7 +627,7 @@ function taskCandidateIds(rows: readonly {id?:unknown; status?:unknown}[]) {
   return [...new Set(interleaveCandidates(spreadByRecency(active), spreadByRecency(closed), 5))]
 }
 
-function semanticTaskCandidates(s: ChatService, personal: string[], lab: string[], matches: OwnerReadSource[], offset: number) {
+function semanticTaskCandidates(s: ChatService, personal: string[], lab: string[], matches: OwnerReadSource[], offset: number, participation?: OwnerTaskParticipation) {
   // Page over authorized IDs first and hydrate only a bounded number. Candidate
   // counts and cursors are separate from lexical matching counts.
   const matched = new Set(matches.map(ref=>`${ref.kind}:${ref.id}`))
@@ -616,16 +638,18 @@ function semanticTaskCandidates(s: ChatService, personal: string[], lab: string[
   for (const {id,kind} of candidates.slice(offset,offset+24)) {
     next++
     if (matched.has(`${kind}:${id}`)) continue
-    const value = kind === 'personal_task' ? personalTask(s, id, true, true) : labTask(s, id, true, true)
-    if (value) page.push({value,source:{...source(kind,value),projection:'task_candidate_v1'}})
+    const value = kind === 'personal_task' ? personalTask(s, id, true, true) : labTask(s, id, true, true, undefined, true)
+    if (value && (!participation || 'myTask' in value && value.myTask && (participation !== 'actionable' ||
+      'myActions' in value && Array.isArray(value.myActions) && actionableTask(value, value.myActions))))
+      page.push({value,source:{...source(kind,value),projection:'dependenciesReady' in value ? 'task_candidate_v2' : 'task_candidate_v1'}})
     if (page.length===12) break
   }
   const priorities = new Map((page.length ? priorityReview(s) : []).map(priority=>[priority.cardId,priority]))
   const semanticCandidates = page.map(({value}) => {
-    const record = value as { id: string; scope: string; title: string; status: string; goal?: string; summary?: string; myTask: boolean; myActions: string[]; personalTodo?: boolean }
-    const { id, scope, title, status, myTask, myActions, personalTodo } = record
+    const record = value as { id: string; scope: string; title: string; status: string; goal?: string; summary?: string; myTask: boolean; myActions: string[]; personalTodo?: boolean; dependenciesReady?: boolean }
+    const { id, scope, title, status, myTask, myActions, personalTodo, dependenciesReady } = record
     const priority = priorities.get(workbenchCardId(`${scope === 'personal' ? 'work' : 'research'}:${id}`))
-    return { id, scope, title:clip(title,200), status, myTask, myActions, personalTodo, summary: clip(record.goal ?? record.summary, 160), quadrant: priority?.quadrant ?? null, priorityDueDate: priority?.dueDate ?? null }
+    return { id, scope, title:clip(title,200), status, myTask, myActions, personalTodo, dependenciesReady, summary: clip(record.goal ?? record.summary, 160), quadrant: priority?.quadrant ?? null, priorityDueDate: priority?.dueDate ?? null }
   })
   const candidateNextOffset = next < candidates.length ? next : null
   return {
@@ -641,14 +665,14 @@ function plan(s: ChatService, id: string): ReadData {
   return one({ id, version: plan.version, goal: clip(plan.goal), outcome: clip(plan.outcome), status: plan.status, items, limited: items.length < plan.proposedItems.length }, source('plan', plan))
 }
 
-function chains(s: ChatService, query: string): ReadData {
-  const rows = listTaskChains(s, { limit: 100 }).filter(chain => chain.scope !== 'personal' || personalTask(s, chain.unitId))
+function chains(s: ChatService, query: string, scope?: 'personal' | 'lab'): ReadData {
+  const rows = listTaskChains(s, { scope, limit: 100 }).filter(chain => chain.scope !== 'personal' || personalTask(s, chain.unitId))
   return ranked(rows.map(chain => ({ value: chain, source: source('task_chain', chain) })), query, rows.length === 100)
 }
 
-function chain(s: ChatService, id: string, beforeSeq?: number): ReadData {
+function chain(s: ChatService, id: string, beforeSeq?: number, scope?: 'personal' | 'lab'): ReadData {
   const chain = visible(() => readTaskChain(s, id, { limit: 12, beforeSeq }))
-  if (!chain) return unavailable()
+  if (!chain || scope && chain.scope !== scope) return unavailable()
   const { route, ...header } = chain
   if (chain.scope === 'personal' && !personalTask(s, chain.unitId)) return unavailable()
   const nodes = fitRecords(route.nodes, 3500, 20), nodeIds = new Set(nodes.map(node => node.id))
@@ -708,11 +732,11 @@ function read(s: ChatService, turn: AgentTurn, input: TurnInput, request: OwnerR
     case 'search_history': return history(s, turn, input, request.query, request.offset)
     case 'search_library': return librarySearch(s, turn, request.query, request.offset)
     case 'read_topic': return topic(s, turn.agentContactId, request.id)
-    case 'search_tasks': return tasks(s, request.query, request.offset, request.recall)
+    case 'search_tasks': return tasks(s, request)
     case 'read_task': return readTask(s, request.id, request.scope)
     case 'read_plan': return plan(s, request.id)
-    case 'search_task_chains': return chains(s, request.query)
-    case 'read_task_chain': return chain(s, request.id, request.beforeSeq)
+    case 'search_task_chains': return chains(s, request.query, request.scope)
+    case 'read_task_chain': return chain(s, request.id, request.beforeSeq, request.scope)
     case 'read_deliveries': return deliveries(s, request.id, request.scope)
   }
 }
@@ -720,7 +744,7 @@ function read(s: ChatService, turn: AgentTurn, input: TurnInput, request: OwnerR
 export function executeOwnerRead(s: ChatService, turn: AgentTurn, input: TurnInput, value: OwnerReadRequest): OwnerReadResult {
   ownerScope(s, turn, input)
   const request = OwnerReadRequest.parse(value)
-  const { data, sources } = read(s, turn, input, request)
+  const { data, sources, countsByScope } = read(s, turn, input, request)
   // Only identifiers, versions and a digest persist. The actual text is never
   // written to turn diagnostics or a second copy of the source records.
   const fingerprint = hash(JSON.stringify({ data, sources }))
@@ -728,7 +752,8 @@ export function executeOwnerRead(s: ChatService, turn: AgentTurn, input: TurnInp
   // source fingerprints or invalidating earlier receipts for unchanged tasks.
   if (data && typeof data === 'object') {
     if (request.kind === 'search_tasks' && 'records' in data && Array.isArray(data.records))
-      return { request, sources, data: { ...data, records: data.records.map(taskStatusMeaning), ...('semanticCandidates' in data && Array.isArray(data.semanticCandidates) ? { semanticCandidates: data.semanticCandidates.map(taskStatusMeaning) } : {}) }, fingerprint, taskPageVersion: 1 }
+      return { request, sources, data: { ...data, ...(countsByScope ? { countsByScope } : {}), records: data.records.map(taskStatusMeaning), ...('semanticCandidates' in data && Array.isArray(data.semanticCandidates) ? { semanticCandidates: data.semanticCandidates.map(taskStatusMeaning) } : {}) },
+        fingerprint, taskPageVersion: 1, ...(countsByScope ? { scopeCountFingerprint: hash(JSON.stringify(countsByScope)) } : {}) }
     if (request.kind === 'read_task' && 'record' in data && data.record && typeof data.record === 'object')
       return { request, sources, data: { ...data, record: taskStatusMeaning(data.record) }, fingerprint }
   }
@@ -756,7 +781,9 @@ export function ownerPreviousReadScope(s: ChatService, group: { id:string; kind:
   return (refs.ownerReadReceipts??[]).filter(receipt=>revalidateOwnerRead(s,earlier,refs,receipt)).map(receipt=>({
     kind:receipt.request.kind,...('query' in receipt.request?{query:receipt.request.query}:{}),
     ...(receipt.request.kind==='search_memories'&&receipt.request.memoryScope?{memoryScope:receipt.request.memoryScope}:{}),
-    ids:receipt.sources.filter(source=>source.projection!=='task_candidate_v1').map(source=>source.id).slice(0,8),
+    ...(receipt.request.kind === 'search_tasks' && receipt.request.scope ? { taskDomain: receipt.request.scope } : {}),
+    ...(receipt.request.kind === 'search_tasks' && receipt.request.participation ? { taskParticipation: receipt.request.participation } : {}),
+    ids:receipt.sources.filter(source=>source.projection!=='task_candidate_v1'&&source.projection!=='task_candidate_v2').map(source=>source.id).slice(0,8),
   }))
 }
 
@@ -779,7 +806,10 @@ function selectedSource(s: ChatService, turn: AgentTurn, input: TurnInput, ref: 
       })
     }
     case 'personal_task': return personalTask(s, ref.id, true, ref.projection === 'task_search_v2' || ref.projection === 'task_candidate_v1')
-    case 'lab_task': return labTask(s, ref.id, true, ref.projection === 'task_search_v2' || ref.projection === 'task_candidate_v1')
+    case 'lab_task': {
+      const readiness = ref.projection === 'task_search_v3' || ref.projection === 'task_candidate_v2'
+      return labTask(s, ref.id, true, readiness || ref.projection === 'task_search_v2' || ref.projection === 'task_candidate_v1', undefined, readiness)
+    }
     case 'plan': {
       const record = visible(() => s.c.plan(ref.id))
       return record && { id: record.id, scope: 'plan', goal: clip(record.goal), status: record.status, version: record.version }
@@ -787,6 +817,7 @@ function selectedSource(s: ChatService, turn: AgentTurn, input: TurnInput, ref: 
     case 'task_chain': {
       const record = visible(() => readTaskChain(s, ref.id, { limit: 1 }))
       if (!record || record.scope === 'personal' && !personalTask(s, record.unitId)) return undefined
+      if (request.kind === 'search_task_chains' && request.scope && record.scope !== request.scope) return undefined
       const { route: _, ...index } = record
       return index
     }
@@ -804,7 +835,8 @@ export function revalidateOwnerRead(s: ChatService, turn: AgentTurn, input: Turn
     ownerScope(s, turn, input)
     if (receipt.request.kind === 'search_tasks' && receipt.taskPageVersion === 1 && (turn.status !== 'succeeded' || receipt.sources.length === 0)) {
       const current = executeOwnerRead(s, turn, input, receipt.request)
-      return current.fingerprint === receipt.fingerprint && JSON.stringify(current.sources) === JSON.stringify(receipt.sources)
+      return current.fingerprint === receipt.fingerprint && JSON.stringify(current.sources) === JSON.stringify(receipt.sources) &&
+        (!receipt.scopeCountFingerprint || current.scopeCountFingerprint === receipt.scopeCountFingerprint)
     }
     // In-flight aggregate answers need a fresh count and page. Once published,
     // the answer records a point-in-time count; verify its actual source records
@@ -816,10 +848,9 @@ export function revalidateOwnerRead(s: ChatService, turn: AgentTurn, input: Turn
         return value !== undefined && hash(JSON.stringify(value)) === ref.fingerprint
       })
     }
-    // Old read_task receipts predate myActions. Continue checking their exact
-    // original projection through the same canonical source authorities.
-    if (receipt.request.kind === 'read_task' && receipt.sources.length && !receipt.sources[0]!.projection) {
-      const { data, sources } = readTask(s, receipt.request.id, receipt.request.scope, false)
+    // Preserve the original projection of old detail receipts.
+    if (receipt.request.kind === 'read_task' && receipt.sources.length && receipt.sources[0]!.projection !== 'task_search_v3') {
+      const { data, sources } = readTask(s, receipt.request.id, receipt.request.scope, !!receipt.sources[0]!.projection, false)
       return hash(JSON.stringify({ data, sources })) === receipt.fingerprint && JSON.stringify(sources) === JSON.stringify(receipt.sources)
     }
     const current = executeOwnerRead(s, turn, input, receipt.request)

@@ -1,7 +1,7 @@
-import { Alert, Button, Dropdown, Input, Modal, Segmented, Select } from "antd";
+import { Alert, Button, Drawer, Dropdown, Input, Modal, Segmented, Select } from "antd";
 import { AppstoreOutlined, ArrowLeftOutlined, CalendarOutlined, EllipsisOutlined, MenuOutlined, PlusOutlined, SearchOutlined, SettingOutlined } from "@ant-design/icons";
 import { useLayoutEffect, useRef, useState } from "react";
-import { Link, Navigate, useSearchParams } from "react-router-dom";
+import { Link, Navigate, useLocation, useSearchParams } from "react-router-dom";
 import type { PersonalFollowup, TeamTaskNodeModel, WorkbenchCard } from "@research-agent-platform/contracts";
 import { useResearchRead } from "./useResearchRead";
 import { useResearchStore } from "./store";
@@ -34,6 +34,7 @@ import { workbenchTaskPath, workbenchTaskTarget } from "./workbench-links";
 import { workbenchView, personalTaskTitle, type WorkbenchTab, type WorkbenchLayout } from "./workbench-view";
 import { PersonalTaskList, type TaskSort } from "./PersonalTaskList";
 import { PersonalTaskRecord } from "./PersonalTaskRecord";
+import { TaskChainBrowser } from "./TaskChainPanel";
 import { usePersonalPriorities } from "./usePersonalPriorities";
 import { TaskPriorityDialog } from "./PersonalPriorityInspector";
 import { currentTimeZone } from "./personal-time";
@@ -142,6 +143,7 @@ function WorkbenchOverview({ card }: { card: WorkbenchCard }) {
 
 export function DesktopWorkbench() {
   const [params, setParams] = useSearchParams();
+  const location = useLocation();
   const relocated = relocatedWorkspace(params);
   const { tab, layout, planId, requestId, filter } = workbenchView(params);
   const openPersonalAssistant = useOwnAssistantConversation();
@@ -161,6 +163,9 @@ export function DesktopWorkbench() {
   const generation = useResearchStore((s) => s.generation),
     actor = useResearchStore((s) => s.actor),
     contacts = useResearchStore((s) => s.contacts);
+  const chainScope = tab === "team" ? "lab" : "personal";
+  const chainBrowserKey = `${generation}:${location.key}:${chainScope}`;
+  const [chainBrowser, setChainBrowser] = useState<string>();
   const availability = useWorkspaceAvailability(!relocated);
   const supported = availability.supports(21);
   const teamCreationAvailable = supported && availability.supports(23) &&
@@ -369,6 +374,7 @@ export function DesktopWorkbench() {
     next.delete("planning");
     next.delete("draft");
     next.delete("delivery");
+    next.delete("chain");
     if (card.taskId && card.source !== "followup") {
       setSelected(undefined);
       next.set("view", "tasks");
@@ -389,7 +395,7 @@ export function DesktopWorkbench() {
   };
   const clearSelection = () => {
     const next = new URLSearchParams(params);
-    for (const key of ["task", "taskKind", "delivery", "materials"]) next.delete(key);
+    for (const key of ["task", "taskKind", "delivery", "materials", "chain"]) next.delete(key);
     setSelected(undefined);
     setReminderId(undefined);
     setParams(next, { replace: true });
@@ -511,10 +517,12 @@ export function DesktopWorkbench() {
         { key: "direction", label: "新建方向" },
         { key: "project", label: "新建项目" },
       ] : []),
+      { key: "task-chains", label: tab === "team" ? "团队任务链" : "个人任务链", disabled: !actor || !availability.supports(70) },
     ],
     onClick: ({ key }: { key: string }) => {
       if (key === "personal" || key === "research") startTask(key);
       else if (key === "direction" || key === "project") startTeamNode(key);
+      else if (key === "task-chains") setChainBrowser(chainBrowserKey);
     },
   };
   const taskDetail = openPersonalRecord ? null : pendingPersonalRecord ? (
@@ -526,8 +534,9 @@ export function DesktopWorkbench() {
         taskId={requestedTask}
         kind={requestedKind === "research" ? "research" : "personal"}
         reviewContext={
-          (requestedKind === "research" && read.data?.planGoals?.get(requestedTask)) ||
-          "我的待办"
+          requestedKind === "research"
+            ? read.data?.planGoals?.get(requestedTask) || "团队任务"
+            : "我的待办"
         }
         memberNames={memberNames}
         deliveryOpen={params.get("delivery") === "1"}
@@ -635,6 +644,7 @@ export function DesktopWorkbench() {
               }
               onSelectTask={(id, details) => {
                 const next = new URLSearchParams(params);
+                next.delete("chain");
                 if (id) {
                   next.set("task", id);
                   next.set("taskKind", "research");
@@ -796,6 +806,8 @@ export function DesktopWorkbench() {
         onClose={clearSelection}
       />}
       {remindersOpen && <PersonalAssistantPanel open initialTab="followups" onClose={() => setRemindersOpen(false)} />}
+      {chainBrowser === chainBrowserKey && <Drawer open width={560} title={chainScope === "lab" ? "团队任务链" : "个人任务链"}
+        onClose={() => setChainBrowser(undefined)}><TaskChainBrowser initialScope={chainScope} /></Drawer>}
       <Modal
         title={creating === "research" ? "新建课题组任务" : "新建个人任务"}
         open={!!creating}

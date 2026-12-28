@@ -28,6 +28,23 @@ describe('semantic personal checklist routes', () => {
     expect(ownerRouteUsesIntake(todo)).toBe(true)
   })
 
+  it('trusts semantic chat intent for discussion and rejects invented mutation evidence', () => {
+    const chat: OwnerSemanticRoute = {kind:'chat'}
+    expect(resolveOwnerReadIntent(chat,'列出我的待办这句话翻译成日语')).toBe(false)
+    expect(chat.kind).toBe('chat')
+    const todo: OwnerSemanticRoute = {kind:'todo',evidence:'标记为完成'}
+    expect(resolveOwnerReadIntent(todo,'我目前有哪些待办？')).toBe(true)
+    expect(todo).toEqual({kind:'read'})
+  })
+
+  it('preserves domain and participation only on a classified task read', () => {
+    expect(classify({kind:'read',taskSearchScope:'inventory',taskDomain:'personal',taskParticipation:'actionable'}))
+      .toEqual({kind:'read',taskSearchScope:'inventory',taskDomain:'personal',taskParticipation:'actionable'})
+    expect(classify({kind:'chat',taskDomain:'lab',taskParticipation:'mine'})).toEqual({kind:'chat'})
+    expect(classify({kind:'read',query:'',taskDomain:'lab',taskParticipation:'mine'}))
+      .toEqual({kind:'read',taskSearchScope:'inventory',taskDomain:'lab',taskParticipation:'mine'})
+  })
+
   it('accepts only file, specialist and continuation identifiers actually offered to the classifier', () => {
     const parse = (value: object) => parseOwnerSemanticRoute({text:JSON.stringify(value),failure:null,inputTokens:100,outputTokens:20,elapsedMs:10},
       ['specialist'],[],[],false,['offered-file'],['project:1'],true)

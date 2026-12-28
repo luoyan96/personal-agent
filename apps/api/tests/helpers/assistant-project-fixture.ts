@@ -23,8 +23,8 @@ export async function setupAssistantProject(clientHeaders:Record<string,string>=
  mkdirSync(config.blobRoot);const db=openDatabase(config.databasePath,true);cleanup.push(()=>db.close());migrate(db)
  const app=createServer(config),url=await app.listen({host:'127.0.0.1',port:0});cleanup.push(()=>app.close())
  let cookie='',csrf=''
- const call=async(name:RouteName,body:unknown=null,params:Record<string,string>={})=>{
-  const route=routes[name],response=await fetch(url+route.path.replace(/\{(\w+)\}/g,(_,key:string)=>params[key]!),{method:route.method,headers:{origin:config.origin,'content-type':'application/json','idempotency-key':randomUUID(),cookie,'x-csrf-token':csrf,...clientHeaders},...(route.method==='GET'?{}:{body:JSON.stringify(body)})})
+ const call=async(name:RouteName,body:unknown=null,params:Record<string,string>={},query="")=>{
+  const route=routes[name],response=await fetch(url+route.path.replace(/\{(\w+)\}/g,(_,key:string)=>params[key]!)+query,{method:route.method,headers:{origin:config.origin,'content-type':'application/json','idempotency-key':randomUUID(),cookie,'x-csrf-token':csrf,...clientHeaders},...(route.method==='GET'?{}:{body:JSON.stringify(body)})})
   return {status:response.status,value:await response.json() as any,cookie:response.headers.get('set-cookie')?.split(';')[0]??''}
  }
  const username='project_'+randomUUID().slice(0,8),password='12345678'

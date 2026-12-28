@@ -8,6 +8,7 @@ import { ProgressReferenceEditor, ProgressReferenceLink, TaskProgressTimeline, t
 import { usePersonalOperation } from "./usePersonalOperation";
 import { useWorkspaceConversation } from "./workspace-api";
 import { useResearchRead } from "./useResearchRead";
+import { TaskExecutionRecords } from "./TaskExecutionRecords";
 import "./personal-task-record.scss";
 
 type RecordDetails = {
@@ -203,6 +204,8 @@ export function PersonalTaskRecord({ taskId, task, loading, error, progressAvail
         onCreate={canEdit ? recordProgress : undefined} onUpdate={canEdit ? editProgress : undefined} onDelete={canEdit ? deleteProgress : undefined} /> :
         <Alert type="info" message="服务更新后即可记录进展、计划及参考链接。" />}
       <Collapse expandIconPosition="end" items={[{ key: "details", label: <span className="personal-record-details-label"><FileTextOutlined /> 计划、期限与参考资料</span>, children: details }]} />
+      <TaskExecutionRecords taskId={taskId} scope="personal" label="查看任务链" showChain
+        refreshKey={`${task.version}:${task.progressEntries?.map(entry => `${entry.id}:${entry.version}`).join("|") ?? ""}`} />
       {task.sourceConversationId && task.sourceMessageId && <section className="personal-record-source">
         <strong><StarOutlined /> 来源 · 个人助理</strong>
         <p>{source.data?.data.withdrawn ? "原消息已撤回" : source.data?.data.message.text?.slice(0, 500) || (source.error ? "原消息暂不可用" : "正在读取原消息…")}</p>

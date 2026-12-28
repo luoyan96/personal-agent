@@ -42,6 +42,40 @@
 }
 .task-chain-content-refs { margin: 4px 0 0; padding-left: 18px; color: #526779; font-size: 12px; }
 
+.task-chain-link {
+  color: #185eac;
+  overflow-wrap: anywhere;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  &:focus-visible { outline: 2px solid #285c96; outline-offset: 2px; border-radius: 2px; }
+}
+.task-chain-related, .task-chain-steps {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border: 1px solid #d9e7f7;
+  border-radius: 8px;
+  min-width: 0;
+  h4 { margin: 0 0 6px; font-size: 13px; }
+  p { margin: 0; }
+}
+.task-chain-connections, .task-chain-other, .task-chain-steps {
+  font-size: 13px;
+  ul { padding-left: 0; list-style: none; }
+  ol { padding-left: 20px; list-style: decimal; }
+  ul, ol { margin: 2px 0 0; }
+  li { margin-top: 5px; }
+  li > .task-chain-muted, li > div > .task-chain-muted { margin-inline-start: 8px; }
+}
+.task-chain-connections {
+  display: grid;
+  gap: 8px;
+  margin: 8px 0;
+  dt { font-weight: 550; }
+  dd { margin: 0; }
+}
+.task-chain-history-heading { margin: 12px 0 6px; font-size: 13px; }
+.task-chain-team-draft { display: grid; justify-items: start; gap: 8px; margin-top: 10px; }
+
 .team-task-chain {
   .task-execution-records-toggle {
     color: #174a84;

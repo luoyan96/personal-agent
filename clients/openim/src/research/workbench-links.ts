@@ -1,4 +1,4 @@
-import { Id } from "@research-agent-platform/contracts";
+import { Id, type TaskChainScope } from "@research-agent-platform/contracts";
 import type { researchApi } from "./api";
 
 export type WorkbenchTaskKind = "personal" | "research";
@@ -20,6 +20,17 @@ export function workbenchTaskPath(id: string, kind: WorkbenchTaskKind = "persona
     task: id,
     taskKind: kind,
   })}`;
+}
+
+export function workbenchChainTaskPath(id: string, scope: TaskChainScope) {
+  const kind = scope === "lab" ? "research" : "personal";
+  const destination = new URLSearchParams(workbenchTaskPath(id, kind).split("?")[1]);
+  if (scope === "lab") {
+    destination.set("view", "team");
+    destination.set("detail", "1");
+  }
+  destination.set("chain", "1");
+  return `/workbench?${destination}`;
 }
 
 export function workbenchTaskTarget(params: URLSearchParams) {

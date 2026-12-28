@@ -169,3 +169,20 @@ it('keeps the actual HTML original and preserves scoped edit instructions',async
   checkTask(second.assistantReceipt.taskId,nextText)
   expect(answer).not.toHaveBeenCalled()
 })
+
+it.each(['', '取消吧。'])('keeps separately quoted text steps independent of a mistaken file suggestion, respecting cancellation %s',async suffix=>{
+  const a=await setupAssistantProject(headers)
+  const instruction='请你持续跟进这次星空科普文案项目，拆成两个独立步骤并由你自己依次执行，完成后交给我验收。'
+  const outcome='第一步列出两条观星注意事项，第二步写成活动提示。'
+  const sent=await a.send(instruction+outcome+'只交付文字，不要生成文件。'+suffix)
+  const classify=async()=>result(JSON.stringify({kind:'collaborate',format:'docx',fileUsage:'create',evidence:instruction}))
+  const answer=async()=>result(JSON.stringify({kind:'project',requiredCapability:'text',
+    mandate:{kind:'continuing_ownership',instruction,outcome},
+    project:{title:'星空科普文案项目',goal:outcome,dueAt:null,timeZone:'Asia/Shanghai',authorizationEvidence:instruction,
+      coordinatorFallbackReason:'用户要求本人执行两个步骤',
+      commitments:['列出两条观星注意事项','写成活动提示'].map(title=>({title,kind:'agent',contactId:null,instructions:title,acceptanceCriteria:'核对文字说明',dueAt:null}))}}))
+  await new ChatWorker(a.db,a.config,answer,undefined,Date.now,undefined,classify).tick()
+  const turn=(await a.call('chatTurn',null,{id:sent.turn.id})).value.data
+  if(!suffix)expect(turn).toMatchObject({status:'succeeded',assistantReceipt:{kind:'work_task'}})
+  expect(a.db.prepare('SELECT count(*) n FROM assistant_project_commitments').get()!.n).toBe(suffix?0:2)
+})

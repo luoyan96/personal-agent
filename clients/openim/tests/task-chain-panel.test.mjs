@@ -5,10 +5,10 @@ import vm from "node:vm";
 import ts from "typescript";
 
 const modules = new Map();
-for (const file of ["task-chain-history.ts", "TaskChainPoints.tsx", "TaskExecutionRecords.tsx", "TaskChainPanel.tsx"]) {
+for (const file of ["task-chain-history.ts", "TaskChainPoints.tsx", "TaskChainTeamDraft.tsx", "TaskChainRoute.tsx", "TaskExecutionRecords.tsx", "TaskChainPanel.tsx"]) {
   const source = await readFile(new URL(`../src/research/${file}`, import.meta.url), "utf8");
   modules.set(`./${file.replace(/\.tsx?$/, "")}`, ts.transpileModule(source, {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
   }).outputText);
 }
 
@@ -49,24 +49,38 @@ const modernPoint = { ...detail.route.points[0], id: "progress_1", seq: 4, occur
 const cursorPoint = `${detail.route.points[0].occurredAt}|${detail.route.points[0].id}`;
 const modernDetail = { ...detail, header: { ...detail.header, teamSummary: summary }, route: { ...detail.route, points: [...detail.route.points, modernPoint], nextBeforePoint: cursorPoint } };
 const modernOlder = { ...older, header: modernDetail.header, route: { ...older.route, nextBeforePoint: null } };
+const parentTask = { ...detail.route.nodes[0], id: "parent_task", title: "清洗原始表", displayStatus: "completed" };
+const nextTask = { ...detail.route.nodes[0], id: "next_task", title: "绘制结果图", displayStatus: "pending" };
+const assistantSteps = [{ id: "step_1", title: "处理样张", status: "running", linkedTask: { id: "next_task", scope: "lab" } }];
+const preview = { token: "signed_test_preview", labId: "active_lab" };
 
-function fixture({ taskScope = "lab", taskId = "task_1", absent = false, modern = false, oldServer = false } = {}) {
+function fixture({ taskScope = "lab", taskId = "task_1", absent = false, modern = false, oldServer = false,
+  steps = false, inLab = false, previewAvailable = false, openedByLink = false } = {}) {
   const state = [];
   let cursor = 0;
   const listReads = [];
   const detailReads = [];
   const apiCalls = [];
   const jsx = (type, props) => ({ type, props });
-  const actor = { member: { id: "member_A", displayName: "当前用户" } };
+  const actor = { spaceKind: inLab ? "laboratory" : "personal", member: { id: "member_A", displayName: "当前用户", labId: "active_lab" } };
   const contacts = [{ userID: "im_B", contact: { displayName: "合成成员", identity: { kind: "human", memberId: "member_B" } } }];
   const generation = { value: 1 };
-  const taskDetail = (before) => {
+  let refreshCount = 0;
+  const taskDetail = (before, view, withDraft) => {
     if (absent) return null;
     if (taskScope === "personal") return {
       ...detail, scope: "personal", unitId: taskId, route: { ...detail.route, nodes: [detail.route.nodes[0]] },
+      ...(steps && view ? { assistantSteps } : {}), ...(withDraft && previewAvailable ? { teamDraft: preview } : {}),
     };
-    if (modern && !oldServer) return before ? modernOlder : modernDetail;
-    return before ? older : detail;
+    const current = modern && !oldServer ? before ? modernOlder : modernDetail : before ? older : detail;
+    if (!view || oldServer) return current;
+    return { ...current, route: {
+      ...current.route,
+      nodes: [parentTask, ...current.route.nodes, nextTask],
+      edges: [{ from: "parent_task", to: "task_1", kind: "depends_on" }, { from: "task_1", to: "next_task", kind: "depends_on" },
+        { from: "task_1", to: "invisible_task", kind: "depends_on" }],
+      nodesTruncated: true,
+    } };
   };
   class ResearchApiError extends Error { constructor(status) { super("unavailable"); this.status = status; } }
   const imports = {
@@ -74,6 +88,12 @@ function fixture({ taskScope = "lab", taskId = "task_1", absent = false, modern 
     react: {
       Suspense: "Suspense",
       lazy() { return props => imports["./TaskChainPoints"].TaskChainPoints(props); },
+      useLayoutEffect() {},
+      useRef(value) {
+        const slot = cursor++;
+        if (!(slot in state)) state[slot] = { current: value };
+        return state[slot];
+      },
       useState(value) {
         const slot = cursor++;
         if (!(slot in state)) state[slot] = value;
@@ -81,14 +101,24 @@ function fixture({ taskScope = "lab", taskId = "task_1", absent = false, modern 
       },
     },
     "react/jsx-runtime": { jsx, jsxs: jsx },
+    "react-router-dom": {
+      Link: "Link",
+      useSearchParams: () => [new URLSearchParams(openedByLink ? `task=${taskId}&chain=1` : "")],
+    },
+    "./workbench-links": { workbenchChainTaskPath: (id, scope) => `/workbench?task=${id}&scope=${scope}` },
+    "./TeamTreePreviewCard": { TeamTreePreviewCard: "PreviewCard" },
+    "./usePersonalOperation": { usePersonalOperation: active => ({ scope: "operation", capture: () => ({ isCurrent: () => active }) }) },
     "./api": {
       ResearchApiError,
       researchApi: async (name, options) => {
         apiCalls.push({ name, options });
-        if (name === "taskChains") return { data: [index] };
-        if (name === "taskChain") {
+        if (name === "taskChains") {
           if (oldServer && options.query.teamHistory) throw new ResearchApiError(400);
-          const data = taskDetail(options.query.beforePoint ?? options.query.beforeSeq);
+          return { data: [index] };
+        }
+        if (name === "taskChain") {
+          if (oldServer && (options.query.teamHistory || options.query.view)) throw new ResearchApiError(400);
+          const data = taskDetail(options.query.beforePoint ?? options.query.beforeSeq, options.query.view, options.query.prepareTeamDraft);
           if (!data) throw new ResearchApiError(404);
           return { data };
         }
@@ -103,7 +133,7 @@ function fixture({ taskScope = "lab", taskId = "task_1", absent = false, modern 
         }
         if (identity.startsWith("task-chain:")) {
           detailReads.push(read);
-          return { data: taskDetail(identity.endsWith(":latest") ? undefined : 2), error: undefined, refresh: async () => {} };
+          return { data: taskDetail(identity.endsWith(":latest") ? undefined : 2, identity.includes(":chain:")), error: undefined, refresh: async () => { refreshCount++; } };
         }
         return { data: undefined, error: undefined, refresh: async () => {} };
       },
@@ -122,7 +152,7 @@ function fixture({ taskScope = "lab", taskId = "task_1", absent = false, modern 
   };
   for (const [name, compiled] of modules) {
     const module = { exports: {} };
-    vm.runInNewContext(compiled, { module, exports: module.exports, require: (name) => imports[name] });
+    vm.runInNewContext(compiled, { module, exports: module.exports, AbortController, require: (name) => imports[name] });
     imports[name] = module.exports;
   }
   const render = (execution = false, props = {}) => {
@@ -147,13 +177,13 @@ function fixture({ taskScope = "lab", taskId = "task_1", absent = false, modern 
       },
     };
   };
-  return { render, listReads, detailReads, apiCalls, generation };
+  return { render, listReads, detailReads, apiCalls, generation, refreshCount: () => refreshCount };
 }
 
-test("opens the read-only task chain card on click and shows summary-only nodes without their history", async () => {
+test("opens the task chain card on click and shows summary-only nodes without their history", async () => {
   const f = fixture();
   const initial = f.render();
-  assert.match(initial.text, /任务链（只读）/);
+  assert.match(initial.text, /任务链/);
   assert.doesNotMatch(initial.text, /合成研究计划|正在读取任务链/);
   assert.equal(f.listReads.length, 0);
   initial.button("查看任务链").props.onClick();
@@ -169,12 +199,17 @@ test("opens the read-only task chain card on click and shows summary-only nodes 
   }
   assert.doesNotMatch(opened.text, /禁止展示的摘要记录|member_B/);
   assert.match(opened.text, /合成成员/);
+  assert.match(opened.text, /前置任务.*清洗原始表.*后续任务.*绘制结果图/);
+  assert.match(opened.text, /此处最多显示 100 项/);
+  assert.equal(opened.nodes.some(node => node.type === "Link" && node.props.to.includes("invisible_task")), false);
   assert.equal(opened.nodes.find(node => node.type === "Avatar").props.src, "https://example.test/avatar.png");
   await f.listReads[0](new AbortController().signal);
   await f.detailReads[0](new AbortController().signal);
   assert.equal(JSON.stringify(f.apiCalls.map((call) => call.name)), JSON.stringify(["taskChains", "taskChain"]));
   assert.equal(f.apiCalls[0].options.query.limit, 100);
   assert.equal(f.apiCalls[1].options.params.id, "chain_1");
+  assert.equal(f.apiCalls[1].options.query.view, "chain");
+  assert.equal(f.apiCalls[1].options.query.teamHistory, "v2");
 });
 
 test("task execution records fetch only after expansion and page by task ID", async () => {
@@ -252,4 +287,54 @@ test("modern team records show actual progress and references, paginate by stabl
   await old.detailReads.at(-1)(new AbortController().signal);
   assert.equal(old.apiCalls[0].options.query.teamHistory, "v2");
   assert.equal(old.apiCalls[1].options.query.teamHistory, undefined);
+});
+
+test("team chain detail opens from a link and separates related tasks from the current task history", async () => {
+  const f = fixture({ modern: true, openedByLink: true });
+  const page = f.render(true, { label: "查看任务链", showChain: true, teamHistory: true });
+  assert.equal(page.nodes.find(node => node.type === "button").props["aria-expanded"], true);
+  assert.match(page.text, /关联任务.*前置任务.*清洗原始表.*后续任务.*绘制结果图.*其他关联任务.*摘要节点/);
+  assert.match(page.text, /执行记录.*进展摘要.*1 条可见进展/);
+  assert.equal(page.nodes.find(node => node.props?.children === "清洗原始表").props.to, "/workbench?task=parent_task&scope=lab");
+  assert.equal(page.nodes.find(node => node.props?.children === "绘制结果图").props.to, "/workbench?task=next_task&scope=lab");
+  for (const read of f.detailReads) await read(new AbortController().signal);
+  assert.equal(f.apiCalls[0].options.query.view, "chain");
+  assert.equal(f.apiCalls[1].options.query.view, undefined);
+  assert.equal(f.apiCalls[1].options.query.teamHistory, "v2");
+});
+
+test("personal assistant steps link authorized targets and generate a team draft only on explicit preview", async () => {
+  const f = fixture({ taskScope: "personal", steps: true, inLab: true, previewAvailable: true, openedByLink: true });
+  const props = { label: "查看任务链", showChain: true };
+  let page = f.render(true, props);
+  assert.match(page.text, /助理拆分步骤.*处理样张.*进行中.*打开关联任务.*标题.*团队任务树草稿/);
+  assert.equal(page.nodes.find(node => node.type === "Link").props.to, "/workbench?task=next_task&scope=lab");
+  await f.detailReads[0](new AbortController().signal);
+  assert.equal(f.apiCalls[0].options.query.prepareTeamDraft, undefined);
+  assert.equal(page.nodes.some(node => node.type === "PreviewCard"), false);
+  page.button("预览为团队任务树").props.onClick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.apiCalls[1].options.query.prepareTeamDraft, "1");
+  assert.equal(f.apiCalls[1].options.params.id, "task_1");
+  page = f.render(true, props);
+  const card = page.nodes.find(node => node.type === "PreviewCard");
+  assert.equal(card.props.preview, preview);
+  card.props.onSaved();
+  assert.equal(f.refreshCount(), 1);
+  const personalSpace = fixture({ taskScope: "personal", steps: true, openedByLink: true });
+  assert.equal(personalSpace.render(true, props).button("预览为团队任务树"), undefined);
+  const unavailable = fixture({ taskScope: "personal", steps: true, inLab: true, openedByLink: true });
+  unavailable.render(true, props).button("预览为团队任务树").props.onClick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(unavailable.render(true, props).nodes.find(node => node.type === "Alert").props.message, "当前没有可预览的团队草稿。");
+});
+
+test("an older service retains original records when the full-route capability is absent", async () => {
+  const f = fixture({ oldServer: true, openedByLink: true });
+  const props = { label: "查看任务链", showChain: true, teamHistory: true };
+  f.render(true, props);
+  await f.detailReads[0](new AbortController().signal);
+  assert.equal(f.apiCalls[0].options.query.view, "chain");
+  assert.equal(f.apiCalls[1].options.query.view, undefined);
+  assert.match(f.render(true, props).text, /提交交付/);
 });

@@ -3080,6 +3080,10 @@ describe('personal to-do write authority with rules enabled', () => {
   })
   const turn = await s.turn(response.turn.id)
   expect(turn).toMatchObject({status:'succeeded',assistantReceipt:{kind:'work_task'}})
-  expect((await s.call('personalWorkTask',null,{id:turn.assistantReceipt.taskId})).value.data).toMatchObject({title,status:'ready'})
+  const params = {id:turn.assistantReceipt.taskId}
+  expect((await s.call('personalWorkTask',null,params)).value.data).toMatchObject({title,status:'ready'})
+  const chain = await s.call('taskChain',null,params,0,'?taskScope=personal&view=chain')
+  expect(chain.status).toBe(200)
+  expect(chain.value.data.route.points).toMatchObject([{action:'created',toStatus:'ready'}])
  })
 })

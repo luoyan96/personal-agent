@@ -25,6 +25,7 @@ vm.runInNewContext(
 );
 const {
   workbenchTaskPath,
+  workbenchChainTaskPath,
   nativeWorkbenchTaskPath,
   workbenchTaskTarget,
   findAssistantWorkTask,
@@ -70,6 +71,19 @@ test("task links retain personal compatibility and distinguish research details 
     false,
   );
   assert.throws(() => workbenchTaskPath("/not/an/id"));
+});
+
+test("chain links open the authorized kind in its workspace with the chain expanded", () => {
+  for (const [scope, view, kind] of [["lab", "team", "research"], ["personal", "tasks", "personal"]]) {
+    const params = new URLSearchParams(workbenchChainTaskPath("task_1", scope).split("?")[1]);
+    const target = workbenchTaskTarget(params);
+    assert.equal(target.id, "task_1");
+    assert.equal(target.kind, kind);
+    assert.equal(target.valid, true);
+    assert.equal(params.get("view"), view);
+    assert.equal(params.get("detail"), scope === "lab" ? "1" : null);
+    assert.equal(params.get("chain"), "1");
+  }
 });
 test("same Agent conversation cannot select a different delegated turn or a summary-only task", async () => {
   const calls = [];

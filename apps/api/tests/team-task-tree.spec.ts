@@ -225,6 +225,74 @@ it('preserves legacy task access, details and review history when an initiator p
   expect((await s.tree('B')).data.map(node => node.id)).toEqual([project.id])
 })
 
+it('expands a task to its authorized plan and separately activated project siblings', async () => {
+  const s = await setup()
+  const project = await s.create('project', '共享项目', null)
+  const section = await s.create('direction', '项目分组', project.id)
+  const nestedProject = await s.create('project', '独立子项目', project.id)
+  const sharedPlanItem = {
+    id: 'target', title: '计划中的承接任务', goal: '私有计划任务目标', deliverable: '说明', acceptanceCriteria: '逐条核对',
+    allocation: {kind: 'invitation', memberId: 'member_B'}, dependencies: ['upstream'], schedule, inputArtifactIds: [], budget: null,
+  }
+  const plan = (await s.ok('createPlan', {body: {labId: lab.id, goal: '私有原计划目标', unresolvedQuestions: [], proposedItems: [
+    {...sharedPlanItem, id: 'upstream', title: '仅发起人可见的前置任务', allocation: {kind: 'self'}, dependencies: []}, sharedPlanItem,
+  ]}})).data
+  const {taskIds: [upstreamId, anchorId]} = (await s.ok('confirmPlan', {
+    params: {id: plan.id}, body: {expectedVersion: plan.version},
+  })).data
+  await s.ok('placeTeamTask', {params: lab, body: {taskId: anchorId, parentId: project.id}})
+
+  async function activate(title: string, parentId: string, memberId: string | null) {
+    const draft = await s.create('task', title, parentId)
+    const ready = await s.edit(draft.id, {expectedVersion: draft.version, draft: {deliverable:'样本', acceptanceCriteria:'核对', memberId}})
+    return (await s.ok('activateTeamTaskNode', {
+      params: {...lab, nodeId: ready.id}, body: {expectedVersion: ready.version, claimable: memberId === null},
+    })).data.taskId!
+  }
+  async function accept(taskId: string) {
+    const pending = (await s.ok('task', {actor:'B', params:{id:taskId}})).data
+    if (!('projection' in pending) || !pending.pendingInvitation) throw new Error('Expected invitation summary')
+    await s.ok('invitationDecision', {actor:'B',params:{id: pending.pendingInvitation.id},body:{
+      expectedVersion: pending.pendingInvitation.version, expectedTaskVersion: pending.version, decision:'accepted',comment:null,
+    }})
+  }
+  const siblingId = await activate('分别激活的兄弟事项', section.id, 'member_B')
+  const hiddenId = await activate('仅发起人可见的兄弟事项', section.id, 'member_A')
+  const claimableId = await activate('认领摘要事项', project.id, null)
+  const nestedId = await activate('其他项目独立事项', nestedProject.id, 'member_A')
+  await accept(anchorId!)
+  await accept(siblingId)
+  const sibling = (await s.ok('task',{actor:'B',params:{id:siblingId}})).data
+  if (!('task' in sibling)) throw new Error('Expected accepted sibling task')
+  await s.ok('start',{actor:'B',params:{id:siblingId},body:{expectedVersion:sibling.task.version}})
+
+  const params = {id: anchorId!}
+  const scoped = (await s.ok('taskChain', {actor:'B',params,query:{taskScope:'lab',teamHistory:'v2'}})).data
+  expect(scoped.route.nodes.map(node => node.id)).toEqual([anchorId])
+  expect(scoped.route.points.every(point => point.nodeRef === anchorId)).toBe(true)
+
+  const query = {taskScope:'lab',view:'chain'}
+  const owner = (await s.ok('taskChain',{params,query})).data
+  expect(owner.header.goal).toBe('私有原计划目标')
+  expect(new Set(owner.route.nodes.map(node => node.id))).toEqual(new Set([upstreamId,anchorId,siblingId,hiddenId,claimableId]))
+  expect(owner.route.edges).toEqual([{from:upstreamId,to:anchorId,kind:'depends_on'}])
+  expect(owner.route.points.some(point => point.nodeRef === siblingId && point.action === 'started' && point.fromStatus === 'ready')).toBe(true)
+  expect(owner.route.points.some(point => point.nodeRef === nestedId)).toBe(false)
+
+  const member = (await s.ok('taskChain',{actor:'B',params,query})).data
+  expect(member.header.goal).toBeNull()
+  expect(new Set(member.route.nodes.map(node => node.id))).toEqual(new Set([anchorId,siblingId,claimableId]))
+  expect(member.route.nodes.find(node => node.id === claimableId)).toMatchObject({summaryOnly:true})
+  expect(member.route.edges).toEqual([])
+  expect(new Set(member.route.points.map(point => point.nodeRef))).toEqual(new Set([anchorId,siblingId]))
+  const panel = (await s.ok('taskChain',{actor:'B',params:{id:member.id},query:{view:'chain'}})).data
+  expect(panel.route).toEqual(member.route)
+  const first = (await s.ok('taskChain',{actor:'B',params,query:{...query,limit:1}})).data
+  const older = (await s.ok('taskChain',{actor:'B',params,query:{...query,beforePoint:first.route.nextBeforePoint!}})).data
+  expect([...older.route.points,...first.route.points]).toEqual(member.route.points)
+  expect((await s.call('taskChain',{actor:'B',params:{id:hiddenId},query})).status).toBe(404)
+})
+
 it('opens the existing claim pool only when requested and supports self allocation', async () => {
   const s = await setup()
   const claim = await s.create('task', '招募一人校对', null)
