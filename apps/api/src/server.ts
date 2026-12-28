@@ -29,7 +29,7 @@ import { FeishuClient, type FeishuTransport } from './integrations/feishu-client
 import { z } from 'zod'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { AgentFileUploadMediaType, contractVersion, data, Health, ErrorResponse, errorStatus, routes } from '@research-agent-platform/contracts'
+import { AgentFileUploadMediaType, contractVersion, data, Health, ErrorResponse, errorStatus, routes, personalModelCapabilityHeader, personalModelCapabilityVersion } from '@research-agent-platform/contracts'
 import { openDatabase, openReadDatabase, readTransaction, checkDatabase, transaction } from './database.js'
 import { checkStorage } from './storage.js'
 import type { Config } from './config.js'
@@ -42,6 +42,7 @@ import { ApiError, fail } from './errors.js'
 import type { AuthValidationField } from './errors.js'
 import { register } from './registration.js'
 import { personalModelCommands, runPersonalModel } from './personal-models.js'
+import { beginPersonalModelProbe, checkPersonalModel, finishPersonalModelProbe, type PersonalModelProbeTransport } from './personal-model-probes.js'
 import {planningModelRuntime} from './planning-model.js'
 import { isLabManager, managerInvites, createManagerInvite, revokeManagerInvite } from './invite-management.js'
 import { labAiRuntime, labAiSettings, updateLabAiSettings } from './lab-ai-settings.js'
@@ -71,7 +72,7 @@ import { turnProgress } from './continuous-chat.js'
 import { prepareLiveTurnRevision, readLiveTurn, waitForLiveTurn } from './live-chat-turn.js'
 import { chatTextProjection, legacyDisplayProgress } from './chat-text-compat.js'
 
-export function createServer(config: Config, options:{imClient?:OpenImClient;externalCall?:ExternalAgentCall;feishuTransport?:FeishuTransport;dshTransport?:DshTransport;literatureSearch?:ArxivSearch;literatureModel?:ModelCall;priorityModel?:ModelCall;teamTreeModel?:ModelCall}={}) {
+export function createServer(config: Config, options:{imClient?:OpenImClient;externalCall?:ExternalAgentCall;feishuTransport?:FeishuTransport;dshTransport?:DshTransport;literatureSearch?:ArxivSearch;literatureModel?:ModelCall;priorityModel?:ModelCall;teamTreeModel?:ModelCall;personalModelProbeTransport?:PersonalModelProbeTransport}={}) {
   if(options.dshTransport&&config.mode!=='test')throw new Error('Injected DSH transport is test-only')
   if(options.imClient&&config.mode!=='test')throw new Error('Injected OpenIM clients are test-only')
   if(options.externalCall&&config.mode!=='test')throw new Error('Injected external Agent clients are test-only')
@@ -79,6 +80,7 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
   if((options.literatureSearch||options.literatureModel)&&config.mode!=='test')throw new Error('Injected literature providers are test-only')
   if(options.priorityModel&&config.mode!=='test')throw new Error('Injected priority provider is test-only')
   if(options.teamTreeModel&&config.mode!=='test')throw new Error('Injected team tree model is test-only')
+  if(options.personalModelProbeTransport&&config.mode!=='test')throw new Error('Injected personal model probe transport is test-only')
   const imClient=options.imClient??new OpenImClient(config)
   const app = Fastify({ logger: false, bodyLimit: 1048576, requestIdHeader: false, genReqId: () => randomUUID(), requestTimeout: 10000 })
   let db: ReturnType<typeof openDatabase> | undefined
@@ -109,6 +111,7 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
     reply.header('Cache-Control', 'no-store')
     reply.header('X-Contract-Version', contractVersion)
     reply.header('X-AcceptCat-Scoped-Memory', 'files-v1')
+    reply.header(personalModelCapabilityHeader, personalModelCapabilityVersion)
     reply.header('X-Content-Type-Options', 'nosniff')
   })
   const authValidationMessages={username:'用户名只能使用字母、数字、下划线或短横线，长度为 1 到 100 个字符。',password:'密码至少需要 8 个字符。',inviteCode:'请输入有效的邀请码。',displayName:'请输入 1 到 200 个字符的显示名称。'} satisfies Record<AuthValidationField,string>
@@ -336,6 +339,26 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         if(controller.signal.aborted)fail('INVALID_STATE')
         return transaction(connection,()=>finishConnectionProbe(authorized(),input,result))
       }
+      if (name === 'probePersonalModel') {
+        const input = parsed.data as RequestFor<'probePersonalModel'>
+        const authorize = () => {
+          const actor = authenticate(connection, token)
+          requireCsrf(actor, request.headers['x-csrf-token'])
+          return actor
+        }
+        const prepared = transaction(connection, () => beginPersonalModelProbe(connection, authorize(), config, input))
+        if ('cached' in prepared) return route.response.parse(prepared.cached)
+        const controller = new AbortController()
+        request.raw.once('aborted', () => controller.abort())
+        reply.raw.once('close', () => { if (!reply.raw.writableEnded) controller.abort() })
+        const result = await checkPersonalModel(prepared.job, controller.signal, options.personalModelProbeTransport)
+        const response = transaction(connection, () => {
+          const finished = finishPersonalModelProbe(connection, authorize(), prepared.job, result)
+          if (finished.data.persisted) reconcileChat(connection, config)
+          return finished
+        })
+        return route.response.parse(response)
+      }
       if (name === 'refreshWorkbenchLiteratureRecommendations') {
         const input = parsed.data as RequestFor<'refreshWorkbenchLiteratureRecommendations'>
         const authorized = () => {
@@ -447,7 +470,13 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         if (name === 'managerInvites') return routes.managerInvites.response.parse(managerInvites(connection,actor,parsed.data as RequestFor<'managerInvites'>))
         if (name === 'createManagerInvite') return routes.createManagerInvite.response.parse(createManagerInvite(connection,actor,parsed.data as RequestFor<'createManagerInvite'>))
         if (name === 'revokeManagerInvite') return routes.revokeManagerInvite.response.parse(revokeManagerInvite(connection,actor,parsed.data as RequestFor<'revokeManagerInvite'>))
-        if((personalModelCommands as readonly string[]).includes(name)){const result=runPersonalModel(connection,actor,name as typeof personalModelCommands[number],parsed.data as RequestFor<typeof personalModelCommands[number]>,config);reconcileChat(connection,config);return route.response.parse(result)}
+        if ((personalModelCommands as readonly string[]).includes(name)) {
+          const modern = request.headers[personalModelCapabilityHeader.toLowerCase()] === personalModelCapabilityVersion
+          const result = runPersonalModel(connection, actor, name as typeof personalModelCommands[number],
+            parsed.data as RequestFor<typeof personalModelCommands[number]>, config, modern)
+          reconcileChat(connection, config)
+          return route.response.parse(result)
+        }
         if (name === 'labAiSettings') return routes.labAiSettings.response.parse(labAiSettings(connection,actor,parsed.data as RequestFor<'labAiSettings'>,config))
         if (name === 'updateLabAiSettings') return routes.updateLabAiSettings.response.parse(updateLabAiSettings(connection,actor,parsed.data as RequestFor<'updateLabAiSettings'>,config))
         const labAi = labAiRuntime(connection,teamLabId(actor),config)
@@ -496,7 +525,7 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
   app.setErrorHandler((err, request, reply) => {
     const status = (err as { statusCode?: number }).statusCode
     const code = err instanceof ApiError ? err.code : status === 413 ? request.url.includes('/agent-files')?'FILE_TOO_LARGE':'PAYLOAD_TOO_LARGE' : status === 400 || status === 415 ? 'VALIDATION_ERROR' : (err as { code?: string }).code === 'ERR_SQLITE_ERROR' && /locked|busy/i.test(String(err)) ? 'SERVICE_UNAVAILABLE' : 'INTERNAL_ERROR'
-    if (code === 'RATE_LIMITED') reply.header('Retry-After', '900')
+    if (code === 'RATE_LIMITED') reply.header('Retry-After', request.routeOptions.url === routes.probePersonalModel.path ? '60' : '900')
     const httpStatus = errorStatus[code]
     if (httpStatus >= 500) {
       reply.header('X-Request-Id', request.id)

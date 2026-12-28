@@ -15,6 +15,8 @@ export function validationMessage(issues: readonly ValidationIssue[]): string {
     return "文件内容或大小不符合读取要求，请选择不超过 10 MiB 的原文件。";
   if (field === "endpoint")
     return "请填写完整的 HTTPS chat/completions 接口地址；不支持 URL 中的账号、参数或非 443 端口。";
+  if (field === "baseUrl")
+    return "请填写公开的 HTTPS 接口地址；地址中不能包含账号、参数或片段。";
   if (field === "apiKey") return "API Key 至少 8 个字符，不会回显。";
   return "请检查必填内容、格式和长度后再试。";
 }

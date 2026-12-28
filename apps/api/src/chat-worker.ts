@@ -63,6 +63,8 @@ import type { AgentTurnActivity } from '@research-agent-platform/contracts'
 import { authorizeMemoryQuote, explicitOpenThreadRead, ownerSemanticRouteInput, parseOwnerSemanticRoute, resolveOwnerReadIntent, ownerReadScopeFingerprint, ownerRouteUsesIntake, ownerRouteUsesRead, type OwnerSemanticRoute } from './owner-semantic-route.js'
 import { PERSONAL_ASSISTANT_PROMPTS } from './generated/personal-assistant-prompts.js'
 import { modelTerminalDiagnostic } from './model-diagnostics.js'
+import { modelRoute, type ModelRoute } from './model-route.js'
+import { modelJsonBody, parseModelJson } from './model-json.js'
 export { reconcileChat } from './chat-reconciliation.js'
 
 // Local model protocol: validated JSON, no model-side tools or business authority.
@@ -153,7 +155,7 @@ function routedDialogue(s:ChatService, group:Conversation, input:TurnInput, curr
   return [...current,...selected].sort((a,b)=>a.sequence-b.sequence)
 }
 
-function ordinaryOwnerPrompt(s: ChatService, group: Conversation, turn: AgentTurn, input: TurnInput, rules: string | undefined, now: number, provider: ModelInput['provider'], semanticRoute?: OwnerSemanticRoute) {
+function ordinaryOwnerPrompt(s: ChatService, group: Conversation, turn: AgentTurn, input: TurnInput, rules: string | undefined, now: number, model: ModelRoute, semanticRoute?: OwnerSemanticRoute) {
   const agent = s.joinedAgent(group, turn.agentContactId)
   const profile = modelAgentProfile(agent, true)
   const requestedAgent = { id: agent.id, displayName: agent.displayName,
@@ -172,7 +174,7 @@ function ordinaryOwnerPrompt(s: ChatService, group: Conversation, turn: AgentTur
   const addressPreference = personal.records.find(record => preferenceTopicKey(record.topic) === '称呼')
   let addressPreferenceOmitted = personal.addressPreferenceOmitted || !!addressPreference
   const senderIds = [s.human().id, agent.id]
-  const readOverhead = (semanticRoute ? ownerRouteUsesRead(semanticRoute) : rules && wantsOwnerRead(query)) ? ownerReadProtocolOverhead({provider}) : 0
+  const readOverhead = (semanticRoute ? ownerRouteUsesRead(semanticRoute) : rules && wantsOwnerRead(query)) ? ownerReadProtocolOverhead(model) : 0
   const legacySystem = (readOverhead ? ownerReadCompactChatSystem : dailyChatSystem) + '\n' + conversationDialoguePolicy.owner + (rules ? '\n' + rules : '')
   let system = rules ? ownerAssistantSystem(rules) : legacySystem
   let mode: 'owner_v1' | 'owner_legacy' = rules ? 'owner_v1' : 'owner_legacy'
@@ -486,7 +488,7 @@ export class ChatWorker {
           turn.status = 'running'; turn.version++; turn.updatedAt = instant(); s.saveTurn(turn)
           this.db.prepare('UPDATE chat_turns SET fence=?,lease_owner=?,lease_until=? WHERE id=?').run(fence, this.owner, Date.now() + 15000, turn.id)
           this.db.prepare('INSERT INTO chat_attempts VALUES (?,?,?,NULL)').run(turn.id, row.root_id!, instant())
-          return { ...routing, kind: 'semantic_route' as const, id: turn.id, ownerId: String(row.owner_id), fence, continuous: !!input.continuous, credential, budget: input.budget }
+          return { ...routing, modelInput: { ...routing.modelInput, ...modelRoute(selected) }, kind: 'semantic_route' as const, id: turn.id, ownerId: String(row.owner_id), fence, continuous: !!input.continuous, credential, budget: input.budget }
         }
       }
       const originalBudget = input.budget
@@ -691,7 +693,7 @@ export class ChatWorker {
         if (input.pageContext || workbenchRequest || input.pendingHtmlEdit || input.pendingFileDelegation) ownerFallback = 'legacy_context'
         else if (semanticRoute && ownerRouteUsesIntake(semanticRoute)) ownerFallback = 'legacy_intake'
         else if (input.ordinaryOwnerPrompt || semanticRoute) {
-          ordinary = ordinaryOwnerPrompt(s, group, turn, input, conversationRules?.text, this.clock(),selected.provider,semanticRoute)
+          ordinary = ordinaryOwnerPrompt(s, group, turn, input, conversationRules?.text, this.clock(),selected,semanticRoute)
           if (ordinary.mode === 'owner_legacy') ownerFallback = conversationRules?.text ? 'budget' : 'rules_disabled'
         }
         else if (!conversationRules?.text) ownerFallback = 'rules_disabled'
@@ -706,7 +708,7 @@ export class ChatWorker {
           else if (!input.continuous?.structuredSuppressed && (mayUseTodo || mayUseFile || requestsSticker ||
               input.assistantProjectEntry && mightCommissionWork(current))) ownerFallback = 'legacy_intake'
           else {
-            ordinary = ordinaryOwnerPrompt(s, group, turn, input, conversationRules.text, this.clock(),selected.provider,semanticRoute)
+            ordinary = ordinaryOwnerPrompt(s, group, turn, input, conversationRules.text, this.clock(),selected,semanticRoute)
             if (ordinary.mode === 'owner_legacy') ownerFallback = 'budget'
           }
         }
@@ -1155,7 +1157,7 @@ export class ChatWorker {
       const directGeneration=selected.provider==='deepseek'&&input.dailyChat&&
         (directOwnerReply||input.fileSource||input.projectExecution||input.intakeOutputLimitRecovery||workbenchRequest||todoOnly||treeContext||
           semanticRoute&&['todo','file','tree','collaborate'].includes(semanticRoute.kind))
-      const modelInput:ModelInput={provider:selected.provider,system,prompt,model:external?.model??selected.model,
+      const modelInput:ModelInput={...modelRoute(selected),system,prompt,model:external?.model??selected.model,
         maxTokens:maxOutputTokens,timeoutMs:input.budget.maxSeconds*1000,...(directGeneration?{reasoningEffort:'off'}:{})}
       dispatched = true
       return { kind: 'model' as const, id: turn.id, conversationId: group.id, ownerId: String(row.owner_id), fence, input,semanticRoute,readEligible,requiresTaskRead,assistantStickers,workbenchRequest,shownTeamAgentIds,todoOnly,treeContext,promptMode:todoOnly?'owner_legacy' as const:promptMode,ownerFallback:todoOnly?'todo':ownerFallback,externalEndpoint:external?.endpoint, modelInput, credential: { apiKey } }
@@ -1344,7 +1346,7 @@ export class ChatWorker {
         let outputStage='validation'
         try {
           if(job.input.purpose==='create_agent') {
-            const output=AgentCreationOutput.parse(JSON.parse(result.text))
+            const output=AgentCreationOutput.parse(parseModelJson(result.text))
             let text:string
             if(output.kind==='clarify') {turn.status='waiting_input';turn.createdAgent=null;text=output.question}
             else {
@@ -1354,7 +1356,7 @@ export class ChatWorker {
             const message=s.message(group.id,{senderContactId:turn.agentContactId,origin:'service',text,mentions:[],resources:[],actionIds:[],turnId:turn.id})
             turn.outputMessageId=message.id;turn.failure=null;s.saveTurn(turn)
           } else if (job.treeContext) {
-            const parsed = JSON.parse(result.text)
+            const parsed = parseModelJson(result.text)
             if (z.strictObject({ kind: z.literal('clarify'), question: z.string().trim().min(1).max(1000) }).safeParse(parsed).success) {
               saveIntakeReply('请明确要添加的团队任务、所属方向或项目，并核对当前选择的课题组。')
             } else {
@@ -1370,7 +1372,7 @@ export class ChatWorker {
               }
             }
           } else if(job.input.assistantTopicResume){
-            const {answer}=z.strictObject({answer:ModelReplyText}).parse(JSON.parse(result.text))
+            const {answer}=z.strictObject({answer:ModelReplyText}).parse(parseModelJson(result.text))
             if(!answer.trim())throw new Error('INVALID_MODEL_OUTPUT')
             const message=s.message(group.id,{senderContactId:turn.agentContactId,origin:'model',text:answer,mentions:[],resources:[],actionIds:[],turnId:turn.id})
             turn.outputMessageId=message.id;turn.status='succeeded';turn.failure=null
@@ -1388,15 +1390,23 @@ export class ChatWorker {
           const stickerId = job.assistantStickers ? stickerReply?.id : undefined
           const stickerText = stickerReply && (stickerReply.answer ?? (stickerId
             ? assistantStickerFallback(stickerId) : '这张大肥鱼表情暂时发不了。'))
-          let projectOutput: {kind?: string} | null = null
+          let projectOutput: unknown
+          let projectKind: string | undefined
           const acceptsFileProposal = !!(job.input.personalFileDelegation && (!job.semanticRoute || job.semanticRoute.kind==='file') && !job.todoOnly && !job.workbenchRequest && !job.input.continuous?.structuredSuppressed &&
             group.kind === 'personal' && group.ownerMemberId === s.c.actor.id)
-          if (!stickerReply && (job.input.assistantProjectEntry || acceptsFileProposal) && /^\s*\{/.test(result.text)) {
-            try { projectOutput = JSON.parse(result.text) } catch { /* Ordinary replies can contain literal braces. */ }
+          const structuredIntake = job.input.assistantMode === 'coordinate' || job.workbenchRequest || job.todoOnly ||
+            job.semanticRoute?.kind === 'todo' || job.semanticRoute?.kind === 'collaborate' ||
+            job.semanticRoute?.kind === 'file' && job.semanticRoute.fileUsage !== 'read'
+          const projectBody = structuredIntake ? modelJsonBody(result.text) : result.text.trim()
+          if (!stickerReply && (job.input.assistantProjectEntry || acceptsFileProposal) && projectBody.startsWith('{')) {
+            try {
+              projectOutput = JSON.parse(projectBody)
+              if (projectOutput && typeof projectOutput === 'object' && 'kind' in projectOutput && typeof projectOutput.kind === 'string') projectKind = projectOutput.kind
+            } catch { /* Ordinary replies can contain literal braces. */ }
           }
-          const fileProposal = acceptsFileProposal && projectOutput?.kind === 'file_delegation'
-          const todoProposal = projectOutput?.kind === 'personal_todo'
-          const coordinated=!fileProposal&&!todoProposal&&(['project','project_decision','reply','team','collaborate','delegate'].includes(projectOutput?.kind??'')||job.input.assistantMode==='coordinate'&&!job.todoOnly||job.semanticRoute?.kind==='collaborate')?PersonalAssistantOutput.parse(JSON.parse(result.text)):null
+          const fileProposal = acceptsFileProposal && projectKind === 'file_delegation'
+          const todoProposal = projectKind === 'personal_todo'
+          const coordinated=!fileProposal&&!todoProposal&&(['project','project_decision','reply','team','collaborate','delegate'].includes(projectKind??'')||job.input.assistantMode==='coordinate'&&!job.todoOnly||job.semanticRoute?.kind==='collaborate')?PersonalAssistantOutput.parse(projectOutput??parseModelJson(result.text)):null
           const authorizes=(evidence:string,provenanceOnly=false)=>!job.todoOnly&&ownerIntakeEvidence(s,group,turn,job.input,evidence,provenanceOnly)
           const semanticCommission=()=>!!job.semanticRoute?.evidence&&ownerSemanticCommissionEvidence(s,group,turn,job.input,job.semanticRoute.evidence,
             job.semanticRoute.kind==='collaborate' && coordinated?.kind==='project' && coordinated.requiredCapability==='text' && !coordinated.project.workbench)
@@ -1454,7 +1464,7 @@ export class ChatWorker {
             const response = answer?.response ?? '你希望我交回一份文件，还是在这里讨论做法？'
             const message = s.message(group.id, { senderContactId: turn.agentContactId, origin: 'service', text: response, mentions: [], resources: [], actionIds: [], turnId: turn.id })
             turn.status = 'succeeded'; turn.outputMessageId = message.id; turn.failure = null
-          } else if (projectOutput?.kind === 'file_delegation') {
+          } else if (projectKind === 'file_delegation') {
             throw new Error('INVALID_MODEL_OUTPUT')
           } else if ((job.workbenchRequest || job.semanticRoute?.kind==='file') && !artifact && coordinated?.kind !== 'team') {
             const text = job.workbenchRequest?.format
@@ -1544,8 +1554,8 @@ export class ChatWorker {
             }
           }else{
           const delegated=job.input.delegatedByTurnId?delegatedAssistantResponse(result.text):undefined
-          const groupOutput=group.kind==='group'?GroupAssistantOutput.parse(JSON.parse(result.text)):null
-          const output = groupOutput?{answer:groupOutput.answer,waitingInput:false,group:null,actions:[]}:coordinated?.kind==='reply'?{answer:coordinated.answer,waitingInput:false,group:null,actions:[]}:coordinated?.kind==='collaborate'?{answer:coordinated.answer,waitingInput:false,group:coordinated.group,actions:[]}:job.input.dailyChat?{answer:ModelReplyText.parse(delegated?.text??stickerText??(job.input.assistantProjectEntry?assistantReplyText(result.text):result.text)),waitingInput:false,group:null,actions:[]}:ChatModelOutput.parse(JSON.parse(result.text))
+          const groupOutput=group.kind==='group'?GroupAssistantOutput.parse(parseModelJson(result.text)):null
+          const output = groupOutput?{answer:groupOutput.answer,waitingInput:false,group:null,actions:[]}:coordinated?.kind==='reply'?{answer:coordinated.answer,waitingInput:false,group:null,actions:[]}:coordinated?.kind==='collaborate'?{answer:coordinated.answer,waitingInput:false,group:coordinated.group,actions:[]}:job.input.dailyChat?{answer:ModelReplyText.parse(delegated?.text??stickerText??(job.input.assistantProjectEntry?assistantReplyText(result.text):result.text)),waitingInput:false,group:null,actions:[]}:ChatModelOutput.parse(parseModelJson(result.text))
           if(job.input.dailyChat&&!output.answer.trim())throw new Error('INVALID_MODEL_OUTPUT')
           if(job.input.libraryRead){
             const allowed=new Set(job.input.libraryRead.sources.map(source=>source.label))

@@ -26,6 +26,9 @@ importers:
       '@research-agent-platform/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@research-agent-platform/harness-runtime':
+        specifier: workspace:*
+        version: link:../../integrations/deepseek-harness/runtime
       '@research-agent-platform/research-core':
         specifier: workspace:*
         version: link:../../packages/research-core

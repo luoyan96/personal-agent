@@ -4,6 +4,11 @@ import { attributionHeaders } from '@deepseek-ai/dsh-llm'
 import { generate } from '../src/index.js'
 import { compatibleEndpoints, compatibleUsage } from '../src/compatible-provider.js'
 
+vi.mock('../src/model-transport.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/model-transport.js')>(),
+  secureCustomModelFetch: (url: string, init: RequestInit) => fetch(url, init),
+}))
+
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs() })
 const usage = {prompt_tokens: 100, completion_tokens: 12, total_tokens: 112, prompt_tokens_details: {cached_tokens: 70}}
 const data = (value: unknown) => `data: ${JSON.stringify(value)}\r\n\r\n`
@@ -81,7 +86,7 @@ describe('official Harness seam with isolated synthetic Qwen/Doubao wire; no ven
   })
   it('refuses output with missing usage rather than claiming success', async () => {
     await wire((_req,res) => { res.writeHead(200, {'content-type':'text/event-stream'}); res.end(textEvent('uncounted text') + finishEvent() + 'data: [DONE]\n\n') }, async () => {
-      const result = await generate(input('qwen')); expect(result.failure).not.toBeNull(); expect(result.text).toBe('')
+      const result = await generate(input('qwen')); expect(result).toMatchObject({failure:'USAGE_UNCERTAIN',text:'',inputTokens:null,outputTokens:null})
     })
   })
   it('redacts provider error bodies and credentials from returned diagnostics', async () => {
@@ -105,5 +110,72 @@ describe('official Harness seam with isolated synthetic Qwen/Doubao wire; no ven
     const fetcher = vi.fn(); vi.stubGlobal('fetch',fetcher)
     const result = await generate({...input('qwen'),provider:'unsupported'} as never)
     expect(result.failure).toBe('PROVIDER_UNAVAILABLE'); expect(fetcher).not.toHaveBeenCalled()
+  })
+})
+
+const custom = { ...input('qwen'), provider: 'custom' as const, model: 'test/model', baseUrl: 'https://provider.example/v1' }
+const ownerReadSchema = {type:'object', properties:{kind:{type:'string'}}, required:['kind']}
+const toolFragment = (tool_calls: unknown[]) => data({choices:[{index:0,delta:{tool_calls},finish_reason:null}]})
+const tool = (index: number, name: string, args: string) => ({index, id:`call_${index}`, type:'function', function:{name, arguments:args}})
+
+describe('native tool negotiation and custom model protocol', () => {
+  it.each(['qwen','doubao','custom'] as const)('assembles native read arguments for %s without publishing ancillary text', async provider => {
+    const request = {kind:'search_tasks', query:'合成任务'}
+    const args = JSON.stringify(request)
+    await wire((_req,res) => {
+      res.writeHead(200, {'content-type':'text/event-stream'})
+      res.end(textEvent('intermediate text') + toolFragment([tool(0,'owner_read',args.slice(0,12))]) +
+        toolFragment([{index:0,function:{arguments:args.slice(12)}}]) + finishEvent('tool_calls') + usageEvent() + 'data: [DONE]\n\n')
+    }, async requests => {
+      const configured = provider === 'custom' ? custom : input(provider)
+      const callback = vi.fn()
+      const result = await generate({...configured,nativeTools:true,ownerReadSchema}, undefined, callback)
+      expect(result).toMatchObject({text:JSON.stringify({kind:'read',request}),failure:null,finishReason:'tool-calls',inputTokens:100,outputTokens:12})
+      expect(callback).not.toHaveBeenCalled()
+      expect(requests).toHaveLength(1)
+      expect(requests[0]!.url).toBe(provider === 'custom' ? `${custom.baseUrl}/chat/completions` : compatibleEndpoints[provider])
+      expect(requests[0]!.body).toMatchObject({model:configured.model,tools:[{type:'function',function:{name:'owner_read',parameters:ownerReadSchema}}]})
+    })
+  })
+
+  it('uses text mode without confirmed tools and accepts safe non-streaming gateway responses', async () => {
+    const text = '{"kind":"read","request":{"kind":"search_tasks"}}'
+    await wire((_req,res) => {
+      res.writeHead(200, {'content-type':'application/json; charset=utf-8'})
+      res.end(JSON.stringify({choices:[{message:{role:'assistant',content:text,reasoning_content:'private reasoning'},finish_reason:'stop'}],usage}))
+    }, async requests => {
+      const result = await generate({...custom,streaming:false,ownerReadSchema})
+      expect(result).toMatchObject({text,failure:null,finishReason:'stop',inputTokens:100,outputTokens:12})
+      expect(requests[0]!.body.stream).toBe(false)
+      expect(requests[0]!.body.stream_options).toBeUndefined()
+      expect(requests[0]!.body.tools).toBeUndefined()
+    })
+  })
+
+  it.each([
+    ['malformed arguments', [tool(0,'owner_read','{"kind":')]],
+    ['multiple calls', [tool(0,'owner_read','{}'),tool(1,'owner_read','{}')]],
+    ['another tool', [tool(0,'other_tool','{}')]],
+  ] as const)('charges known usage and refuses %s', async (_name, tools) => {
+    await wire((_req,res) => {
+      res.writeHead(200, {'content-type':'text/event-stream'})
+      res.end(toolFragment([...tools]) + finishEvent('tool_calls') + usageEvent() + 'data: [DONE]\n\n')
+    }, async requests => {
+      const result = await generate({...custom,nativeTools:true,ownerReadSchema})
+      expect(result).toMatchObject({text:'{"kind":"invalid"}',failure:null,inputTokens:100,outputTokens:12})
+      expect(requests).toHaveLength(1)
+    })
+  })
+
+  it('distinguishes reported quota codes without leaking vendor text or retrying', async () => {
+    await wire((_req,res) => {
+      res.writeHead(429, {'content-type':'application/json'})
+      res.end(JSON.stringify({error:{code:'insufficient_quota',message:'private vendor detail'}}))
+    }, async requests => {
+      const result = await generate(custom)
+      expect(result).toMatchObject({failure:'QUOTA',text:'',inputTokens:null,outputTokens:null})
+      expect(JSON.stringify(result)).not.toContain('private vendor detail')
+      expect(requests).toHaveLength(1)
+    })
   })
 })

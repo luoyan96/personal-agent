@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { Allocation, PlanInput, ProposedItem } from '@research-agent-platform/contracts'
+import { parseModelJson } from './model-json.js'
 
 // The model proposes research content. Identity, material access and dates are
 // supplied by the service, never granted by fields copied from a prior Plan.
@@ -24,7 +25,7 @@ const record = (value: unknown): value is Record<string, unknown> => value !== n
 const unknownSchedule = () => ({ suggested: null, hardDeadline: null, committed: null, checkpoint: null, estimatedHumanHours: null })
 
 function normalizedReply(text: string) {
-  const raw: unknown = JSON.parse(text.trim().replace(/^\uFEFF/, '').replace(/^```(?:json)?\s*/, '').replace(/\s*```$/, ''))
+  const raw = parseModelJson(text)
   let normalized = raw
   if (record(raw) && record(raw.plan)) {
     const { labId: _lab, id: _id, ownerId: _owner, version: _version, status: _status, createdAt: _created, conclusionRefs: _refs, ...draft } = raw.plan

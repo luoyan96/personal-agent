@@ -10,7 +10,7 @@
 
 调用会得到类型化 finish/usage；错误只保留稳定 code，原始 provider 错误和 stderr 不对外打印。没有 usage 时为 null，费用仍为 null；应用测量 elapsedMs。运行成功还需 Schema 与原文引文验证，不能用文本中的“完成”改变任务状态。
 
-本人私聊按需查询时，协调器可为 DeepSeek 本轮传入 `ownerReadSchema`。官方 Harness 将它声明为单个 `owner_read` 工具。运行时只接收模型的调用参数，一个完整调用转换为既有只读查询 JSON 协议，交给 API 校验和执行。多次或意外调用转换为无效协议对象。启用该声明的调用不发送文字 delta，避免把临时文字或参数显示为答复。原始工具参数若含非法 JSON，固定 provider 会在返回 usage 前报错，此时用量仍为未知。其它调用继续使用空工具列表，千问和豆包沿用文字协议。
+本人私聊按需查询时，协调器可为 DeepSeek 本轮传入 `ownerReadSchema`。官方 Harness 将它声明为单个 `owner_read` 工具。运行时只接收模型的调用参数，一个完整调用转换为既有只读查询 JSON 协议，交给 API 校验和执行。多次或意外调用转换为无效协议对象。启用该声明的调用不发送文字 delta，避免把临时文字或参数显示为答复。原始工具参数若含非法 JSON，固定 provider 会在返回 usage 前报错，此时用量仍为未知。兼容服务仅在当前配置通过工具检测后使用原生只读工具，否则仍使用文字协议。模型返回的参数统一交由 API 校验，模型服务本身没有访问数据库的权限。
 
 2026-10-06连续私聊增量：`generate` / API `ModelCall` 可选公开文字delta回调，CLI显式 `stream:true` 时使用NDJSON delta / result帧；未启用时仍返回原单个JSON结果。仅转发Harness的 `text-delta`，不转发reasoning / thinking，跨stdout碎片使用UTF-8解码。取消经IPC传给已有AbortSignal，保留实际返回的usage，宽限后才终止子进程；未知用量不视为免费调用。实际固定Harness / CLI与本地合成Messages SSE已验证增量先于final、UTF-8碎片、缓存总用量、截断失败和取消；本批没有调用真实厂商。服务侧批次、权限、预算与最终canonical消息见[连续私聊说明](../../../docs/development/continuous-chat.md)。
 
@@ -22,6 +22,8 @@ node --env-file=.env scripts/check-harness-live.mjs
 ```
 
 环境：DEEPSEEK_API_KEY；可选 DEEPSEEK_MODEL（默认 deepseek-v4-flash）、DEEPSEEK_BASE_URL（留空应删除此项，不传空 URL）。官方 provider 使用其支持的 Messages 协议，普通兼容 Chat Completions URL 不保证适用，不静默切换其他适配器。对其他端点必须单独验证；本批没有对未知代理发送数据。
+
+以下为历史记录。现行模型设置及能力检测见[个人模型契约](../../../docs/development/personal-accounts-contract.md)。
 
 2026-10-05 个人聊天批次另通过公共 `LlmAdapter` / `ctx.llm.registerAdapter` 扩展 `qwen` 与 `doubao` 两个路由，保持同一固定 Harness 服务。`ModelInput.provider` 缺省仍为 DeepSeek；千问 / 豆包使用协调器提供的 `MODEL_API_KEY`，只连接已写定的北京官方 Chat Completions 接口。没有任意用户 URL、模型工具或自动 credential fallback；重定向、非法 / 缺失用量和协议错误拒绝成功结果。模型计量从厂商 aggregate prompt 分离 cacheRead，再经现有 normalizeUsage 完整核对，不能加缓存两次。细节及官方参考见[个人聊天说明](../../../docs/development/personal-chat-brief.md)。该增量有真实 Harness + 本地 HTTP / 合成 SSE 检查；尚无千问或豆包真实厂商凭据验收。旧科研任务执行仍使用原实验室 DeepSeek 通路。
 

@@ -15,6 +15,7 @@ import { OwnerTaskDomain, OwnerTaskParticipation, ownerPreviousReadScope, relati
 import { wantsOwnerTaskRead } from './owner-chat-loop.js'
 import { unquotedOwnerText } from './assistant-workbench-intent.js'
 import type { ModelInput, ModelResult } from './execution-worker.js'
+import { parseModelJson } from './model-json.js'
 
 const Route = z.strictObject({
   kind: z.enum(['chat', 'read', 'library', 'todo', 'tree', 'file', 'continue', 'stop', 'collaborate', 'sticker']),
@@ -239,8 +240,7 @@ export function ownerSemanticRouteInput(s: ChatService, turn: AgentTurn, group: 
 export function parseOwnerSemanticRoute(result: ModelResult, availableAgentIds: string[], availableDialogueIds: string[] = [], availableMemoryIds: string[] = [], activeTopicAvailable = false,
   availableFileIds: string[] = [], availableContinuationIds: string[] = [], previousReadScopeAvailable = false): OwnerSemanticRoute | undefined {
   try {
-    const body = result.text.trim().replace(/^```(?:json)?[^\S\r\n]*\r?\n([\s\S]*?)\r?\n```$/iu, '$1').trim()
-    const route = Route.parse(JSON.parse(body))
+    const route = Route.parse(parseModelJson(result.text))
     if (!route.query) delete route.query
     if (route.agentIds?.some(id => !availableAgentIds.includes(id))) return undefined
     if (route.agentIds) route.agentIds = [...new Set(route.agentIds)]

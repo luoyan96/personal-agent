@@ -7,6 +7,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./model-transport": {
+      "types": "./dist/model-transport.d.ts",
+      "import": "./dist/model-transport.js"
     }
   },
   "scripts": {

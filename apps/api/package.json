@@ -13,6 +13,7 @@
   "dependencies": {
     "@research-agent-platform/constitution": "workspace:*",
     "@research-agent-platform/contracts": "workspace:*",
+    "@research-agent-platform/harness-runtime": "workspace:*",
     "@research-agent-platform/research-core": "workspace:*",
     "@research-agent-platform/research-skills": "workspace:*",
     "@rgrove/parse-xml": "5.0.0",

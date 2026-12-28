@@ -2,11 +2,13 @@ import type { FastifyInstance } from 'fastify'
 import type { DatabaseSync } from 'node:sqlite'
 import { Readable } from 'node:stream'
 import { LocalDshConfiguration, LocalDshCompletion, localDshPaths } from '@research-agent-platform/contracts'
+import { customModelCompletionsUrl, secureCustomModelFetch } from '@research-agent-platform/harness-runtime/model-transport'
 import { authenticate, cookieToken, requireCsrf } from './auth.js'
 import { planningModelRuntime } from './planning-model.js'
 import { personalModelKey } from './personal-models.js'
 import type { Config } from './config.js'
 import { fail } from './errors.js'
+import { localDshCompletionEvents } from './local-dsh-compatibility.js'
 
 export type DshTransport = typeof fetch
 const endpoints = {
@@ -15,7 +17,7 @@ const endpoints = {
   doubao: 'https://ark.cn-beijing.volces.com/api/v3/chat/completions',
 } as const
 
-export function registerLocalDsh(app: FastifyInstance, database: () => DatabaseSync, config: Config, transport: DshTransport = fetch) {
+export function registerLocalDsh(app: FastifyInstance, database: () => DatabaseSync, config: Config, transport?: DshTransport) {
   const active = new Map<string, number>(), recent = new Map<string, number[]>()
   const controllers = new Set<AbortController>()
   app.addHook('onClose', async () => { for (const c of controllers) c.abort() })
@@ -26,7 +28,7 @@ export function registerLocalDsh(app: FastifyInstance, database: () => DatabaseS
     const metadata = LocalDshConfiguration.parse({ memberId: actor.id, enabled: runtime.enabled,
       provider: runtime.provider, model: runtime.model, fingerprint: runtime.fingerprint,
       protocol: runtime.provider === 'deepseek' ? 'anthropic-messages' : 'openai-completions', maxTokens: 8192 })
-    return { db, actor, metadata }
+    return { db, actor, metadata, runtime }
   }
   app.get(localDshPaths.configuration, async request => ({ data: authorized(request.headers.cookie).metadata }))
   app.post(localDshPaths.completion, { bodyLimit: 2 * 1024 * 1024 }, async (request, reply) => {
@@ -58,7 +60,11 @@ export function registerLocalDsh(app: FastifyInstance, database: () => DatabaseS
     if (body.tools !== undefined && (!Array.isArray(body.tools) || body.tools.length > 128 || body.tools.some((t: any) => !t || (metadata.protocol === 'anthropic-messages' ? t.type !== undefined && t.type !== 'custom' : t.type !== 'function')))) fail('VALIDATION_ERROR')
     const cap = body.max_tokens ?? body.max_completion_tokens
     if ([body.max_tokens, body.max_completion_tokens].some(value => value !== undefined && (!Number.isInteger(value) || Number(value) < 1 || Number(value) > metadata.maxTokens))) fail('VALIDATION_ERROR')
-    const payload = { ...body, ...(body.max_completion_tokens === undefined ? { max_tokens: cap ?? metadata.maxTokens } : {}) }
+    const payload: Record<string, unknown> = { ...body, ...(body.max_completion_tokens === undefined ? { max_tokens: cap ?? metadata.maxTokens } : {}) }
+    if (metadata.protocol === 'openai-completions' && initial.runtime.streaming === false) {
+      payload.stream = false
+      delete payload.stream_options
+    }
     const now = Date.now()
     for (const [key, times] of recent) if (!times.some(t => t > now - 60000)) recent.delete(key)
     const times = (recent.get(actor.id) ?? []).filter(t => t > now - 60000)
@@ -88,29 +94,42 @@ export function registerLocalDsh(app: FastifyInstance, database: () => DatabaseS
       const headers: Record<string, string> = { 'Content-Type': 'application/json' }
       if (metadata.protocol === 'anthropic-messages') { headers['x-api-key'] = key; headers['anthropic-version'] = '2023-06-01' }
       else headers.Authorization = `Bearer ${key}`
-      const upstream = await transport(endpoints[metadata.provider], { method: 'POST', headers, body: JSON.stringify(payload), redirect: 'error', signal: controller.signal })
+      const provider = metadata.provider
+      const endpoint = provider === 'custom' ? customModelCompletionsUrl(initial.runtime.baseUrl) : endpoints[provider]
+      const call = transport ?? (provider === 'custom' ? secureCustomModelFetch : fetch)
+      const upstream = await call(endpoint, { method: 'POST', headers, body: JSON.stringify(payload), redirect: 'error', signal: controller.signal })
       fence()
       if (!upstream.ok || !upstream.body) {
         await upstream.body?.cancel(); release()
         return reply.code(upstream.status === 429 ? 429 : 502).send({ error: { code: 'MODEL_UNAVAILABLE', message: '模型服务未完成请求，请检查 DeepChat 模型设置后重试。' } })
       }
       const contentType = body.stream ? 'text/event-stream; charset=utf-8' : 'application/json'
-      if (!(upstream.headers.get('content-type') ?? '').includes(body.stream ? 'text/event-stream' : 'application/json')) throw Error('Unexpected model response')
+      const upstreamType = upstream.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase()
+      const replayJson = body.stream && metadata.protocol === 'openai-completions' && upstreamType === 'application/json'
+      if (!replayJson && upstreamType !== (body.stream ? 'text/event-stream' : 'application/json')) throw Error('Unexpected model response')
       const source = upstream.body
       async function* stream() {
         const reader = source!.getReader(); let bytes = 0
         try {
           while (true) {
-            const next = await reader.read(); if (next.done) break
+            const next = await reader.read()
             fence(); if (controller.signal.aborted) throw Error('Model request ended')
+            if (next.done) break
             bytes += next.value.byteLength; if (bytes > 16 * 1024 * 1024) throw Error('Model response too large')
             yield next.value
           }
         } finally { controller.abort(); await reader.cancel().catch(() => {}); release() }
       }
+      if (replayJson) {
+        const decoder = new TextDecoder()
+        let response = ''
+        for await (const chunk of stream()) response += decoder.decode(chunk, { stream: true })
+        fence()
+        const events = localDshCompletionEvents(response + decoder.decode(), body.model)
+        return reply.header('X-Accel-Buffering', 'no').type(contentType).send(events)
+      }
       const readable = Readable.from(stream()); readable.once('close', () => { abort(); release() })
-      reply.header('X-Accel-Buffering', 'no').type(contentType)
-      return reply.send(readable)
+      return reply.header('X-Accel-Buffering', 'no').type(contentType).send(readable)
     } catch {
       controller.abort(); release()
       return reply.code(502).send({ error: { code: 'MODEL_UNAVAILABLE', message: '模型连接中断，或当前登录/模型设置已变化。请重试。' } })

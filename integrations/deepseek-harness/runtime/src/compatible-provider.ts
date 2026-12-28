@@ -1,102 +1,215 @@
-import { attributionHeaders, LlmAdapter, LlmError, type GenerateOptions, type StreamChunk, type TokenUsage } from '@deepseek-ai/dsh-llm'
+import { attributionHeaders, LlmAdapter, LlmError, ToolCallId, type GenerateOptions, type StreamChunk, type TokenUsage } from '@deepseek-ai/dsh-llm'
 
-export type CompatibleProvider = 'qwen' | 'doubao'
-// User-entered URLs are deliberately not a credential destination. These are
-// the vendors' official Chat Completions routes, independent of OpenAI service.
-export const compatibleEndpoints: Record<CompatibleProvider, string> = {
+export type CompatibleProvider = 'qwen' | 'doubao' | 'custom'
+export const compatibleEndpoints = {
   qwen: 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions',
   doubao: 'https://ark.cn-beijing.volces.com/api/v3/chat/completions',
-}
+} as const
+
 type ObjectValue = Record<string, unknown>
 const object = (value: unknown): ObjectValue | undefined => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as ObjectValue : undefined
 const count = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 const protocolError = () => new LlmError('Invalid provider response', 'PROVIDER_PROTOCOL_ERROR')
+const outputLimit = () => new LlmError('Model output limit exceeded', 'OUTPUT_LIMIT')
+const outputMax = 100_000
+const responseMax = 2_000_000
 
-// Both APIs report aggregate prompt tokens, including cached tokens. Harness
-// expects disjoint input/cache counters; do not add cached input twice.
+function parseRecord(payload: string) {
+  let value: unknown
+  try { value = JSON.parse(payload) } catch { throw protocolError() }
+  const record = object(value)
+  if (!record) throw protocolError()
+  return record
+}
+
+// The prompt count includes cached input. Harness expects disjoint counters.
 export function compatibleUsage(value: unknown): TokenUsage {
   const usage = object(value)
   if (!usage || !count(usage.prompt_tokens) || !count(usage.completion_tokens)) throw protocolError()
-  const details = object(usage.prompt_tokens_details)
-  const cached = details?.cached_tokens ?? 0
+  const cached = object(usage.prompt_tokens_details)?.cached_tokens ?? 0
   const total = usage.total_tokens ?? usage.prompt_tokens + usage.completion_tokens
   if (!count(cached) || cached > usage.prompt_tokens || !count(total) || total !== usage.prompt_tokens + usage.completion_tokens) throw protocolError()
   return { inputTokens: usage.prompt_tokens - cached, cacheReadTokens: cached, outputTokens: usage.completion_tokens, totalTokens: total }
 }
 
-// Bounded text-only adapter registered through the installed public Harness
-// seam. The fetch injection is for isolated wire tests, never user settings.
+const quotaCodes = new Set(['insufficient_quota', 'insufficient_balance', 'account_quota', 'accountoverdue'])
+function providerFailure(status: number | undefined, error: unknown) {
+  const details = object(error)
+  const rawCode = typeof details?.code === 'string' ? details.code : ''
+  const rawType = typeof details?.type === 'string' ? details.type : ''
+  const code = [rawCode, rawType].some(value => quotaCodes.has(value.toLowerCase())) || status === 402 ? 'QUOTA'
+    : status === 401 || status === 403 ? 'AUTH'
+    : status === 429 ? 'RATE_LIMIT'
+    : status === undefined ? 'PROVIDER_PROTOCOL_ERROR' : 'PROVIDER_HTTP_ERROR'
+  return new LlmError('Model provider refused the request', code, { status })
+}
+
+async function readBody(response: Response, maxBytes: number) {
+  if (!response.body) throw protocolError()
+  const reader = response.body.getReader(), decoder = new TextDecoder()
+  let text = '', bytes = 0
+  try {
+    for (let next = await reader.read(); !next.done; next = await reader.read()) {
+      bytes += next.value.byteLength
+      if (bytes > maxBytes) throw outputLimit()
+      text += decoder.decode(next.value, { stream: true })
+    }
+    return text + decoder.decode()
+  } finally { await reader.cancel().catch(() => {}); reader.releaseLock() }
+}
+
+type Terminal = 'stop' | 'max-tokens' | 'tool-calls' | 'content-filter'
+type Tool = { id?: string; name?: string; arguments: string }
+type AdapterOptions = { endpoint?: string; fetcher: (input: string, init: RequestInit) => Promise<Response>; streaming: boolean }
+
+// This adapter declares only the API's bounded owner_read tool. The service
+// validates the returned arguments and owns all local reads and permissions.
 export class CompatibleChatAdapter extends LlmAdapter {
-  constructor(readonly provider: CompatibleProvider, private readonly apiKey: string, private readonly fetcher: typeof fetch = fetch) { super() }
+  constructor(readonly provider: CompatibleProvider, private readonly apiKey: string, private readonly connection: AdapterOptions) { super() }
+
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     if (!this.apiKey || !/^[\x21-\x7e]{5,512}$/.test(this.apiKey)) throw new LlmError('Model credential is missing', 'MISSING_CREDENTIAL')
-    if (options.provider !== this.provider || options.tools?.length || options.reasoningEffort || options.toolHistory) throw new LlmError('Unsupported model request', 'UNSUPPORTED_REQUEST')
+    const tools = options.tools ?? []
+    if (options.provider !== this.provider || options.reasoningEffort || options.toolHistory || tools.length > 1 || tools.some(tool => tool.name !== 'owner_read'))
+      throw new LlmError('Unsupported model request', 'UNSUPPORTED_REQUEST')
+    const endpoint = this.provider === 'custom' ? this.connection.endpoint : compatibleEndpoints[this.provider]
+    if (!endpoint) throw new LlmError('Model address is missing', 'MODEL_ENDPOINT_UNSAFE')
     const messages: {role: string; content: string}[] = []
     if (options.system) messages.push({ role: 'system', content: options.system })
     for (const message of options.messages) {
-      if (!['system','user','assistant'].includes(message.role) || message.content.some(block => block.type !== 'text')) throw new LlmError('Only text messages are supported', 'UNSUPPORTED_REQUEST')
+      if (!['system','user','assistant'].includes(message.role) || message.content.some(block => block.type !== 'text'))
+        throw new LlmError('Only text messages are supported', 'UNSUPPORTED_REQUEST')
       messages.push({role: message.role, content: message.content.map(block => block.type === 'text' ? block.text : '').join('')})
     }
-    const response = await this.fetcher(compatibleEndpoints[this.provider], {
-      method: 'POST', redirect: 'error', signal: options.signal,
-      headers: {'content-type': 'application/json', authorization: `Bearer ${this.apiKey}`, ...attributionHeaders()},
-      body: JSON.stringify({model: options.model, messages, stream: true, stream_options: {include_usage: true}, max_tokens: options.maxTokens,
-        ...(options.temperature === undefined ? {} : {temperature: options.temperature}), ...(options.stop ? {stop: options.stop} : {})}),
-    })
-    if (!response.ok) {
-      await response.body?.cancel()
-      const code = response.status === 401 || response.status === 403 ? 'AUTH' : response.status === 429 ? 'RATE_LIMIT' : 'PROVIDER_HTTP_ERROR'
-      // Never relay the response body, which can include credentials or input.
-      throw new LlmError('Model provider refused the request', code, {status: response.status})
-    }
-    if (!response.body || !response.headers.get('content-type')?.includes('text/event-stream')) { await response.body?.cancel(); throw protocolError() }
-    const reader = response.body.getReader(), decoder = new TextDecoder()
-    let buffer = '', text = '', started = false, bytes = 0, terminal: 'stop' | 'max-tokens' | null = null, usage: TokenUsage | null = null, done = false
-    const processEvent = (event: string): StreamChunk[] => {
-      const payload = event.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')
-      if (!payload) return []
-      if (payload === '[DONE]') { done = true; return [] }
-      if (done) throw protocolError()
-      const record = object(JSON.parse(payload)); if (!record || record.error) throw protocolError()
-      if (record.usage !== undefined && record.usage !== null) usage = compatibleUsage(record.usage)
-      if (!Array.isArray(record.choices) || record.choices.length > 1) throw protocolError()
-      const choice = object(record.choices[0]); if (!choice) return []
-      if (choice.index !== undefined && choice.index !== 0) throw protocolError()
-      const delta = object(choice.delta), result: StreamChunk[] = []
-      if (delta?.tool_calls || delta?.function_call) throw protocolError()
-      if (delta?.content !== undefined && delta.content !== null) {
-        if (typeof delta.content !== 'string' || terminal) throw protocolError()
-        if (delta.content) {
-          text += delta.content; if (text.length > 100000) throw new LlmError('Model output limit exceeded', 'OUTPUT_LIMIT')
-          if (!started) { result.push({type: 'block-start', index: 0, blockType: 'text'}); started = true }
-          result.push({type: 'text-delta', index: 0, text: delta.content})
-        }
-      }
-      if (choice.finish_reason !== null && choice.finish_reason !== undefined) {
-        if (terminal || !['stop','length'].includes(String(choice.finish_reason))) throw protocolError()
-        terminal = choice.finish_reason === 'length' ? 'max-tokens' : 'stop'
-      }
-      return result
-    }
+    let response: Response
     try {
-      while (!done) {
-        const part = await reader.read()
-        if (part.done) break
-        bytes += part.value.byteLength; if (bytes > 2000000) throw new LlmError('Model output limit exceeded', 'OUTPUT_LIMIT')
-        buffer += decoder.decode(part.value, {stream: true})
-        let match: RegExpExecArray | null
-        while ((match = /\r?\n\r?\n/.exec(buffer))) {
-          const event = buffer.slice(0, match.index); buffer = buffer.slice(match.index + match[0].length)
-          for (const chunk of processEvent(event)) yield chunk
+      response = await this.connection.fetcher(endpoint, {
+        method: 'POST', redirect: 'error', signal: options.signal,
+        headers: {'content-type': 'application/json', authorization: `Bearer ${this.apiKey}`, ...attributionHeaders()},
+        body: JSON.stringify({model: options.model, messages, stream: this.connection.streaming, max_tokens: options.maxTokens,
+          ...(this.connection.streaming ? {stream_options: {include_usage: true}} : {}),
+          ...(tools.length ? {tools: tools.map(tool => ({type:'function', function:{name:tool.name, description:tool.description, parameters:tool.parameters}}))} : {}),
+          ...(options.temperature === undefined ? {} : {temperature: options.temperature}), ...(options.stop ? {stop: options.stop} : {})}),
+      })
+    } catch (error) {
+      const code = (error as { code?: unknown })?.code
+      throw new LlmError('Model connection failed', code === 'MODEL_ENDPOINT_UNSAFE' || code === 'MODEL_REDIRECT_BLOCKED' || code === 'PROVIDER_PROTOCOL_ERROR' ? code : 'TRANSPORT')
+    }
+    if (!response.ok) {
+      // Inspect only bounded codes. Vendor messages may contain inputs or keys.
+      let error: unknown
+      try { error = parseRecord(await readBody(response, 8192)).error } catch { /* Status is still authoritative. */ }
+      throw providerFailure(response.status, error)
+    }
+
+    let text = '', terminal: Terminal | undefined, usage: TokenUsage | undefined, done = false, toolCharacters = 0
+    const calls = new Map<number, Tool>()
+    const appendTools = (value: unknown, json: boolean) => {
+      if (!Array.isArray(value) || value.length > 16 || (value.length && !tools.length)) throw protocolError()
+      for (const [position, raw] of value.entries()) {
+        const tool = object(raw), fn = object(tool?.function)
+        if (!tool || tool.type !== undefined && tool.type !== 'function') throw protocolError()
+        const index = json ? position : tool.index
+        if (!count(index) || index >= 16) throw protocolError()
+        const prior = calls.get(index) ?? { arguments: '' }
+        if (tool.id !== undefined) {
+          if (typeof tool.id !== 'string' || !tool.id || tool.id.length > 256 || prior.id && tool.id !== prior.id) throw protocolError()
+          prior.id = tool.id
         }
-        if (buffer.length > 250000) throw new LlmError('Model event limit exceeded', 'OUTPUT_LIMIT')
+        const name = fn?.name, args = fn?.arguments
+        if (name != null) {
+          if (typeof name !== 'string' || (prior.name?.length ?? 0) + name.length > 128) throw protocolError()
+          prior.name = (prior.name ?? '') + name
+        }
+        if (args != null) {
+          if (typeof args !== 'string') throw protocolError()
+          toolCharacters += args.length
+          if (toolCharacters + text.length > outputMax) throw outputLimit()
+          prior.arguments += args
+        }
+        calls.set(index, prior)
       }
-      buffer += decoder.decode()
-      if (buffer.trim()) for (const chunk of processEvent(buffer)) yield chunk
-      if (!terminal || !usage || !started) throw protocolError()
-      yield {type: 'block-end', index: 0, block: {type: 'text', text}}
-      yield {type: 'usage', usage}
-      yield {type: 'finish', reason: {kind: terminal}}
-    } finally { await reader.cancel().catch(() => {}); reader.releaseLock() }
+    }
+    const processRecord = function* (record: ObjectValue, json: boolean): Generator<StreamChunk> {
+      if (record.usage != null) {
+        const current = compatibleUsage(record.usage)
+        if (usage && JSON.stringify(usage) !== JSON.stringify(current)) throw protocolError()
+        if (!usage) { usage = current; yield {type:'usage', usage} }
+      }
+      if (record.error) throw providerFailure(undefined, record.error)
+      if (!Array.isArray(record.choices) || record.choices.length > 1) throw protocolError()
+      if (!record.choices.length) return
+      const choice = object(record.choices[0])
+      if (!choice || (choice.index !== undefined && choice.index !== 0) || terminal) throw protocolError()
+      const delta = object(json ? choice.message : choice.delta)
+      if (delta?.function_call != null) throw protocolError()
+      if (delta?.tool_calls != null) appendTools(delta.tool_calls, json)
+      const content = delta?.content
+      if (content != null) {
+        if (typeof content !== 'string') throw protocolError()
+        if (content) {
+          if (text.length + content.length + toolCharacters > outputMax) throw outputLimit()
+          if (!text) yield {type: 'block-start', index: 0, blockType: 'text'}
+          text += content
+          yield {type: 'text-delta', index: 0, text: content}
+        }
+      }
+      if (choice.finish_reason != null) {
+        switch (choice.finish_reason) {
+          case 'stop': terminal = 'stop'; break
+          case 'length': terminal = 'max-tokens'; break
+          case 'tool_calls': terminal = 'tool-calls'; break
+          case 'content_filter': terminal = 'content-filter'; break
+          default: throw protocolError()
+        }
+      }
+    }
+
+    const contentType = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase()
+    if (contentType === 'application/json') yield* processRecord(parseRecord(await readBody(response, responseMax)), true)
+    else if (contentType === 'text/event-stream' && response.body) {
+      const reader = response.body.getReader(), decoder = new TextDecoder()
+      let buffer = '', bytes = 0
+      const processEvent = function* (event: string): Generator<StreamChunk> {
+        const payload = event.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n').trimEnd()
+        if (!payload) return
+        if (done) throw protocolError()
+        if (payload === '[DONE]') { done = true; return }
+        yield* processRecord(parseRecord(payload), false)
+      }
+      try {
+        while (!done) {
+          const part = await reader.read()
+          if (part.done) break
+          bytes += part.value.byteLength
+          if (bytes > responseMax) throw outputLimit()
+          buffer += decoder.decode(part.value, {stream: true})
+          let match: RegExpExecArray | null
+          while ((match = /\r?\n\r?\n/u.exec(buffer))) {
+            if (match.index > 250_000) throw outputLimit()
+            const event = buffer.slice(0, match.index)
+            buffer = buffer.slice(match.index + match[0].length)
+            yield* processEvent(event)
+          }
+          if (buffer.length > 250_000) throw outputLimit()
+        }
+        buffer += decoder.decode()
+        if (buffer.trim()) yield* processEvent(buffer)
+      } finally { await reader.cancel().catch(() => {}); reader.releaseLock() }
+    } else { await response.body?.cancel(); throw protocolError() }
+
+    if (!terminal) throw protocolError()
+    if (terminal === 'content-filter') throw new LlmError('Model output was filtered', 'UNSUPPORTED_CONTENT')
+    if (terminal === 'tool-calls' && !tools.length) throw protocolError()
+    if (terminal === 'stop' && !text && !calls.size) throw new LlmError('Model response was empty', 'EMPTY_RESPONSE')
+    if (!usage && terminal !== 'max-tokens') throw new LlmError('Model usage unavailable', 'USAGE_UNCERTAIN')
+    if (text) yield {type: 'block-end', index: 0, block: {type: 'text', text}}
+    if (terminal !== 'max-tokens') for (const [index, call] of calls) {
+      const id = ToolCallId(call.id ?? `invalid-${index}`), name = call.id && call.name ? call.name : 'invalid'
+      yield {type:'block-start', index:index+1, blockType:'tool-call'}
+      yield {type:'tool-call-delta', index:index+1, id, name, argumentsDelta:call.arguments}
+      yield {type:'block-end', index:index+1, block:{type:'tool-call', id, name, arguments:call.arguments}}
+    }
+    yield {type: 'finish', reason: {kind: terminal}}
   }
 }

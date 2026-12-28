@@ -1,18 +1,16 @@
 import { request as httpsRequest } from 'node:https'
 import { lookup } from 'node:dns/promises'
-import { BlockList, isIP } from 'node:net'
+import { isIP } from 'node:net'
 import type { LookupAddress } from 'node:dns'
 import { ExternalAgentEndpoint } from '@research-agent-platform/contracts'
 import type { ModelResult } from './execution-worker.js'
 import { researchConversationPolicy } from './conversation-policy.js'
+import { publicAddress } from '@research-agent-platform/harness-runtime/model-transport'
+
+export { publicAddress } from '@research-agent-platform/harness-runtime/model-transport'
 
 export type ExternalAgentInput={endpoint:string;model:string;apiKey:string;text:string;maxTokens:number;timeoutMs:number}
 export type ExternalAgentCall=(input:ExternalAgentInput,signal:AbortSignal)=>Promise<ModelResult>
-const blocked=new BlockList()
-for(const [address,prefix] of [['0.0.0.0',8],['10.0.0.0',8],['100.64.0.0',10],['127.0.0.0',8],['169.254.0.0',16],['172.16.0.0',12],['192.0.0.0',24],['192.0.2.0',24],['192.168.0.0',16],['198.18.0.0',15],['198.51.100.0',24],['203.0.113.0',24],['224.0.0.0',4],['240.0.0.0',4]] as const)blocked.addSubnet(address,prefix,'ipv4')
-const globalV6=new BlockList();globalV6.addSubnet('2000::',3,'ipv6')
-const blockedV6=new BlockList();blockedV6.addSubnet('2001::',23,'ipv6');blockedV6.addSubnet('2001:db8::',32,'ipv6');blockedV6.addSubnet('2002::',16,'ipv6')
-export function publicAddress(address:string){const family=isIP(address);return family===4?!blocked.check(address,'ipv4'):family===6&&globalV6.check(address,'ipv6')&&!blockedV6.check(address,'ipv6')}
 export function externalEndpoint(value:string){
  const parsed=ExternalAgentEndpoint.safeParse(value);if(!parsed.success)throw new Error('EXTERNAL_ENDPOINT_UNSAFE')
  const url=new URL(parsed.data),host=url.hostname.replace(/^\[|\]$/g,'')

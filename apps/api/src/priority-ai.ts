@@ -9,6 +9,8 @@ import { callHarness, type ModelCall } from './execution-worker.js'
 import { hasLabMembership } from './lab-access.js'
 import { planningModelRuntime } from './planning-model.js'
 import { personalModelKey } from './personal-models.js'
+import { directModelReasoning, modelRoute } from './model-route.js'
+import { parseModelJson } from './model-json.js'
 import { readPersonalPreferences } from './personal-preferences.js'
 import { legacySource, memorySourceCurrent, scopeAllowsLab, syncScopedMemory, visibleMemoryTask } from './scoped-memory-sources.js'
 import { readMemoryCurrent, type MemoryEvent, type MemoryScope } from './scoped-memory-store.js'
@@ -167,7 +169,7 @@ function similarCorrections(item: PriorityAIItem, feedback: readonly PriorityAIF
 
 function buildPriorityAIContexts(db: DatabaseSync, actor: Actor, config: Config, items: readonly PriorityAIItem[], feedback: readonly PriorityAIFeedback[], now = Date.now()) {
   const runtime = planningModelRuntime(db, actor, config)
-  const modelBinding = { fingerprint: runtime.fingerprint, enabled: runtime.enabled, provider: runtime.provider, model: runtime.model }
+  const modelBinding = { fingerprint: runtime.fingerprint, enabled: runtime.enabled, ...modelRoute(runtime), model: runtime.model }
   const projects = new Map<string, MemoryEvent[]>()
   const planGoals = new Map<string, string | null>()
   const research = new Map<string | null, ReturnType<typeof researchAccess>>()
@@ -241,10 +243,10 @@ export async function suggestPriorities(snapshot: ReturnType<typeof preparePrior
   const budget = AbortSignal.timeout(timeoutMs)
   const requestSignal = signal ? AbortSignal.any([signal, budget]) : budget
   try {
-    const result = await model({ provider: snapshot.runtime.provider, model: snapshot.runtime.model, system, prompt: snapshot.prompt,
-      maxTokens: 2200, timeoutMs, reasoningEffort: 'off' }, requestSignal, { apiKey: snapshot.credential() })
+    const result = await model({ ...modelRoute(snapshot.runtime), model: snapshot.runtime.model, system, prompt: snapshot.prompt,
+      maxTokens: 2200, timeoutMs, ...directModelReasoning(snapshot.runtime.provider) }, requestSignal, { apiKey: snapshot.credential() })
     if (result.failure || requestSignal.aborted) return unavailable
-    const rows = reply.parse(JSON.parse(result.text))
+    const rows = reply.parse(parseModelJson(result.text))
     if (rows.length !== snapshot.selected.length || new Set(rows.map(row => row.index)).size !== rows.length || rows.some(row => !snapshot.selected[row.index])) return unavailable
     return { status: 'model', suggestions: rows.map(row => ({ cardId: snapshot.selected[row.index]!.cardId, quadrant: row.quadrant,
       estimatedMinutes: row.estimatedMinutes, reason: `助理综合判断，参考${importanceLabels[row.importance]}和${urgencyLabels[row.urgency]}。` })) }

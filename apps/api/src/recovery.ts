@@ -128,7 +128,7 @@ export function restore(source:string,destination:string,operator:string){
     db.prepare('UPDATE registration_invites SET revoked_at=? WHERE revoked_at IS NULL').run(now)
     // A restored copy must never resume model calls. The external master key is restored separately.
     db.prepare('UPDATE lab_ai_settings SET enabled=0,version=version+1,updated_at=? WHERE enabled=1').run(now)
-    db.prepare('UPDATE personal_model_configurations SET enabled=0,version=version+1,updated_at=?').run(now)
+    db.prepare('UPDATE personal_model_configurations SET enabled=0,version=version+1,updated_at=?,capabilities_json=NULL').run(now)
     db.exec('UPDATE personal_model_settings SET version=version+1')
     db.prepare('UPDATE agent_connections SET enabled=0,version=version+1,updated_at=?,last_probe_json=NULL').run(now)
     db.exec("UPDATE personal_memory_settings SET candidate_learning=0,version=version+1; UPDATE personal_followups SET status='paused',version=version+1 WHERE status='active'")

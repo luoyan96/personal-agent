@@ -9,6 +9,8 @@ import { ownerReadCorrections, ownerReadProtocol, ownerReadProtocolOverhead, own
 import { isDatabaseBusy } from './worker-database.js'
 import type { OwnerSemanticRoute } from './owner-semantic-route.js'
 import { PERSONAL_ASSISTANT_PROMPTS } from './generated/personal-assistant-prompts.js'
+import { directModelReasoning } from './model-route.js'
+import { modelJsonBody, parseModelJson } from './model-json.js'
 
 export { ownerReadProtocolOverhead } from './owner-chat-protocol.js'
 
@@ -59,7 +61,7 @@ export function ownerReadLoopFits(initial: ModelInput, budget: {maxTokens:number
 
 function parseOutput(text: string) {
   const value = text.trim()
-  const body = value.replace(/^```(?:json)?[^\S\r\n]*\r?\n([\s\S]*?)\r?\n```$/iu, '$1').trim()
+  const body = modelJsonBody(value)
   if (!body.startsWith('{') && !body.startsWith('[')) return {kind:'text' as const, answer:value}
   let parsed: unknown
   try { parsed=JSON.parse(body) } catch { return null }
@@ -157,7 +159,7 @@ function taskSelectionCandidates(result:OwnerReadResult) {
 
 function selectedIndexes(text:string, candidates:number) {
   try {
-    const selected=taskSelectionOutput.safeParse(JSON.parse(text))
+    const selected=taskSelectionOutput.safeParse(parseModelJson(text))
     if(selected.success&&selected.data.every(index=>index<candidates)&&new Set(selected.data).size===selected.data.length)return selected.data
   } catch { /* A malformed selector result supplies no usable evidence. */ }
   return undefined
@@ -431,7 +433,7 @@ export async function runOwnerReadLoop(opts: {
       if(timeoutMs<=0)return incomplete('budget','OUTPUT_LIMIT')
     }
     const answered=await invoke({...initial,system,prompt,maxTokens,timeoutMs,ownerReadSchema:nativeRead?ownerReadSchema:undefined,
-      ...(usesNativeOwnerRead(initial)&&(maxTokens<synthesisReserve||forceAnswer&&(opts.memorySearchScope||tightSynthesis))?{reasoningEffort:'off' as const}:{})})
+      ...(maxTokens<synthesisReserve||forceAnswer&&(opts.memorySearchScope||tightSynthesis)?directModelReasoning(initial.provider):{})})
     if('failure' in answered)return answered.failure
     const {result}=answered
     const parsed=parseOutput(result.text)
@@ -518,7 +520,7 @@ export async function runOwnerReadLoop(opts: {
         signal.throwIfAborted();await opts.authorize();signal.throwIfAborted()
         const timeoutMs=budget.maxSeconds*1000-usage()
         if(timeoutMs<=0)return incomplete('budget','OUTPUT_LIMIT')
-        const selection=await invoke({...initial,system:selectionSystem,prompt:selectionPrompt,maxTokens:minimumOutput,timeoutMs,ownerReadSchema:undefined,reasoningEffort:'off'})
+        const selection=await invoke({...initial,system:selectionSystem,prompt:selectionPrompt,maxTokens:minimumOutput,timeoutMs,ownerReadSchema:undefined,...directModelReasoning(initial.provider)})
         if('failure' in selection)return selection.failure
         const indexes=selectedIndexes(selection.result.text,candidates.length)
         if(!indexes||selection.result.finishReason==='tool-calls')return incomplete('invalid_output')
