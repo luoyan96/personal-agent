@@ -8,6 +8,8 @@ import { isMessageRetracted } from './chat-message-actions.js'
 import { assistantProactiveSettings } from './assistant-greetings.js'
 import { privateRelationshipMessage, safeRelationshipText } from './assistant-relationship-memory.js'
 import { personalModelKey, personalModelRuntime } from './personal-models.js'
+import { directModelReasoning, modelRoute } from './model-route.js'
+import { parseModelJson } from './model-json.js'
 import { saveMemory } from './personal-memories.js'
 import { currentHabit, preferenceTopic } from './feedback-queue.js'
 import { waitForWorkerDatabase } from './worker-database.js'
@@ -84,11 +86,11 @@ export class FeedbackWorker {
       const runtime = personalModelRuntime(this.db, s.c.actor, this.config)
       if (!runtime.enabled) { finish(); return true }
       const context = feedbackContext(s, row)
-      const result = await this.call({ provider: runtime.provider, model: runtime.model, system,
+      const result = await this.call({ ...modelRoute(runtime), model: runtime.model, system,
         prompt: JSON.stringify({ source: row.kind, previous: prior.content, ...context, feedback }), maxTokens: 700,
-        timeoutMs: 30000, reasoningEffort: 'off' }, AbortSignal.timeout(32000), { apiKey: personalModelKey(this.db, s.c.actor, this.config) })
+        timeoutMs: 30000, ...directModelReasoning(runtime.provider) }, AbortSignal.timeout(32000), { apiKey: personalModelKey(this.db, s.c.actor, this.config) })
       if (result.failure) throw new Error('Model unavailable')
-      const update = reflection.parse(JSON.parse(result.text))
+      const update = reflection.parse(parseModelJson(result.text))
       await waitForWorkerDatabase(() => transaction(this.db, () => {
         if (!update || !feedback.includes(update.evidence) || update.summary === prior.content ||
             (!row.scope && !safeRelationshipText(update.summary))) { finish(); return }

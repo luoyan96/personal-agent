@@ -79,3 +79,49 @@ test('closed-topic resume follows the service version with the same topic list r
   assert.equal(api.supportsClosedTopicResume(), expected, version);
  }
 });
+
+test('custom personal models are negotiated from validated settings and keep idempotent credential writes', async t => {
+ const oldFetch = globalThis.fetch;
+ t.after(() => { globalThis.fetch = oldFetch; api.clearResearchSession(); });
+ api.clearResearchSession();
+ const header = 'X-AcceptCat-Personal-Models';
+ const headers = { 'X-Contract-Version': '0.75.0', [header]: 'custom-v1' };
+ const endpoint = '/api/v1/me/model-configurations';
+ const settings = { data: { configurations: [], version: 0, platformEnabled: true, defaultConfigurationId: null, source: 'unconfigured', legacyLabAvailable: false } };
+
+ globalThis.fetch = async () => Response.json({ data: {} }, { headers });
+ await assert.rejects(api.researchApi('personalModels'));
+ assert.equal(api.supportsCustomPersonalModels(), false);
+ globalThis.fetch = async (url, options) => {
+  assert.equal(url, endpoint);
+  assert.equal(options.headers[header], 'custom-v1');
+  return Response.json(settings, { headers });
+ };
+ await api.researchApi('personalModels');
+ assert.equal(api.supportsCustomPersonalModels(), true);
+
+ const body = { name: 'Synthetic', provider: 'custom', model: 'vendor/synthetic',
+  baseUrl: 'https://models.example.com/v1', enabled: true, apiKey: 'synthetic-original-key' };
+ const { apiKey: _, ...publicFields } = body;
+ const config = { data: { ...publicFields, id: 'synthetic_config', version: 1, hasApiKey: true, isDefault: true,
+  createdAt: '2026-12-28T00:00:00.000Z', updatedAt: '2026-12-28T00:00:00.000Z' } };
+ const writes = [];
+ globalThis.fetch = async (url, options) => {
+  if (url === '/api/v1/auth/session') return Response.json(session);
+  assert.equal(url, endpoint);
+  assert.equal(options.headers[header], 'custom-v1');
+  writes.push({ key: options.headers['Idempotency-Key'], body: JSON.parse(options.body) });
+  if (writes.length === 1) throw Error('synthetic connection loss');
+  return Response.json(config, { status: 201, headers });
+ };
+ await assert.rejects(api.researchApi('createPersonalModel', { body }), { code: 'NETWORK_ERROR' });
+ await api.researchApi('createPersonalModel', { body: { ...body, apiKey: 'synthetic-replacement-key' } });
+ assert.deepEqual(await api.researchApi('createPersonalModel', { body }), config);
+ assert.equal(writes[0].key, writes[2].key);
+ assert.notEqual(writes[1].key, writes[0].key);
+ assert.equal(writes[2].body.apiKey, body.apiKey);
+
+ globalThis.fetch = async () => Response.json(settings);
+ await api.researchApi('personalModels');
+ assert.equal(api.supportsCustomPersonalModels(), false);
+});

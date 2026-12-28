@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
+import { personalModelCapabilityHeader, personalModelCapabilityVersion } from '@research-agent-platform/contracts'
 import { readConfig } from '../src/config.js'
 import { migrate, openDatabase, seed } from '../src/database.js'
 import { provisionTestAccounts } from '../src/auth.js'
@@ -29,8 +30,10 @@ async function setup(transport: DshTransport) {
   }
   const call = (path: string, body?: unknown, actor = 0, extra: Record<string,string> = {}) => app.inject({ method: body === undefined ? 'GET' : 'POST', url: '/api/v1/' + path,
     headers: { origin: config.origin, cookie: people[actor]!.cookie, 'x-csrf-token': people[actor]!.csrf, 'idempotency-key': randomUUID(), ...extra }, ...(body === undefined ? {} : { payload: body as any }) })
-  const model = async (provider = 'qwen', name = 'synthetic-model') => {
-    const created = await call('me/model-configurations', { name: 'Synthetic model', provider, model: name, enabled: true, apiKey: 'synthetic-provider-secret' }); expect(created.statusCode, created.body).toBe(201)
+  const model = async (provider = 'qwen', name = 'synthetic-model', baseUrl?: string) => {
+    const created = await call('me/model-configurations', { name: 'Synthetic model', provider, model: name, enabled: true, apiKey: 'synthetic-provider-secret', ...(baseUrl ? { baseUrl } : {}) }, 0,
+      baseUrl ? { [personalModelCapabilityHeader]: personalModelCapabilityVersion } : {})
+    expect(created.statusCode, created.body).toBe(201)
     return (await call('local-dsh/configuration')).json().data
   }
   const input = (meta: any) => ({ fingerprint: meta.fingerprint, protocol: meta.protocol, request: { model: meta.model, stream: true, max_tokens: 8192, messages: [{ role: 'user', content: 'Synthetic local tools request' }], tools: meta.protocol === 'anthropic-messages' ? [{ name: 'read_file', input_schema: { type: 'object' } }] : [{ type: 'function', function: { name: 'read_file', parameters: { type: 'object' } } }] } })
@@ -99,6 +102,36 @@ it('uses Anthropic messages for DeepSeek, redacts provider errors, and applies t
     const r = await s.call('local-dsh/completion', s.input(meta)); expect(r.statusCode).toBe(502); expect(r.body).not.toContain('synthetic-provider-secret')
   }
   expect((await s.call('local-dsh/completion', s.input(meta))).statusCode).toBe(429); expect(count).toBe(30)
+})
+
+it('relays the selected custom model and adapts a known non-streaming gateway without another upstream request', async () => {
+  const seen: {url: string; body: Record<string, unknown>; headers: Headers}[] = []
+  const s = await setup(async (url, init) => {
+    seen.push({url:String(url),body:JSON.parse(String(init?.body)),headers:new Headers(init?.headers)})
+    return Response.json({ id:'synthetic_reply', model:'owner/model', choices:[{index:0,finish_reason:'tool_calls',message:{role:'assistant',content:null,
+      tool_calls:[{id:'synthetic_call',type:'function',function:{name:'read_file',arguments:'{}'}}]}}], usage:{prompt_tokens:6,completion_tokens:2,total_tokens:8} })
+  })
+  const before = await s.model('custom','owner/model','https://provider.example/openai/v1/chat/completions')
+  expect(before).toMatchObject({provider:'custom',model:'owner/model',protocol:'openai-completions'})
+  expect(JSON.stringify(before)).not.toMatch(/provider\.example|synthetic-provider-secret/)
+  const detected = {streaming:{status:'unsupported'},structuredOutput:{status:'unknown'},tools:{status:'supported'},checkedAt:new Date().toISOString()}
+  s.db.prepare('UPDATE personal_model_configurations SET capabilities_json=? WHERE member_id=?').run(JSON.stringify(detected),'member_A')
+  const current = (await s.call('local-dsh/configuration')).json().data
+  expect(current.fingerprint).not.toBe(before.fingerprint)
+  expect((await s.call('local-dsh/completion',s.input(before))).statusCode).toBe(409)
+  const input = s.input(current)
+  const completed = await s.call('local-dsh/completion', {...input, request:{...input.request,stream_options:{include_usage:true}}})
+  expect(completed.statusCode, completed.body).toBe(200)
+  expect(completed.headers['content-type']).toContain('text/event-stream')
+  expect(completed.body).toContain('synthetic_call')
+  expect(completed.body).toContain('"finish_reason":"tool_calls"')
+  expect(completed.body).toContain('"prompt_tokens":6')
+  expect(completed.body).toContain('data: [DONE]')
+  expect(seen).toHaveLength(1)
+  expect(seen[0]!.url).toBe('https://provider.example/openai/v1/chat/completions')
+  expect(seen[0]!.headers.get('authorization')).toBe('Bearer synthetic-provider-secret')
+  expect(seen[0]!.body).toMatchObject({model:'owner/model',stream:false,tools:input.request.tools})
+  expect(seen[0]!.body.stream_options).toBeUndefined()
 })
 
 it('cancels an in-flight stream after logout instead of continuing on a revoked session', async () => {

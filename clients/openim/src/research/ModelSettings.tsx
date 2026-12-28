@@ -4,14 +4,34 @@ import {
   DeleteOutlined,
   PlusOutlined,
 } from "@ant-design/icons";
-import { Alert, Button, Checkbox, Input, Modal, Select, Spin, Switch } from "antd";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  Alert,
+  AutoComplete,
+  Button,
+  Checkbox,
+  Input,
+  Modal,
+  Select,
+  Spin,
+  Switch,
+} from "antd";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { RequestFor, ResponseFor } from "@research-agent-platform/contracts";
-import { PersonalModelInput } from "@research-agent-platform/contracts";
-import { researchApi } from "./api";
+import {
+  PersonalModelBaseUrl,
+  PersonalModelInput,
+  PersonalModelProbeInput,
+  personalModelProviderPresets,
+} from "@research-agent-platform/contracts";
+import { researchApi, ResearchApiError, supportsCustomPersonalModels } from "./api";
 import { useResearchStore } from "./store";
 import { useResearchRead } from "./useResearchRead";
 import { SettingsDisclosure } from "./SettingsDisclosure";
+import {
+  ModelChecks,
+  type ModelProbeResult,
+  type ModelProbeCheck,
+} from "./ModelChecks";
 import "./model-settings.scss";
 
 type Configuration = ResponseFor<"personalModels">["data"]["configurations"][number];
@@ -22,6 +42,7 @@ type Draft = {
   name: string;
   provider: Provider;
   model: string;
+  baseUrl: string;
   enabled: boolean;
   apiKey: string;
   hasApiKey: boolean;
@@ -31,28 +52,50 @@ type Draft = {
 const providers = {
   deepseek: {
     name: "DeepSeek",
-    baseUrl: "https://api.deepseek.com/anthropic",
-    model: "deepseek-flash",
+    model: personalModelProviderPresets.deepseek.models[0],
   },
   qwen: {
     name: "通义千问",
-    baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
     model: "qwen-plus",
   },
   doubao: {
     name: "豆包",
-    baseUrl: "https://ark.cn-beijing.volces.com/api/v3",
+    model: "",
+  },
+  custom: {
+    name: "自定义 OpenAI 兼容",
     model: "",
   },
 } as const;
-const modelLabel = (model: string) =>
-  ({ "deepseek-flash": "DeepSeek Flash", "deepseek-v4-pro": "DeepSeek V4 Pro" }[
-    model
-  ] || model);
+const modelLabel = (provider: Provider, model: string) =>
+  provider === "deepseek"
+    ? { "deepseek-flash": "DeepSeek Flash", "deepseek-v4-pro": "DeepSeek V4 Pro" }[
+        model
+      ] || model
+    : model;
+const validKey = (key: string) => /^[\x21-\x7e]{8,512}$/.test(key);
+function enteredBaseUrl(value: string) {
+  const candidate = value.trim();
+  if (
+    !PersonalModelBaseUrl.safeParse(candidate).success ||
+    !/^https:\/\/[^/]/i.test(candidate) ||
+    /[\\?#\s\p{Cc}]/u.test(candidate) ||
+    /^https:\/\/[^/]*@/i.test(candidate)
+  )
+    return;
+  try {
+    return new URL(candidate).href
+      .replace(/\/+$/u, "")
+      .replace(/(?:\/chat\/completions)+$/u, "");
+  } catch {
+    return;
+  }
+}
 const newDraft = (defaultWanted: boolean): Draft => ({
   name: "",
   provider: "deepseek",
-  model: "deepseek-flash",
+  model: providers.deepseek.model,
+  baseUrl: "",
   enabled: true,
   apiKey: "",
   hasApiKey: false,
@@ -91,12 +134,15 @@ export function ModelSettings({
   // Comparing a boolean open flag alone would let that response clear a new Key.
   const epoch = useRef(0);
   const confirmation = useRef<ReturnType<typeof Modal.confirm>>();
+  const activeProbe = useRef<AbortController>();
   useLayoutEffect(() => {
     epoch.current++;
     confirmation.current?.destroy();
     return () => {
       epoch.current++;
       confirmation.current?.destroy();
+      activeProbe.current?.abort();
+      activeProbe.current = undefined;
     };
   }, [scope]);
   const captureCurrent = () => {
@@ -115,11 +161,12 @@ export function ModelSettings({
     setDraft(undefined);
     setFailure("");
     setNotice("");
+    clearChecks();
     onClose();
   };
   const read = useResearchRead(
-    () => researchApi("personalModels"),
-    "personal-models",
+    (signal) => researchApi("personalModels", { signal }),
+    `personal-models:${actorId}`,
     open && !!actorId,
   );
   const [editing, setEditing] = useState(false);
@@ -128,8 +175,27 @@ export function ModelSettings({
   const [failure, setFailure] = useState("");
   const [notice, setNotice] = useState("");
   const [replacingKey, setReplacingKey] = useState(false);
+  const [checking, setChecking] = useState<ModelProbeCheck>();
+  const [checks, setChecks] = useState<Partial<ModelProbeResult>>({});
+  const [checkFailure, setCheckFailure] = useState("");
+  const clearChecks = useCallback(() => {
+    activeProbe.current?.abort();
+    activeProbe.current = undefined;
+    setChecking(undefined);
+    setChecks({});
+    setCheckFailure("");
+  }, []);
   const configs = read.data?.data.configurations || [];
   const editorVisible = !!read.data && (editing || configs.length === 0);
+  const customSupported = !!read.data && supportsCustomPersonalModels();
+  const selected = configs.find((c) => c.id === draft?.id);
+  const sameEndpoint =
+    !!selected &&
+    !!draft &&
+    draft.provider === selected.provider &&
+    (draft.provider !== "custom" || enteredBaseUrl(draft.baseUrl) === selected.baseUrl);
+  const hasSavedKey = !!draft?.hasApiKey && sameEndpoint;
+  const controlsBusy = busy || !!checking;
   useEffect(() => {
     setEditing(false);
     setDraft(undefined);
@@ -137,7 +203,8 @@ export function ModelSettings({
     setFailure("");
     setNotice("");
     setReplacingKey(false);
-  }, [scope]);
+    clearChecks();
+  }, [scope, clearChecks]);
   useEffect(() => {
     if (!open || !editorVisible || !read.data || draft) return;
     const settings = read.data.data;
@@ -150,35 +217,150 @@ export function ModelSettings({
     setFailure("");
     setNotice("");
     setReplacingKey(false);
+    clearChecks();
   };
   const patch = (next: Partial<Draft>) => {
     setDraft((current) => (current ? { ...current, ...next } : current));
     setNotice("");
+    setFailure("");
+    if (
+      "baseUrl" in next ||
+      "provider" in next ||
+      "apiKey" in next ||
+      "removeApiKey" in next
+    ) {
+      clearChecks();
+    } else if ("model" in next) {
+      setChecks(({ models, modelIds }) => ({ models, modelIds }));
+      setCheckFailure("");
+    }
+  };
+
+  const probe = async (check: ModelProbeCheck) => {
+    const isCurrent = captureCurrent();
+    if (
+      !draft ||
+      !customSupported ||
+      controlsBusy ||
+      activeProbe.current ||
+      !isCurrent()
+    )
+      return;
+    const body: RequestFor<"probePersonalModel">["body"] = {
+      check,
+      provider: draft.provider,
+      ...(draft.provider === "custom" ? { baseUrl: draft.baseUrl.trim() } : {}),
+      ...(check !== "models" && draft.model.trim()
+        ? { model: draft.model.trim() }
+        : {}),
+      ...(draft.apiKey
+        ? { apiKey: draft.apiKey }
+        : hasSavedKey && draft.id && !draft.removeApiKey
+        ? { configurationId: draft.id, expectedVersion: draft.version }
+        : {}),
+    };
+    setCheckFailure("");
+    if (draft.provider === "custom" && !enteredBaseUrl(draft.baseUrl)) {
+      setCheckFailure("请填写公开的 HTTPS 接口地址，例如 https://api.example.com/v1。");
+      return;
+    }
+    if (check !== "models" && !body.model) {
+      setCheckFailure("请先填写模型 ID，或从服务返回的模型列表中选择。");
+      return;
+    }
+    if (
+      (!body.apiKey && !body.configurationId) ||
+      (body.apiKey && !validKey(body.apiKey))
+    ) {
+      setCheckFailure("请填写此接口地址对应的完整 API Key。");
+      return;
+    }
+    if (!PersonalModelProbeInput.safeParse(body).success) {
+      setCheckFailure("请核对服务商提供的模型 ID。");
+      return;
+    }
+    const controller = new AbortController();
+    activeProbe.current = controller;
+    setChecking(check);
+    const currentProbe = () => isCurrent() && activeProbe.current === controller;
+    try {
+      const result = (
+        await researchApi("probePersonalModel", {
+          body,
+          signal: controller.signal,
+          idempotencyKey: crypto.randomUUID(),
+        })
+      ).data;
+      if (!currentProbe()) return;
+      setChecks((previous) => ({
+        ...previous,
+        ...(check === "models"
+          ? { models: result.models, modelIds: result.modelIds }
+          : { connection: result.connection }),
+        ...(check === "capabilities"
+          ? { capabilities: result.capabilities, persisted: result.persisted }
+          : {}),
+      }));
+      if (result.persisted) await read.refresh();
+    } catch (error) {
+      if (currentProbe())
+        setCheckFailure(
+          error instanceof ResearchApiError && error.status === 404
+            ? "检测入口暂不可用，请刷新模型设置或联系管理员更新服务。"
+            : error instanceof Error
+            ? error.message
+            : "检测未完成，请重试。",
+        );
+    } finally {
+      if (currentProbe()) {
+        activeProbe.current = undefined;
+        setChecking(undefined);
+      }
+    }
   };
 
   const save = async () => {
     const isCurrent = captureCurrent();
-    if (!draft || busy || !isCurrent()) return;
+    if (!draft || controlsBusy || !isCurrent()) return;
     const submitted = draft;
     const body: RequestFor<"createPersonalModel">["body"] = {
       name: submitted.name.trim(),
       provider: submitted.provider,
       model: submitted.model.trim(),
       enabled: submitted.enabled,
+      ...(submitted.provider === "custom" ? { baseUrl: submitted.baseUrl.trim() } : {}),
       ...(submitted.apiKey ? { apiKey: submitted.apiKey } : {}),
       ...(submitted.removeApiKey ? { removeApiKey: true } : {}),
     };
-    if (body.apiKey && !/^[\x21-\x7e]{8,512}$/.test(body.apiKey)) {
+    if (body.apiKey && !validKey(body.apiKey)) {
       setFailure("请输入完整的新 API Key（8–512 个字符），不能提交脱敏预览或空白。");
       return;
     }
-    if (!PersonalModelInput.safeParse(body).success) {
+    const validated = PersonalModelInput.safeParse(body);
+    if (!validated.success) {
       setFailure(
         !body.name
           ? "请填写配置名称。"
-          : body.apiKey && (body.apiKey.length < 8 || body.apiKey.length > 512)
-          ? "API Key 需为 8–512 个字符。"
+          : submitted.provider === "custom" && !enteredBaseUrl(submitted.baseUrl)
+          ? "请填写公开的 HTTPS 接口地址，例如 https://api.example.com/v1。"
+          : submitted.provider === "custom"
+          ? "请填写服务商提供的有效模型 ID。"
           : "请填写有效模型名称；豆包请使用你的模型接入点 ID。DeepSeek 请选择列表中的模型。",
+      );
+      return;
+    }
+    if (submitted.provider === "custom" && !enteredBaseUrl(submitted.baseUrl)) {
+      setFailure("请填写公开的 HTTPS 接口地址，例如 https://api.example.com/v1。");
+      return;
+    }
+    if (
+      submitted.hasApiKey &&
+      !sameEndpoint &&
+      !submitted.apiKey &&
+      !submitted.removeApiKey
+    ) {
+      setFailure(
+        "接口地址已变更，请填写新地址对应的 API Key，或移除已保存的密钥并停用。",
       );
       return;
     }
@@ -186,11 +368,12 @@ export function ModelSettings({
       submitted.defaultWanted &&
       (!submitted.enabled ||
         submitted.removeApiKey ||
-        !(submitted.apiKey || submitted.hasApiKey))
+        !(submitted.apiKey || hasSavedKey))
     ) {
       setFailure("默认模型需要启用并保存 API Key。");
       return;
     }
+    setEditing(true);
     setBusy(true);
     setFailure("");
     setNotice("");
@@ -207,6 +390,7 @@ export function ModelSettings({
       if (!isCurrent()) return;
       setDraft(editDraft(saved, submitted.defaultWanted));
       setReplacingKey(false);
+      clearChecks();
       const settings = (await researchApi("personalModels")).data;
       if (!isCurrent()) return;
       if (
@@ -236,7 +420,7 @@ export function ModelSettings({
     }
   };
   const remove = () => {
-    if (!draft?.id || busy) return;
+    if (!draft?.id || controlsBusy) return;
     const isCurrent = captureCurrent();
     const id = draft.id,
       version = draft.version!;
@@ -261,6 +445,7 @@ export function ModelSettings({
             result.data.configurations.find((c) => c.isDefault) ||
             result.data.configurations[0];
           setDraft(first ? editDraft(first) : newDraft(true));
+          clearChecks();
           setNotice("配置已删除。");
           await read.refresh();
         } catch (error) {
@@ -273,7 +458,6 @@ export function ModelSettings({
       },
     });
   };
-  const selected = configs.find((c) => c.id === draft?.id);
   const defaultConfig = configs.find(
     (c) => c.id === read.data?.data.defaultConfigurationId,
   );
@@ -281,7 +465,7 @@ export function ModelSettings({
     (signal) =>
       researchApi("personalModelKeyPreview", { params: { id: selected!.id }, signal }),
     `model-key-preview:${selected?.id}:${selected?.version}`,
-    open && !!actorId && !!selected?.hasApiKey,
+    open && !!actorId && hasSavedKey,
   );
   const preview = keyPreview.data?.data;
   const checkingPreview = keyPreview.loading || selected?.version !== draft?.version;
@@ -301,7 +485,16 @@ export function ModelSettings({
     setReplacingKey(false);
     setFailure("");
     setNotice("");
+    clearChecks();
   };
+  const savedCapabilities =
+    hasSavedKey &&
+    draft?.version === selected?.version &&
+    draft?.model.trim() === selected?.model &&
+    !draft?.apiKey &&
+    !draft?.removeApiKey
+      ? selected?.capabilities
+      : undefined;
   const editor = editorVisible && (
     <>
       <div className="model-settings-layout">
@@ -313,7 +506,7 @@ export function ModelSettings({
                 key={config.id}
                 className="model-config-row"
                 aria-pressed={draft?.id === config.id}
-                disabled={busy}
+                disabled={controlsBusy}
                 onClick={() => select(editDraft(config))}
               >
                 <ApiOutlined style={{ fontSize: 22 }} rev={undefined} />
@@ -322,7 +515,7 @@ export function ModelSettings({
                   <small>
                     {providers[config.provider].name}
                     {" · "}
-                    {modelLabel(config.model)}
+                    {modelLabel(config.provider, config.model)}
                     {config.isDefault ? " · 默认" : !config.enabled ? " · 已停用" : ""}
                   </small>
                 </span>
@@ -332,7 +525,7 @@ export function ModelSettings({
           <Button
             className="model-add"
             icon={<PlusOutlined rev={undefined} />}
-            disabled={busy || configs.length >= 20 || !read.data}
+            disabled={controlsBusy || configs.length >= 20 || !read.data}
             onClick={() => select(newDraft(configs.length === 0))}
           >
             添加模型
@@ -350,21 +543,54 @@ export function ModelSettings({
                   <Select
                     aria-label="模型服务"
                     value={draft.provider}
-                    disabled={busy || !!draft.id}
+                    disabled={controlsBusy || !!draft.id}
                     onChange={(provider: Provider) =>
-                      patch({ provider, model: providers[provider].model })
+                      patch({
+                        provider,
+                        model: providers[provider].model,
+                        baseUrl: "",
+                        apiKey: "",
+                      })
                     }
                     options={Object.entries(providers).map(([value, provider]) => ({
                       value,
                       label: provider.name,
+                      disabled: value === "custom" && !customSupported,
                     }))}
                   />
                   {draft.id && (
-                    <p className="model-key-help">
+                    <small className="model-key-help">
                       使用另一个服务商时，请添加配置并填写其 API Key。
-                    </p>
+                    </small>
+                  )}
+                  {!customSupported && !draft.id && (
+                    <small className="model-key-help">
+                      当前后台版本暂不支持自定义接口和模型检测。
+                    </small>
                   )}
                 </label>
+                {draft.provider === "custom" && (
+                  <label>
+                    HTTPS 接口地址
+                    <Input
+                      aria-label="HTTPS 接口地址"
+                      value={draft.baseUrl}
+                      placeholder="https://api.example.com/v1"
+                      maxLength={512}
+                      disabled={controlsBusy}
+                      autoComplete="off"
+                      spellCheck={false}
+                      onChange={(event) => {
+                        patch({ baseUrl: event.target.value, apiKey: "" });
+                        setReplacingKey(false);
+                      }}
+                    />
+                    <small className="model-key-help">
+                      使用服务商提供的 OpenAI
+                      兼容基础地址。启用为默认模型后，请求会发往此服务。
+                    </small>
+                  </label>
+                )}
                 <div className="model-form-two">
                   <label>
                     配置名称
@@ -373,56 +599,69 @@ export function ModelSettings({
                       value={draft.name}
                       placeholder="例如：科研日常"
                       maxLength={200}
-                      disabled={busy}
+                      disabled={controlsBusy}
                       onChange={(event) => patch({ name: event.target.value })}
                     />
                   </label>
                   <label>
-                    模型
+                    {draft.provider === "custom" ? "模型 ID" : "模型"}
                     {draft.provider === "deepseek" ? (
                       <Select
                         aria-label="模型"
                         value={draft.model}
-                        disabled={busy}
+                        disabled={controlsBusy}
                         onChange={(model) => patch({ model })}
-                        options={[
-                          { value: "deepseek-flash", label: "DeepSeek Flash" },
-                          { value: "deepseek-v4-pro", label: "DeepSeek V4 Pro" },
-                        ]}
+                        options={personalModelProviderPresets.deepseek.models.map(
+                          (value) => ({
+                            value,
+                            label: modelLabel("deepseek", value),
+                          }),
+                        )}
                       />
                     ) : (
-                      <Input
-                        aria-label="模型"
+                      <AutoComplete
+                        aria-label={draft.provider === "custom" ? "模型 ID" : "模型"}
                         value={draft.model}
+                        options={(checks.modelIds ?? []).map((id) => ({ value: id }))}
+                        filterOption={(query, option) =>
+                          !!option?.value.toLowerCase().includes(query.toLowerCase())
+                        }
                         placeholder={
                           draft.provider === "qwen"
                             ? "例如：qwen-plus"
+                            : draft.provider === "custom"
+                            ? "例如：vendor/model-name"
                             : "请输入 ep- 开头的模型接入点 ID"
                         }
-                        disabled={busy}
-                        maxLength={128}
-                        onChange={(event) => patch({ model: event.target.value })}
+                        disabled={controlsBusy}
+                        allowClear
+                        onChange={(model) => patch({ model: (model ?? "").slice(0, 128) })}
                       />
                     )}
                   </label>
                 </div>
-                <SettingsDisclosure className="model-api-details" label="查看接口地址">
-                  <Input
-                    aria-label="接口地址"
-                    value={
-                      selected?.provider === draft.provider
-                        ? selected.baseUrl
-                        : providers[draft.provider].baseUrl
-                    }
-                    readOnly
-                    title="官方服务的固定接口地址"
-                  />
-                </SettingsDisclosure>
+                {draft.provider !== "custom" && (
+                  <SettingsDisclosure
+                    className="model-api-details"
+                    label="查看接口地址"
+                  >
+                    <Input
+                      aria-label="接口地址"
+                      value={
+                        selected?.provider === draft.provider
+                          ? selected.baseUrl
+                          : personalModelProviderPresets[draft.provider].baseUrl
+                      }
+                      readOnly
+                      title="官方服务的固定接口地址"
+                    />
+                  </SettingsDisclosure>
+                )}
                 <div>
                   <label>
                     API Key
                     <div className="model-key-line">
-                      {draft.hasApiKey && !replacingKey ? (
+                      {hasSavedKey && !replacingKey ? (
                         <>
                           <Input
                             aria-label="已保存的 API Key"
@@ -437,7 +676,7 @@ export function ModelSettings({
                             }
                           />
                           <Button
-                            disabled={busy || draft.removeApiKey}
+                            disabled={controlsBusy || draft.removeApiKey}
                             onClick={() => setReplacingKey(true)}
                           >
                             更换
@@ -447,11 +686,9 @@ export function ModelSettings({
                         <Input.Password
                           aria-label="模型 API Key"
                           value={draft.apiKey}
-                          disabled={busy}
+                          disabled={controlsBusy || draft.removeApiKey}
                           placeholder={
-                            draft.hasApiKey
-                              ? "输入完整的新 API Key"
-                              : "输入你的 API Key"
+                            hasSavedKey ? "输入完整的新 API Key" : "输入你的 API Key"
                           }
                           autoComplete="off"
                           onChange={(event) =>
@@ -464,7 +701,7 @@ export function ModelSettings({
                       )}
                       {replacingKey && (
                         <Button
-                          disabled={busy}
+                          disabled={controlsBusy}
                           onClick={() => {
                             patch({ apiKey: "" });
                             setReplacingKey(false);
@@ -473,7 +710,7 @@ export function ModelSettings({
                           取消更换
                         </Button>
                       )}
-                      {draft.hasApiKey && !draft.removeApiKey && (
+                      {hasSavedKey && !draft.removeApiKey && (
                         <span className="model-key-status">
                           <CheckCircleOutlined rev={undefined} />{" "}
                           {draft.apiKey ? "新 Key 待保存" : "已保存"}
@@ -482,7 +719,9 @@ export function ModelSettings({
                     </div>
                   </label>
                   <p className="model-key-help">
-                    {draft.hasApiKey
+                    {draft.hasApiKey && !hasSavedKey
+                      ? "接口地址已变更，请填写此地址对应的 API Key。"
+                      : hasSavedKey
                       ? replacingKey
                         ? "填写完整的新 Key 后保存；留空会保留原密钥。"
                         : checkingPreview
@@ -495,7 +734,7 @@ export function ModelSettings({
                   {draft.hasApiKey && (
                     <Checkbox
                       checked={draft.removeApiKey}
-                      disabled={busy}
+                      disabled={controlsBusy}
                       onChange={(event) =>
                         patch({
                           removeApiKey: event.target.checked,
@@ -509,13 +748,24 @@ export function ModelSettings({
                     </Checkbox>
                   )}
                 </div>
+                {customSupported && (
+                  <ModelChecks
+                    result={checks}
+                    savedCapabilities={savedCapabilities}
+                    checking={checking}
+                    disabled={controlsBusy || !read.data?.data.platformEnabled}
+                    error={checkFailure}
+                    fixedModels={draft.provider === "deepseek"}
+                    onCheck={(check) => void probe(check)}
+                  />
+                )}
               </div>
               <div className="model-default">
                 <label className="model-toggle-label">
                   <Switch
                     aria-label="默认用于日常 Agent 聊天"
                     checked={draft.defaultWanted}
-                    disabled={busy || !draft.enabled || draft.removeApiKey}
+                    disabled={controlsBusy || !draft.enabled || draft.removeApiKey}
                     onChange={(defaultWanted) => patch({ defaultWanted })}
                   />
                   用于日常 Agent 聊天
@@ -523,7 +773,7 @@ export function ModelSettings({
                 <Checkbox
                   className="mt-3"
                   checked={draft.enabled}
-                  disabled={busy || draft.removeApiKey}
+                  disabled={controlsBusy || draft.removeApiKey}
                   onChange={(event) =>
                     patch({
                       enabled: event.target.checked,
@@ -562,7 +812,7 @@ export function ModelSettings({
           type="text"
           danger
           icon={<DeleteOutlined rev={undefined} />}
-          disabled={!draft?.id || busy}
+          disabled={!draft?.id || controlsBusy}
           onClick={remove}
         >
           删除配置
@@ -574,7 +824,7 @@ export function ModelSettings({
           <Button
             type="primary"
             loading={busy}
-            disabled={!draft || !read.data}
+            disabled={!draft || !read.data || !!checking}
             onClick={() => void save()}
           >
             保存
@@ -600,7 +850,7 @@ export function ModelSettings({
           <div>
             <strong>
               {defaultConfig
-                ? modelLabel(defaultConfig.model)
+                ? modelLabel(defaultConfig.provider, defaultConfig.model)
                 : read.data.data.source === "legacy_lab"
                 ? "沿用课题组模型"
                 : "尚未选择默认模型"}

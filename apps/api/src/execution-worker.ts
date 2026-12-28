@@ -24,8 +24,11 @@ import { defaultAgentRole, canonicalAgentRole } from './agent-roles.js'
 import { PlanningModelReply, PlanningConversationReply, parsePlanningOutput, parsePlanningConversation, planningOutputDiagnostic } from './planning-output.js'
 import { ChatService } from './chat.js'
 import { planningColleagueReader } from './planning-colleague.js'
+import type { ModelInput } from '@research-agent-platform/harness-runtime'
+import { modelRoute } from './model-route.js'
+import { parseModelJson } from './model-json.js'
 
-export interface ModelInput {provider?:'deepseek'|'qwen'|'doubao';system:string;prompt:string;model:string;maxTokens:number;timeoutMs:number;reasoningEffort?:'off';ownerReadSchema?:Record<string,unknown>}
+export type { ModelInput } from '@research-agent-platform/harness-runtime'
 export interface ModelResult {text:string;failure:string|null;inputTokens:number|null;outputTokens:number|null;elapsedMs:number;finishReason?:string;ownerReadOutcome?:{status:'answered'|'incomplete',reads:number,reason?:string}}
 export type ModelCall=(input:ModelInput,signal:AbortSignal,credential:{apiKey:string},onTextDelta?:(text:string)=>void)=>Promise<ModelResult>
 const encode=JSON.stringify
@@ -163,7 +166,7 @@ export class ExecutionWorker {
         if(attempt>3)throw new Error('ATTEMPT_LIMIT')
         const elapsed=spent.reduce((n,r)=>n+(r?.elapsedMs??0),0),remainingMs=budget.maxSeconds*1000-elapsed
         if(remainingMs<=0)throw new Error('TIME_BUDGET_EXCEEDED')
-        input={system,prompt:text,model:row.kind==='capability'?(doc as Run).model:planningModel!.model,...(planningModel?{provider:planningModel.provider}:{}),maxTokens:Math.min(4096,remaining),timeoutMs:Math.min(120000,remainingMs)}
+        input={system,prompt:text,model:row.kind==='capability'?(doc as Run).model:planningModel!.model,...(planningModel?modelRoute(planningModel):{}),maxTokens:Math.min(4096,remaining),timeoutMs:Math.min(120000,remainingMs)}
         // Keep the decrypted key in this coordinator only; request_json and execution_attempts never contain it.
         credential={apiKey}
       }catch(error){doc.status='failed';doc.failure=error instanceof Error && /^[A-Z_]+$/.test(error.message)?error.message:'PRECONDITION_FAILED';service.save(String(row.id),doc);return null}
@@ -213,7 +216,7 @@ export class ExecutionWorker {
         if(usage.inputTokens!==null&&usage.outputTokens!==null&&usage.inputTokens+usage.outputTokens>budget.maxTokens)throw new Error('BUDGET_EXCEEDED')
         if(usage.elapsedMs>budget.maxSeconds*1000)throw new Error('TIME_BUDGET_EXCEEDED')
         if(job.kind==='capability'){
-          const parsed=JSON.parse(result.text.replace(/^```(?:json)?\s*/, '').replace(/\s*```$/, '')) as unknown
+          const parsed=parseModelJson(result.text)
           const r=RunRecord.parse(doc);service.dispatchValid(r);r.candidate=validateChecklist(parsed,r.methodTrial?new ReuseService(service.c).trialTexts(r.methodVersion!):[...service.readTexts(r.inputs),...new ReuseService(service.c).texts(r.conclusionRefs??[])]);r.status='succeeded';r.endedAt=instant();r.usageDetail=usage;r.usage={inputTokens:usage.inputTokens,outputTokens:usage.outputTokens,elapsedMs:usage.elapsedMs};service.save(r.id,r);service.c.event(service.c.task(r.taskId),'execution_updated','Candidate ready; not submitted or accepted.')
         }else{
           const p=PlanningRequest.parse(doc),request=service.planningAccess(row)

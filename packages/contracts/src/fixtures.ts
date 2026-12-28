@@ -86,6 +86,7 @@ function sample(s: JsonShape, key = ''): unknown {
   if (key === 'revision' && s.pattern?.includes('{40}')) return 'a'.repeat(40)
   if (key === 'reviewedAt') return '2026-09-21'
   if (key === 'serviceOrigin') return 'https://agent.synthetic.invalid'
+  if (key === 'baseUrl') return 'https://api.deepseek.com/anthropic'
   if (key === 'model') return 'deepseek-flash'
   if (key === 'timezone') return 'Asia/Shanghai'
   if (s.format === 'date') return '2026-09-21'
@@ -128,6 +129,19 @@ export const endpointExamples = Object.fromEntries(Object.entries(routes).map(([
     priorityResponse.data = name === 'personalPriorities' ? [priority] : priority
   }
   if (name === 'refreshPersonalPriorities') (response as {data:unknown}).data = {status:'current', remaining:0}
+  if (name === 'probePersonalModel') {
+    const probeRequest = request as { body: unknown }
+    const probeResponse = response as { data: unknown }
+    probeRequest.body = {
+      provider: 'custom', baseUrl: 'https://models.synthetic.invalid/v1', model: 'synthetic/probe-model',
+      apiKey: 'synthetic-probe-key', check: 'connection',
+    }
+    const unchecked = { status: 'unknown', reason: 'not_checked' }
+    probeResponse.data = {
+      connection: { status: 'supported' }, models: unchecked, modelIds: [],
+      capabilities: { streaming: unchecked, structuredOutput: unchecked, tools: unchecked }, persisted: false,
+    }
+  }
   if (name.endsWith('ScopedMemory')) (response as { data: unknown }).data = {
     current: `# 当前记忆\n\n## ${memoryEntry.title}\n\n${memoryEntry.text}\n`,
     log: `# 记忆记录\n\n- ${at} 新增：${memoryEntry.title}\n`,

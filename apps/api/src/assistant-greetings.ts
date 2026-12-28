@@ -14,6 +14,7 @@ import { personalModelKey, personalModelRuntime } from './personal-models.js'
 import { preferenceSourceCurrent, preferenceTopicKey, readPersonalPreferences } from './personal-preferences.js'
 import { localInstant, parts } from './personal-time.js'
 import { waitForWorkerDatabase } from './worker-database.js'
+import { directModelReasoning, modelRoute } from './model-route.js'
 
 const defaultTimeZone = 'Asia/Shanghai'
 const hour = 3_600_000
@@ -426,8 +427,8 @@ export class AssistantGreetingWorker {
     return {
       memberId: chat.c.actor.id, claimedAt: iso(at), policyVersion: policy.settings.version, timeZone: policy.timeZone,
       assistantId: assistant.id, profileVersion: assistant.profile.version, modelFingerprint: runtime.fingerprint, addressPreference, apiKey,
-      input: { provider: runtime.provider, model: runtime.model, maxTokens, timeoutMs: this.modelTimeoutMs,
-        ...(runtime.provider === 'deepseek' ? { reasoningEffort: 'off' as const } : {}), system,
+      input: { ...modelRoute(runtime), model: runtime.model, maxTokens, timeoutMs: this.modelTimeoutMs,
+        ...directModelReasoning(runtime.provider), system,
         prompt: JSON.stringify({ ...prompt, ...(addressPreference ? { userAddressPreference: addressPreference.content } : {}) }),
       },
     }

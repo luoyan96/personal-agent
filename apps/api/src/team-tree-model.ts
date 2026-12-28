@@ -11,6 +11,8 @@ import { ApiError, fail } from './errors.js'
 import { callHarness, type ModelCall } from './execution-worker.js'
 import { personalModelKey } from './personal-models.js'
 import { planningModelRuntime } from './planning-model.js'
+import { directModelReasoning, modelRoute } from './model-route.js'
+import { parseModelJson } from './model-json.js'
 import { makeTeamTreePreview, teamTreeContext, teamTreePreviewVisible, teamTreeSystem } from './team-tree-proposal.js'
 
 const command = 'previewTeamTaskTree'
@@ -61,11 +63,11 @@ export async function previewTeamTree(db: DatabaseSync, config: Config, input: R
   const update = (value: unknown, status: number) => db.prepare('UPDATE idempotency_results SET response_json=?,http_status=? WHERE actor_id=? AND command=? AND resource_id=? AND key=? AND http_status=202')
     .run(JSON.stringify(value), status, actorId, command, labId, key)
   try {
-    const result = await call({ provider: runtime.provider, model: runtime.model, system: teamTreeSystem, prompt, maxTokens, timeoutMs, reasoningEffort: 'off' }, signal, credential)
+    const result = await call({ ...modelRoute(runtime), model: runtime.model, system: teamTreeSystem, prompt, maxTokens, timeoutMs, ...directModelReasoning(runtime.provider) }, signal, credential)
     if (signal.aborted || result.failure || result.elapsedMs > timeoutMs || (result.outputTokens ?? 0) > maxTokens ||
         (result.inputTokens ?? 0) + (result.outputTokens ?? 0) > budgetMaxTokens) fail('MODEL_UNAVAILABLE')
     let parsed: unknown
-    try { parsed = JSON.parse(result.text) } catch { fail('VALIDATION_ERROR') }
+    try { parsed = parseModelJson(result.text) } catch { fail('VALIDATION_ERROR') }
     const clarification = z.strictObject({ kind: z.literal('clarify'), question: z.string().trim().min(1).max(500) }).safeParse(parsed)
     if (clarification.success) fail('INVALID_STATE')
     const plan = TeamTreePlan.safeParse(parsed)

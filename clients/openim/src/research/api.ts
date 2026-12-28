@@ -1,4 +1,9 @@
-import { ErrorResponse, routes } from "@research-agent-platform/contracts";
+import {
+  ErrorResponse,
+  personalModelCapabilityHeader,
+  personalModelCapabilityVersion,
+  routes,
+} from "@research-agent-platform/contracts";
 import { observeServiceVersion, scopedMemoryHeader } from "./service-version";
 import type {
   RequestFor,
@@ -26,6 +31,8 @@ let transcriptSync = false;
 export const supportsTaskHandoffs = () => taskHandoffs;
 export const supportsTranscriptSync = () => transcriptSync;
 const slots = new Map<string, string>();
+let customPersonalModels = false;
+export const supportsCustomPersonalModels = () => customPersonalModels;
 // Requests belong to the login that started them, including session/CSRF
 // preparation. A transport may still finish after abort, so the signal checks
 // below also fence late headers and bodies before touching shared state.
@@ -79,6 +86,7 @@ async function requestResearchApi<K extends RouteName>(
 ): Promise<ResponseFor<K>> {
   assertRequestActive(options.signal);
   const route = routes[name];
+  const personalModelRoute = route.path.startsWith("/api/v1/me/model-configurations");
   let path: string = route.path;
   for (const [key, value] of Object.entries(options.params ?? {}))
     path = path.replace(`{${key}}`, encodeURIComponent(String(value)));
@@ -114,6 +122,7 @@ async function requestResearchApi<K extends RouteName>(
   headers['X-AcceptCat-Personal-Todo-Editing'] = 'todo-v2';
   headers['X-AcceptCat-Task-Progress'] = 'progress-v1';
   headers['X-AcceptCat-Team-Tree'] = 'preview-v1';
+  if (personalModelRoute) headers[personalModelCapabilityHeader] = personalModelCapabilityVersion;
   if (name === "chatTurnProgress") headers["X-AcceptCat-Agent-Progress"] = "activity-v1";
   if (name === "chatTurn" || name === "chatTurnLive" || name === "chatTranscriptSync") {
     headers["X-AcceptCat-Chat-Budget"] = "reason-v1";
@@ -128,10 +137,17 @@ async function requestResearchApi<K extends RouteName>(
   if (route.method !== "GET") headers["Content-Type"] = "application/json";
   if (csrfToken && route.method !== "GET" && route.access === "session")
     headers["X-CSRF-Token"] = csrfToken;
-  const intent = JSON.stringify([name, options.params, options.query, body]);
+  let intent: string | undefined;
   if (route.idempotent && route.method !== "GET") {
     if (options.idempotencyKey) headers["Idempotency-Key"] = options.idempotencyKey;
     else {
+      intent = JSON.stringify([name, options.params, options.query, body]);
+      if (personalModelRoute && body && "apiKey" in body && body.apiKey) {
+        // Keep retries bound to the same write without retaining credentials in slots.
+        const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(intent));
+        intent = Array.from(new Uint8Array(digest)).join(",");
+        assertRequestActive(options.signal);
+      }
       if (!slots.has(intent)) slots.set(intent, crypto.randomUUID());
       headers["Idempotency-Key"] = slots.get(intent)!;
     }
@@ -203,6 +219,9 @@ async function requestResearchApi<K extends RouteName>(
       "服务响应不符合要求，请刷新或重试原请求。",
     );
   const result = parsedResult.data as ResponseFor<K>;
+  if (name === "personalModels")
+    customPersonalModels =
+      response.headers?.get?.(personalModelCapabilityHeader) === personalModelCapabilityVersion;
   // A successful validated API response already proves its service version;
   // opening a task must not wait for an unrelated readiness probe as well.
   const serviceVersion = response.headers?.get?.("X-Contract-Version");
@@ -214,7 +233,7 @@ async function requestResearchApi<K extends RouteName>(
     csrfToken = (result as ResponseFor<"session">).data.csrfToken;
     actorVerified = true;
   }
-  if (route.method !== "GET") slots.delete(intent);
+  if (intent) slots.delete(intent);
   return result;
 }
 
@@ -279,6 +298,7 @@ export function clearResearchSession() {
 function resetResearchSession(except?: AbortController) {
   taskHandoffs = false;
   transcriptSync = false;
+  customPersonalModels = false;
   csrfToken = "";
   slots.clear();
   actorVerified = false;

@@ -1,6 +1,6 @@
 import { PERSONAL_ASSISTANT_PROMPTS } from './generated/personal-assistant-prompts.js'
 import { z } from 'zod'
-import type { ModelInput } from './execution-worker.js'
+import type { ModelRoute } from './model-route.js'
 import { OwnerReadRequest, ownerReadCatalog } from './owner-chat-reads.js'
 
 // Derive the per-operation allowed properties, required fields and limits from
@@ -21,11 +21,11 @@ const fallback = [PERSONAL_ASSISTANT_PROMPTS.readFallback, ownerReadCatalog].joi
 
 const final = [PERSONAL_ASSISTANT_PROMPTS.readFinal, answerGuidance, PERSONAL_ASSISTANT_PROMPTS.readFinalEvidence].join('\n')
 
-export function usesNativeOwnerRead(input: Pick<ModelInput, 'provider'>) {
-  return !input.provider || input.provider === 'deepseek'
+export function usesNativeOwnerRead(input: ModelRoute) {
+  return !input.provider || input.provider === 'deepseek' || input.nativeTools === true
 }
 
-export function ownerReadProtocol(input: Pick<ModelInput, 'provider'>, forceAnswer = false) {
+export function ownerReadProtocol(input: ModelRoute, forceAnswer = false) {
   return forceAnswer ? final : common + '\n' + (usesNativeOwnerRead(input) ? native : fallback)
 }
 
@@ -34,7 +34,7 @@ export function ownerReadProtocol(input: Pick<ModelInput, 'provider'>, forceAnsw
 // and provider framing as part of the same conservative input bound.
 export const ownerReadSchemaOverhead = Buffer.byteLength(JSON.stringify(ownerReadSchema), 'utf8') + 256
 
-export function ownerReadProtocolOverhead(initial: Pick<ModelInput, 'provider'> = {}) {
+export function ownerReadProtocolOverhead(initial: ModelRoute = {}) {
   return Buffer.byteLength('\n' + ownerReadProtocol(initial), 'utf8') + (usesNativeOwnerRead(initial) ? ownerReadSchemaOverhead : 0)
 }
 

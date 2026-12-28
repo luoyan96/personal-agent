@@ -18,6 +18,21 @@ function run(call:ModelCall,maxTokens=16000,signal=new AbortController().signal,
 }
 
 describe('bounded owner read protocol',()=>{
+ it.each([true, false])('uses the saved native tool capability for custom reads (%s)', async nativeTools => {
+  const route = {...initial,provider:'custom' as const,baseUrl:'https://provider.example/v1',nativeTools}
+  const read = vi.fn((request:OwnerReadRequest):OwnerReadResult=>({request,data:{state:'available',records:[]},sources:[],fingerprint:hash('synthetic')}))
+  const call = vi.fn<ModelCall>()
+    .mockResolvedValueOnce({...output(nativeTools ? request('') : ['```json',request(''),'```'].join('\n')),finishReason:nativeTools?'tool-calls':'stop'})
+    .mockResolvedValueOnce(output('未找到待办。'))
+  const result = await runOwnerReadLoop({initial:route,budget:{maxTokens:16000,maxSeconds:90},call,signal:new AbortController().signal,
+    credential:{apiKey:'synthetic'},authorize:()=>{},read,activity:()=>{}})
+  expect(result).toMatchObject({failure:null,text:'未找到待办。',ownerReadOutcome:{status:'answered',reads:1}})
+  const first = call.mock.calls[0]![0]
+  expect(first).toMatchObject({provider:'custom',baseUrl:route.baseUrl})
+  expect(first.reasoningEffort).toBeUndefined()
+  expect(Boolean(first.ownerReadSchema)).toBe(nativeTools)
+  expect(read).toHaveBeenCalledExactlyOnceWith({kind:'search_tasks',query:''},'tasks')
+ })
  it.each(['上次定的标题是啥','昨天我们聊了啥','我的计划到哪一步了','查一下我的待办','Which tasks are pending?'])('recognizes natural recall and status questions: %s',text=>expect(wantsOwnerRead(text)).toBe(true))
  it.each(['你好','这组数据能说明因果吗？','你能读我所有记忆吗？','帮我记下这个待办'])('keeps other conversation routes eligible for their existing handlers: %s',text=>expect(wantsOwnerRead(text)).toBe(false))
  it.each(['查一下我的待办','我还有几条待办？','列出待验收事项','Which tasks are pending?','我目前有什么需要执行的任务','我目前有什么需要执行的个人任务'])('recognizes requests needing actual task data: %s',text=>expect(wantsOwnerTaskRead(text)).toBe(true))
@@ -136,10 +151,12 @@ describe('bounded owner read protocol',()=>{
   expect(call).toHaveBeenCalledTimes(2)
  })
  it.each([
-  {indexes:'[0]',text:'核对封面色样仍待执行。',failure:null},
-  {indexes:'[]',text:'在已查阅的任务中没有找到对应的事项。',failure:null},
-  {indexes:'[3]',text:'',failure:'OWNER_READ_INCOMPLETE'},
- ])('screens specific matches through a bounded selection call ($indexes)',async ({indexes,text,failure})=>{
+  {provider:undefined,indexes:'[0]',text:'核对封面色样仍待执行。',failure:null},
+  {provider:undefined,indexes:'[]',text:'在已查阅的任务中没有找到对应的事项。',failure:null},
+  {provider:undefined,indexes:'[3]',text:'',failure:'OWNER_READ_INCOMPLETE'},
+  ...(['qwen','doubao','custom'] as const).map(provider=>({provider,indexes:'[0]',text:'核对封面色样仍待执行。',failure:null})),
+ ])('screens specific matches through a bounded selection call ($provider, $indexes)',async ({provider,indexes,text,failure})=>{
+  const baseUrl = provider==='custom' ? 'https://provider.example/v1' : undefined
   const candidate={id:'cover',scope:'personal',title:'核对封面色样',status:'ready',myTask:true,pendingExecution:true}
   const unrelated={id:'unrelated',scope:'personal',title:'未选择的待办',status:'ready'}
   const weak={id:'weak',scope:'personal',title:'待办检查',status:'ready',match:'approximate'}
@@ -153,7 +170,9 @@ describe('bounded owner read protocol',()=>{
     expect(prompt).toEqual({currentRequest:'检查书皮配色的任务还有吗？',query:'检查书皮配色',
      candidateTitles:[[0,weak.title],[1,candidate.title],[2,unrelated.title]]})
     expect(input.ownerReadSchema).toBeUndefined()
-    expect(input.reasoningEffort).toBe('off')
+    expect(input.reasoningEffort).toBe(provider ? undefined : 'off')
+    expect(input.provider).toBe(provider)
+    expect(input.baseUrl).toBe(baseUrl)
     expect(input.maxTokens).toBe(128)
     return output(indexes==='[0]'?'[1]':indexes)
    }
@@ -169,7 +188,7 @@ describe('bounded owner read protocol',()=>{
    if(indexes==='[]')expect(reads[0].data.semanticCandidates).toEqual([])
    return output(text)
   })
-  const result=await runOwnerReadLoop({initial:{...initial,prompt:JSON.stringify({currentRequest:'检查书皮配色的任务还有吗？'})},
+  const result=await runOwnerReadLoop({initial:{...initial,provider,baseUrl,prompt:JSON.stringify({currentRequest:'检查书皮配色的任务还有吗？'})},
    budget:{maxTokens:16000,maxSeconds:90},call,signal:new AbortController().signal,
    credential:{apiKey:'synthetic'},authorize,read,activity:()=>{},taskSearchScope:'specific'})
   expect(read).toHaveBeenNthCalledWith(1,{kind:'search_tasks',query:'检查书皮配色',recall:true},'tasks')

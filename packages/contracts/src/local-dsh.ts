@@ -7,7 +7,7 @@ export const localDshPaths = {
 } as const
 export const LocalDshConfiguration = z.strictObject({
   memberId: z.string(), enabled: z.boolean(),
-  provider: z.enum(['deepseek', 'qwen', 'doubao']), model: z.string(),
+  provider: z.enum(['deepseek', 'qwen', 'doubao', 'custom']), model: z.string(),
   protocol: z.enum(['anthropic-messages', 'openai-completions']),
   fingerprint: z.string(), maxTokens: z.literal(8192),
 })

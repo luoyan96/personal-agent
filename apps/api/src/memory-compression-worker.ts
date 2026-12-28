@@ -7,6 +7,7 @@ import { callHarness, serviceFor, type ModelCall } from './execution-worker.js'
 import { compressAgent, compressionSnapshot, regroupAgentNotes, type CompressionSnapshot } from './assistant-memories.js'
 import { personalModelKey, personalModelRuntime } from './personal-models.js'
 import { waitForWorkerDatabase } from './worker-database.js'
+import { modelRoute } from './model-route.js'
 
 type Job = { id: string; owner_id: string; subject_id: string; attempts: number }
 const Groups = z.strictObject({ groups: z.array(z.strictObject({
@@ -32,7 +33,7 @@ export class MemoryCompressionWorker {
     let deadline: ReturnType<typeof setTimeout> | undefined
     let abort: (() => void) | undefined
     try {
-      const call = this.call({ provider: runtime.provider, system: compressionSystem,
+      const call = this.call({ ...modelRoute(runtime), system: compressionSystem,
         prompt: JSON.stringify(notes.map(({ id, topic, summary, type }) => ({ id, topic, summary, type }))),
         model: runtime.model, maxTokens: 800, timeoutMs: this.modelTimeoutMs,
       }, signal, { apiKey: apiKey! })

@@ -203,6 +203,56 @@ test('managed account overlay preserves user plugins and contains only a credent
   }
 });
 
+test('a custom namespaced model uses only the OpenAI loopback profile', async t => {
+  const home = mkdtempSync(path.join(tmpdir(), 'dsh-custom-profile-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const model = 'vendor/deepseek-v4-pro';
+  const metadata = runtime.exports.LocalDshConfiguration.parse({
+    memberId: 'synthetic-member', enabled: true, provider: 'custom', model,
+    protocol: 'openai-completions', fingerprint: 'custom-version', maxTokens: 8192,
+  });
+  const upstreamBodies = [];
+  const upstream = createServer((req, res) => {
+    assert.equal(req.url, '/api/v1/local-dsh/completion');
+    assert.equal(req.headers.authorization, undefined);
+    assert.equal(req.headers['x-csrf-token'], 'synthetic-csrf');
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      upstreamBodies.push(JSON.parse(Buffer.concat(chunks)));
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end('data: [DONE]\n\n');
+    });
+  });
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => upstream.close(resolve)));
+  const relay = await createDshRelay({
+    metadata, csrf: 'synthetic-csrf', valid: async () => {},
+    request: (url, method) => request({ host: '127.0.0.1', port: upstream.address().port, path: url, method }),
+  });
+  t.after(relay.close);
+  const overlay = await runtime.exports.prepareAccountProfile(home, { ...metadata, baseURL: relay.baseURL });
+  const serialized = readFileSync(overlay, 'utf8');
+  const entries = JSON.parse(serialized);
+  const profile = entries.find(entry => entry.id === 'llm-pi-ai').config.providers.acceptcat;
+  assert.equal(profile.api, 'openai-completions');
+  assert.equal(profile.baseURL, relay.baseURL + '/v1');
+  assert.equal(profile.apiKeyEnv, 'ACCEPTCAT_DSH_TOKEN');
+  assert.deepEqual(profile.models.map(entry => entry.id), [model]);
+  assert.equal(entries.some(entry => entry.id === 'llm-deepseek'), false);
+  assert.deepEqual(entries.find(entry => entry.id === 'agent-default-model').config, { provider: 'acceptcat', model });
+  assert.equal(serialized.includes(relay.secret), false);
+  const body = { model, messages: [{ role: 'user', content: 'Synthetic greeting' }], stream: true, max_tokens: 8192 };
+  const response = await fetch(profile.baseURL + '/chat/completions', {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + relay.secret, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), 'data: [DONE]\n\n');
+  assert.deepEqual(upstreamBodies, [{ fingerprint: metadata.fingerprint, protocol: metadata.protocol, request: body }]);
+});
+
 test('Anthropic relay accepts the bundled SDK beta messages route without allowing other operations or queries', async t => {
   const received = [];
   const upstream = createServer((req, res) => {

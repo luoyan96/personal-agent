@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Research Agent Platform B0 contract",
-    "version": "0.74.0"
+    "version": "0.75.0"
   },
   "paths": {
     "/api/v1/library/repository": {
@@ -74914,7 +74914,7 @@
     "/api/v1/me/model-configurations": {
       "get": {
         "operationId": "personalModels",
-        "description": "Self-only metadata; never returns secret or ciphertext. Personal configurations take precedence over legacy laboratory configuration; isolated public accounts cannot use laboratory credentials.",
+        "description": "Self-only metadata. Clients opt in to custom configurations and capability evidence with X-AcceptCat-Personal-Models: custom-v1. Personal configurations take precedence over legacy laboratory configuration; isolated public accounts cannot use laboratory credentials.",
         "x-stage": "B5b",
         "x-implemented": true,
         "security": [
@@ -74955,20 +74955,19 @@
                                 "enum": [
                                   "deepseek",
                                   "qwen",
-                                  "doubao"
+                                  "doubao",
+                                  "custom"
                                 ]
                               },
                               "model": {
                                 "type": "string",
-                                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+                                "maxLength": 128,
+                                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*(?:\\/[A-Za-z0-9][A-Za-z0-9_.:-]*)*$"
                               },
                               "baseUrl": {
                                 "type": "string",
-                                "enum": [
-                                  "https://api.deepseek.com/anthropic",
-                                  "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                                  "https://ark.cn-beijing.volces.com/api/v3"
-                                ]
+                                "maxLength": 512,
+                                "pattern": "^https:\\/\\/"
                               },
                               "enabled": {
                                 "type": "boolean"
@@ -74993,6 +74992,125 @@
                                 "type": "string",
                                 "format": "date-time",
                                 "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                              },
+                              "capabilities": {
+                                "type": "object",
+                                "properties": {
+                                  "streaming": {
+                                    "type": "object",
+                                    "properties": {
+                                      "status": {
+                                        "type": "string",
+                                        "enum": [
+                                          "supported",
+                                          "unsupported",
+                                          "unknown"
+                                        ]
+                                      },
+                                      "reason": {
+                                        "type": "string",
+                                        "enum": [
+                                          "not_checked",
+                                          "model_required",
+                                          "in_progress",
+                                          "unsafe_endpoint",
+                                          "authentication",
+                                          "rate_limited",
+                                          "provider_unavailable",
+                                          "timeout",
+                                          "network_error",
+                                          "invalid_response",
+                                          "endpoint_unsupported",
+                                          "feature_rejected"
+                                        ]
+                                      }
+                                    },
+                                    "required": [
+                                      "status"
+                                    ],
+                                    "additionalProperties": false
+                                  },
+                                  "structuredOutput": {
+                                    "type": "object",
+                                    "properties": {
+                                      "status": {
+                                        "type": "string",
+                                        "enum": [
+                                          "supported",
+                                          "unsupported",
+                                          "unknown"
+                                        ]
+                                      },
+                                      "reason": {
+                                        "type": "string",
+                                        "enum": [
+                                          "not_checked",
+                                          "model_required",
+                                          "in_progress",
+                                          "unsafe_endpoint",
+                                          "authentication",
+                                          "rate_limited",
+                                          "provider_unavailable",
+                                          "timeout",
+                                          "network_error",
+                                          "invalid_response",
+                                          "endpoint_unsupported",
+                                          "feature_rejected"
+                                        ]
+                                      }
+                                    },
+                                    "required": [
+                                      "status"
+                                    ],
+                                    "additionalProperties": false
+                                  },
+                                  "tools": {
+                                    "type": "object",
+                                    "properties": {
+                                      "status": {
+                                        "type": "string",
+                                        "enum": [
+                                          "supported",
+                                          "unsupported",
+                                          "unknown"
+                                        ]
+                                      },
+                                      "reason": {
+                                        "type": "string",
+                                        "enum": [
+                                          "not_checked",
+                                          "model_required",
+                                          "in_progress",
+                                          "unsafe_endpoint",
+                                          "authentication",
+                                          "rate_limited",
+                                          "provider_unavailable",
+                                          "timeout",
+                                          "network_error",
+                                          "invalid_response",
+                                          "endpoint_unsupported",
+                                          "feature_rejected"
+                                        ]
+                                      }
+                                    },
+                                    "required": [
+                                      "status"
+                                    ],
+                                    "additionalProperties": false
+                                  },
+                                  "checkedAt": {
+                                    "type": "string",
+                                    "format": "date-time",
+                                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                                  }
+                                },
+                                "required": [
+                                  "streaming",
+                                  "structuredOutput",
+                                  "tools",
+                                  "checkedAt"
+                                ],
+                                "additionalProperties": false
                               }
                             },
                             "required": [
@@ -75205,7 +75323,7 @@
       },
       "post": {
         "operationId": "createPersonalModel",
-        "description": "Self only, max20. The first ever created configuration becomes default only if enabled with a key; later enabling or creating requires explicit default selection. Encrypted key bound to member, provider and configuration identity; provider/model must be implemented. Key omitted means unset; no secret in receipt.",
+        "description": "Self only, max 20. The first ever created configuration becomes default only if enabled with a key; later enabling or creating requires explicit default selection. Encrypted key bound to member, provider and configuration identity, including the canonical base URL for a custom provider. Key omitted means unset.",
         "x-stage": "B5b",
         "x-implemented": true,
         "security": [
@@ -75251,20 +75369,26 @@
                     "enum": [
                       "deepseek",
                       "qwen",
-                      "doubao"
+                      "doubao",
+                      "custom"
                     ]
                   },
                   "model": {
                     "type": "string",
-                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+                    "maxLength": 128,
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*(?:\\/[A-Za-z0-9][A-Za-z0-9_.:-]*)*$"
+                  },
+                  "baseUrl": {
+                    "type": "string",
+                    "maxLength": 512,
+                    "pattern": "^https:\\/\\/"
                   },
                   "enabled": {
                     "type": "boolean"
                   },
                   "apiKey": {
                     "type": "string",
-                    "minLength": 8,
-                    "maxLength": 512
+                    "pattern": "^[\\x21-\\x7e]{8,512}$"
                   },
                   "removeApiKey": {
                     "type": "boolean"
@@ -75313,20 +75437,19 @@
                           "enum": [
                             "deepseek",
                             "qwen",
-                            "doubao"
+                            "doubao",
+                            "custom"
                           ]
                         },
                         "model": {
                           "type": "string",
-                          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+                          "maxLength": 128,
+                          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*(?:\\/[A-Za-z0-9][A-Za-z0-9_.:-]*)*$"
                         },
                         "baseUrl": {
                           "type": "string",
-                          "enum": [
-                            "https://api.deepseek.com/anthropic",
-                            "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                            "https://ark.cn-beijing.volces.com/api/v3"
-                          ]
+                          "maxLength": 512,
+                          "pattern": "^https:\\/\\/"
                         },
                         "enabled": {
                           "type": "boolean"
@@ -75351,6 +75474,125 @@
                           "type": "string",
                           "format": "date-time",
                           "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                        },
+                        "capabilities": {
+                          "type": "object",
+                          "properties": {
+                            "streaming": {
+                              "type": "object",
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "supported",
+                                    "unsupported",
+                                    "unknown"
+                                  ]
+                                },
+                                "reason": {
+                                  "type": "string",
+                                  "enum": [
+                                    "not_checked",
+                                    "model_required",
+                                    "in_progress",
+                                    "unsafe_endpoint",
+                                    "authentication",
+                                    "rate_limited",
+                                    "provider_unavailable",
+                                    "timeout",
+                                    "network_error",
+                                    "invalid_response",
+                                    "endpoint_unsupported",
+                                    "feature_rejected"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "status"
+                              ],
+                              "additionalProperties": false
+                            },
+                            "structuredOutput": {
+                              "type": "object",
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "supported",
+                                    "unsupported",
+                                    "unknown"
+                                  ]
+                                },
+                                "reason": {
+                                  "type": "string",
+                                  "enum": [
+                                    "not_checked",
+                                    "model_required",
+                                    "in_progress",
+                                    "unsafe_endpoint",
+                                    "authentication",
+                                    "rate_limited",
+                                    "provider_unavailable",
+                                    "timeout",
+                                    "network_error",
+                                    "invalid_response",
+                                    "endpoint_unsupported",
+                                    "feature_rejected"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "status"
+                              ],
+                              "additionalProperties": false
+                            },
+                            "tools": {
+                              "type": "object",
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "supported",
+                                    "unsupported",
+                                    "unknown"
+                                  ]
+                                },
+                                "reason": {
+                                  "type": "string",
+                                  "enum": [
+                                    "not_checked",
+                                    "model_required",
+                                    "in_progress",
+                                    "unsafe_endpoint",
+                                    "authentication",
+                                    "rate_limited",
+                                    "provider_unavailable",
+                                    "timeout",
+                                    "network_error",
+                                    "invalid_response",
+                                    "endpoint_unsupported",
+                                    "feature_rejected"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "status"
+                              ],
+                              "additionalProperties": false
+                            },
+                            "checkedAt": {
+                              "type": "string",
+                              "format": "date-time",
+                              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                            }
+                          },
+                          "required": [
+                            "streaming",
+                            "structuredOutput",
+                            "tools",
+                            "checkedAt"
+                          ],
+                          "additionalProperties": false
                         }
                       },
                       "required": [
@@ -75528,7 +75770,7 @@
     "/api/v1/me/model-configurations/{id}": {
       "patch": {
         "operationId": "updatePersonalModel",
-        "description": "Self only and exact configuration version. Omitted apiKey preserves secret only for the same provider; changing provider requires a new key or explicit removal; removeApiKey explicitly revokes while disabled. All changes fence prior model turns; response only hasApiKey.",
+        "description": "Self only and exact configuration version. Omitted apiKey preserves the key at the same provider and canonical endpoint; a changed endpoint requires a new key or explicit removal while disabled. Configuration edits invalidate previous capability evidence and fence prior model turns.",
         "x-stage": "B5b",
         "x-implemented": true,
         "security": [
@@ -75583,20 +75825,26 @@
                     "enum": [
                       "deepseek",
                       "qwen",
-                      "doubao"
+                      "doubao",
+                      "custom"
                     ]
                   },
                   "model": {
                     "type": "string",
-                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+                    "maxLength": 128,
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*(?:\\/[A-Za-z0-9][A-Za-z0-9_.:-]*)*$"
+                  },
+                  "baseUrl": {
+                    "type": "string",
+                    "maxLength": 512,
+                    "pattern": "^https:\\/\\/"
                   },
                   "enabled": {
                     "type": "boolean"
                   },
                   "apiKey": {
                     "type": "string",
-                    "minLength": 8,
-                    "maxLength": 512
+                    "pattern": "^[\\x21-\\x7e]{8,512}$"
                   },
                   "removeApiKey": {
                     "type": "boolean"
@@ -75652,20 +75900,19 @@
                           "enum": [
                             "deepseek",
                             "qwen",
-                            "doubao"
+                            "doubao",
+                            "custom"
                           ]
                         },
                         "model": {
                           "type": "string",
-                          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+                          "maxLength": 128,
+                          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*(?:\\/[A-Za-z0-9][A-Za-z0-9_.:-]*)*$"
                         },
                         "baseUrl": {
                           "type": "string",
-                          "enum": [
-                            "https://api.deepseek.com/anthropic",
-                            "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                            "https://ark.cn-beijing.volces.com/api/v3"
-                          ]
+                          "maxLength": 512,
+                          "pattern": "^https:\\/\\/"
                         },
                         "enabled": {
                           "type": "boolean"
@@ -75690,6 +75937,125 @@
                           "type": "string",
                           "format": "date-time",
                           "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                        },
+                        "capabilities": {
+                          "type": "object",
+                          "properties": {
+                            "streaming": {
+                              "type": "object",
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "supported",
+                                    "unsupported",
+                                    "unknown"
+                                  ]
+                                },
+                                "reason": {
+                                  "type": "string",
+                                  "enum": [
+                                    "not_checked",
+                                    "model_required",
+                                    "in_progress",
+                                    "unsafe_endpoint",
+                                    "authentication",
+                                    "rate_limited",
+                                    "provider_unavailable",
+                                    "timeout",
+                                    "network_error",
+                                    "invalid_response",
+                                    "endpoint_unsupported",
+                                    "feature_rejected"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "status"
+                              ],
+                              "additionalProperties": false
+                            },
+                            "structuredOutput": {
+                              "type": "object",
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "supported",
+                                    "unsupported",
+                                    "unknown"
+                                  ]
+                                },
+                                "reason": {
+                                  "type": "string",
+                                  "enum": [
+                                    "not_checked",
+                                    "model_required",
+                                    "in_progress",
+                                    "unsafe_endpoint",
+                                    "authentication",
+                                    "rate_limited",
+                                    "provider_unavailable",
+                                    "timeout",
+                                    "network_error",
+                                    "invalid_response",
+                                    "endpoint_unsupported",
+                                    "feature_rejected"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "status"
+                              ],
+                              "additionalProperties": false
+                            },
+                            "tools": {
+                              "type": "object",
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "supported",
+                                    "unsupported",
+                                    "unknown"
+                                  ]
+                                },
+                                "reason": {
+                                  "type": "string",
+                                  "enum": [
+                                    "not_checked",
+                                    "model_required",
+                                    "in_progress",
+                                    "unsafe_endpoint",
+                                    "authentication",
+                                    "rate_limited",
+                                    "provider_unavailable",
+                                    "timeout",
+                                    "network_error",
+                                    "invalid_response",
+                                    "endpoint_unsupported",
+                                    "feature_rejected"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "status"
+                              ],
+                              "additionalProperties": false
+                            },
+                            "checkedAt": {
+                              "type": "string",
+                              "format": "date-time",
+                              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                            }
+                          },
+                          "required": [
+                            "streaming",
+                            "structuredOutput",
+                            "tools",
+                            "checkedAt"
+                          ],
+                          "additionalProperties": false
                         }
                       },
                       "required": [
@@ -75961,20 +76327,19 @@
                                 "enum": [
                                   "deepseek",
                                   "qwen",
-                                  "doubao"
+                                  "doubao",
+                                  "custom"
                                 ]
                               },
                               "model": {
                                 "type": "string",
-                                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+                                "maxLength": 128,
+                                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*(?:\\/[A-Za-z0-9][A-Za-z0-9_.:-]*)*$"
                               },
                               "baseUrl": {
                                 "type": "string",
-                                "enum": [
-                                  "https://api.deepseek.com/anthropic",
-                                  "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                                  "https://ark.cn-beijing.volces.com/api/v3"
-                                ]
+                                "maxLength": 512,
+                                "pattern": "^https:\\/\\/"
                               },
                               "enabled": {
                                 "type": "boolean"
@@ -75999,6 +76364,125 @@
                                 "type": "string",
                                 "format": "date-time",
                                 "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                              },
+                              "capabilities": {
+                                "type": "object",
+                                "properties": {
+                                  "streaming": {
+                                    "type": "object",
+                                    "properties": {
+                                      "status": {
+                                        "type": "string",
+                                        "enum": [
+                                          "supported",
+                                          "unsupported",
+                                          "unknown"
+                                        ]
+                                      },
+                                      "reason": {
+                                        "type": "string",
+                                        "enum": [
+                                          "not_checked",
+                                          "model_required",
+                                          "in_progress",
+                                          "unsafe_endpoint",
+                                          "authentication",
+                                          "rate_limited",
+                                          "provider_unavailable",
+                                          "timeout",
+                                          "network_error",
+                                          "invalid_response",
+                                          "endpoint_unsupported",
+                                          "feature_rejected"
+                                        ]
+                                      }
+                                    },
+                                    "required": [
+                                      "status"
+                                    ],
+                                    "additionalProperties": false
+                                  },
+                                  "structuredOutput": {
+                                    "type": "object",
+                                    "properties": {
+                                      "status": {
+                                        "type": "string",
+                                        "enum": [
+                                          "supported",
+                                          "unsupported",
+                                          "unknown"
+                                        ]
+                                      },
+                                      "reason": {
+                                        "type": "string",
+                                        "enum": [
+                                          "not_checked",
+                                          "model_required",
+                                          "in_progress",
+                                          "unsafe_endpoint",
+                                          "authentication",
+                                          "rate_limited",
+                                          "provider_unavailable",
+                                          "timeout",
+                                          "network_error",
+                                          "invalid_response",
+                                          "endpoint_unsupported",
+                                          "feature_rejected"
+                                        ]
+                                      }
+                                    },
+                                    "required": [
+                                      "status"
+                                    ],
+                                    "additionalProperties": false
+                                  },
+                                  "tools": {
+                                    "type": "object",
+                                    "properties": {
+                                      "status": {
+                                        "type": "string",
+                                        "enum": [
+                                          "supported",
+                                          "unsupported",
+                                          "unknown"
+                                        ]
+                                      },
+                                      "reason": {
+                                        "type": "string",
+                                        "enum": [
+                                          "not_checked",
+                                          "model_required",
+                                          "in_progress",
+                                          "unsafe_endpoint",
+                                          "authentication",
+                                          "rate_limited",
+                                          "provider_unavailable",
+                                          "timeout",
+                                          "network_error",
+                                          "invalid_response",
+                                          "endpoint_unsupported",
+                                          "feature_rejected"
+                                        ]
+                                      }
+                                    },
+                                    "required": [
+                                      "status"
+                                    ],
+                                    "additionalProperties": false
+                                  },
+                                  "checkedAt": {
+                                    "type": "string",
+                                    "format": "date-time",
+                                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                                  }
+                                },
+                                "required": [
+                                  "streaming",
+                                  "structuredOutput",
+                                  "tools",
+                                  "checkedAt"
+                                ],
+                                "additionalProperties": false
                               }
                             },
                             "required": [
@@ -76311,20 +76795,19 @@
                                 "enum": [
                                   "deepseek",
                                   "qwen",
-                                  "doubao"
+                                  "doubao",
+                                  "custom"
                                 ]
                               },
                               "model": {
                                 "type": "string",
-                                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+                                "maxLength": 128,
+                                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*(?:\\/[A-Za-z0-9][A-Za-z0-9_.:-]*)*$"
                               },
                               "baseUrl": {
                                 "type": "string",
-                                "enum": [
-                                  "https://api.deepseek.com/anthropic",
-                                  "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                                  "https://ark.cn-beijing.volces.com/api/v3"
-                                ]
+                                "maxLength": 512,
+                                "pattern": "^https:\\/\\/"
                               },
                               "enabled": {
                                 "type": "boolean"
@@ -76349,6 +76832,125 @@
                                 "type": "string",
                                 "format": "date-time",
                                 "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                              },
+                              "capabilities": {
+                                "type": "object",
+                                "properties": {
+                                  "streaming": {
+                                    "type": "object",
+                                    "properties": {
+                                      "status": {
+                                        "type": "string",
+                                        "enum": [
+                                          "supported",
+                                          "unsupported",
+                                          "unknown"
+                                        ]
+                                      },
+                                      "reason": {
+                                        "type": "string",
+                                        "enum": [
+                                          "not_checked",
+                                          "model_required",
+                                          "in_progress",
+                                          "unsafe_endpoint",
+                                          "authentication",
+                                          "rate_limited",
+                                          "provider_unavailable",
+                                          "timeout",
+                                          "network_error",
+                                          "invalid_response",
+                                          "endpoint_unsupported",
+                                          "feature_rejected"
+                                        ]
+                                      }
+                                    },
+                                    "required": [
+                                      "status"
+                                    ],
+                                    "additionalProperties": false
+                                  },
+                                  "structuredOutput": {
+                                    "type": "object",
+                                    "properties": {
+                                      "status": {
+                                        "type": "string",
+                                        "enum": [
+                                          "supported",
+                                          "unsupported",
+                                          "unknown"
+                                        ]
+                                      },
+                                      "reason": {
+                                        "type": "string",
+                                        "enum": [
+                                          "not_checked",
+                                          "model_required",
+                                          "in_progress",
+                                          "unsafe_endpoint",
+                                          "authentication",
+                                          "rate_limited",
+                                          "provider_unavailable",
+                                          "timeout",
+                                          "network_error",
+                                          "invalid_response",
+                                          "endpoint_unsupported",
+                                          "feature_rejected"
+                                        ]
+                                      }
+                                    },
+                                    "required": [
+                                      "status"
+                                    ],
+                                    "additionalProperties": false
+                                  },
+                                  "tools": {
+                                    "type": "object",
+                                    "properties": {
+                                      "status": {
+                                        "type": "string",
+                                        "enum": [
+                                          "supported",
+                                          "unsupported",
+                                          "unknown"
+                                        ]
+                                      },
+                                      "reason": {
+                                        "type": "string",
+                                        "enum": [
+                                          "not_checked",
+                                          "model_required",
+                                          "in_progress",
+                                          "unsafe_endpoint",
+                                          "authentication",
+                                          "rate_limited",
+                                          "provider_unavailable",
+                                          "timeout",
+                                          "network_error",
+                                          "invalid_response",
+                                          "endpoint_unsupported",
+                                          "feature_rejected"
+                                        ]
+                                      }
+                                    },
+                                    "required": [
+                                      "status"
+                                    ],
+                                    "additionalProperties": false
+                                  },
+                                  "checkedAt": {
+                                    "type": "string",
+                                    "format": "date-time",
+                                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                                  }
+                                },
+                                "required": [
+                                  "streaming",
+                                  "structuredOutput",
+                                  "tools",
+                                  "checkedAt"
+                                ],
+                                "additionalProperties": false
                               }
                             },
                             "required": [
@@ -76422,6 +77024,486 @@
                     "defaultConfigurationId": null,
                     "source": "personal",
                     "legacyLabAvailable": false
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/me/model-configurations/probe": {
+      "post": {
+        "operationId": "probePersonalModel",
+        "description": "Self-only bounded model list or synthetic inference. Uses a draft key or an owned saved key for the same provider, endpoint and version. Capability evidence is persisted only when checked with the exact saved model and saved key.",
+        "x-stage": "B5b",
+        "x-implemented": true,
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{16,128}$"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 32,
+              "maxLength": 128
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "provider": {
+                    "type": "string",
+                    "enum": [
+                      "deepseek",
+                      "qwen",
+                      "doubao",
+                      "custom"
+                    ]
+                  },
+                  "model": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*(?:\\/[A-Za-z0-9][A-Za-z0-9_.:-]*)*$"
+                  },
+                  "baseUrl": {
+                    "type": "string",
+                    "maxLength": 512,
+                    "pattern": "^https:\\/\\/"
+                  },
+                  "apiKey": {
+                    "type": "string",
+                    "pattern": "^[\\x21-\\x7e]{8,512}$"
+                  },
+                  "configurationId": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                  },
+                  "expectedVersion": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991
+                  },
+                  "check": {
+                    "type": "string",
+                    "enum": [
+                      "connection",
+                      "models",
+                      "capabilities"
+                    ]
+                  }
+                },
+                "required": [
+                  "provider",
+                  "check"
+                ],
+                "additionalProperties": false
+              },
+              "example": {
+                "provider": "custom",
+                "model": "synthetic/probe-model",
+                "baseUrl": "https://models.synthetic.invalid/v1",
+                "apiKey": "synthetic-probe-key",
+                "check": "connection"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "B5b contract; implemented",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$schema": "https://json-schema.org/draft/2020-12/schema",
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "connection": {
+                          "type": "object",
+                          "properties": {
+                            "status": {
+                              "type": "string",
+                              "enum": [
+                                "supported",
+                                "unsupported",
+                                "unknown"
+                              ]
+                            },
+                            "reason": {
+                              "type": "string",
+                              "enum": [
+                                "not_checked",
+                                "model_required",
+                                "in_progress",
+                                "unsafe_endpoint",
+                                "authentication",
+                                "rate_limited",
+                                "provider_unavailable",
+                                "timeout",
+                                "network_error",
+                                "invalid_response",
+                                "endpoint_unsupported",
+                                "feature_rejected"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "status"
+                          ],
+                          "additionalProperties": false
+                        },
+                        "models": {
+                          "type": "object",
+                          "properties": {
+                            "status": {
+                              "type": "string",
+                              "enum": [
+                                "supported",
+                                "unsupported",
+                                "unknown"
+                              ]
+                            },
+                            "reason": {
+                              "type": "string",
+                              "enum": [
+                                "not_checked",
+                                "model_required",
+                                "in_progress",
+                                "unsafe_endpoint",
+                                "authentication",
+                                "rate_limited",
+                                "provider_unavailable",
+                                "timeout",
+                                "network_error",
+                                "invalid_response",
+                                "endpoint_unsupported",
+                                "feature_rejected"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "status"
+                          ],
+                          "additionalProperties": false
+                        },
+                        "modelIds": {
+                          "maxItems": 100,
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "maxLength": 128,
+                            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*(?:\\/[A-Za-z0-9][A-Za-z0-9_.:-]*)*$"
+                          }
+                        },
+                        "capabilities": {
+                          "type": "object",
+                          "properties": {
+                            "streaming": {
+                              "type": "object",
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "supported",
+                                    "unsupported",
+                                    "unknown"
+                                  ]
+                                },
+                                "reason": {
+                                  "type": "string",
+                                  "enum": [
+                                    "not_checked",
+                                    "model_required",
+                                    "in_progress",
+                                    "unsafe_endpoint",
+                                    "authentication",
+                                    "rate_limited",
+                                    "provider_unavailable",
+                                    "timeout",
+                                    "network_error",
+                                    "invalid_response",
+                                    "endpoint_unsupported",
+                                    "feature_rejected"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "status"
+                              ],
+                              "additionalProperties": false
+                            },
+                            "structuredOutput": {
+                              "type": "object",
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "supported",
+                                    "unsupported",
+                                    "unknown"
+                                  ]
+                                },
+                                "reason": {
+                                  "type": "string",
+                                  "enum": [
+                                    "not_checked",
+                                    "model_required",
+                                    "in_progress",
+                                    "unsafe_endpoint",
+                                    "authentication",
+                                    "rate_limited",
+                                    "provider_unavailable",
+                                    "timeout",
+                                    "network_error",
+                                    "invalid_response",
+                                    "endpoint_unsupported",
+                                    "feature_rejected"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "status"
+                              ],
+                              "additionalProperties": false
+                            },
+                            "tools": {
+                              "type": "object",
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "supported",
+                                    "unsupported",
+                                    "unknown"
+                                  ]
+                                },
+                                "reason": {
+                                  "type": "string",
+                                  "enum": [
+                                    "not_checked",
+                                    "model_required",
+                                    "in_progress",
+                                    "unsafe_endpoint",
+                                    "authentication",
+                                    "rate_limited",
+                                    "provider_unavailable",
+                                    "timeout",
+                                    "network_error",
+                                    "invalid_response",
+                                    "endpoint_unsupported",
+                                    "feature_rejected"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "status"
+                              ],
+                              "additionalProperties": false
+                            }
+                          },
+                          "required": [
+                            "streaming",
+                            "structuredOutput",
+                            "tools"
+                          ],
+                          "additionalProperties": false
+                        },
+                        "persisted": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "connection",
+                        "models",
+                        "modelIds",
+                        "capabilities",
+                        "persisted"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                },
+                "example": {
+                  "data": {
+                    "connection": {
+                      "status": "supported"
+                    },
+                    "models": {
+                      "status": "unknown",
+                      "reason": "not_checked"
+                    },
+                    "modelIds": [],
+                    "capabilities": {
+                      "streaming": {
+                        "status": "unknown",
+                        "reason": "not_checked"
+                      },
+                      "structuredOutput": {
+                        "status": "unknown",
+                        "reason": "not_checked"
+                      },
+                      "tools": {
+                        "status": "unknown",
+                        "reason": "not_checked"
+                      }
+                    },
+                    "persisted": false
                   }
                 }
               }
@@ -108001,7 +109083,7 @@
                         },
                         "contractVersion": {
                           "type": "string",
-                          "const": "0.74.0"
+                          "const": "0.75.0"
                         },
                         "checks": {
                           "type": "object",
@@ -108060,7 +109142,7 @@
                 "example": {
                   "data": {
                     "status": "ok",
-                    "contractVersion": "0.74.0",
+                    "contractVersion": "0.75.0",
                     "checks": {
                       "database": "ok",
                       "storage": "ok",
@@ -108234,7 +109316,7 @@
                         },
                         "contractVersion": {
                           "type": "string",
-                          "const": "0.74.0"
+                          "const": "0.75.0"
                         },
                         "checks": {
                           "type": "object",
@@ -108293,7 +109375,7 @@
                 "example": {
                   "data": {
                     "status": "ok",
-                    "contractVersion": "0.74.0",
+                    "contractVersion": "0.75.0",
                     "checks": {
                       "database": "ok",
                       "storage": "ok",
@@ -108445,7 +109527,7 @@
                         },
                         "contractVersion": {
                           "type": "string",
-                          "const": "0.74.0"
+                          "const": "0.75.0"
                         },
                         "checks": {
                           "type": "object",
@@ -108504,7 +109586,7 @@
                 "example": {
                   "data": {
                     "status": "ok",
-                    "contractVersion": "0.74.0",
+                    "contractVersion": "0.75.0",
                     "checks": {
                       "database": "ok",
                       "storage": "ok",

@@ -5,7 +5,7 @@ import {mkdtempSync,mkdirSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {afterEach,describe,it,expect} from 'vitest'
-import {routes,AdaptiveReply,type RouteName} from '@research-agent-platform/contracts'
+import {routes,AdaptiveReply,personalModelCapabilityHeader,personalModelCapabilityVersion,type RouteName} from '@research-agent-platform/contracts'
 import {readConfig} from '../src/config.js'
 import {migrate,openDatabase,seed} from '../src/database.js'
 import {provisionTestAccounts} from '../src/auth.js'
@@ -25,8 +25,8 @@ async function setup(){
   db.prepare('INSERT INTO lab_managers(lab_id,member_id,granted_at) VALUES (?,?,?)').run('lab_synthetic','member_A',new Date().toISOString())
   let app=createServer(config),url=await app.listen({host:'127.0.0.1',port:0});cleanup.push(()=>app.close())
   const people:{cookie:string;csrf:string}[]=[]
-  const call=async(name:RouteName,body:unknown=null,params:Record<string,string>={},actor=0,key=randomUUID())=>{
-    const route=routes[name],response=await fetch(url+route.path.replace(/\{(\w+)\}/g,(_,name:string)=>params[name]!),{method:route.method,headers:{origin:config.origin,'content-type':'application/json','Idempotency-Key':key,...(people[actor]?{cookie:people[actor].cookie,'x-csrf-token':people[actor].csrf}:{})},...(route.method==='GET'?{}:{body:JSON.stringify(body)})})
+  const call=async(name:RouteName,body:unknown=null,params:Record<string,string>={},actor=0,key=randomUUID(),extra:Record<string,string>={})=>{
+    const route=routes[name],response=await fetch(url+route.path.replace(/\{(\w+)\}/g,(_,name:string)=>params[name]!),{method:route.method,headers:{origin:config.origin,'content-type':'application/json','Idempotency-Key':key,...(people[actor]?{cookie:people[actor].cookie,'x-csrf-token':people[actor].csrf}:{}),...extra},...(route.method==='GET'?{}:{body:JSON.stringify(body)})})
     const text=await response.text(),value=JSON.parse(text);if(response.ok)route.response.parse(value)
     return {status:response.status,value,text,cookie:response.headers.get('set-cookie')?.split(';')[0]??''}
   }
@@ -41,6 +41,24 @@ async function setup(){
   return {db,config,call,ok,personal,lab,planBody,planning,detail,worker,restart:async()=>{await app.close();app=createServer(config);url=await app.listen({host:'127.0.0.1',port:0})}}
 }
 describe('owned personal planning with real HTTP and isolated synthetic credentials',{timeout:30000},()=>{
+  it('dispatches the selected custom gateway and accepts a fenced draft without creating a task', async () => {
+    const s = await setup(), baseUrl = 'https://provider.example/openai/v1'
+    const configured = await s.call('createPersonalModel', {name:'Synthetic gateway',provider:'custom',model:'owner/model',baseUrl,enabled:true,apiKey:'synthetic-custom-secret'}, {}, 0, randomUUID(),
+      {[personalModelCapabilityHeader]:personalModelCapabilityVersion})
+    expect(configured.status,configured.text).toBe(201)
+    const job = await s.planning()
+    const before = s.db.prepare('SELECT count(*) AS count FROM tasks').get()!.count
+    await s.worker(async (input,_signal,credential) => {
+      expect(input).toMatchObject({provider:'custom',model:'owner/model',baseUrl})
+      expect(input.ownerReadSchema).toBeUndefined()
+      expect(credential.apiKey).toBe('synthetic-custom-secret')
+      return {...output(),text:['\uFEFF','```json',output().text,'```'].join('\n')}
+    }).tick()
+    expect(await s.detail(job.id)).toMatchObject({status:'draft',usage:{inputTokens:100,outputTokens:100},reply:{plan:{goal:'Synthetic owned draft'}}})
+    expect(s.db.prepare('SELECT count(*) AS count FROM tasks').get()!.count).toBe(before)
+    const stored = s.db.prepare('SELECT request_json FROM execution_attempts WHERE job_id=?').get(job.id)!
+    expect(String(stored.request_json)).not.toContain('synthetic-custom-secret')
+  })
   it('accepts an explicitly unfinished downstream skeleton while preserving the existing conditional field writeback',async()=>{
     const s=await setup();await s.personal()
     const dated={...schedule,hardDeadline:{value:{kind:'date',date:'2026-11-30',timezone:'Asia/Shanghai'},source:'user',confirmed:true}}

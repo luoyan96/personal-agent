@@ -8,6 +8,7 @@ import { callHarness, serviceFor, type ModelCall } from './execution-worker.js'
 import { ApiError } from './errors.js'
 import { applyTopicPatch, createTopic, curatorTopicEntries, pauseActiveTopic } from './assistant-topics.js'
 import { personalModelKey, personalModelRuntime } from './personal-models.js'
+import { directModelReasoning, modelRoute } from './model-route.js'
 import { curatorSystem } from './topic-curator-prompt.js'
 import { TopicVerbPatch } from './topic-patch.js'
 import { applyRelationshipCuration, expireRelationshipMemories, privateRelationshipMessage, relationshipCuratorInput, relationshipCuratorSystem, topicRelationshipSourcesCurrent, trackTopicRelationshipSources } from './assistant-relationship-memory.js'
@@ -199,7 +200,7 @@ export class TopicCuratorWorker {
     let deadline: ReturnType<typeof setTimeout> | undefined
     let abort: (() => void) | undefined
     try {
-      const call = this.call({ provider: prepared.runtime.provider, ...(prepared.runtime.provider === 'deepseek' ? { reasoningEffort: 'off' as const } : {}), system: prepared.system, prompt: prepared.prompt,
+      const call = this.call({ ...modelRoute(prepared.runtime), ...directModelReasoning(prepared.runtime.provider), system: prepared.system, prompt: prepared.prompt,
         model: prepared.runtime.model, maxTokens, timeoutMs: this.modelTimeoutMs }, signal, { apiKey: prepared.apiKey! })
       const stopped = new Promise<undefined>(resolve => {
         abort = () => resolve(undefined)

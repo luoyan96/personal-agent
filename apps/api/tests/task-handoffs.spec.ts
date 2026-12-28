@@ -44,12 +44,12 @@ async function setup(){
 describe('reviewed handoff integration',{timeout:30000},()=>{
  it('persists private to-do notes independently of task status and supports upgraded historical rows',async()=>{
   const s=await setup(),todo=await s.ok('work/todos',{title:'Synthetic personal plan'}),path='work/tasks/'+todo.id
-  // Simulate a populated 058 database before 059, and prove task facts survive upgrade.
+  // Simulate a populated 058 database before task progress and prove task facts survive upgrade.
   const before=s.db.prepare('SELECT * FROM personal_work_tasks WHERE id=?').get(todo.id)
-  s.db.exec('DROP TABLE task_progress_entries; DELETE FROM schema_migrations WHERE version=59')
+  s.db.exec('DROP TABLE task_progress_entries; DELETE FROM schema_migrations WHERE version>=59')
   migrate(s.db);migrate(s.db)
   expect(s.db.prepare('SELECT * FROM personal_work_tasks WHERE id=?').get(todo.id)).toEqual(before)
-  expect(s.db.prepare('SELECT max(version) n FROM schema_migrations').get()!.n).toBe(59)
+  expect(s.db.prepare('SELECT max(version) n FROM schema_migrations').get()!.n).toBe(60)
   expect(s.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
   const reference={label:'Synthetic source',url:'https://example.invalid/source'}
   const planItems=[{id:'milestone_1',text:'Review sample',completed:true,dueDate:null}]
