@@ -252,8 +252,13 @@ export function parseOwnerSemanticRoute(result: ModelResult, availableAgentIds: 
     if (route.useActiveTopic && !activeTopicAvailable) route.useActiveTopic = false
     if (route.usePreviousReadScope && (!previousReadScopeAvailable || !['read','chat','library'].includes(route.kind))) route.usePreviousReadScope = false
     if (route.kind !== 'read' || route.taskSearchScope === 'specific' && !route.query) delete route.taskSearchScope
-    if (route.kind === 'read' && !route.taskSearchScope && (route.taskDomain || route.taskParticipation))
-      route.taskSearchScope = route.query ? 'specific' : 'inventory'
+    if (route.kind === 'read' && (route.taskDomain || route.taskParticipation)) {
+      if (!route.taskSearchScope) route.taskSearchScope = route.query ? 'specific' : 'inventory'
+      // Mixed needs both an inventory and a specific subject. A scoped list
+      // with no named or contextual subject needs only the inventory read.
+      else if (route.taskSearchScope === 'mixed' && !route.query && !route.usePreviousReadScope &&
+          !route.relevantDialogueIds?.length && !route.useActiveTopic) route.taskSearchScope = 'inventory'
+    }
     if (!route.taskSearchScope) {
       delete route.taskDomain
       delete route.taskParticipation

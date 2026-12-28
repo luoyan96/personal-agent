@@ -2,9 +2,9 @@ import { describe, expect, it } from 'vitest'
 import { parseOwnerSemanticRoute, resolveOwnerReadIntent, ownerRouteUsesIntake, ownerRouteUsesRead, type OwnerSemanticRoute } from '../src/owner-semantic-route.js'
 import type { ModelResult } from '../src/execution-worker.js'
 
-function classify(value: object) {
+function classify(value: object, previousReadScopeAvailable = false) {
   const result: ModelResult = { text: JSON.stringify(value), failure: null, inputTokens: 100, outputTokens: 20, elapsedMs: 10 }
-  return parseOwnerSemanticRoute(result, [])
+  return parseOwnerSemanticRoute(result, [], [], [], false, [], [], previousReadScopeAvailable)
 }
 
 describe('semantic personal checklist routes', () => {
@@ -43,6 +43,15 @@ describe('semantic personal checklist routes', () => {
     expect(classify({kind:'chat',taskDomain:'lab',taskParticipation:'mine'})).toEqual({kind:'chat'})
     expect(classify({kind:'read',query:'',taskDomain:'lab',taskParticipation:'mine'}))
       .toEqual({kind:'read',taskSearchScope:'inventory',taskDomain:'lab',taskParticipation:'mine'})
+  })
+
+  it('normalizes a scoped mixed route with no specific task to an inventory', () => {
+    const route = {kind:'read',taskSearchScope:'mixed',taskDomain:'personal',taskParticipation:'actionable'}
+    expect(classify(route)).toEqual({...route,taskSearchScope:'inventory'})
+    expect(classify({...route,query:'核对光谱仪'})).toEqual({...route,query:'核对光谱仪'})
+    expect(classify({...route,usePreviousReadScope:true},true)).toEqual({...route,usePreviousReadScope:true})
+    expect(classify({...route,usePreviousReadScope:true})).toEqual({...route,taskSearchScope:'inventory',usePreviousReadScope:false})
+    expect(classify({kind:'read',taskSearchScope:'mixed'})).toEqual({kind:'read',taskSearchScope:'mixed'})
   })
 
   it('accepts only file, specialist and continuation identifiers actually offered to the classifier', () => {
