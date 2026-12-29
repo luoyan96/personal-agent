@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type { ChatMessage } from '@research-agent-platform/contracts'
-import { authorizeProactiveDelivery, policyFor, privateConversation, recordAssistantProactiveDelivery } from './assistant-greetings.js'
+import { authorizeProactiveDelivery, policyFor, privateConversation, recentAssistantProgressDelivery, recordAssistantProactiveDelivery } from './assistant-greetings.js'
+import { authorizeAssistantProgressDelivery } from './assistant-progress-worker.js'
 import { hash } from './auth.js'
 import { ChatService } from './chat.js'
 import type { Config } from './config.js'
@@ -78,7 +79,7 @@ export function authorizePriorityNotice(chat: ChatService, message: ChatMessage,
 }
 
 export function authorizeAssistantProactiveDelivery(chat: ChatService, message: ChatMessage, at = chat.clock()) {
-  if (!authorizePriorityNotice(chat, message, at)) authorizeProactiveDelivery(chat, message, at)
+  if (!authorizeAssistantProgressDelivery(chat, message, at) && !authorizePriorityNotice(chat, message, at)) authorizeProactiveDelivery(chat, message, at)
 }
 
 function alertText(item: Review) {
@@ -100,6 +101,7 @@ function remind(chat: ChatService, labId: string, review: Review[], at: number) 
     return !sent.some(row => severity[row.risk as keyof typeof severity] >= severity[item.risk])
   })
   if (!candidate) return
+  if (recentAssistantProgressDelivery(chat.db, owner, at)) return at + hour
   const permitted = Date.parse(outsideQuiet(at, settings.timeZone, settings.quiet))
   if (permitted > at) return permitted
   const recent = chat.db.prepare('SELECT recorded_at FROM personal_priority_notices WHERE owner_id=? AND recorded_at>? ORDER BY recorded_at DESC LIMIT 2').all(owner, at - day)

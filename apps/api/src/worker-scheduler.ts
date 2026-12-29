@@ -12,6 +12,7 @@ export type WorkerStages = {
   reminder: Stage
   greeting: Stage
   project: Stage
+  progress?: Stage
   chat: Stage
   execution: Stage
   push?: Stage
@@ -40,9 +41,11 @@ async function runOnce(stages: WorkerStages, controller: AbortController) {
     await start(stages.reminder)
     const greeting = start(stages.greeting)
     await start(stages.project)
+    const progress = start(stages.progress)
     await start(stages.chat)
     await start(stages.execution)
     await greeting
+    await progress
     await start(stages.push)
     await start(stages.im)
     void start(stages.feedback)

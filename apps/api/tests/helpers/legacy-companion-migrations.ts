@@ -1,5 +1,16 @@
 /** Use only when simulating a historical schema from a fully migrated fixture. */
-export const rewindPriorityMigrations = `
+export const rewindAssistantProgressMigration = `
+  DROP TRIGGER assistant_progress_conversation;
+  DROP TRIGGER assistant_progress_account;
+  DROP TRIGGER assistant_progress_policy_insert;
+  DROP TRIGGER assistant_progress_policy_update;
+  DROP TRIGGER assistant_progress_model_insert;
+  DROP TRIGGER assistant_progress_model_update;
+  DROP TABLE assistant_progress_deliveries;
+  DROP TABLE assistant_progress_reviews;
+  DELETE FROM schema_migrations WHERE version=61;
+`
+export const rewindPriorityMigrations = rewindAssistantProgressMigration + `
   DROP TABLE task_progress_entries;
   DROP TRIGGER priority_review_account_insert;
   DROP TRIGGER priority_review_account_update;

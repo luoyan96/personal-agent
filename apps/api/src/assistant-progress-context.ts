@@ -1,0 +1,420 @@
+import { createHash } from 'node:crypto'
+import type { SQLOutputValue } from 'node:sqlite'
+import { AssistantMemory, ChatMessage, TeamTaskDraft, type ScheduleModel } from '@research-agent-platform/contracts'
+import { privateConversation } from './assistant-greetings.js'
+import { handleAssistantMemory } from './assistant-memories.js'
+import { assertAssistantProjectSources } from './assistant-projects.js'
+import { isResearchContinuation } from './assistant-research-continuation.js'
+import {
+  privateRelationshipMessage, readRelationshipMemory, relationshipSourceSuppressed, relationshipSubjectClosed, safeRelationshipText,
+} from './assistant-relationship-memory.js'
+import type { ChatService } from './chat.js'
+import { isMessageRetracted } from './chat-message-actions.js'
+import { Collaboration } from './collaboration.js'
+import { ApiError, fail } from './errors.js'
+import { hasLabMembership, selectedLab } from './lab-access.js'
+import { listPersonalPreferences, preferenceSourceCurrent } from './personal-preferences.js'
+import { currentTeamParticipant } from './task-progress.js'
+import { personalWork } from './workspace.js'
+
+export type AssistantProgressEvidence = {
+  ref: string
+  kind: 'personal_task' | 'team_task' | 'team_project' | 'private_chat' | 'memory' | 'outreach'
+  updatedAt: string
+  title?: string
+  text?: string
+  status?: string
+  projectTitle?: string
+  assignment?: 'unassigned' | 'proposed' | 'invited' | 'self' | 'other'
+  dueAt?: string
+  dueDate?: string
+  timeZone?: string
+  checkpoint?: string
+  progress?: { text: string; updatedAt: string }[]
+  speaker?: 'owner' | 'assistant'
+  replyToRef?: string
+  subjectRefs?: string[]
+}
+
+export type AssistantProgressContext = { now: string; evidence: AssistantProgressEvidence[]; fingerprint: string }
+type Row = Record<string, SQLOutputValue>
+type Versioned = { item: AssistantProgressEvidence; version?: unknown }
+type RefSource = AssistantProgressEvidence['kind'] | 'team_draft'
+
+const day = 86_400_000
+const maxEvidenceBytes = 24 * 1024
+const iso = (at: number) => new Date(at).toISOString()
+const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+
+export function assistantProgressEvidenceRef(memberId: string, source: RefSource, id: string) {
+  return 'p_' + digest([memberId, source, id]).slice(0, 24)
+}
+
+const sensitive = /身份证|护照|社保|住址|门牌|手机号|银行卡|银行账户|健康状况|病史|病历|处方|怀孕|宗教信仰|政治观点|性取向|未公开数据|保密数据|\b(?:passport|social security|street address|phone number|bank account|credit card|medical history|diagnos(?:is|ed)|prescription|pregnan(?:t|cy)|sexual orientation|religious beliefs|confidential data|private[-_ ]key)\b/iu
+const phoneNumber = /\+?\d[\d ()-]{8,}\d/u
+
+function excerpt(value: unknown, limit: number) {
+  if (typeof value !== 'string' || !safeRelationshipText(value) || sensitive.test(value) ||
+    phoneNumber.test(value.replace(/\b\d{4}-\d{2}-\d{2}\b/gu, ''))) return undefined
+  return Array.from(value.replace(/\s+/gu, ' ').trim()).slice(0, limit).join('') || undefined
+}
+
+function readable<T>(read: () => T): T | undefined {
+  try { return read() } catch (error) {
+    if (error instanceof ApiError && ['NOT_FOUND', 'FORBIDDEN', 'VERSION_CONFLICT', 'INVALID_STATE'].includes(error.code)) return undefined
+    throw error
+  }
+}
+
+function ref(chat: ChatService, source: RefSource, id: SQLOutputValue) {
+  return assistantProgressEvidenceRef(chat.c.actor.id, source, String(id))
+}
+
+function taskProgress(chat: ChatService, scope: 'personal' | 'team', taskId: string) {
+  // Authorization has already been checked by the caller. Read excerpts only,
+  // omitting reference URLs, author identifiers and attachment data.
+  const column = scope === 'personal' ? 'personal_task_id' : 'team_task_id'
+  const entries = chat.db.prepare(`SELECT id,text,updated_at,version FROM task_progress_entries
+    WHERE ${column}=? ORDER BY updated_at DESC,id LIMIT 2`).all(taskId)
+  const visible = entries.flatMap(row => {
+    const text = excerpt(row.text, 105)
+    return text ? [{ text, updatedAt: String(row.updated_at), id: row.id, version: row.version }] : []
+  })
+  return {
+    progress: visible.map(({ text, updatedAt }) => ({ text, updatedAt })),
+    progressVersions: visible.map(({ id, version }) => [id, version]),
+  }
+}
+
+function ownerMessage(chat: ChatService, conversationId: string, messageId: string) {
+  if (isMessageRetracted(chat, messageId) || relationshipSourceSuppressed(chat, messageId)) return undefined
+  const message = readable(() => chat.projectedMessage(messageId))
+  return message?.conversationId === conversationId && message.origin === 'human' &&
+    message.senderContactId === chat.human().id ? message : undefined
+}
+
+function personalEvidence(chat: ChatService, conversationId: string): Versioned[] {
+  const rows = chat.db.prepare(`SELECT w.id,w.version,p.id AS project_id,p.version AS project_version,
+      json_extract(p.document,'$.dueDate') AS project_date,json_extract(p.document,'$.dueAt') AS project_instant,
+      json_extract(p.document,'$.timeZone') AS project_zone
+    FROM personal_work_tasks w LEFT JOIN assistant_projects p ON p.work_task_id=w.id AND p.owner_id=w.owner_id
+    WHERE w.owner_id=? AND w.status='active'
+    AND (p.id IS NULL OR p.status IN ('active','awaiting_review','blocked')
+      AND NOT EXISTS (SELECT 1 FROM assistant_project_events e WHERE e.project_id=p.id AND e.event_key='tracking-stopped'))
+    ORDER BY max(w.updated_at,COALESCE(p.updated_at,'')) DESC,w.id LIMIT 12`).all(chat.c.actor.id)
+  const result: Versioned[] = []
+  for (const row of rows) {
+    if (result.length === 6) break
+    const task = readable(() => personalWork(chat, String(row.id)))
+    if (!task || task.summaryOnly || ['cancelled', 'completed'].includes(task.status)) continue
+    if (task.workbenchJob?.failure === 'authority_changed' || task.workbenchJob?.failure === 'execution_stopped' ||
+      task.turnId && chat.db.prepare("SELECT 1 FROM chat_turns WHERE id=? AND status='cancelled'").get(task.turnId)) continue
+    if (task.sourceMessageId && !ownerMessage(chat, task.sourceConversationId ?? conversationId, task.sourceMessageId)) continue
+    if (row.project_id && !readable(() => { assertAssistantProjectSources(chat, String(row.project_id)); return true })) continue
+    const title = excerpt(task.title, 95)
+    if (!title) continue
+    const { progress, progressVersions } = taskProgress(chat, 'personal', task.id)
+    result.push({
+      item: {
+        ref: ref(chat, 'personal_task', task.id), kind: 'personal_task', status: task.status, title,
+        text: excerpt(task.notes || task.goal, 160),
+        dueAt: row.project_instant ? String(row.project_instant) : undefined,
+        dueDate: task.dueDate ?? (row.project_date ? String(row.project_date) : undefined),
+        timeZone: row.project_zone ? String(row.project_zone) : undefined,
+        progress, updatedAt: [task.updatedAt, ...progress.map(entry => entry.updatedAt)].sort().at(-1)!,
+      },
+      version: [row.version, row.project_version, task.result?.messageId, progressVersions],
+    })
+  }
+  return result
+}
+
+function teamProject(chat: ChatService, labId: string, node: string | null, task: string | null) {
+  return chat.db.prepare(`WITH RECURSIVE path(id,parent_id,title,kind,version,depth) AS (
+      SELECT id,parent_id,title,kind,version,0 FROM team_task_nodes WHERE lab_id=? AND (id=? OR task_id=?)
+      UNION ALL
+      SELECT parent.id,parent.parent_id,parent.title,parent.kind,parent.version,path.depth+1
+      FROM path JOIN team_task_nodes parent ON parent.id=path.parent_id AND parent.lab_id=? WHERE path.depth<16
+    ) SELECT title,version FROM path WHERE kind='project' ORDER BY depth LIMIT 1`).get(labId, node, task, labId)
+}
+
+function deadlineFields(schedule: ScheduleModel): Partial<AssistantProgressEvidence> {
+  const deadline = [schedule.hardDeadline, schedule.committed].find(date => date?.confirmed)?.value
+  const checkpoint = schedule.checkpoint
+  return {
+    dueAt: deadline?.kind === 'instant' ? deadline.at : undefined,
+    dueDate: deadline?.kind === 'date' ? deadline.date : undefined,
+    timeZone: deadline?.kind === 'date' ? deadline.timezone : undefined,
+    checkpoint: checkpoint?.kind === 'instant' ? checkpoint.at : checkpoint?.date,
+  }
+}
+
+function teamEvidence(chat: ChatService, c: Collaboration, labId: string): Versioned[] {
+  // Team-tree grants and collaboration task grants are distinct. The former
+  // permits team drafts; the latter permits a member's live task projection.
+  const drafts = chat.db.prepare(`SELECT id,title,draft,version,created_at FROM team_task_nodes
+    WHERE lab_id=? AND kind='task' AND task_id IS NULL AND created_by=? ORDER BY created_at DESC,id LIMIT 8`)
+    .all(labId, c.actor.id)
+  const draftItems = drafts.flatMap((row): Versioned[] => {
+    const title = excerpt(row.title, 95)
+    if (!title) return []
+    const draft = TeamTaskDraft.parse(JSON.parse(String(row.draft)))
+    const project = teamProject(chat, labId, String(row.id), null)
+    const deadline = draft.deadline
+    return [{
+      item: {
+        ref: ref(chat, 'team_draft', row.id!), kind: 'team_task', status: 'draft', title,
+        text: excerpt(draft.goal ?? draft.deliverable, 160), projectTitle: excerpt(project?.title, 70),
+        assignment: draft.memberId ? 'proposed' : 'unassigned', updatedAt: String(row.created_at),
+        dueAt: deadline?.kind === 'instant' ? deadline.at : undefined,
+        dueDate: deadline?.kind === 'date' ? deadline.date : undefined,
+        timeZone: deadline?.kind === 'date' ? deadline.timezone : undefined,
+      },
+      version: [row.version, project?.version],
+    }]
+  }).slice(0, 4)
+
+  const visible = c.visible('mine')
+  const rows = chat.db.prepare(`SELECT t.id,acl.access,t.created_at ${visible.sql}
+    AND t.status NOT IN ('completed','cancelled') ORDER BY json_extract(t.document,'$.updatedAt') DESC,t.id LIMIT 12`)
+    .all(...visible.values)
+  const taskItems: Versioned[] = []
+  for (const row of rows) {
+    if (taskItems.length === 6) break
+    const id = String(row.id)
+    const project = teamProject(chat, labId, null, id)
+    const common = { ref: ref(chat, 'team_task', id), kind: 'team_task' as const, projectTitle: excerpt(project?.title, 70) }
+    if (row.access !== 'full') {
+      const summary = readable(() => c.summary(id))
+      const title = excerpt(summary?.title, 95)
+      if (!summary?.pendingInvitation || !title) continue
+      taskItems.push({
+        item: {
+          ...common, title, status: summary.visibleStatus, text: excerpt(summary.summary, 160),
+          assignment: 'invited', updatedAt: String(row.created_at), ...deadlineFields(summary.schedule),
+        },
+        version: [summary.version, summary.pendingInvitation.version, project?.version],
+      })
+      continue
+    }
+    const task = readable(() => c.task(id))
+    const title = excerpt(task?.title, 95)
+    if (!task || !title || !currentTeamParticipant(task, c.actor.id)) continue
+    const pending = chat.db.prepare("SELECT version FROM assignments WHERE task_id=? AND status='pending'").get(id)
+    const { progress, progressVersions } = taskProgress(chat, 'team', id)
+    taskItems.push({
+      item: {
+        ...common, title, status: task.status, text: excerpt(task.blocker?.reason ?? task.goal, 160),
+        assignment: task.leadId ? task.leadId === c.actor.id ? 'self' : 'other' : pending ? 'invited' : 'unassigned',
+        updatedAt: [task.updatedAt, ...progress.map(entry => entry.updatedAt)].sort().at(-1)!,
+        ...deadlineFields(task.schedule), progress,
+      },
+      version: [task.version, pending?.version, project?.version, progressVersions],
+    })
+  }
+  const emptyProjects = chat.db.prepare(`SELECT n.id,n.title,n.version,n.created_at FROM team_task_nodes n
+    WHERE n.lab_id=? AND n.kind='project' AND n.created_by=?
+    AND NOT EXISTS (SELECT 1 FROM team_task_nodes child WHERE child.lab_id=n.lab_id AND child.parent_id=n.id)
+    ORDER BY n.created_at DESC,n.id LIMIT 2`).all(labId, c.actor.id).flatMap((row): Versioned[] => {
+    const title = excerpt(row.title, 95)
+    return title ? [{
+      item: { ref: ref(chat, 'team_project', row.id!), kind: 'team_project', status: 'empty_project', title, updatedAt: String(row.created_at) },
+      version: row.version,
+    }] : []
+  })
+  return [...draftItems, ...taskItems, ...emptyProjects]
+}
+
+function closedWorkSource(chat: ChatService, messageId: string) {
+  return !!chat.db.prepare(`SELECT 1 FROM personal_work_tasks w WHERE w.owner_id=?
+    AND (json_extract(w.document,'$.sourceMessageId')=? OR w.source_turn_id IN (
+      SELECT t.id FROM chat_turns t WHERE t.owner_id=? AND (
+        json_extract(t.document,'$.inputMessageId')=?
+        OR EXISTS (SELECT 1 FROM json_each(t.request_json,'$.continuous.messageIds') WHERE value=?)
+      )
+    ))
+    AND (w.status IN ('cancelled','completed') OR EXISTS (
+      SELECT 1 FROM assistant_projects p WHERE p.work_task_id=w.id AND (
+        p.status IN ('cancelled','completed') OR EXISTS (
+          SELECT 1 FROM assistant_project_events e WHERE e.project_id=p.id AND e.event_key='tracking-stopped'
+        )
+      )
+    )) LIMIT 1`).get(chat.c.actor.id, messageId, chat.c.actor.id, messageId, messageId)
+}
+
+function replyRef(chat: ChatService, conversationId: string, messageId: string) {
+  const link = chat.db.prepare(`SELECT original.id,
+      (EXISTS (SELECT 1 FROM assistant_progress_deliveries d WHERE d.message_id=original.id)
+      OR EXISTS (SELECT 1 FROM assistant_proactive_deliveries d WHERE d.message_id=original.id AND d.context_key IS NOT NULL)) AS outreach
+    FROM chat_message_relations r JOIN chat_messages original ON original.id=r.reply_to_id
+    WHERE r.message_id=? AND original.conversation_id=?`).get(messageId, conversationId)
+  if (!link || isMessageRetracted(chat, String(link.id)) || relationshipSourceSuppressed(chat, String(link.id))) return undefined
+  return ref(chat, link.outreach ? 'outreach' : 'private_chat', link.id!)
+}
+
+function chatEvidence(chat: ChatService, conversationId: string, assistantId: string, now: number): Versioned[] {
+  const rows = chat.db.prepare(`SELECT id,document FROM chat_messages
+    WHERE conversation_id=? AND json_extract(document,'$.createdAt')>=?
+    AND ((json_extract(document,'$.origin')='human' AND json_extract(document,'$.senderContactId')=?)
+      OR (json_extract(document,'$.origin')='model' AND json_extract(document,'$.senderContactId')=?))
+    AND NOT EXISTS (SELECT 1 FROM chat_message_retractions WHERE message_id=chat_messages.id)
+    ORDER BY sequence DESC LIMIT 24`).all(conversationId, iso(now - 14 * day), chat.human().id, assistantId)
+  return rows.flatMap((row): Versioned[] => {
+    const raw = ChatMessage.parse(JSON.parse(String(row.document)))
+    if (raw.resources.length || raw.actionIds.length || raw.files?.length) return []
+    const message = readable(() => chat.projectedMessage(raw.id))
+    if (!message || message.files?.length) return []
+    const owner = raw.origin === 'human'
+    const ordinary = privateRelationshipMessage(chat, message, { excludePageContext: true })
+    if (!ordinary &&
+      !(owner && privateRelationshipMessage(chat, message, { excludePageContext: true, completionOnly: true }))) return []
+    const text = excerpt(message.text, 180)
+    if (!text || raw.text !== message.text) return []
+    const closed = owner && (closedWorkSource(chat, message.id) || relationshipSubjectClosed(chat, conversationId, assistantId, '', message.id))
+    return [{
+      item: {
+        ref: ref(chat, 'private_chat', message.id), kind: 'private_chat', speaker: owner ? 'owner' : 'assistant',
+        updatedAt: message.createdAt, text, status: !owner || !ordinary || closed ? 'context' : undefined,
+        replyToRef: replyRef(chat, conversationId, message.id),
+      },
+    }]
+  }).slice(0, 8)
+}
+
+function preferenceRecords(chat: ChatService, conversationId: string): Versioned[] {
+  const effective = listPersonalPreferences(chat, 'confirmed')
+  return effective.flatMap((preference): Versioned[] => {
+    if (preference.conflict || preference.scope !== 'general' || preference.automaticHabit ||
+      preference.source.kind !== 'manual' && (preference.source.kind !== 'message' || !preference.source.id ||
+        !ownerMessage(chat, conversationId, preference.source.id))) return []
+    const text = excerpt(preference.content, 155)
+    if (!text) return []
+    return [{
+      item: {
+        ref: ref(chat, 'memory', preference.id), kind: 'memory', status: 'preference',
+        title: excerpt(preference.topic, 85), text, updatedAt: preference.updatedAt,
+      },
+      version: preference.version,
+    }]
+  }).slice(0, 4)
+}
+
+function noteRecords(chat: ChatService, conversationId: string): Versioned[] {
+  const rows = chat.db.prepare(`SELECT id FROM assistant_memories WHERE owner_id=? AND scope='personal'
+    AND type IN ('commitment','decision') AND status='confirmed' AND conflict=0 AND source_kind IN ('manual','message')
+    ORDER BY updated_at DESC,id LIMIT 10`).all(chat.c.actor.id)
+  return rows.flatMap((row): Versioned[] => {
+    const record = readable(() => AssistantMemory.parse((handleAssistantMemory(chat, 'assistantMemory', {
+      params: { id: String(row.id) }, query: {}, headers: {}, body: null,
+    }) as { data: unknown }).data))
+    if (!record || record.scope !== 'personal' || record.status !== 'confirmed' || record.conflict || !preferenceSourceCurrent(chat, record) ||
+      record.payload.type === 'commitment' && record.payload.state !== 'open' ||
+      record.source.kind === 'message' && (!record.source.id || !ownerMessage(chat, conversationId, record.source.id) ||
+        closedWorkSource(chat, record.source.id))) return []
+    const title = excerpt(record.topic, 85), text = excerpt(record.summary, 155)
+    if (!title || !text) return []
+    return [{
+      item: {
+        ref: ref(chat, 'memory', record.id), kind: 'memory', status: record.type, title, text, updatedAt: record.updatedAt,
+        dueAt: record.payload.type === 'commitment' ? record.payload.dueAt ?? undefined : undefined,
+      },
+      version: record.version,
+    }]
+  }).slice(0, 3)
+}
+
+function openThreads(chat: ChatService, conversationId: string, assistantId: string, now: number): Versioned[] {
+  const rows = chat.db.prepare(`SELECT id FROM assistant_relationship_memories WHERE owner_id=? AND assistant_id=?
+    AND conversation_id=? AND status='active' AND kind IN ('open_thread','research_decision')
+    AND (expires_at IS NULL OR expires_at>?) AND source_suppressed=0 ORDER BY updated_at DESC,id LIMIT 6`)
+    .all(chat.c.actor.id, assistantId, conversationId, iso(now))
+  return rows.flatMap((row): Versioned[] => {
+    const memory = readRelationshipMemory(chat, assistantId, String(row.id), false)
+    if (!memory || !memory.originalQuote) return []
+    const source = ownerMessage(chat, conversationId, memory.source.messageId)
+    if (!source || closedWorkSource(chat, source.id) || !privateRelationshipMessage(chat, source, { excludePageContext: true })) return []
+    if (relationshipSubjectClosed(chat, conversationId, assistantId, memory.subject ?? '', source.id)) return []
+    const title = excerpt(memory.subject, 85), text = excerpt(memory.text, 155)
+    if (!title || !text) return []
+    return [{
+      item: { ref: ref(chat, 'memory', memory.id), kind: 'memory', status: memory.kind, title, text, updatedAt: memory.updatedAt },
+      version: memory.version,
+    }]
+  }).slice(0, 3)
+}
+
+function outreachHistory(chat: ChatService, conversationId: string, assistantId: string, now: number,
+  excludeMessageId: string | undefined, evidence: Versioned[]): Versioned[] {
+  const rows = chat.db.prepare(`SELECT d.message_id,d.created_at,d.evidence_refs,NULL AS source_message_id,NULL AS context_key
+    FROM assistant_progress_deliveries d
+    WHERE d.member_id=? AND d.conversation_id=? AND d.created_at>=? AND d.message_id IS NOT ?
+    UNION ALL
+    SELECT d.message_id,d.recorded_at,NULL,d.source_message_id,d.context_key FROM assistant_proactive_deliveries d
+    JOIN chat_messages m ON m.id=d.message_id
+    WHERE d.member_id=? AND m.conversation_id=? AND d.recorded_at>=? AND d.message_id IS NOT ?
+    AND d.context_key IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM assistant_progress_deliveries p WHERE p.message_id=d.message_id)
+    ORDER BY created_at DESC,message_id LIMIT 8`).all(
+    chat.c.actor.id, conversationId, iso(now - 21 * day), excludeMessageId ?? null,
+    chat.c.actor.id, conversationId, iso(now - 21 * day), excludeMessageId ?? null,
+  )
+  const allowed = new Set(evidence.map(({ item }) => item.ref))
+  return rows.flatMap((row): Versioned[] => {
+    const message = readable(() => chat.projectedMessage(String(row.message_id)))
+    if (!message || message.senderContactId !== assistantId || isMessageRetracted(chat, message.id)) return []
+    const status = chat.db.prepare('SELECT status FROM im_message_outbox WHERE message_id=?').get(message.id)?.status
+    if (status === 'denied') return []
+    let subjectRefs: string[] = []
+    let text: string | undefined
+    if (row.source_message_id) {
+      const source = ownerMessage(chat, conversationId, String(row.source_message_id))
+      if (!source || !privateRelationshipMessage(chat, source, { excludePageContext: true })) return []
+      const subjectRef = ref(chat, 'private_chat', source.id)
+      if (allowed.has(subjectRef)) subjectRefs = [subjectRef]
+      // Research continuation may have cited a task or library finding in
+      // addition to the original user message. Use only its contact history.
+      if (!isResearchContinuation(String(row.context_key))) text = excerpt(message.text, 155)
+    } else {
+      const storedRefs = JSON.parse(String(row.evidence_refs)) as string[]
+      subjectRefs = storedRefs.filter(subjectRef => allowed.has(subjectRef))
+      // Earlier generated prose may blend multiple sources. Its overlapping
+      // authorized subjects and the owner's replies suffice for continuity.
+    }
+    return [{
+      item: { ref: ref(chat, 'outreach', message.id), kind: 'outreach', updatedAt: String(row.created_at), subjectRefs, text },
+    }]
+  }).slice(0, 6)
+}
+
+export function loadAssistantProgressContext(chat: ChatService, conversationId: string, assistantId: string, now: number,
+  { excludeMessageId }: { excludeMessageId?: string } = {}): AssistantProgressContext {
+  const conversation = privateConversation(chat, conversationId, assistantId)
+  const agent = chat.contact(assistantId)
+  if (agent.identity.kind !== 'personal_agent' || agent.identity.ownerMemberId !== chat.c.actor.id ||
+    agent.profile.role !== 'coordinator' || agent.agentRuntime) fail('FORBIDDEN')
+  const { actor } = chat.c
+  const labId = selectedLab(chat.db, actor.id, actor.labId)
+  const c = new Collaboration(chat.db, { ...actor, teamLabId: labId }, chat.c.blobRoot, chat.c.execution)
+  const team = hasLabMembership(chat.db, actor.id, labId) && !chat.db.prepare('SELECT 1 FROM personal_spaces WHERE lab_id=?').get(labId)
+    ? teamEvidence(chat, c, labId) : []
+  const candidates = [
+    ...preferenceRecords(chat, conversationId), ...chatEvidence(chat, conversationId, assistantId, now),
+    ...personalEvidence(chat, conversationId), ...team, ...noteRecords(chat, conversationId), ...openThreads(chat, conversationId, assistantId, now),
+  ]
+  const outreach = outreachHistory(chat, conversationId, assistantId, now, excludeMessageId, candidates)
+  const evidence: Versioned[] = []
+  // Prior replies, effective preferences and recent outreach survive a busy
+  // work inventory. Count encoded bytes before passing the context to a model.
+  let bytes = 2
+  for (const candidate of [...outreach, ...candidates]) {
+    const size = Buffer.byteLength(JSON.stringify(candidate.item)) + 1
+    if (bytes + size > maxEvidenceBytes) continue
+    evidence.push(candidate)
+    bytes += size
+  }
+  return {
+    now: iso(now),
+    evidence: evidence.map(({ item }) => item),
+    fingerprint: digest([actor.id, conversation.id, conversation.version, agent.profile.version, labId, evidence]),
+  }
+}

@@ -198,8 +198,10 @@ export function CompanionSettings({
           {personalFacts && policy && policy.mode !== "off" && (
             <Typography.Text type="secondary">
               {policy.mode === "greeting"
-                ? "当地时间上午九点左右，助理用你配置的默认模型，根据角色语气和星期写一句早安。"
-                : "当地时间上午九点左右，助理优先接着聊相关近况。单纯的早安由你配置的默认模型根据角色语气和星期撰写。"}
+                ? "助理可能在当地时间上午九点左右，用你配置的默认模型写一句早安。"
+                : policy.learnFromChat
+                  ? "支持项目跟进的服务会用你的默认模型判断是否、何时适合私聊跟进。跟进只发送消息，项目变更由你决定。"
+                  : "关闭自动记忆时，助理仍可问候。开启后，支持项目跟进的服务可用你的默认模型判断是否、何时主动跟进。"}
             </Typography.Text>
           )}
         </>
