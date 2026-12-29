@@ -17,6 +17,7 @@ import { ScopedMemoryWorker } from './scoped-memory-worker.js'
 import { waitForWorkerDatabase, workerStep } from './worker-database.js'
 import { runWorkerStages } from './worker-scheduler.js'
 import { PersonalPriorityWorker } from './personal-priority-worker.js'
+import { AssistantProgressWorker } from './assistant-progress-worker.js'
 const config=readConfig()
 const releaseProcess=processGuard(config.databasePath);process.once('exit',releaseProcess)
 const db=openDatabase(config.databasePath)
@@ -41,6 +42,7 @@ const memoryWorker=new MemoryCompressionWorker(db,config)
 const topicWorker=new TopicCuratorWorker(db,config)
 const scopedMemoryWorker=new ScopedMemoryWorker(db,config)
 const priorityWorker=new PersonalPriorityWorker(db,config)
+const progressWorker=new AssistantProgressWorker(db,config,Date.now,undefined,stopping.signal)
 const once = process.argv.includes('--once')
 console.log('B3 worker started; task invitation notices enabled; historical notification kinds remain dormant.')
 const bestEffort = (operation: () => Promise<boolean>, message: string) => async () => {
@@ -60,6 +62,7 @@ try {
     reminder: () => workerStep('FOLLOWUP', () => followupWorker.tick()),
     greeting: bestEffort(() => workerStep('GREETING', () => greetingWorker.tick()), 'Assistant greeting worker unavailable.'),
     project: () => workerStep('PROJECT', () => projectWorker.tick()),
+    progress: bestEffort(() => workerStep('ASSISTANT_PROGRESS', () => progressWorker.tick()), 'Assistant project follow-up unavailable.'),
     chat: () => workerStep('CHAT', () => chatWorker.tick(true)),
     execution: () => workerStep('EXECUTION', () => worker.tick()),
     ...(config.androidFcmCredentialsFile || config.androidJPushCredentialsFile ? {

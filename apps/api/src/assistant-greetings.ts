@@ -119,11 +119,13 @@ export function updateAssistantProactiveSettings(chat: ChatService, body: Reques
   if (body.mode !== 'contextual' || !learnFromChat) {
     chat.db.prepare(`UPDATE im_message_outbox SET status='denied',lease_until=NULL
       WHERE operation_id IS NULL AND status IN ('pending','sending') AND message_id IN (
-        SELECT message_id FROM assistant_proactive_deliveries WHERE member_id=? AND (?='off' OR context_key IS NOT NULL)
+        SELECT message_id FROM assistant_proactive_deliveries d WHERE member_id=? AND (?='off' OR context_key IS NOT NULL
+          OR EXISTS (SELECT 1 FROM assistant_progress_deliveries p WHERE p.message_id=d.message_id))
       )`).run(memberId, body.mode)
     chat.db.prepare(`UPDATE android_assistant_push_jobs SET status='discarded',lease_id=NULL
       WHERE status='pending' AND message_id IN (
-        SELECT message_id FROM assistant_proactive_deliveries WHERE member_id=? AND (?='off' OR context_key IS NOT NULL)
+        SELECT message_id FROM assistant_proactive_deliveries d WHERE member_id=? AND (?='off' OR context_key IS NOT NULL
+          OR EXISTS (SELECT 1 FROM assistant_progress_deliveries p WHERE p.message_id=d.message_id))
       )`).run(memberId, body.mode)
   }
   if (body.mode !== 'contextual') {
@@ -254,7 +256,7 @@ export function rescheduleAssistantGreeting(db: DatabaseSync, memberId: string, 
   db.prepare('UPDATE assistant_greetings SET next_daily_at=? WHERE member_id=?').run(iso(nextCheck(at, policy, row).at), memberId)
 }
 
-function waitUntilIdle(chat: ChatService, conversationId: string, at: number) {
+export function waitUntilIdle(chat: ChatService, conversationId: string, at: number) {
   const latest = chat.db.prepare(`SELECT json_extract(m.document,'$.createdAt') created_at FROM chat_messages m
     LEFT JOIN chat_message_retractions r ON r.message_id=m.id
     WHERE m.conversation_id=? AND json_extract(m.document,'$.origin')='human'
@@ -265,7 +267,7 @@ function waitUntilIdle(chat: ChatService, conversationId: string, at: number) {
   return Math.max(at, latest ? Date.parse(String(latest.created_at)) + 2 * hour : at, busy ? at + 30 * minute : at)
 }
 
-function explicitReminderNearby(db: DatabaseSync, memberId: string, at: number) {
+export function explicitReminderNearby(db: DatabaseSync, memberId: string, at: number) {
   // The existing reminder worker owns explicit schedules and their durable runs.
   return db.prepare(`SELECT 1 FROM personal_followups f
     WHERE f.member_id=? AND (
@@ -275,7 +277,7 @@ function explicitReminderNearby(db: DatabaseSync, memberId: string, at: number) 
     ) LIMIT 1`).get(memberId, iso(at + 3 * hour), iso(at - 6 * hour))
 }
 
-function hasMatchingReminder(db: DatabaseSync, memberId: string, subject: string) {
+export function hasMatchingReminder(db: DatabaseSync, memberId: string, subject: string) {
   const normalize = (value: string) => value.normalize('NFKC').toLowerCase().replace(/[\p{P}\p{Z}\s]+/gu, '')
   const key = normalize(subject)
   return db.prepare(`SELECT json_extract(document,'$.title') title FROM personal_followups
@@ -283,6 +285,17 @@ function hasMatchingReminder(db: DatabaseSync, memberId: string, subject: string
     const title = normalize(String(row.title))
     return title.includes(key) || (title.length >= 3 && key.includes(title))
   })
+}
+
+function recentContextualDelivery(db: DatabaseSync, memberId: string, date: string, at: number) {
+  return db.prepare(`SELECT 1 FROM assistant_proactive_deliveries d WHERE member_id=? AND (local_date=? OR recorded_at>?)
+    AND (context_key IS NOT NULL OR EXISTS (SELECT 1 FROM assistant_progress_deliveries p WHERE p.message_id=d.message_id)) LIMIT 1`)
+    .get(memberId, date, iso(at - 20 * hour))
+}
+
+export function recentAssistantProgressDelivery(db: DatabaseSync, memberId: string, at: number) {
+  return db.prepare('SELECT 1 FROM assistant_progress_deliveries WHERE member_id=? AND created_at>? LIMIT 1')
+    .get(memberId, iso(at - 3 * hour))
 }
 
 export function recordAssistantProactiveDelivery(db: DatabaseSync, config: Config, memberId: string, date: string, at: number, messageId: string,
@@ -371,8 +384,7 @@ export class AssistantGreetingWorker {
       const idleAt = waitUntilIdle(chat, conversation.id, at)
       if (idleAt > at) return { retryAt: idleAt }
       if (explicitReminderNearby(this.db, row.member_id, at)) return {}
-      const recent = this.db.prepare('SELECT 1 FROM assistant_proactive_deliveries WHERE member_id=? AND context_key IS NOT NULL AND (local_date=? OR recorded_at>?)')
-        .get(row.member_id, date, iso(at - 20 * hour))
+      const recent = recentContextualDelivery(this.db, row.member_id, date, at)
       if (recent && !isMorning) return {}
       if (!recent && policy.settings.learnFromChat) {
         const research = nextResearchContinuation(chat, conversation, assistantId, policy.settings.version, at)
@@ -395,10 +407,12 @@ export class AssistantGreetingWorker {
       }
       if (!isMorning) return { retryAt: at + hour }
     }
+    if (recentAssistantProgressDelivery(this.db, row.member_id, at)) return {}
     if (text) {
       const recent = this.db.prepare(`SELECT json_extract(m.document,'$.text') text FROM assistant_proactive_deliveries d
         JOIN chat_messages m ON m.id=d.message_id WHERE d.member_id=? AND d.context_key IS NULL
         AND NOT EXISTS(SELECT 1 FROM personal_priority_notices n WHERE n.message_id=d.message_id)
+        AND NOT EXISTS(SELECT 1 FROM assistant_progress_deliveries p WHERE p.message_id=d.message_id)
         ORDER BY d.recorded_at DESC LIMIT 7`).all(row.member_id)
       if (recent.some(message => typeof message.text === 'string' && greetingKey(message.text) === greetingKey(text))) return {}
       const message = sendGreeting(chat, conversation.id, assistantId, text)
@@ -470,8 +484,7 @@ export class AssistantGreetingWorker {
     const pending = nextResearchContinuation(target.chat, target.conversation, request.assistantId, policy.settings.version, at)
     if (!pending || pending.context_key !== request.contextKey || hasMatchingReminder(this.db, row.member_id, pending.detail) ||
       !groundedContinuationText(text, pending)) return
-    const alreadySent = this.db.prepare('SELECT 1 FROM assistant_proactive_deliveries WHERE member_id=? AND context_key IS NOT NULL AND (local_date=? OR recorded_at>?)')
-      .get(row.member_id, date, iso(at - 20 * hour))
+    const alreadySent = recentContextualDelivery(this.db, row.member_id, date, at)
     if (alreadySent) return
     const content = pending.link ? `${text}\n\n[论文题录](${pending.link})` : text
     const message = sendGreeting(target.chat, target.conversation.id, request.assistantId, content)
