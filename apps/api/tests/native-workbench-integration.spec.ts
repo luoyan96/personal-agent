@@ -20,11 +20,11 @@ const cleanup: Array<() => unknown | Promise<unknown>> = []
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn() })
 const repo = fileURLToPath(new URL('../../../', import.meta.url))
 const client = path.join(repo, 'clients/openim')
-const filePreview = await import(pathToFileURL(path.join(client, 'src/research/task-file-preview.ts')).href)
 const loadDesktop = (name: string) => import(pathToFileURL(path.join(repo, 'integrations/deepseek-harness/desktop', name)).href)
 const nativeRuntime: any = { WorkContext, ScopedMemorySnapshot, WorkbenchSetupGrant, WorkspaceSetupChatOriginal, workbenchHtmlEditMaxBytes,
   ...await loadDesktop('task-workspace.ts'), ...await loadDesktop('work-memory.ts'), ...await loadDesktop('assistant-day-workspace.ts'),
   ...await loadDesktop('team-execution.ts'), ...await loadDesktop('native-task-context.ts'), ...await loadDesktop('local-material-files.ts'),
+  ...await loadDesktop('task-file-preview.ts'),
   ...await loadDesktop('device-identity.ts'),
   ...await loadDesktop('native-task-context-plugin.ts'),
   ...await loadDesktop('assistant-document-composer.ts'),
@@ -167,7 +167,6 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
   })
   const bridge = nativeModule('taskDshManage.ts', {
     electron, './localDshRuntime': nativeRuntime,
-    '../../src/research/task-file-preview': filePreview,
     './localFolderManage': { authority: (event: any) => ({ contents: event.sender }),
       ...(localParser ? { parseIsolatedLocalDocument: localParser.parseLocalDocument } : {}) },
     './assistantWorkbenchOutput': { ...output, ...(renderWord ? {
