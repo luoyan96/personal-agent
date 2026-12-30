@@ -322,11 +322,12 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     const title = 'Synthetic structured report';
     const outline = [
       { section: 'Summary', goal: 'State the verified outcome.' },
-      { section: 'Evidence', heading: 'Measurement', goal: 'Explain the method.' },
+      { section: 'Evidence', heading: 'Measurement', goal: 'Explain the method.', figureCount: 3 },
       { section: '2. Evidence', heading: '2.2 Measurement', goal: 'Record the numerical result.' },
       { section: 'Flow', goal: '绘制两示意，使用已支持的步骤。' },
       { section: 'Missing evidence', goal: 'Mark the unavailable reference.', figure: true },
     ];
+    await assert.rejects(writePdfWord({ wordDraft: { action: 'start', title, outline: outline.map(item => ({ ...item, figureCount: 3 })) } }), /总数超过 8 张/);
     await writePdfWord({ title, body: '', wordDraft: { action: 'start', title, outline, headings: [], body: '' } });
     await assert.rejects(writePdfWord({ wordDraft: { action: 'review' } }), /每步只执行一次/);
     await advancePdf();
@@ -335,20 +336,31 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     assert.doesNotMatch(taskContext.text({ scope: pdf }), /用准确单位/);
     await assert.rejects(writePdfWord({ wordDraft: { action: 'append', part: 1, body: 'Before review' } }), /核对完整目录/);
     const review = [
-      { id: 'T1.1', placements: [{ title: 'Summary', part: 1, level: 'section' }, { title: 'Evidence', part: 2, level: 'section' }] },
+      { id: 'T1.1', reason: 'Both independent components included.', placements: [{ title: 'Summary', part: 1, level: 'section' }, { title: 'Evidence overview', part: 2, level: 'section' }] },
       { id: 'T1.2', reason: 'Formatting rule applies within the evidence section.' },
     ];
-    await assert.rejects(writePdfWord({ wordDraft: { action: 'review', templateReview: [{ ...review[0], placements: review[0].placements.slice(0, 1) }, review[1]] } }), /每个独立组成部分/);
     await writePdfWord({ wordDraft: { action: 'review', templateReview: review } });
     await advancePdf();
-    assert.match(taskContext.text({ scope: pdf }), /当前标题「Summary」.*剩余目录.*Missing evidence/);
-    await assert.rejects(writePdfWord({ wordDraft: { action: 'append', part: 2, body: 'Future' } }), /写入第 1 段/);
+    assert.match(taskContext.text({ scope: pdf }), /只填当前第 1 段.*当前标题「Summary」/);
+    assert.doesNotMatch(taskContext.text({ scope: pdf }), /Missing evidence|Measurement/);
+    const finishModelRequest = name => events.get('agent/request-finish')({ agent: pdf, signal, reason: {
+      kind: 'error', failure: { code: 'INVALID_TOOL_ARGUMENTS', message: `Tool call "${name}": rejected\nPrivate invalid input` },
+    } }, () => undefined);
+    assert.equal(finishModelRequest('exec_command'), undefined);
+    const jsonRetry = finishModelRequest('acceptcat_workbench_write');
+    assert.equal(jsonRetry.kind, 'retry');
+    jsonRetry.beforeResend();
+    assert.match(taskContext.text({ scope: pdf }), /只含一个 wordDraft 对象/);
+    assert.doesNotMatch(taskContext.text({ scope: pdf }), /Private invalid input/);
+    assert.equal(finishModelRequest('acceptcat_workbench_write'), undefined);
+    await assert.rejects(writePdfWord({ wordDraft: { action: 'append', part: 2, body: 'Future' } }), /当前第 1 段/);
     const append = (part, body, auxiliary) => writePdfWord({ wordDraft: { action: 'append', part, body, ...auxiliary } });
     await assert.rejects(append(1, '## Summary:'), /只有重复标题/);
     const surprise = { caption: 'Figure 1: Overview', nodes: ['Start', 'Observe'] };
     await append(1, '## Summary:\n\nVerified result.', { figure: surprise });
     await advancePdf();
-    await append(2, '**Measurement**\nRun each trial three times.');
+    const measurements = ['Intake', 'Trial', 'Record'].map(caption => ({ caption, nodes: ['Start', 'Observe'] }));
+    await append(2, '**Measurement**\nRun each trial three times.', { figures: measurements });
     await advancePdf();
     await append(3, '## 2.2 Measurement\nThe measured duration was 7 ms on page 3.');
     await advancePdf();
@@ -368,7 +380,8 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
       { group: 'Evidence', title: 'Measurement', body: 'Run each trial three times.\nThe measured duration was 7 ms on page 3.' },
       { group: 'Flow', title: 'Flow', body: 'Workflow supported by page 2.' },
       { group: 'Missing evidence', title: 'Missing evidence', body: 'Reference requires verification.\n图示待补：Source contains no readable image.' },
-    ], figures: [{ ...surprise, caption: 'Overview', sectionIndex: 1 }, { ...figure, sectionIndex: 3 }, { ...second, sectionIndex: 3 }] });
+    ], figures: [{ ...surprise, caption: 'Overview', sectionIndex: 1 }, ...measurements.map(item => ({ ...item, sectionIndex: 2 })),
+      { ...figure, sectionIndex: 3 }, { ...second, sectionIndex: 3 }] });
     assert.ok(guard({ agent: pdf, name: 'exec_command' }));
   } finally { cleanup.forEach(dispose => dispose?.()); }
 });
