@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, rm, symlink } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -23,15 +23,20 @@ const tarball = path.join(client, bundled.target, bundled.member);
 const upstream = path.join(client, "tools/.cache/dsh-research-workbench-0.7.2-upstream.tgz");
 const oldRef = "https://codeload.github.com/luoyan96/dsh-research-workbench/tar.gz/3d2805c87676505a635cbdc619bf85c95ee40bc4";
 
-for (const scenario of ["installed 0.3.1", "previous failed upgrade", "unmodified upstream 0.7.2"]) {
-  test(`real bundled pnpm installs the compatible research plugin offline (${scenario})`,
+for (const scenario of ["installed 0.3.1", "previous failed upgrade", "unmodified upstream 0.7.2",
+  "upstream installed through a Windows path alias", "upstream installed in a different virtual store"]) {
+  const separateStore = scenario === "upstream installed in a different virtual store";
+  const title = separateStore ? "keeps a distinct pnpm virtual store intact when refusing the upgrade"
+    : `real bundled pnpm installs the compatible research plugin offline (${scenario})`;
+  test(title,
     { skip: process.platform !== "win32", timeout: 60000 }, async t => {
       assert(existsSync(path.join(runtime, "DeepSeek Harness.exe")), "stage the pinned DSH before running upgrade checks");
       assert(existsSync(tarball), "stage the pinned plugin before running upgrade checks");
       const root = await mkdtemp(path.join(os.tmpdir(), "acceptcat-plugin-upgrade-"));
       const home = path.join(root, "home"), profile = path.join(home, "profiles/web");
       const other = path.join(root, "other-plugin"), otherSpec = "link:" + other.replaceAll("\\", "/");
-      const fromUpstream = scenario === "unmodified upstream 0.7.2";
+      const throughAlias = scenario === "upstream installed through a Windows path alias";
+      const fromUpstream = scenario === "unmodified upstream 0.7.2" || throughAlias || separateStore;
       const children = [], output = [];
       t.after(async () => {
         for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill();
@@ -57,12 +62,21 @@ for (const scenario of ["installed 0.3.1", "previous failed upgrade", "unmodifie
       if (fromUpstream) {
         assert(existsSync(upstream), "stage the verified upstream plugin before running same-version upgrade checks");
         const pnpm = path.join(runtime, "resources/runtime/primary-runtime/dependencies/pnpm/bin/pnpm.mjs");
+        const alias = path.join(root, "home alias");
+        if (throughAlias) await symlink(home, alias, "junction");
+        const storeArguments = separateStore ? ["--virtual-store-dir", path.join(root, "custom-store")] : [];
         await promisify(execFile)(path.join(runtime, "DeepSeek Harness.exe"),
-          ["--expose-internals", pnpm, "install", "--offline", "--ignore-scripts"],
-          { cwd: profile, env: { ...env, ELECTRON_RUN_AS_NODE: "1" }, windowsHide: true });
+          ["--expose-internals", pnpm, "install", "--offline", "--ignore-scripts", ...storeArguments],
+          { cwd: throughAlias ? path.join(alias, "profiles/web") : profile, env: { ...env, ELECTRON_RUN_AS_NODE: "1" }, windowsHide: true });
         const plain = JSON.parse(await readFile(path.join(profile, "node_modules", name, "package.json"), "utf8"));
         assert.equal(plain.version, bundled.version);
         assert.equal(plain.deepchatCompatibility, undefined);
+        if (throughAlias) {
+          const modulesManifest = path.join(profile, "node_modules", ".modules.yaml");
+          const metadata = JSON.parse(await readFile(modulesManifest, "utf8"));
+          metadata.virtualStoreDir = path.join(alias, "profiles/web/node_modules/.pnpm");
+          await writeFile(modulesManifest, JSON.stringify(metadata));
+        }
       } else {
         // Public old dependency metadata, never copied from a person's profile.
         const oldModule = path.join(profile, "node_modules", ...(scenario === "previous failed upgrade" ? [".ignored"] : []), name);
@@ -71,13 +85,25 @@ for (const scenario of ["installed 0.3.1", "previous failed upgrade", "unmodifie
         await writeFile(path.join(profile, "pnpm-lock.yaml"), `lockfileVersion: '9.0'\nsettings:\n  autoInstallPeers: false\n  excludeLinksFromLockfile: false\nimporters:\n  .:\n    dependencies:\n      ${name}:\n        specifier: github:luoyan96/dsh-research-workbench\n        version: ${oldRef}\n      synthetic-other-plugin:\n        specifier: ${JSON.stringify(otherSpec)}\n        version: ${JSON.stringify(otherSpec)}\npackages:\n  ${name}@${oldRef}:\n    resolution: {tarball: ${oldRef}}\n    version: 0.3.1\nsnapshots:\n  ${name}@${oldRef}: {}\n`);
       }
       const module = { exports: {} };
-      vm.runInNewContext(compiled.outputFiles[0].text, { module, exports: module.exports, process: { env },
+      vm.runInNewContext(compiled.outputFiles[0].text, { module, exports: module.exports, process: { env, platform: process.platform },
         require: id => id === "node:child_process" ? { spawn: (...args) => {
           const child = require(id).spawn(...args); children.push(child);
           child.stdout.on("data", b => output.push(b.toString())); child.stderr.on("data", b => output.push(b.toString()));
           return child;
         } } : require(id) });
-      const result = await module.exports.ensureResearchPlugin({ runtime, home, tarball });
+      if (separateStore) {
+        await mkdir(path.join(profile, "node_modules/.pnpm"), { recursive: true });
+        const files = [path.join(profile, "node_modules/.modules.yaml"), path.join(profile, "package.json"), ...sentinels];
+        const snapshots = await Promise.all(files.map(file => readFile(file)));
+        await assert.rejects(module.exports.ensureResearchPlugin({ runtime, home, tarball }), /退出码 1/);
+        assert.match(output.join(""), /ERR_PNPM_UNEXPECTED_VIRTUAL_STORE/);
+        assert.deepEqual(await Promise.all(files.map(file => readFile(file))), snapshots);
+        return;
+      }
+      const result = await module.exports.ensureResearchPlugin({ runtime, home, tarball }).catch(error => {
+        t.diagnostic(output.join(""));
+        throw error;
+      });
       assert.equal(result.changed, true); assert.equal(result.version, bundled.version);
       const manifest = JSON.parse(await readFile(path.join(profile, "package.json"), "utf8"));
       assert.match(manifest.dependencies[name], /^file:/); assert.equal(manifest.dependencies["synthetic-other-plugin"], otherSpec);

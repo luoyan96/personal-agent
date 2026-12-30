@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, existsSync } from "node:fs";
-import { readFile, readdir, writeFile, mkdir } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 /**
@@ -19,14 +19,46 @@ const originalResearchTree = "4a6a082c6260afbac2a3cc16fabe5b2f5bf6d272d8da0703d7
 
 type EnsureResult = { changed: boolean; version?: string; reason?: string };
 
-function runPnpm(runtime: string, profile: string, args: string[]) {
+async function normalizePnpmVirtualStore(profile: string) {
+  const modules = await realpath(path.join(profile, "node_modules")).catch(() => undefined);
+  if (!modules) return;
+  const manifest = path.join(modules, ".modules.yaml");
+  const info = await lstat(manifest).catch(() => undefined);
+  if (!info?.isFile()) return;
+  const before = await readFile(manifest, "utf8");
+  let metadata;
+  try {
+    // DSH's bundled pnpm 11 writes JSON in this file. Leave older layouts to pnpm.
+    metadata = JSON.parse(before);
+  } catch {
+    return;
+  }
+  const recorded = metadata?.virtualStoreDir;
+  const expected = path.join(modules, ".pnpm");
+  if (typeof recorded !== "string" || !path.isAbsolute(recorded) || !path.relative(recorded, expected)) return;
+  // pnpm compares the path strings, so a junction, short name or extended path
+  // may look like a different store. Resolve both before changing its metadata.
+  const [recordedStore, expectedStore] = await Promise.all([recorded, expected].map(file => realpath(file).catch(() => undefined)));
+  if (!recordedStore || !expectedStore || path.relative(recordedStore, expectedStore)) return;
+  const temporary = `${manifest}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, JSON.stringify({ ...metadata, virtualStoreDir: expected }, null, 2), { flag: "wx" });
+    if (await readFile(manifest, "utf8") === before) await rename(temporary, manifest);
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
+async function runPnpm(runtime: string, profile: string, args: string[]) {
   const pnpm = path.join(runtime, "resources", "runtime", "primary-runtime", "dependencies", "pnpm", "bin", "pnpm.mjs");
-  if (!existsSync(pnpm)) return Promise.reject(Error("这个 DSH 版本没有内置 pnpm，暂时无法安装插件。"));
+  if (!existsSync(pnpm)) throw Error("这个 DSH 版本没有内置 pnpm，暂时无法安装插件。");
+  const cwd = process.platform === "win32" ? await realpath(profile) : profile;
+  if (process.platform === "win32") await normalizePnpmVirtualStore(cwd);
   return new Promise<void>((resolve, reject) => {
     // DSH runs pnpm through its own Electron binary; reuse that instead of
     // requiring a system Node or pnpm.
     const child = spawn(path.join(runtime, "DeepSeek Harness.exe"), ["--expose-internals", pnpm, ...args], {
-      cwd: profile,
+      cwd,
       env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
