@@ -1,5 +1,13 @@
 # DeepChat 当前状态
 
+## 2026-12-30 · DeepChat 1.2.0 正式发布
+
+[第一批 #447](https://github.com/luoyan96/personal-agent/pull/447)、[第二批 #448](https://github.com/luoyan96/personal-agent/pull/448)、[第三批 #449](https://github.com/luoyan96/personal-agent/pull/449) 和 [第四批 #450](https://github.com/luoyan96/personal-agent/pull/450) 已依次合入。最终提交 `0243151c` 与第四批通过检查的源树相同。下方各批本地记录描述合并前的阶段。
+
+- [Windows 1.2.0](https://github.com/luoyan96/personal-agent/releases/tag/v1.2.0) 为稳定版。GitHub Latest、正式标签、安装包、更新清单、差分块和校验文件均已核对。安装包未签名，解包启动和从 1.1.0 本地差分重建通过。未在用户电脑上覆盖安装。
+- 广州服务已升级至契约 0.80.0、SQLite 070 和 OpenIM rap2。切换前备份数据库、附件、配置和消息服务数据卷，保留 157 张旧业务表和 61 条原迁移记录。升级后核对内外网就绪、匿名访问限制和 OpenIM 回调隔离。
+- 真实模型判断、多人跨端撤回、双机断网接续和 Android 通知到达未做生产验收。独立甘特图和独立服务器工作台继续暂缓。
+
 ## 2026-12-30 · 兼容、成果入藏与恢复（第四批本地开发）
 
 第三批 56–70 已开 [PR #449](https://github.com/luoyan96/personal-agent/pull/449)，包含通讯录回归修复 `f5a2a172`。按 #447、#448、#449 的顺序处理。第四批 71–80 在 `feat/platform-delivery-readiness` 本地完成，未提交发布，线上服务未改动。
@@ -174,8 +182,8 @@
 
 | 端或服务 | 版本 | 发布证据 |
 | --- | --- | --- |
-| Windows x64 | [1.0.44](https://github.com/luoyan96/personal-agent/releases/tag/v1.0.44) | #424 合并为 `b72fe671`。已核对 GitHub Latest、标签、四份发布文件摘要和[官网](https://deepchat.acceptcat.com/)两个下载入口。安装包未签名。 |
-| 广州 API 与 worker | 契约 `0.74.0` | 两项服务使用 [#424](https://github.com/luoyan96/personal-agent/pull/424) 的合并提交 `b72fe671` 构建的同一镜像，已开启本人私聊规则。正式库为迁移 059，切换后内外网就绪检查通过。 |
+| Windows x64 | [1.2.0](https://github.com/luoyan96/personal-agent/releases/tag/v1.2.0) | #450 合并为 `0243151c`。已验证四项发布文件、差分重建和启动，核对了[官网](https://deepchat.acceptcat.com/)与[兼容入口](https://chat.acceptcat.com/deepchat/)的下载。安装包未签名。 |
+| 广州 API 与 worker | 契约 `0.80.0` | 两者均为 `0243151c`。正式库迁移 070，OpenIM rap2。内外网就绪检查通过。 |
 | Android ARM64 | 0.4.0 预览版 | 这次核验了旧版下载入口。移动端功能和推送需单独验证。 |
 
 ## 四象限与右侧详情（1.0.38 已发布）
