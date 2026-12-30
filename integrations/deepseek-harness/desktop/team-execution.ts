@@ -88,6 +88,21 @@ export class TeamExecution {
     const {execution}=await this.business(this.url(target));
     if(active(execution))throw Error('已有设备执行或结果待核对，请在原设备核对本轮结果后继续。');
   }
+  async restoreAssistantReceipt(target: TaskTarget, binding: TaskBinding, execution: WorkExecution) {
+    const key = taskKey(target);
+    if (target.kind !== 'personal' || taskKey(binding) !== key || !binding.assistantManaged || execution.scope ||
+        !controllable(execution) || binding.deviceId !== execution.deviceId ||
+        (binding.lastRequestId !== execution.requestId && binding.pending?.requestId !== execution.requestId)) return;
+    await this.store.exclusive({ ...target, taskId: target.taskId + '-lease' }, async () => {
+      const current = this.receipts.get(key);
+      if (current && current.execution.id !== execution.id) throw Error('上一轮本机回执尚未核对。');
+      if (current?.sessionId === binding.sessionId && current.exactRequest) return;
+      await this.valid();
+      // Earlier clients could lose the local journal after the server claim.
+      // Reconcile existing evidence using the original request ID and session.
+      await this.save({ target, execution, sessionId: binding.sessionId, baseline: -1, exactRequest: true });
+    });
+  }
   async prompt(context:TaskContext,text:string,requestId:string,inputs:WorkInputs,
     beforeDispatch?: (binding: TaskBinding) => Promise<void>,
     confirmation?: Confirmation){
@@ -127,7 +142,7 @@ export class TeamExecution {
         await this.store.prompt(context,text,requestId,inputs,beforeDispatch,confirmation);
         const b=await this.store.load(context);
         if(b&&b.sessionId!==r.sessionId){r.sessionId=b.sessionId;r.baseline=0;await this.save(r);}
-        return await this.report(r,'running') as WorkExecution;
+        return beforeDispatch ? execution : await this.report(r,'running') as WorkExecution;
       }catch(error){if(r)await this.report(r,'uncertain').catch(()=>{});throw error;}
       finally{this.dispatching.delete(key);}
     });
@@ -266,8 +281,18 @@ export class TeamExecution {
           }
           continue;
         }
+        let state;
+        try {
+          state=await this.store.status(r.target,r.exactRequest?{requestId:r.execution.requestId,baseline:r.baseline}:undefined);
+        } catch {
+          // Managed file tools recheck the live grant before they read or write.
+          // Keep their receipt for reconciliation if passive DSH history is temporarily unavailable.
+          const binding = await this.store.load(r.target).catch(() => undefined);
+          if (!binding?.assistantManaged) await this.store.cancel(r.target).catch(()=>{});
+          await this.report(r,'uncertain').catch(()=>{});
+          continue;
+        }
         try{
-          const state=await this.store.status(r.target,r.exactRequest?{requestId:r.execution.requestId,baseline:r.baseline}:undefined);
           if(!state||state.binding.sessionId!==r.sessionId){await this.report(r,'uncertain');continue;}
           const events=state.events.filter(e=>e.seq>r.baseline);
           const end=r.exactRequest
@@ -284,8 +309,10 @@ export class TeamExecution {
           if(Date.now()>=Date.parse(r.execution.deadlineAt)||attempts>=12){
             await this.store.cancel(r.target);await this.report(r,'uncertain');continue;
           }
-          if(r.exactRequest&&!state.requestEvidence?.received&&state.binding.lastRequestId!==r.execution.requestId){
-            await this.report(r,'uncertain');continue;
+          if (r.exactRequest && (!state.requestEvidence?.received || state.phase !== 'running')) {
+            if (!state.requestEvidence?.received && (state.requestEvidence?.queued || state.binding.lastRequestId === r.execution.requestId)) continue;
+            await this.report(r,'uncertain');
+            continue;
           }
           await this.report(r,'running');
         }catch{

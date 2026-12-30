@@ -35,6 +35,7 @@ export const localFolderLimits = {
   textBytes: 2097152,
   pdfBytes: 10485760,
 } as const;
+export const learningPdfByteLimit = 20 * 1024 * 1024;
 const codeExtensions = new Set([
   ".txt",
   ".md",

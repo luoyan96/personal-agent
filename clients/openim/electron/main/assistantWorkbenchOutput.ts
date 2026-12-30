@@ -10,6 +10,7 @@ const officeParts = {
   docx: "word/document.xml",
   xlsx: "xl/workbook.xml",
 } as const;
+const wordTextLimit = 20000;
 
 export type AssistantWorkbenchFormat = keyof typeof officeParts | "pdf" | "tex" | "html";
 
@@ -218,18 +219,27 @@ export async function renderAssistantWorkbenchOutput(format: Exclude<AssistantWo
       throw Error('请提供最多 100 行 26 列的文本表格。');
     return spreadsheet(rows, (await officeExporters(home)).zipEntries);
   }
+  const wordText = (part: unknown, max: number) => text(part, max) &&
+    !/[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff\p{Surrogate}]/u.test(part as string);
+  if (format === 'docx' && !wordText(document.title, 200)) throw Error('Word 标题包含无法保存的字符。');
   if (format === 'docx' && document.body !== undefined) {
-    if (!text(document.body, 8000) || document.sections !== undefined) throw Error('请提供有效的 Word 正文，或单独提交自带标题的章节。');
+    if (!wordText(document.body, wordTextLimit) || document.sections !== undefined) throw Error('请提供有效的 Word 正文，或单独提交自带标题的章节。');
     return wordDocument(document, await officeExporters(home));
   }
   const sections = document.sections;
   if (!Array.isArray(sections) || !sections.length || sections.length > 30 ||
-    sections.some(section => !section || !text(section.title, 200) || !text(section.body, format === 'pptx' ? 550 : 8000)))
+    sections.some(section => !section || !text(section.title, 200) || !text(section.body,
+      format === 'pptx' ? 550 : format === 'docx' ? wordTextLimit : 8000)))
     throw Error('请提供每节有标题和正文的有效成果内容。');
   if (format === 'pdf') return printPdf(document.title, sections);
   if (format === 'tex') return typeset(document.title, sections);
   const exporters = await officeExporters(home);
-  if (format === 'docx') return wordDocument(document, exporters);
+  if (format === 'docx') {
+    if (sections.some(section => !wordText(section.title, 200) || !wordText(section.body, wordTextLimit)) ||
+        sections.reduce((length, section) => length + section.body.length, 0) > wordTextLimit)
+      throw Error('Word 成果正文最多 20000 字，且必须可以完整写入。');
+    return wordDocument(document, exporters);
+  }
   return exporters.makePptx({ title: document.title,
     slides: sections.map((section, index) => ({ ...section, layout: index === 0 && section.body.length < 160 ? 'cover' : 'bullets' })) });
 }

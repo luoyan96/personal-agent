@@ -15,6 +15,7 @@ export const WorkbenchJob=z.strictObject({
  authorizationRequired:z.literal(true).optional(),
  outputFilename:z.string().min(1).max(180).refine(value=>!/[<>:"/\\|?*\x00-\x1f]/u.test(value)).optional(),
  chatSource:WorkspaceSetupChatOriginal.optional(),
+ sourcePdfPages:z.array(z.number().int().min(1).max(200)).max(200).optional(),
  chatSourceExcerpts:z.array(z.strictObject({pageNumber:z.number().int().min(1).max(200),text:z.string().min(1).max(2000)})).max(3).optional(),
  sourceFiles:z.array(z.strictObject({id:Id,version:Version,sha256:z.string().regex(/^[a-f0-9]{64}$/)})).max(5).optional(),
  failure:WorkbenchJobFailure.optional(),

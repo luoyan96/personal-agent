@@ -38,6 +38,11 @@ export async function assistantWorkbenchLearnedGuidance(db: DatabaseSync, input:
     if (!skills) fail('FORBIDDEN')
     return {data: skills.length ? JSON.stringify(learnedGuidance(skills)) : null}
   }
+  const selectionText = (job: NonNullable<ReturnType<typeof assistantWorkbenchJob>>) => {
+    const { instructions, acceptanceCriteria } = job
+    const request = instructions.length <= 2100 ? instructions : `${instructions.slice(0, 1250)}\n…\n${instructions.slice(-850)}`
+    return [`交付格式 ${job.format}`, request, acceptanceCriteria.slice(0, 590), job.chatSource?.filename ?? ''].join('\n')
+  }
   const prepared = transaction(db,()=>{
     const {s,job,owner,version,shared} = session()
     if (shared) return {existing:{data:null}}
@@ -46,20 +51,22 @@ export async function assistantWorkbenchLearnedGuidance(db: DatabaseSync, input:
     const runtime = personalModelRuntime(db,s.c.actor,s.config)
     if (runtime.source!=='personal' || !runtime.enabled) return {existing:{data:null}}
     const request = `${job.instructions}\n${job.acceptanceCriteria}\n${job.format}`
-    const selection = learnedSelectionInput(db,owner,request,{maxTokens:5500,timeoutMs:6000})
+    const selection = learnedSelectionInput(db,owner,selectionText(job),{maxTokens:20000,timeoutMs:9000,workbench:true})
     if (!selection) return {existing:{data:null}}
     return {owner,version,request,runtime,selection,credential:{apiKey:personalModelKey(db,s.c.actor,s.config)}}
   })
   if ('existing' in prepared) return prepared.existing!
   const route = { ...modelRoute(prepared.runtime), model:prepared.runtime.model, system:prepared.selection.system, prompt:prepared.selection.prompt,
     maxTokens:prepared.selection.maxTokens, timeoutMs:prepared.selection.timeoutMs }
-  const chosen = await chooseLearnedSkills(prepared.selection,route,prepared.credential,call,signal)
+  const first = await chooseLearnedSkills(prepared.selection,route,prepared.credential,call,signal)
+  const chosen = first.available ? first : await chooseLearnedSkills(prepared.selection,route,prepared.credential,call,signal)
   return transaction(db,()=>{
     const {s,owner,job,version,shared} = session()
     if (shared || owner!==prepared.owner || version!==prepared.version || `${job.instructions}\n${job.acceptanceCriteria}\n${job.format}`!==prepared.request ||
         personalModelRuntime(db,s.c.actor,s.config).fingerprint!==prepared.runtime.fingerprint) fail('VERSION_CONFLICT')
     const existing = decision(owner)
     if (existing) return existing
+    if (!chosen.available) fail('MODEL_UNAVAILABLE')
     const skills = readLearnedSkills(db,owner,chosen.refs)
     if (!skills) fail('VERSION_CONFLICT')
     db.prepare('INSERT INTO learned_workbench_checks (request_id,owner_id,task_id) VALUES (?,?,?)').run(requestId,owner,taskId)

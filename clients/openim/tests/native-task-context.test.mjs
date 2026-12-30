@@ -213,14 +213,14 @@ test("the pinned DSH client binds the draft and original list to the exact edita
 });
 
 test('the native task plugin denies arbitrary tools in managed jobs and only exposes the scoped writer and sources', async () => {
-  const events = new Map(), registered = new Map(), requests = [], cleanup = [], masks = [];
-  let guard, taskContext;
+  const events = new Map(), registered = new Map(), requests = [], cleanup = [], masks = [], roots = [];
+  let guard, taskContext, workflowContext;
   const ctx = {
     tools: {
       guard: callback => { guard = callback; return () => {}; },
       register: definition => { registered.set(definition.name, definition); return () => {}; },
     },
-    systemPrompt: { context: value => { taskContext=value;return () => {}; } },
+    systemPrompt: { context: value => { if (value.name === 'acceptcat:task-context') taskContext=value; else workflowContext=value; return () => {}; } },
     inject: (_services, apply) => apply(ctx),
     effect: apply => cleanup.push(apply()),
     on: (name, callback) => events.set(name, callback),
@@ -235,7 +235,7 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
   };
   const code = nativeTaskContextPlugin.replace(/export (const|function)/g, '$1');
   vm.runInNewContext(code + "\napply(ctx,{baseURL:'http://test'});", { ctx, fetch, process, AbortSignal, setTimeout, clearTimeout });
-  const scopedTools = { restrict: mask => masks.push(mask), presentAs: mode => assert.equal(mode, 'native') };
+  const scopedTools = { restrict: mask => masks.push(mask), setRoot: root => roots.push(root) };
   const agent = { session: { id: 'acceptcat-job-fixture' }, ctx: { tools: scopedTools } };
   const html = { session: { id: 'acceptcat-job-html-fixture' }, ctx: { tools: scopedTools } };
   try {
@@ -244,10 +244,14 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     await events.get('agent/created')({ agent: html });
     assert.deepEqual(Array.from(masks[0].allow), ['acceptcat_workbench_sources', 'acceptcat_workbench_write']);
     assert.deepEqual(Array.from(masks[1].allow), ['acceptcat_workbench_sources', 'acceptcat_workbench_edit']);
-    const assembly = { tools: ['acceptcat_workbench_edit', 'acceptcat_workbench_sources', 'subagent', 'acceptcat_workbench_write'].map(name => ({ name })) };
-    const assembled = await events.get('system-prompt/assemble')(assembly, { scope: html }, async () => assembly);
-    assert.deepEqual(Array.from(assembled.tools, tool => tool.name), ['acceptcat_workbench_edit', 'acceptcat_workbench_sources']);
-    assert.equal(await events.get('system-prompt/assemble')(assembly, { scope: { session: { id: 'manual-session' } } }, async () => assembly), assembly);
+    const agentOwned = { name: 'cua_run_code' };
+    for (const root of roots) root.include({ get: name => name === agentOwned.name ? agentOwned : registered.get(name) });
+    assert.deepEqual(Array.from(roots[0].getAll(agent), tool => tool.name), Array.from(masks[0].allow));
+    assert.deepEqual(Array.from(roots[1].getAll(html), tool => tool.name), Array.from(masks[1].allow));
+    assert.equal(roots[0].get(agentOwned.name, agent), undefined);
+    await events.get('agent/created')({ agent: { session: { id: 'manual-session' }, ctx: { tools: scopedTools } } });
+    assert.equal(masks.length, 2);
+    assert.equal(roots.length, 2);
     await events.get('agent/pre-step')({ agent }, async () => {});
     await events.get('agent/pre-step')({ agent: html }, async () => {});
     for (const name of ['bash', 'pwsh', 'read', 'write', 'fetch', 'run_code', 'research_artifact_read', 'spawn_agent', 'subagent'])
@@ -258,13 +262,42 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     assert.ok(guard({ agent: { session: { id: 'manual-session' } }, name: 'acceptcat_workbench_write' }));
     assert.match(taskContext.text({scope:agent}),/Synthetic writing conventions/);
     assert.equal(taskContext.text({scope:html}),'');
+    assert.equal(workflowContext.text({scope:agent}),'');
+    assert.match(workflowContext.text({scope:{session:{id:'manual-session'}}}), /支持 PDF 的读取方式/);
     const signal = new AbortController().signal;
     const materials = await registered.get('acceptcat_workbench_sources').execute({}, {agent,signal});
     assert.deepEqual(JSON.parse(materials),{files:[],learnedGuidance:[{title:'Synthetic writing conventions'}]});
     await registered.get('acceptcat_workbench_write').execute({ title: 'Synthetic' }, { agent, signal });
     assert.deepEqual(requests.at(-1).body, { sessionId: agent.session.id, document: { title: 'Synthetic' } });
+    const finish = (subject, kind) => events.get('agent/request-finish')({ agent: subject, reason: { kind }, signal }, () => undefined);
+    assert.equal(finish(agent, 'stop'), undefined);
+    assert.equal(finish(html, 'max-tokens'), undefined);
+    assert.equal(finish({ session: { id: 'manual-session' } }, 'max-tokens'), undefined);
+    const recovery = finish(agent, 'max-tokens');
+    assert.equal(recovery.kind, 'retry');
+    recovery.beforeResend();
+    assert.match(taskContext.text({ scope: agent }), /生成达到输出上限/);
+    assert.equal(finish(agent, 'max-tokens'), undefined);
+    const beforeDraft = requests.length;
+    const writeDraft = wordDraft => registered.get('acceptcat_workbench_write').execute({ wordDraft }, { agent, signal });
+    await writeDraft({ action: 'start', title: 'Synthetic sections', partCount: 3, headings: ['First', '', 'Last'] });
+    await writeDraft({ action: 'append', part: 2, body: 'Second paragraph' });
+    await assert.rejects(writeDraft({ action: 'finish' }), /所有段落/);
+    await assert.rejects(registered.get('acceptcat_workbench_write').execute({ title: 'Early output' }, { agent, signal }), /已有分段稿/);
+    assert.equal(requests.length, beforeDraft);
+    await writeDraft({ action: 'append', part: 1, body: 'First paragraph' });
+    await writeDraft({ action: 'append', part: 3, body: 'Final paragraph' });
+    await writeDraft({ action: 'finish' });
+    await writeDraft({ action: 'finish' });
+    assert.equal(requests.length, beforeDraft + 1);
+    assert.deepEqual(requests.at(-1).body, { sessionId: agent.session.id, document: {
+      title: 'Synthetic sections', sections: [
+        { title: 'First', body: 'First paragraph\nSecond paragraph' }, { title: 'Last', body: 'Final paragraph' },
+      ],
+    } });
     events.get('session/event')(agent.session,{type:'turn/end'});
     assert.equal(taskContext.text({scope:agent}),'');
+    await assert.rejects(writeDraft({ action: 'finish' }), /仅用于 Word/);
   } finally { cleanup.forEach(dispose => dispose?.()); }
 });
 
@@ -390,14 +423,8 @@ test("native attachment preserves custom folder and exact session; only metadata
       sessions.add(args.sessionId);
       return { sessionId: args.sessionId };
     }
-    if (method === "session/page") return { records: [], hasMore: false };
-    if (method === "session/list")
-      return {
-        items: [...sessions].map((sessionId) => ({
-          sessionId,
-          running: false,
-        })),
-      };
+    if (method === "session/events") return { cursor: -1, records: [], hasMore: false };
+    if (method === "session/state") return { cursor: -1, running: false, pendingInput: [], queue: [] };
     return {};
   };
   const store = new DshTaskWorkspace(

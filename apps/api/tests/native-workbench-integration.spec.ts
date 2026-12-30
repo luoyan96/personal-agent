@@ -34,6 +34,9 @@ const nativeRuntime: any = { WorkContext, ScopedMemorySnapshot, TaskExecutionCon
 const require = createRequire(path.join(client, 'electron/main/taskDshManage.ts'))
 const AdmZip = createRequire(import.meta.url)('adm-zip')
 const officeArchive = path.join(client, 'tools/plugins/dsh-research-workbench-0.7.2-deepchat-cordis.tgz')
+const desktopPdfInstalled = (() => {
+  try { return Boolean(require.resolve('pdfjs-dist/build/pdf.js')) } catch { return false }
+})()
 
 function wordDocument(title: string, body: string) {
   const zip = new AdmZip()
@@ -41,6 +44,25 @@ function wordDocument(title: string, body: string) {
   zip.addFile('_rels/.rels', Buffer.from('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'))
   zip.addFile('word/document.xml', Buffer.from('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>' + title + '</w:t></w:r></w:p><w:p><w:r><w:t>' + body + '</w:t></w:r></w:p></w:body></w:document>'))
   return zip.toBuffer() as Buffer
+}
+
+function fourPagePdf() {
+  const objects = ['<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [4 0 R 6 0 R 8 0 R 10 0 R] /Count 4 >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>']
+  for (let page = 1; page <= 4; page++) {
+    const stream = `BT /F1 12 Tf 40 740 Td (Synthetic experiment record ${page}) Tj ET`
+    objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${page * 2 + 3} 0 R >>`,
+      `<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`)
+  }
+  let text = '%PDF-1.4\n'
+  const offsets = objects.map((object, index) => {
+    const offset = Buffer.byteLength(text)
+    text += `${index + 1} 0 obj\n${object}\nendobj\n`
+    return String(offset).padStart(10, '0') + ' 00000 n \n'
+  })
+  const xref = Buffer.byteLength(text)
+  return Buffer.from(`${text}xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.join('')}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`)
 }
 
 // Exercise actual main-process handlers without loading Electron or installing
@@ -52,7 +74,7 @@ function nativeModule(file: string, dependencies: Record<string, unknown>, timer
     compilerOptions: { module: ts.ModuleKind.Node16, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
   }).outputText
   vm.runInNewContext(source, {
-    module, exports: module.exports, process, Buffer, TextEncoder, TextDecoder, URL, URLSearchParams, AbortSignal, setTimeout, clearTimeout,
+    module, exports: module.exports, process, Buffer, ReadableStream, TextEncoder, TextDecoder, URL, URLSearchParams, AbortSignal, setTimeout, clearTimeout,
     setInterval: (fn: () => void, ms: number) => { const timer = setInterval(fn, ms); timers.push(timer); return timer }, clearInterval,
     require: (name: string) => name in dependencies ? dependencies[name] : require(name),
   }, { importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER })
@@ -155,6 +177,10 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
     dialog: { showOpenDialog: async () => ({ canceled: false, filePaths: picker }) }, shell: {},
     net: { request: () => request(body => {
       const { method, payload } = JSON.parse(body!), args = payload.args.request ?? payload.args._request; rpcCalls.push(method)
+      const lookup = method === 'session/state' ? args.sessionId : method === 'session/events' ? args.address.sessionId : undefined
+      if (lookup !== undefined && !sessions.has(lookup)) {
+        return { status: 200, body: JSON.stringify({ result: { ok: false, error: { code: 'session/not-found', message: 'Session not found' } } }) }
+      }
       let value: any = {}
       if (method === 'models/catalog') value = {
         default: { provider: 'deepseek-official', model: account.metadata.model },
@@ -165,9 +191,14 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
       if (method === 'workspace/create') value = { workspace: { workspaceId: args.path, title: path.basename(args.path) } }
       if (method === 'session/create') { sessions.set(args.sessionId, args.workspaceId); value = { sessionId: args.sessionId } }
       if (method === 'session/projections') value = sessions.has(args.sessionId) ? { kind: 'sequenced', asOfSeq: Math.max(0, ...events.map(event => event.seq)), values: { permissions: { currentValue: permissionMode }, workingDirectory: sessions.get(args.sessionId) } } : null
-      if (method === 'session/page') value = { records: events.filter(event => event.seq <= args.throughSeq).slice(-args.maxMessages).map(event => ({ event })), hasMore: false }
+      if (method === 'session/state') value = { cursor: Math.max(0, ...events.map(event => event.seq)), active: sessions.has(args.sessionId), running, queue: [], pendingInput: [] }
+      if (method === 'session/events') {
+        const through = args.throughSeq ?? Math.max(0, ...events.map(event => event.seq))
+        const records = events.filter(event => event.seq <= through && (args.beforeSeq === undefined || event.seq < args.beforeSeq))
+        value = { cursor: through, records: records.slice(-args.maxMessages).map(event => ({ type: 'event', event })), hasMore: records.length > args.maxMessages }
+      }
       if (method === 'session/list') value = { items: [...sessions.keys()].map(sessionId => ({ sessionId, running })) }
-      if (method === 'session/prompt') { prompts.push(args); running = true }
+      if (method === 'session/prompt') { prompts.push(args); running = true; value = { accepted: true } }
       return { status: 200, body: JSON.stringify({ result: { ok: true, value } }) }
     }) },
   }
@@ -183,8 +214,8 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
     electron, './localDshRuntime': nativeRuntime, 'adm-zip': AdmZip,
     '../utils/dshPlugin': { researchPlugin: officePlugin },
   })
-  const localParser = renderWord && nativeModule('../utils/localFolderParser.ts', {
-    'adm-zip': AdmZip, './localFolder': { localFolderFail: (code: string) => { throw Error(code) } },
+  const localParser = (renderWord || bundledOffice) && nativeModule('../utils/localFolderParser.ts', {
+    'adm-zip': AdmZip, './localFolder': { localFolderLimits: { pdfBytes: 10 * 1048576 }, localFolderFail: (code: string) => { throw Error(code) } },
   })
   const bridge = nativeModule('taskDshManage.ts', {
     electron, './localDshRuntime': nativeRuntime,
@@ -229,9 +260,15 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
   }, on: (name: string, fn: any) => { listeners[name] = fn }, effect: () => {}, logger: { warn: (text: string) => warnings.push(text) } }, { baseURL: relay.baseURL })
   const preStep = async (sessionId: string) => { await listeners['agent/pre-step']!({ agent: { session: { id: sessionId } } }, async () => ({ kind: 'continue' })); return registrations[0].text({ scope: { session: { id: sessionId } } }) as string }
   const assembleTools = async (id: string, names: string[]) => {
-    const assembly = { tools: names.map(name => ({ name })) }
-    const result = await listeners['system-prompt/assemble']!(assembly, { scope: { session: { id } } }, async () => assembly)
-    return result.tools.map((tool: { name: string }) => tool.name)
+    let root: { getAll: () => { name: string }[] } | undefined
+    await listeners['agent/created']!({ agent: { session: { id }, ctx: { tools: {
+      restrict: () => undefined,
+      setRoot: (registry: NonNullable<typeof root> & { include: (parent: unknown) => void }) => {
+        registry.include({ get: (name: string) => names.includes(name) ? { name } : undefined })
+        root = registry
+      },
+    } } } })
+    return root?.getAll().map(({ name }) => name) ?? names
   }
   const feedback = async (sessionId: string, text: string, source = 'user') => {
     const event = { type: 'user/message', seq: events.length + 1, time: Date.now(), data: { id: 'native_' + randomUUID(), source: { kind: source }, content: [{ type: 'text', text }] } }
@@ -248,7 +285,11 @@ const editHeaders = { 'x-acceptcat-workbench-edit': 'html-v1', 'x-acceptcat-work
 it('loads the matching learned guide before the model writes a fileless private workbench job', async()=>{
   const response=(text:string)=>({text,failure:null,inputTokens:100,outputTokens:12,elapsedMs:1})
   let choices=0
-  const f=await fixture(true,undefined,false,undefined,false,async()=>{choices++;return response('{"use":[1]}')})
+  const f=await fixture(true,undefined,false,undefined,false,async()=>{
+    choices++
+    if (choices === 1) return {...response(''), failure:'OUTPUT_LIMIT', finishReason:'max-tokens'}
+    return response('{"use":[1]}')
+  })
   const model=await f.call('me/model-configurations',{name:'Synthetic',provider:'deepseek',model:'deepseek-flash',enabled:true,apiKey:'synthetic'})
   expect(model.statusCode,model.body).toBe(201)
   const evidence='Begin fieldwork summaries with the location and observation period.'
@@ -279,7 +320,7 @@ it('loads the matching learned guide before the model writes a fileless private 
   const tools=JSON.parse(await f.tools.get('acceptcat_workbench_sources').execute({},{agent:{session:{id:sessionId}}}))
   expect(tools.files).toEqual([])
   expect(tools.learnedGuidance[0].references[0].sources[0]).toMatchObject({excerpt:evidence})
-  expect(choices).toBe(1)
+  expect(choices).toBe(2)
 })
 
 it('requires task-page confirmation for a pending assistant job on a 0.77 service and resumes the same request',async()=>{
@@ -305,6 +346,57 @@ it('requires task-page confirmation for a pending assistant job on a 0.77 servic
   expect(f.prompts[0].requestId).toBe(requestId)
 })
 const delegationHeaders = { ...editHeaders, 'x-acceptcat-file-delegation': 'files-v1' }
+
+it.skipIf(!desktopPdfInstalled || !existsSync(officeArchive))('reads the full authorized PDF and returns every staged Word paragraph to the original chat', async () => {
+  const f = await fixture(true, undefined, true)
+  const conversation = `chat/conversations/${f.conversation.id}`
+  const sent = await f.call(conversation + '/agent-files', {
+    filename: 'experiment-input.pdf', mediaType: 'application/pdf', contentBase64: fourPagePdf().toString('base64'),
+    text: '帮我根据这篇材料写一份实验报告，写好之后把 Word 文档发给我。',
+  }, 0, delegationHeaders)
+  expect(sent.statusCode, sent.body).toBe(201)
+  const [{ taskId, requestId }] = (await f.call('me/workbench-jobs?edit=files-v1')).json().data
+  f.target.taskId = taskId
+  const taskPath = 'work/tasks/' + taskId
+  const legacy = (await f.call(taskPath, undefined, 0, delegationHeaders)).json().data
+  expect(legacy.title).toBe('撰写实验报告')
+  expect(legacy.workbenchJob).not.toHaveProperty('sourcePdfPages')
+  expect(legacy.workbenchJob).not.toHaveProperty('chatSourceExcerpts')
+  const task = (await f.call(taskPath, undefined, 0, { ...delegationHeaders, 'x-acceptcat-workbench-source-read': 'local-v1' })).json().data
+  expect(task.workbenchJob.sourcePdfPages).toEqual([])
+  f.set({ route: '#/chat' })
+  await expect.poll(() => f.relay.workbenchReady()).toBe(true)
+  await f.poll()
+  expect(f.prompts).toHaveLength(1)
+  const { sessionId } = f.prompts[0]
+  const exec = { agent: { session: { id: sessionId } }, signal: new AbortController().signal }
+  await f.preStep(sessionId)
+  const result = JSON.parse(await f.tools.get('acceptcat_workbench_sources').execute({}, exec))
+  expect(result.files[0]).toMatchObject({ filename: 'experiment-input.pdf', pageCount: 4, pagesWithoutText: [],
+    excerpts: Array.from({ length: 4 }, (_, index) => ({ pageNumber: index + 1, text: `Synthetic experiment record ${index + 1}` })) })
+  const title = '合成实验报告'
+  const paragraphs = Array.from({ length: 5 }, (_, index) => `段落 ${index + 1}。` + '合成正文。'.repeat(360))
+  const stage = (wordDraft: unknown) => f.tools.get('acceptcat_workbench_write').execute({ wordDraft }, exec)
+  await stage({ action: 'start', title, partCount: paragraphs.length })
+  for (const [index, body] of paragraphs.entries()) await stage({ action: 'append', part: index + 1, body })
+  expect(JSON.parse(await stage({ action: 'finish' }))).toEqual({ filename: title + '.docx' })
+  f.events.push({ type: 'turn/start', seq: 1, data: { turn: 1 } },
+    { type: 'user/message', seq: 2, data: { source: { kind: 'user-rpc', rpcId: requestId } } },
+    { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } })
+  f.set({ running: false })
+  await expect.poll(async () => (await f.call('work-execution/personal/' + taskId)).json().data.execution.phase,
+    { interval: 250, timeout: 7500 }).toBe('finished')
+  await f.poll()
+  const completed = (await f.call(taskPath, undefined, 0, delegationHeaders)).json().data
+  expect(completed).toMatchObject({ status: 'awaiting_review', result: { sources: [{ label: title + '.docx' }] } })
+  const [, fileId] = completed.result.sources[0].locator.split(':')
+  const download = await f.call('research-library/files/' + fileId + '/content?version=1')
+  expect(download.statusCode).toBe(200)
+  const xml = new AdmZip(download.rawPayload).readAsText('word/document.xml')
+  expect([...xml.matchAll(/<w:t[^>]*>(.*?)<\/w:t>/gu)].map(([, text]) => text)).toEqual([title, ...paragraphs])
+  const message = (await f.call(`${conversation}/messages/${completed.result.messageId}/details`)).json().data
+  expect(message.replyTo.messageId).toBe(sent.json().data.message.id)
+}, 15000)
 
 it.each([false, true])('previews the exact native authorization, starts on the task route and reopens the same session (workspace alias: %s)', async workspaceAlias => {
   const f = await fixture(true, undefined, false, undefined, workspaceAlias)
@@ -488,7 +580,7 @@ it.skipIf(!existsSync(officeArchive))('delivers the title and exact body from th
   const filename = title + '.docx'
   expect(JSON.parse(result)).toEqual({ filename })
   f.events.push({ type: 'turn/start', seq: 1, data: { turn: 1 } },
-    { type: 'user/message', seq: 2, data: { source: { kind: 'user', rpcId: requestId } } },
+    { type: 'user/message', seq: 2, data: { source: { kind: 'user-rpc', rpcId: requestId } } },
     { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } })
   f.set({ running: false })
   await expect.poll(async () => (await f.call('work-execution/personal/' + taskId)).json().data.execution.phase,
@@ -568,7 +660,7 @@ it('returns an edited Word attachment to its private chat with the same native s
   const taskPath = 'work/tasks/' + taskId
   expect((await f.call(taskPath, undefined, 0, delegationHeaders)).json().data.result).toBeNull()
   f.events.push({ type: 'turn/start', seq: 1, data: { turn: 1 } },
-    { type: 'user/message', seq: 2, data: { source: { kind: 'user', rpcId: requestId } } },
+    { type: 'user/message', seq: 2, data: { source: { kind: 'user-rpc', rpcId: requestId } } },
     { type: 'tool/call', seq: 3, data: { name: 'acceptcat_workbench_write', callId: 'write-word' } },
     { type: 'tool/result', seq: 4, data: { message: { toolCallId: 'write-word', isError: false } } },
     { type: 'assistant/message', seq: 5, data: { message: { content: [{ type: 'text', text: '仅在工作台看到这条执行说明。' }] } } },
@@ -712,7 +804,7 @@ it.each([
   expect((await f.call(taskPath, undefined, 0, editHeaders)).json().data.result).toBeNull()
 
   f.events.push({ type: 'turn/start', seq: 1, data: { turn: 1 } },
-    { type: 'user/message', seq: 2, data: { source: { kind: 'user', rpcId: requestId } } })
+    { type: 'user/message', seq: 2, data: { source: { kind: 'user-rpc', rpcId: requestId } } })
   if (!historical) f.events.push(
     { type: 'tool/call', seq: 3, data: { name: 'acceptcat_workbench_edit', callId: 'edit-call' } },
     { type: 'tool/result', seq: 4, data: { message: { toolCallId: 'edit-call', isError: false } } },

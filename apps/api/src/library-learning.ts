@@ -12,6 +12,7 @@ type Page = { after?: string; limit?: number }
 type Fragment = Pick<LearnedSkill, 'title' | 'description' | 'appliesWhen' | 'guidelines' | 'examples'> & {
   references: Omit<LearnedSkill['references'][number], 'sourceIndexes'>[]
   evidence: string
+  sourceRole?: 'template' | 'instructions' | 'checklist' | 'worked_example'
 }
 
 export type LearnedSkillContribution = Fragment & { start: number; end: number }
@@ -33,12 +34,12 @@ function readSource(db: DatabaseSync, ownerId: string, id: string) {
   if (!row) fail('NOT_FOUND')
   const counts = db.prepare(`WITH files AS (
     SELECT file_id, max(status IN ('pending','learning','blocked')) pending,
-      max(status='learning') learning, max(status='blocked') blocked, max(status='failed') failed
+      max(status='learning' AND available_at>?) learning, max(status='blocked') blocked, max(status='failed') failed
     FROM library_learning_chunks WHERE owner_id=? AND source_id=? GROUP BY file_id
   )
   SELECT count(*) files, coalesce(sum(pending),0) pending, coalesce(sum(learning),0) learning,
     coalesce(sum(blocked),0) blocked, coalesce(sum(failed AND NOT pending),0) failed,
-    coalesce(sum(NOT (pending OR failed)),0) completed FROM files`).get(ownerId,id)!
+    coalesce(sum(NOT (pending OR failed)),0) completed FROM files`).get(Date.now(),ownerId,id)!
   const skills = db.prepare(`SELECT count(DISTINCT skill_id) n FROM learned_skill_contributions
     WHERE owner_id=? AND source_id=?`).get(ownerId,id)!
   const learningStatus = row.revoked_at ? 'revoked' : counts.learning ? 'learning' : counts.blocked ? 'blocked'
@@ -127,7 +128,8 @@ function retrySource(db: DatabaseSync, ownerId: string, id: string, expectedVers
   if (old.version !== expectedVersion) fail('VERSION_CONFLICT')
   const at = now()
   const result = db.prepare(`UPDATE library_learning_chunks SET status='pending',attempts=0,available_at=0,claim_id=NULL,updated_at=?
-    WHERE owner_id=? AND source_id=? AND status IN ('pending','blocked','failed')`).run(at,ownerId,id)
+    WHERE owner_id=? AND source_id=? AND (status IN ('pending','blocked','failed') OR (status='learning' AND available_at<=?))`)
+    .run(at,ownerId,id,Date.now())
   if (result.changes) db.prepare('UPDATE library_learning_sources SET updated_at=? WHERE owner_id=? AND id=?').run(at,ownerId,id)
 }
 
@@ -138,7 +140,7 @@ const catalog = `SELECT s.id,s.source_id,s.version,s.enabled,s.updated_at,c.docu
   JOIN learned_skill_contributions c ON c.rowid=(
     SELECT fragment.rowid FROM learned_skill_contributions fragment
     WHERE fragment.owner_id=s.owner_id AND fragment.source_id=s.source_id AND fragment.skill_id=s.id
-    ORDER BY fragment.rowid DESC LIMIT 1
+    ORDER BY coalesce(json_extract(fragment.document,'$.sourceRole')='worked_example',0), fragment.rowid DESC LIMIT 1
   )
   WHERE s.owner_id=?`
 
@@ -192,12 +194,14 @@ function detail(db: DatabaseSync, ownerId: string, skill: LearnedSkillSummary) {
     FROM learned_skill_contributions c
     JOIN library_learning_files f ON f.owner_id=c.owner_id AND f.source_id=c.source_id AND f.id=c.file_id
     WHERE c.owner_id=? AND c.source_id=? AND c.skill_id=?
-  ) SELECT * FROM contributors ORDER BY file_position,recent DESC LIMIT ?`).all(ownerId,skill.sourceId,skill.id,evidenceLimit)
+  ) SELECT * FROM contributors ORDER BY file_position,coalesce(json_extract(document,'$.sourceRole')='worked_example',0),recent DESC LIMIT ?`)
+    .all(ownerId,skill.sourceId,skill.id,evidenceLimit)
   if (!records.length) return undefined
   const fragments = records.map(record => JSON.parse(String(record.document)) as Fragment)
+  const methods = fragments.filter(fragment => fragment.sourceRole !== 'worked_example')
   const skillDetail = LearnedSkill.parse({
     ...skill,
-    guidelines: unique(fragments.flatMap(fragment => fragment.guidelines),16),
+    guidelines: unique((methods.length ? methods : fragments).flatMap(fragment => fragment.guidelines),16),
     examples: unique(fragments.flatMap(fragment => fragment.examples),8),
     references: fragments.flatMap((fragment,index) => fragment.references.map(reference => ({
       ...reference, sourceIndexes:[index],

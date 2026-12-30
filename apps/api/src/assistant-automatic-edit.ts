@@ -8,6 +8,7 @@ import { ApiError, fail } from './errors.js'
 import { ResearchLibraryService } from './research-library.js'
 import {assistantExecutionAwaitingApproval} from './assistant-workbench-authority.js'
 import { publishedLearnedProvenance, recordedLearnedSkillUses, workbenchLearnedSkillsCurrent } from './learned-skill-context.js'
+import { delegationPdfPages } from './assistant-workbench-intent.js'
 
 type Failure = NonNullable<WorkbenchJob['failure']>
 type BlockReason = Extract<Failure, 'unsupported_input' | 'missing_output' | 'invalid_output'>
@@ -44,13 +45,25 @@ export function automaticEditJob(s: ChatService, taskId: string): WorkbenchJob |
     const failure = edit.failure ?? (run === 'failed' ? 'execution_failed' : run === 'stopped' ? 'execution_stopped' : undefined)
     if (failure) return { ...base, status: 'blocked', failure }
     const chatPages = chat && format !== 'html' ? s.fileDocumentForMessage(chat.metadata.messageId, doc.sourceConversationId!)?.pages : undefined
-    const selection = edit.delegation?.chatPageNumbers
+    const savedPages = edit.delegation?.chatPageNumbers
+    let selection = savedPages
+    let sourcePdfPages: number[] | undefined
+    if (/\.pdf$/iu.test(chat?.metadata.filename ?? library?.filename ?? '')) {
+      const instructions = doc.goal.split('\n\n仅供参照的原对话内容：\n', 1)[0]!
+      const inferred = delegationPdfPages(instructions)
+      if (!inferred || savedPages?.some(page => !Number.isInteger(page) || page < 1 || page > 200 ||
+          inferred.length > 0 && !inferred.includes(page)) || savedPages && !savedPages.length && inferred.length)
+        return {...base,status:'blocked',failure:'unsupported_input'}
+      selection = savedPages ?? inferred
+      sourcePdfPages = [...new Set(selection)]
+    }
     const selectedPages = selection?.length ? chatPages?.filter(page => selection.includes(page.pageNumber)) : chatPages
     const excerpts = selectedPages?.length && selectedPages.length <= 3 && (!selection?.length || selectedPages.length === selection.length) &&
       selectedPages.every(page => page.text.trim() && page.text.length <= 2000) ? selectedPages : undefined
     return { ...base, instructions: doc.goal,
       ...(s.c.taskExecutionV1&&assistantExecutionAwaitingApproval(s,taskId)?{authorizationRequired:true as const}:{}),
       ...(chat ? { chatSource: chat.metadata } : {}), ...(excerpts?.length ? { chatSourceExcerpts: excerpts } : {}),
+      ...(sourcePdfPages ? { sourcePdfPages } : {}),
       ...(library ? { sourceFiles: [{ id: library.id, version: library.version, sha256: library.sha256 }] } : {}),
       status: ['claimed', 'running', 'uncertain'].includes(String(run)) ? 'running' : 'pending_device' }
   } catch (error) {
@@ -96,7 +109,7 @@ export function recordAutomaticEditOutcome(s: ChatService, taskId: string, reque
   s.db.prepare('UPDATE personal_work_tasks SET document=?,updated_at=? WHERE id=?')
     .run(JSON.stringify(doc), new Date(s.clock()).toISOString(), row.id!)
   edit.failureMessageId = recordAssistantWorkspaceResult(s, row, reason === 'unsupported_input'
-    ? edit.delegation ? '当前工作台没能读取这份原件，处理尚未开始。请查看任务，或换成可读取的原件再发一次。'
+    ? edit.delegation ? '工作台未能读取委托范围内的原件。请核对指定页码，或用范围更小、可提取文字的文件重新委托。'
       : '网页文件超过了自动修改的大小限制。可以打开任务继续处理。'
     : edit.delegation ? '这次没有生成可交付的文件。可以打开任务查看原因。' : '这次没能生成可交付的修订稿。可以打开任务查看原因。')
   s.db.prepare('UPDATE personal_work_tasks SET document=? WHERE id=?').run(JSON.stringify(doc), row.id!)

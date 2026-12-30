@@ -567,7 +567,7 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
           const todoEditing = personalTodos && request.headers['x-acceptcat-personal-todo-editing'] === 'todo-v2'
           const taskAware = taskHomeProjection(name,result,request.headers['x-acceptcat-task-home']==='v1'||name==='expandPersonalTodo'||
             name==='workbench'&&(parsed.data.query as {taskHome?:string}).taskHome==='v1')
-          return chatTextProjection(name,teamTreeReceiptProjection(name,personalWorkProjection(name,taskProgressProjection(name,taskAware,request.headers['x-acceptcat-task-progress']==='progress-v1'),request.headers['x-acceptcat-task-files']==='files-v1',request.headers['x-acceptcat-workbench-jobs']==='jobs-v1',automaticWorkbenchEdit,personalFileDelegation,personalTodos,todoEditing),request.headers['x-acceptcat-team-tree']==='preview-v1'),longChatText)
+          return chatTextProjection(name,teamTreeReceiptProjection(name,personalWorkProjection(name,taskProgressProjection(name,taskAware,request.headers['x-acceptcat-task-progress']==='progress-v1'),request.headers['x-acceptcat-task-files']==='files-v1',request.headers['x-acceptcat-workbench-jobs']==='jobs-v1',automaticWorkbenchEdit,personalFileDelegation,personalTodos,todoEditing,request.headers['x-acceptcat-workbench-source-read']==='local-v1'),request.headers['x-acceptcat-team-tree']==='preview-v1'),longChatText)
         }
         if((reuseCommands as readonly string[]).includes(name)){const result=new ReuseService(collaboration).run(name as ReuseCommand,parsed.data as RequestFor<ReuseCommand>);reconcile(connection,config);return result}
         if((aiCommands as readonly string[]).includes(name)){

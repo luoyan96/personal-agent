@@ -13,8 +13,30 @@ export function apply(ctx, config) {
   const editTool = 'acceptcat_workbench_edit';
   const sourcesTool = 'acceptcat_workbench_sources';
   const allowedTools = id => [sourcesTool, htmlJob(id) ? editTool : writingTool];
+  function managedToolRegistry(id) {
+    const allowed=new Set(allowedTools(id)), registrations=new Map(), included=new Set();
+    const get=(name,viewer)=>{
+      if(!allowed.has(name))return;
+      const found=new Set([registrations.get(name),...[...included].map(registry=>registry.get(name,viewer))].filter(Boolean));
+      if(found.size>1)throw Error('助理工作台工具存在同名注册。');
+      return found.values().next().value;
+    };
+    return {
+      register(tool){
+        if(!allowed.has(tool.name))return ()=>{};
+        if(registrations.has(tool.name))throw Error('助理工作台工具存在同名注册。');
+        registrations.set(tool.name,tool);
+        return ()=>registrations.delete(tool.name);
+      },
+      include(registry){included.add(registry);return ()=>included.delete(registry);},
+      get,
+      getAll(viewer){return [...allowed].map(name=>get(name,viewer)).filter(Boolean);},
+    };
+  }
   const scopes = new Map();
   const managedReads = new Map();
+  const wordDrafts = new Map();
+  const wordRecovery = new Set();
   const call = async (operation, body) => {
     const response = await fetch(config.baseURL + '/acceptcat/' + operation, {
       method:'POST', headers:{'content-type':'application/json',authorization:'Bearer '+process.env.ACCEPTCAT_DSH_TOKEN},
@@ -26,6 +48,14 @@ export function apply(ctx, config) {
   ctx.inject(['systemPrompt'], scope => scope.effect(() => scope.systemPrompt.context({
     name:'acceptcat:task-context', order:70,
     text:assembly=>contexts.get(assembly.scope?.session?.id)||'',
+  })));
+  ctx.inject(['systemPrompt'], scope => scope.effect(() => scope.systemPrompt.context({
+    name:'acceptcat:document-workflow', order:71,
+    text:assembly=>{
+      const id=assembly.scope?.session?.id;
+      if(!id||managedJob(id))return '';
+      return '处理本机文档时，先按工具说明核对输入格式。PDF 必须用本轮已授权且明确支持 PDF 的读取方式。Markdown/TXT 导入只接受文本。若无法读取，请说明具体限制。长文按章节分批写入并检查最终文件，聊天回复可简短交付。';
+    },
   })));
   ctx.inject(['tools'], scope => {
     const toolOutput={schema:{type:'string'},render:(_args,value)=>[{type:'text',text:value}]};
@@ -41,12 +71,65 @@ export function apply(ctx, config) {
     const sources=scope.tools.register({name:sourcesTool,description:'读取这次助理工作台任务已授权的原件和可用的写作参考。网页修改时返回原件 HTML 源码。',
       parameters:{type:'object',properties:{},additionalProperties:false},output:toolOutput,
       execute:async(_args,exec)=>JSON.stringify(await call('task-sources',{sessionId:exec.agent.session.id}))});
-    const writer=scope.tools.register({name:writingTool,description:'保存本任务已检查的一份实际工作台文件。Word 只有标题和正文时传 title 与 body，仅有明确章节时传 sections。PPTX 和其他分节文件使用 sections，其中 PPTX 每节为一张幻灯片。XLSX 使用 rows。',
+    const writer=scope.tools.register({name:writingTool,description:'保存一份已检查的成果。短 Word 使用 title 与 body 或 sections，较长 Word 使用 wordDraft，分次写完再提交。PPTX 使用 sections，每节为一张幻灯片。XLSX 使用 rows。',
       parameters:{type:'object',properties:{title:text,body:text,sections:{type:'array',items:{type:'object',properties:{title:text,body:text},required:['title','body'],additionalProperties:false}},
-        rows:{type:'array',items:{type:'array',items:text}}},required:['title'],additionalProperties:false},output:toolOutput,
+        rows:{type:'array',items:{type:'array',items:text}},wordDraft:{type:'object',properties:{
+          action:{type:'string',enum:['start','append','finish']},title:text,partCount:{type:'integer',minimum:1,maximum:8},
+          headings:{type:'array',maxItems:8,items:text},part:{type:'integer',minimum:1,maximum:8},body:{type:'string',maxLength:2400},
+        },required:['action'],additionalProperties:false}},additionalProperties:false},output:toolOutput,
       execute:async(document,exec)=>{
         exec.signal.throwIfAborted();
-        return JSON.stringify(await call('task-output',{sessionId:exec.agent.session.id,document}));
+        const sessionId=exec.agent.session.id;
+        const draft=document.wordDraft;
+        const staged=wordDrafts.get(sessionId);
+        const save=async value=>JSON.stringify(await call('task-output',{sessionId,document:value}));
+        if(!draft){
+          if(staged)throw Error('已有分段稿。请补齐分段，再用 wordDraft finish 提交。');
+          return save(document);
+        }
+        if(scopes.get(sessionId)!=='docx'||Object.keys(document).length!==1)
+          throw Error('分段写作仅用于 Word，且不能混用整稿字段。');
+        if(draft.action==='start'){
+          const {title,partCount,headings}=draft;
+          if(Object.keys(draft).some(key=>!['action','title','partCount','headings'].includes(key))||
+            typeof title!=='string'||!title.trim()||title.length>200||!Number.isInteger(partCount)||partCount<1||partCount>8||
+            headings!==undefined&&(!Array.isArray(headings)||headings.length!==partCount||!headings[0]?.trim()||
+              headings.some(heading=>typeof heading!=='string'||heading.length>200)))
+            throw Error('请给出有效标题、1 至 8 段和对应的章节标题。非分节稿不传 headings。');
+          if(staged){
+            if(staged.title!==title||staged.parts.length!==partCount||JSON.stringify(staged.headings)!==JSON.stringify(headings))
+              throw Error('分段计划已建立，请继续使用原计划。');
+            return '分段计划已建立。';
+          }
+          wordDrafts.set(sessionId,{title,parts:Array(partCount).fill(''),headings});
+          return '分段计划已建立。请按 1 到 '+partCount+' 写入所有段落，补齐后再提交。';
+        }
+        if(!staged||staged.saving)throw Error('当前分段稿未建立或正在保存。');
+        if(staged.receipt){
+          if(draft.action==='finish'&&Object.keys(draft).length===1)return staged.receipt;
+          throw Error('分段稿已提交。');
+        }
+        if(draft.action==='append'){
+          const {part,body}=draft;
+          if(Object.keys(draft).some(key=>!['action','part','body'].includes(key))||
+            !Number.isInteger(part)||part<1||part>staged.parts.length||typeof body!=='string'||!body.trim()||body.length>2400)
+            throw Error('请按计划填写段号及 1 至 2400 字正文。');
+          staged.parts[part-1]=body;
+          return '已暂存第 '+part+' 段。剩余段号：'+staged.parts.flatMap((value,index)=>value?[]:[index+1]).join(', ')+'。';
+        }
+        if(draft.action!=='finish'||Object.keys(draft).length!==1||staged.parts.some(value=>!value))
+          throw Error('分段稿需要所有段落填写完成后才能提交。');
+        const value={title:staged.title};
+        if(staged.headings){
+          value.sections=[];
+          staged.parts.forEach((body,index)=>{
+            const heading=staged.headings[index];
+            if(heading.trim())value.sections.push({title:heading,body});
+            else value.sections.at(-1).body+='\n'+body;
+          });
+        }else value.body=staged.parts.join('\n');
+        staged.saving=true;
+        try{return staged.receipt=await save(value);}finally{staged.saving=false;}
       }});
     const editor=scope.tools.register({name:editTool,description:'按顺序替换原 HTML 内准确且仅出现一处的片段，核对后保存一份修订稿。每处修改外的字节原样保留。',
       parameters:{type:'object',properties:{replacements:{type:'array',items:{type:'object',properties:{oldText:text,newText:text},required:['oldText','newText'],additionalProperties:false}}},required:['replacements'],additionalProperties:false},output:toolOutput,
@@ -62,20 +145,21 @@ export function apply(ctx, config) {
   ctx.on('agent/created', ({agent}) => {
     const id=agent.session.id;
     if(!managedJob(id))return;
-    // The loop assembles wire schemas before agent/pre-step. Declare the
-    // presentation on its scoped tools service before the first assembly.
+    // RC1 captures tools before agent/pre-step. Limit both inherited and
+    // Agent-owned registrations, and recheck the current format at dispatch.
     agent.ctx.tools.restrict({allow:allowedTools(id)});
-    agent.ctx.tools.presentAs('native');
+    agent.ctx.tools.setRoot(managedToolRegistry(id));
   });
-  ctx.on('system-prompt/assemble', async (_assembly, input, next) => {
-    const assembled=await next();
-    const id=input.scope?.session?.id;
-    if(!managedJob(id))return assembled;
-    // Agent-owned tools can be registered after inherited restrictions.
-    // The prompt assembly hook filters those schemas without affecting the
-    // owning preset or granting execution authority to a visible tool.
-    const allowed=allowedTools(id);
-    return {...assembled,tools:assembled.tools.filter(tool=>allowed.includes(tool.name))};
+  ctx.on('agent/request-finish', ({agent,reason,signal}, next) => {
+    const id=agent?.session?.id;
+    if(!id||scopes.get(id)!=='docx'||reason.kind!=='max-tokens'||wordRecovery.has(id)||signal?.aborted)return next();
+    wordRecovery.add(id);
+    const draft=wordDrafts.get(id);
+    return {kind:'retry',beforeResend:()=>{
+      const status=draft ? '已暂存的分段仍在。缺少的段号：'+draft.parts.flatMap((value,index)=>value?[]:[index+1]).join(', ')+'。' : '请先用 wordDraft start 列出短的分段计划。';
+      const guidance=contexts.get(id)||'';
+      contexts.set(id,[guidance,'上次生成达到输出上限。'+status+'本次只调用一次短小的写作工具操作。将当前分段的正文控制在 1000 字以内，并于后续步骤补齐其余分段。'].filter(Boolean).join('\n\n'));
+    }};
   });
   ctx.on('agent/pre-step', async ({agent}, next) => {
     const id=agent.session.id;
@@ -101,6 +185,8 @@ export function apply(ctx, config) {
         scopes.delete(session.id);
         managedReads.delete(session.id);
         contexts.delete(session.id);
+        wordDrafts.delete(session.id);
+        wordRecovery.delete(session.id);
       }
       return;
     }
@@ -112,7 +198,7 @@ export function apply(ctx, config) {
     feedback.set(session.id,pending);
     void pending.finally(()=>{if(feedback.get(session.id)===pending)feedback.delete(session.id);});
   });
-  ctx.effect(()=>()=>{contexts.clear();scopes.clear();managedReads.clear();});
+  ctx.effect(()=>()=>{contexts.clear();scopes.clear();managedReads.clear();wordDrafts.clear();wordRecovery.clear();});
 }
 `;
 

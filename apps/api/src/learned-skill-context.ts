@@ -24,13 +24,13 @@ export function learnedConversationIsPrivate(db: DatabaseSync, conversation: str
 }
 
 export function learnedSelectionInput(db: DatabaseSync, owner: string, request: string, budget: {
-  maxTokens: number; timeoutMs: number;
+  maxTokens: number; timeoutMs: number; workbench?: true;
 }) {
   if (!request.trim() || budget.maxTokens < 950 || budget.timeoutMs < 1000) return undefined
   const candidates: { ref: LearnedSkillRef; title: string; description: string; appliesWhen: string }[] = []
   const currentRequest = request.slice(0, 3000)
   const serialize = () => JSON.stringify({ currentRequest, candidates: candidates.map(({title,description,appliesWhen}, index) => ({number:index+1,title,description,appliesWhen})) })
-  const maxTokens = 80
+  const maxTokens = budget.workbench ? 192 : 80
   for (const {id,version,title,description,appliesWhen} of listActiveLearnedSkills(db, owner, request).slice(0, 8)) {
     candidates.push({ ref: {id,version}, title: title.slice(0, 100), description: description.slice(0, 140), appliesWhen: appliesWhen.slice(0, 180) })
     if (chatInputTokenBound(selectionSystem, serialize()) + maxTokens > budget.maxTokens) {
@@ -39,11 +39,11 @@ export function learnedSelectionInput(db: DatabaseSync, owner: string, request: 
     }
   }
   if (!candidates.length) return undefined
-  return { system:selectionSystem, prompt:serialize(), maxTokens, timeoutMs:Math.min(budget.timeoutMs, 6000), refs:candidates.map(candidate=>candidate.ref), maxInput:budget.maxTokens-maxTokens }
+  return { system:selectionSystem, prompt:serialize(), maxTokens, timeoutMs:Math.min(budget.timeoutMs, budget.workbench ? 9000 : 6000), refs:candidates.map(candidate=>candidate.ref), maxInput:budget.maxTokens-maxTokens }
 }
 
 export async function chooseLearnedSkills(prepared: NonNullable<ReturnType<typeof learnedSelectionInput>>, route: ModelInput,
-  credential: {apiKey: string}, call: ModelCall, signal: AbortSignal): Promise<{ refs: LearnedSkillRef[]; usage?: ModelResult }> {
+  credential: {apiKey: string}, call: ModelCall, signal: AbortSignal): Promise<{ refs: LearnedSkillRef[]; available?: true; usage?: ModelResult }> {
   if (signal.aborted) return {refs:[]}
   const {system,prompt,maxTokens,timeoutMs} = prepared
   const timeout = AbortSignal.timeout(timeoutMs)
@@ -57,12 +57,12 @@ export async function chooseLearnedSkills(prepared: NonNullable<ReturnType<typeo
     const usage = await Promise.race([call({ ...route, system,prompt,maxTokens,timeoutMs,
       ...(route.provider === 'deepseek' ? {reasoningEffort:'off' as const} : {}) }, abort, credential), cancelled])
     if (abort.aborted || !usage) return {refs:[],usage}
-    if (usage.failure || usage.finishReason==='tool-calls' || usage.inputTokens===null || usage.outputTokens===null ||
+    if (usage.failure || usage.finishReason && usage.finishReason!=='stop' || usage.inputTokens===null || usage.outputTokens===null ||
         usage.inputTokens > prepared.maxInput || usage.outputTokens > maxTokens) return {refs:[],usage}
     try {
       const {use} = selectionOutput.parse(parseModelJson(usage.text))
       if (new Set(use).size !== use.length || use.some(number=>number > prepared.refs.length)) return {refs:[],usage}
-      return {refs:use.map(number=>prepared.refs[number-1]!),usage}
+      return {refs:use.map(number=>prepared.refs[number-1]!),available:true,usage}
     } catch { return {refs:[],usage} }
   } catch { return {refs:[]} }
   finally { if (onAbort) abort.removeEventListener('abort', onAbort) }

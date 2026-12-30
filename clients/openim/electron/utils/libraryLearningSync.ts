@@ -1,10 +1,11 @@
 import type { LearningLocalFile } from "../../src/types/libraryLearning";
-import type { LearningExcerpt, LearningFile } from "./libraryLearningFiles";
+import { learningExtractionVersion, type LearningExcerpt, type LearningFile } from "./libraryLearningFiles";
 
 export type LearningFileCheckpoint = LearningLocalFile & {
   stamp: string;
   revision?: string;
   retryAt?: number;
+  extractionVersion?: number;
 };
 
 export async function planLearningChanges(
@@ -30,7 +31,7 @@ export async function planLearningChanges(
   for (const file of files) {
     signal.throwIfAborted();
     const state = previous[file.id];
-    if (state?.stamp === file.stamp &&
+    if (state?.stamp === file.stamp && state.extractionVersion === learningExtractionVersion &&
         (state.revision || (state.status === "unreadable" && !force && (state.retryAt ?? 0) > started))) {
       if (state.status === "unreadable") skipped++;
       continue;
@@ -52,6 +53,7 @@ export async function planLearningChanges(
       }
       next[file.id] = {
         relativePath: file.relativePath, stamp: file.stamp, revision: excerpt.revision,
+        extractionVersion: learningExtractionVersion,
         status: excerpt.truncated ? "excerpt" : "synced",
       };
     } catch (error) {
@@ -60,6 +62,7 @@ export async function planLearningChanges(
       skipped++;
       next[file.id] = {
         relativePath: file.relativePath, stamp: file.stamp, status: "unreadable",
+        extractionVersion: learningExtractionVersion,
         reason: errorMessage(error), retryAt: now() + 10 * 60 * 1000,
       };
     }

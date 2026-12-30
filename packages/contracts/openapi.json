@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Research Agent Platform B0 contract",
-    "version": "0.81.0"
+    "version": "0.82.0"
   },
   "paths": {
     "/api/v1/outcome-archive": {
@@ -58603,6 +58603,15 @@
                               ],
                               "additionalProperties": false
                             },
+                            "sourcePdfPages": {
+                              "maxItems": 200,
+                              "type": "array",
+                              "items": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 200
+                              }
+                            },
                             "chatSourceExcerpts": {
                               "maxItems": 3,
                               "type": "array",
@@ -59592,6 +59601,15 @@
                                 "sha256"
                               ],
                               "additionalProperties": false
+                            },
+                            "sourcePdfPages": {
+                              "maxItems": 200,
+                              "type": "array",
+                              "items": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 200
+                              }
                             },
                             "chatSourceExcerpts": {
                               "maxItems": 3,
@@ -60594,6 +60612,15 @@
                                 "sha256"
                               ],
                               "additionalProperties": false
+                            },
+                            "sourcePdfPages": {
+                              "maxItems": 200,
+                              "type": "array",
+                              "items": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 200
+                              }
                             },
                             "chatSourceExcerpts": {
                               "maxItems": 3,
@@ -61815,6 +61842,15 @@
                                 "sha256"
                               ],
                               "additionalProperties": false
+                            },
+                            "sourcePdfPages": {
+                              "maxItems": 200,
+                              "type": "array",
+                              "items": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 200
+                              }
                             },
                             "chatSourceExcerpts": {
                               "maxItems": 3,
@@ -63227,6 +63263,15 @@
                               ],
                               "additionalProperties": false
                             },
+                            "sourcePdfPages": {
+                              "maxItems": 200,
+                              "type": "array",
+                              "items": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 200
+                              }
+                            },
                             "chatSourceExcerpts": {
                               "maxItems": 3,
                               "type": "array",
@@ -64249,6 +64294,15 @@
                                 "sha256"
                               ],
                               "additionalProperties": false
+                            },
+                            "sourcePdfPages": {
+                              "maxItems": 200,
+                              "type": "array",
+                              "items": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 200
+                              }
                             },
                             "chatSourceExcerpts": {
                               "maxItems": 3,
@@ -65274,6 +65328,15 @@
                               ],
                               "additionalProperties": false
                             },
+                            "sourcePdfPages": {
+                              "maxItems": 200,
+                              "type": "array",
+                              "items": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 200
+                              }
+                            },
                             "chatSourceExcerpts": {
                               "maxItems": 3,
                               "type": "array",
@@ -66267,6 +66330,15 @@
                               ],
                               "additionalProperties": false
                             },
+                            "sourcePdfPages": {
+                              "maxItems": 200,
+                              "type": "array",
+                              "items": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 200
+                              }
+                            },
                             "chatSourceExcerpts": {
                               "maxItems": 3,
                               "type": "array",
@@ -67250,6 +67322,15 @@
                                 "sha256"
                               ],
                               "additionalProperties": false
+                            },
+                            "sourcePdfPages": {
+                              "maxItems": 200,
+                              "type": "array",
+                              "items": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 200
+                              }
                             },
                             "chatSourceExcerpts": {
                               "maxItems": 3,
@@ -68249,6 +68330,15 @@
                                 "sha256"
                               ],
                               "additionalProperties": false
+                            },
+                            "sourcePdfPages": {
+                              "maxItems": 200,
+                              "type": "array",
+                              "items": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 200
+                              }
                             },
                             "chatSourceExcerpts": {
                               "maxItems": 3,
@@ -69269,6 +69359,15 @@
                               ],
                               "additionalProperties": false
                             },
+                            "sourcePdfPages": {
+                              "maxItems": 200,
+                              "type": "array",
+                              "items": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 200
+                              }
+                            },
                             "chatSourceExcerpts": {
                               "maxItems": 3,
                               "type": "array",
@@ -70252,6 +70351,15 @@
                                 "sha256"
                               ],
                               "additionalProperties": false
+                            },
+                            "sourcePdfPages": {
+                              "maxItems": 200,
+                              "type": "array",
+                              "items": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 200
+                              }
                             },
                             "chatSourceExcerpts": {
                               "maxItems": 3,
@@ -71246,6 +71354,15 @@
                               ],
                               "additionalProperties": false
                             },
+                            "sourcePdfPages": {
+                              "maxItems": 200,
+                              "type": "array",
+                              "items": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 200
+                              }
+                            },
                             "chatSourceExcerpts": {
                               "maxItems": 3,
                               "type": "array",
@@ -72236,6 +72353,15 @@
                               ],
                               "additionalProperties": false
                             },
+                            "sourcePdfPages": {
+                              "maxItems": 200,
+                              "type": "array",
+                              "items": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 200
+                              }
+                            },
                             "chatSourceExcerpts": {
                               "maxItems": 3,
                               "type": "array",
@@ -73225,6 +73351,15 @@
                                 "sha256"
                               ],
                               "additionalProperties": false
+                            },
+                            "sourcePdfPages": {
+                              "maxItems": 200,
+                              "type": "array",
+                              "items": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 200
+                              }
                             },
                             "chatSourceExcerpts": {
                               "maxItems": 3,
@@ -74249,6 +74384,15 @@
                               ],
                               "additionalProperties": false
                             },
+                            "sourcePdfPages": {
+                              "maxItems": 200,
+                              "type": "array",
+                              "items": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 200
+                              }
+                            },
                             "chatSourceExcerpts": {
                               "maxItems": 3,
                               "type": "array",
@@ -74874,6 +75018,15 @@
                             "sha256"
                           ],
                           "additionalProperties": false
+                        },
+                        "sourcePdfPages": {
+                          "maxItems": 200,
+                          "type": "array",
+                          "items": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 200
+                          }
                         },
                         "chatSourceExcerpts": {
                           "maxItems": 3,
@@ -75684,6 +75837,15 @@
                                 "sha256"
                               ],
                               "additionalProperties": false
+                            },
+                            "sourcePdfPages": {
+                              "maxItems": 200,
+                              "type": "array",
+                              "items": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 200
+                              }
                             },
                             "chatSourceExcerpts": {
                               "maxItems": 3,
@@ -76884,6 +77046,15 @@
                                 "sha256"
                               ],
                               "additionalProperties": false
+                            },
+                            "sourcePdfPages": {
+                              "maxItems": 200,
+                              "type": "array",
+                              "items": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 200
+                              }
                             },
                             "chatSourceExcerpts": {
                               "maxItems": 3,
@@ -126098,7 +126269,7 @@
                         },
                         "contractVersion": {
                           "type": "string",
-                          "const": "0.81.0"
+                          "const": "0.82.0"
                         },
                         "checks": {
                           "type": "object",
@@ -126157,7 +126328,7 @@
                 "example": {
                   "data": {
                     "status": "ok",
-                    "contractVersion": "0.81.0",
+                    "contractVersion": "0.82.0",
                     "checks": {
                       "database": "ok",
                       "storage": "ok",
@@ -126331,7 +126502,7 @@
                         },
                         "contractVersion": {
                           "type": "string",
-                          "const": "0.81.0"
+                          "const": "0.82.0"
                         },
                         "checks": {
                           "type": "object",
@@ -126390,7 +126561,7 @@
                 "example": {
                   "data": {
                     "status": "ok",
-                    "contractVersion": "0.81.0",
+                    "contractVersion": "0.82.0",
                     "checks": {
                       "database": "ok",
                       "storage": "ok",
@@ -126542,7 +126713,7 @@
                         },
                         "contractVersion": {
                           "type": "string",
-                          "const": "0.81.0"
+                          "const": "0.82.0"
                         },
                         "checks": {
                           "type": "object",
@@ -126601,7 +126772,7 @@
                 "example": {
                   "data": {
                     "status": "ok",
-                    "contractVersion": "0.81.0",
+                    "contractVersion": "0.82.0",
                     "checks": {
                       "database": "ok",
                       "storage": "ok",

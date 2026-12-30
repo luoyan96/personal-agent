@@ -262,4 +262,60 @@ describe('private folder learning over local HTTP', { timeout:20_000 }, () => {
     expect((await s.call('learningSource',undefined,s.sourceId)).data)
       .toMatchObject({ fileCount:1,processedCount:1,learningStatus:'ready' })
   })
+
+  it('keeps verified original anchors when another proposal or grouping fails', async () => {
+    const s = await setup()
+    await s.configureModel()
+    const original = '核验 格式前\n先复核示例用法｡'
+    const quote = '核验格式前先复核示例用法。'
+    const title = '检查交付格式'
+    const instructions = file('a','private/layout.txt',`C:\\SyntheticUser\\local.md\n${original}`)
+    const sample = file('b','private/example.md',calibration)
+    expect((await s.call('syncLearningSource',{
+      expectedVersion:0,name:'Synthetic procedure',upserts:[instructions,sample],removeIds:[],
+    },s.sourceId)).status).toBe(200)
+    const call = vi.fn<ModelCall>(async input => {
+      const payload = JSON.parse(input.prompt)
+      expect(input.prompt).not.toMatch(/private\/|SyntheticUser/)
+      if (payload.methods) return { ...result(null),failure:'OUTPUT_LIMIT',finishReason:'max-tokens' }
+      if (payload.fileName === 'layout.txt') return result({ skills:[
+        { ...fragment(title,quote),sourceRole:'checklist' },
+        fragment('Unsupported procedure','Fabricated text from neither file'),
+      ] })
+      expect(payload.fileName).toBe('example.md')
+      return result({ skills:[{ ...fragment(title,calibration),sourceRole:'worked_example',description:'Illustration only' }] })
+    })
+    const worker = new LibraryLearningWorker(s.db,s.config,Date.now,call)
+    expect(await worker.tick()).toBe(true)
+    expect(await worker.tick()).toBe(true)
+    expect(await worker.tick()).toBe(false)
+    expect(call).toHaveBeenCalledTimes(3)
+    expect((await s.call('learningSource',undefined,s.sourceId)).data)
+      .toMatchObject({ fileCount:2,processedCount:2,failedCount:0,learningStatus:'ready' })
+    const skills = listActiveLearnedSkills(s.db,owner)
+    expect(skills).toHaveLength(1)
+    const [skill] = skills
+    expect(skill?.description).not.toBe('Illustration only')
+    const detail = getActiveLearnedSkill(s.db,owner,skill!.id,skill!.version)
+    expect(detail?.guidelines).toEqual([quote])
+    expect(detail?.sourceExcerpts).toEqual([original,calibration])
+    const start = instructions.text.indexOf(original)
+    expect(detail?.sources[0]).toMatchObject({ start,end:start+original.length })
+  })
+
+  it('requeues an expired claim without interrupting an active one', async () => {
+    const s = await setup()
+    await s.configureModel()
+    expect((await s.call('syncLearningSource',{
+      expectedVersion:0,name:'Synthetic leases',upserts:[file('a','a.md',review),file('b','b.md',calibration)],removeIds:[],
+    },s.sourceId)).status).toBe(200)
+    const claim = s.db.prepare("UPDATE library_learning_chunks SET status='learning',attempts=1,claim_id=?,available_at=? WHERE file_id=?")
+    claim.run('expired',Date.now()-100,'a')
+    expect((await s.call('learningSource',undefined,s.sourceId)).data.learningStatus).toBe('pending')
+    claim.run('current',Date.now()+120_000,'b')
+    expect((await s.call('retryLearningSource',{ expectedVersion:1 },s.sourceId)).data.learningStatus).toBe('learning')
+    expect(s.db.prepare('SELECT status,claim_id FROM library_learning_chunks ORDER BY file_id').all()).toEqual([
+      { status:'pending',claim_id:null },{ status:'learning',claim_id:'current' },
+    ])
+  })
 })

@@ -47,6 +47,34 @@ function xmlArchive(entries) {
   return zip.toBuffer();
 }
 
+test("learning reads linked Word headers in section order and reprocesses old checkpoints", async () => {
+  const { root, folder } = await fixture();
+  await fs.writeFile(path.join(root, "layout.docx"), xmlArchive({
+    "word/document.xml": '<w:document><w:body><w:p><w:t>First section body</w:t></w:p>' +
+      '<w:p><w:pPr><w:sectPr><w:headerReference r:id="one" w:type="default"/></w:sectPr></w:pPr></w:p>' +
+      '<w:p><w:t>Second section body</w:t></w:p><w:sectPr><w:headerReference r:id="two"/></w:sectPr></w:body></w:document>',
+    "word/_rels/document.xml.rels": '<Relationships>' +
+      '<Relationship Id="two" Target="header2.xml" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header"/>' +
+      '<Relationship Id="one" Target="header1.xml" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header"/>' +
+      '</Relationships>',
+    "word/header1.xml": '<w:hdr><w:p><w:t>First section title</w:t></w:p></w:hdr>',
+    "word/header2.xml": '<w:hdr><w:p><w:t>Second section title</w:t></w:p></w:hdr>',
+    "word/header3.xml": '<w:hdr><w:p><w:t>Unreferenced text</w:t></w:p></w:hdr>',
+  }));
+  const { files } = await scanLearningFolder(folder, signal);
+  const plan = previous => planLearningChanges(files, previous,
+    file => extractLearningFile(folder, file, parseLocalDocument, noOcr, signal), genericError, signal);
+  const [file] = files;
+  const before = { [file.id]: { stamp:file.stamp, relativePath:file.relativePath, revision:"old", status:"synced" } };
+  const updated = await plan(before);
+  assert.equal(updated.upserts.length, 1);
+  assert.notEqual(updated.upserts[0].revision, before[file.id].revision);
+  assert.match(updated.upserts[0].text, /^First section title\nFirst section body\s+Second section title\nSecond section body$/);
+  assert.equal((await plan(updated.next)).upserts.length, 0);
+  const generic = await parseLocalDocument(await fs.readFile(path.join(root, "layout.docx")), "docx");
+  assert.doesNotMatch(generic.text, /section title/);
+});
+
 test("mixed folders produce relative excerpts, never follow links or send directory paths", async () => {
   const { root, run, profile, folder } = await fixture();
   await fs.mkdir(path.join(root, "protocols"));

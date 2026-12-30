@@ -298,6 +298,13 @@ check(
     assert.doesNotMatch(selection.markdown, /已删除合成文字|已移走合成文字|图形里的合成文字/);
     assert.equal(selection.files.find((file) => file.kind === "pdf").pageCount, 2);
     assert.equal(selection.utf8Bytes, Buffer.byteLength(selection.markdown));
+    const longPdf = pdf(["FIRST", "SECOND", "THIRD", "LAST"]);
+    const complete = await parseLocalDocument(longPdf, "workbench-pdf", []);
+    assert.equal(complete.pageCount, 4);
+    assert.deepEqual(complete.pages.map(({ page, text }) => [page, text.trim()]), [[1, "FIRST"], [2, "SECOND"], [3, "THIRD"], [4, "LAST"]]);
+    const selected = await parseLocalDocument(longPdf, "workbench-pdf", [3]);
+    assert.deepEqual(selected.pages, [{ page: 3, text: "THIRD" }]);
+    await assert.rejects(parseLocalDocument(longPdf, "workbench-pdf", [5]), /LOCAL_FOLDER_PARSE_FAILED/);
     await assert.rejects(parseLocalDocument(pdf([""]), "pdf"), /LOCAL_FOLDER_NO_TEXT/);
     await assert.rejects(
       parseLocalDocument(Buffer.from("%PDF-1.4\nbroken"), "pdf"),

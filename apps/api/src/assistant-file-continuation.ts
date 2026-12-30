@@ -4,7 +4,7 @@ import type { SQLOutputValue } from 'node:sqlite'
 import { workbenchHtmlEditMaxBytes, type AgentTurn, type ChatMessage, type WorkbenchJob } from '@research-agent-platform/contracts'
 import { automaticEditJob } from './assistant-automatic-edit.js'
 import { assistantEditNamesFile } from './assistant-chat-originals.js'
-import { assistantPrivateHtmlEditRequest, delegationFormatName, delegationOutputFilename, permitsFileDelegationProposal,
+import { assistantPrivateHtmlEditRequest, delegationFormatName, delegationOutputFilename, delegationPdfPages, permitsFileDelegationProposal,
   personalFileDelegationRequest, unquotedOwnerText, workbenchRequestedMaterials } from './assistant-workbench-intent.js'
 import { assistantDeliveredOriginal, type AssistantWorkspaceSetup } from './assistant-workspace-setup.js'
 import { isMessageRetracted } from './chat-message-actions.js'
@@ -176,6 +176,8 @@ export function resumeAssistantFileWork(s: ChatService, message: ChatMessage, ag
   const sourceFormat = delegationFormatName(original.filename.split('.').at(-1) ?? '')
   const format = syntax?.format ?? sourceFormat
   if (!format || !sourceFormat || format === 'html' && sourceFormat !== 'html') return say('目前无法用这版原件生成所需格式。')
+  const chatPageNumbers = sourceFormat === 'pdf' ? delegationPdfPages(instructions) : undefined
+  if (chatPageNumbers === null) return say('请把要读取的 PDF 页码写清楚，例如第 2 至 4 页。请连同修改要求一起发来。')
   if (syntax?.overwriteOriginal || syntax?.preserveOriginal && format !== 'html' || /原地|在原件上改|不要另存|覆盖原件|\boverwrite\b/iu.test(unquotedOwnerText(instructions)))
     return say('工作台可以按可读内容另存修订稿。请确认你需要另存的新文件。')
   if (format === 'html' && original.byteLength > workbenchHtmlEditMaxBytes)
@@ -209,7 +211,7 @@ export function resumeAssistantFileWork(s: ChatService, message: ChatMessage, ag
   const setup: AssistantWorkspaceSetup = {
     kind: 'document', requestId: randomUUID(), original: { ...original, continuation: true },
     automaticEdit: { authorityMessageIds: [...new Set([reference.id, source.id, message.id])],
-      delegation: { format, ...(outputFilename ? { outputFilename } : {}) } },
+      delegation: { format, ...(outputFilename ? { outputFilename } : {}), ...(chatPageNumbers ? { chatPageNumbers } : {}) } },
   }
   const title = (outputFilename ?? `修订 ${original.filename}`).slice(0, 72)
   const task = createActiveAssistantWork(s, { title, goal, contactIds: [agentId], agentContactId: agentId },

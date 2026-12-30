@@ -1,6 +1,7 @@
 import { localDeviceId } from './device-identity';
 import { packAssistantWorkbenchContext, packWorkContext, validateHandoff, type WorkInputs, type ContextReceipt, type Handoff, type HandoffInput } from './work-memory';
 import { createHash, randomUUID } from "node:crypto";
+import { setTimeout as wait } from "node:timers/promises";
 import {
   mkdir,
   readFile,
@@ -123,6 +124,34 @@ export type DshTaskEvent = {
   data: any;
 };
 type AssistantDelivery = { messageId: string; requestId: string; sessionId?: string; locator: string; localName: string };
+type TaskHistoryPage = { events: DshTaskEvent[]; hasMore: boolean };
+
+function userInput(event: DshTaskEvent) {
+  return event.type === "user/message" && ["user", "user-rpc"].includes(event.data.source?.kind);
+}
+
+function requestInput(event: DshTaskEvent, requestId: string) {
+  return userInput(event) && event.data.source?.rpcId === requestId;
+}
+
+function admissionFailure(events: DshTaskEvent[], requestId: string, baseline: number) {
+  // RC1 can abort before logging user/message. It takes the queued item, restores
+  // that exact item, and closes the same turn. Admission alone proves no outcome.
+  const timeline = events.filter(event => event.seq > baseline && (event.type === "turn/start" || event.type === "turn/end" ||
+    (event.type === "agent/inbox/spliced" && event.data.target === "next-turn")));
+  for (let i = 0; i + 4 < timeline.length; i++) {
+    const [admission, started, taken, restored, ended] = timeline.slice(i, i + 5);
+    const item = admission.data.inserted?.[0];
+    if (admission.type === "agent/inbox/spliced" && admission.data.start === 0 && admission.data.inserted?.length === 1 &&
+        item?.role === "user" && item.source?.rpcId === requestId && typeof item.id === "string" &&
+        started.type === "turn/start" && taken.type === "agent/inbox/spliced" && taken.data.start === 0 &&
+        taken.data.removedCount === 1 && taken.data.inserted?.length === 0 &&
+        restored.type === "agent/inbox/spliced" && restored.data.start === 0 && restored.data.inserted?.length === 1 &&
+        restored.data.inserted[0].id === item.id && restored.data.inserted[0].source?.rpcId === requestId &&
+        ended.type === "turn/end" && ended.data.turn === started.data.turn &&
+        ["error", "aborted", "interrupted"].includes(ended.data.reason?.kind)) return ended;
+  }
+}
 export type DshTaskState = {
   binding: TaskBinding;
   assistantDocumentComposer?: true;
@@ -130,7 +159,7 @@ export type DshTaskState = {
   events: DshTaskEvent[];
   hasMore: boolean;
   needsApproval: boolean;
-  requestEvidence?: { received: boolean; inputSeq?:number; end?: DshTaskEvent };
+  requestEvidence?: { received: boolean; queued: boolean; inputSeq?:number; end?: DshTaskEvent };
   files: { name: string; size: number }[];
 };
 export type TaskDocument = { text: string; digest: string; editable: boolean; syncPending?: boolean; syncConflict?:boolean };
@@ -186,8 +215,19 @@ export class DshTaskWorkspace {
     binding.updatedAt = new Date().toISOString();
     try {
       await writeFile(temp, JSON.stringify(binding), { mode: 0o600 });
-      if (beforeCommit) await beforeCommit();
-      await rename(temp, file);
+      const delays = [25, 75, 150];
+      for (let attempt = 0; ; attempt++) {
+        if (attempt > 0) await this.valid();
+        if (beforeCommit) await beforeCommit();
+        try {
+          await rename(temp, file);
+          break;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (process.platform !== "win32" || attempt >= delays.length || !["EPERM", "EBUSY"].includes(code ?? "")) throw error;
+          await wait(delays[attempt]);
+        }
+      }
     } catch (error) {
       await unlink(temp).catch(() => {});
       throw error;
@@ -425,20 +465,20 @@ export class DshTaskWorkspace {
     const projection = await this.rpc("session/projections", { sessionId });
     const turns = new Map<string, number>();
     if (projection?.kind !== "sequenced" || (throughSeq !== undefined && throughSeq > projection.asOfSeq)) return turns;
-    let through = throughSeq ?? projection.asOfSeq;
+    const through = throughSeq ?? projection.asOfSeq;
+    let before: number | undefined;
     const pages: DshTaskEvent[][] = [];
-    for (let i = 0; i < 10 && through >= 0; i++) {
-      const page = await this.rpc("session/page", { address: { kind: "session", sessionId }, throughSeq: through, maxMessages: 100 });
-      const events: DshTaskEvent[] = page.records.map((item: { event: DshTaskEvent }) => item.event);
+    for (let i = 0; i < 10; i++) {
+      const { events, hasMore } = await this.historyPage(sessionId, through, 100, before);
       pages.unshift(events);
-      if (!page.hasMore || !events.length || events[0].seq > through ||
+      if (!hasMore || !events.length ||
           (throughSeq !== undefined && events.slice(0, -1).some((event) => event.type === "turn/end"))) break;
-      through = events[0].seq - 1;
+      before = events[0].seq;
     }
     const inputs: Array<string | undefined> = [];
     let started = false;
     for (const event of pages.flat()) {
-      if (event.type === "user/message" && ["user", "user-rpc"].includes(event.data.source?.kind))
+      if (userInput(event))
         inputs.push(event.data.source?.rpcId);
       else if (event.type === "turn/start") started = true;
       else if (event.type === "turn/end") {
@@ -452,13 +492,47 @@ export class DshTaskWorkspace {
     return turns;
   }
   async matchesAssistantInput(sessionId: string, inputSeq: number, requestId: string) {
-    const page = await this.rpc("session/page", {
-      address: { kind: "session", sessionId }, throughSeq: inputSeq, maxMessages: 1,
-    });
+    const { events } = await this.historyPage(sessionId, inputSeq, 1);
     await this.valid();
-    return page.records.some(({ event }: { event: DshTaskEvent }) =>
-      event.seq === inputSeq && event.type === "user/message" &&
-      ["user", "user-rpc"].includes(event.data.source?.kind) && event.data.source?.rpcId === requestId);
+    return events.some(event => event.seq === inputSeq && requestInput(event, requestId));
+  }
+
+  private async historyPage(sessionId: string, throughSeq: number, maxMessages: number, beforeSeq?: number): Promise<TaskHistoryPage> {
+    const page = await this.rpc("session/events", {
+      address: { kind: "session", sessionId }, throughSeq, maxMessages,
+      ...(beforeSeq === undefined ? {} : { beforeSeq }),
+    });
+    return { events: page.records.map((record: { event: DshTaskEvent }) => record.event), hasMore: page.hasMore };
+  }
+
+  private async requestHistory(sessionId: string, cursor: number, requestId: string, baseline: number, page: TaskHistoryPage) {
+    let events = page.events;
+    let input = events.find(event => event.seq > baseline && requestInput(event, requestId));
+    for (let i = 1; !input && page.hasMore && events.length && events[0].seq > baseline && i < 10; i++) {
+      page = await this.historyPage(sessionId, cursor, 100, events[0].seq);
+      if (!page.events.length || page.events.at(-1)!.seq >= events[0].seq) break;
+      events = [...page.events, ...events];
+      input = page.events.find(event => event.seq > baseline && requestInput(event, requestId));
+    }
+    const inputSeq = input?.seq;
+    const end = inputSeq === undefined
+      ? admissionFailure(events, requestId, baseline)
+      : events.find(event => event.seq > inputSeq && event.type === "turn/end");
+    return { events, input, end };
+  }
+
+  async assistantFinishedTurn(target: TaskTarget, requestId: string) {
+    const binding = await this.load(target);
+    if (!binding?.assistantManaged || (binding.lastRequestId !== requestId && binding.pending?.requestId !== requestId)) return;
+    const state = await this.rpc("session/state", { sessionId: binding.sessionId });
+    if (state.running || state.queue?.length) return { phase: "waiting" as const };
+    const page = await this.historyPage(binding.sessionId, state.cursor, 100);
+    const { input, end, events } = await this.requestHistory(binding.sessionId, state.cursor, requestId, -1, page);
+    if (!input || end?.data.reason?.kind !== "completed" ||
+        events.some(event => event.seq > input.seq && userInput(event)) ||
+        events.some(event => event.seq > end.seq && (event.type === "turn/start" || event.type === "turn/end"))) return;
+    await this.valid();
+    return { phase: "finished" as const, binding, events: events.filter(event => event.seq > input.seq && event.seq < end.seq) };
   }
   async exclusive<T>(
     target: TaskTarget,
@@ -635,37 +709,17 @@ export class DshTaskWorkspace {
     const b = await this.load(target);
     if (!b) return;
     if (b.submissionOnly) return { binding: b, phase: "ready" as const, events: [], hasMore: false, needsApproval: false, files: await this.files(b) };
-    const projection = await this.rpc("session/projections", {
-      sessionId: b.sessionId,
+    const state = await this.rpc("session/state", { sessionId: b.sessionId }).catch(error => {
+      if (error?.code === "session/not-found" || error?.code === "session/migration-required")
+        throw Error("DSH 会话需要恢复或迁移，请重新打开任务工作台。");
+      throw error;
     });
-    if (!projection || projection.kind !== "sequenced")
-      throw Error("DSH 会话需要恢复或迁移，请重新打开任务。");
-    const page = await this.rpc("session/page", {
-      address: { kind: "session", sessionId: b.sessionId },
-      throughSeq: projection.asOfSeq,
-      maxMessages: 100,
-    });
-    const events: DshTaskEvent[] = page.records.map((r: any) => r.event);
+    const page = await this.historyPage(b.sessionId, state.cursor, 100);
+    const { events } = page;
     // The execution journal may match user-rpc events without making their
     // prompt text visible to the renderer.
-    const input = proof && events.find(event => event.seq > proof.baseline && event.type === "user/message" &&
-      ["user", "user-rpc"].includes(event.data.source?.kind) && event.data.source?.rpcId === proof.requestId);
-    const end = input && events.find(event => event.seq > input.seq && event.type === "turn/end");
-    let running = false,
-      found = false,
-      cursor: string | undefined;
-    for (let n = 0; n < 100; n++) {
-      const list = await this.rpc("session/list", cursor ? { cursor } : {});
-      const row = list.items.find((r: any) => r.sessionId === b.sessionId);
-      if (row) {
-        running = row.running === true;
-        found = true;
-        break;
-      }
-      cursor = list.nextCursor;
-      if (!cursor) break;
-    }
-    if (!found) throw Error("暂时无法核对 DSH 运行状态，请刷新核对。");
+    const evidence = proof && await this.requestHistory(b.sessionId, state.cursor, proof.requestId, proof.baseline, page);
+    const running = state.running;
     const last = [...events]
       .reverse()
       .find((e) => e.type === "turn/end" || e.type === "turn/start");
@@ -683,11 +737,6 @@ export class DshTaskWorkspace {
       : "failed";
     await this.valid();
     // Keep model system context, request headers and hidden reasoning in the DSH host.
-    const approvals = new Set<string>();
-    for (const event of events) {
-      if (event.type === "approval/asked") approvals.add(event.data.id);
-      if (event.type === "approval/decided") approvals.delete(event.data.id);
-    }
     const visible = events
       .filter((e) =>
         [
@@ -701,7 +750,7 @@ export class DshTaskWorkspace {
         ].includes(e.type)
       )
       .filter(
-        (e) => e.type !== "user/message" || e.data.source?.kind === "user"
+        (e) => e.type !== "user/message" || (!b.assistantManaged && e.data.source?.kind === "user")
       )
       .map((e) =>
         e.type === "assistant/message"
@@ -722,8 +771,10 @@ export class DshTaskWorkspace {
       phase,
       events: visible,
       hasMore: page.hasMore,
-      needsApproval: running && approvals.size > 0,
-      ...(proof && { requestEvidence: { received: Boolean(input), ...(input?{inputSeq:input.seq}:{}), end } }),
+      needsApproval: running && state.pendingInput.includes("approval"),
+      ...(evidence && { requestEvidence: { received: Boolean(evidence.input),
+        queued: state.queue?.some((item: { rpcId?: string }) => item.rpcId === proof?.requestId) === true,
+        ...(evidence.input ? { inputSeq: evidence.input.seq } : {}), end: evidence.end } }),
       files: await this.files(b),
     };
   }
@@ -747,11 +798,10 @@ export class DshTaskWorkspace {
     if (!binding.assistantManaged || !binding.sessionId.startsWith('acceptcat-job-') ||
         projection?.kind !== "sequenced" || projection.values?.permissions?.currentValue !== "workspace-write")
       throw Error("助理任务要求 DSH 使用工作目录写入权限，请检查此任务的权限模式。");
-    if (binding.assistantDelegation) {
-      const current = projection.values?.workingDirectory;
-      if (typeof current !== "string" || path.relative(await this.verifyDailyTaskDirectory(binding), await realpath(current)))
-        throw Error("助理会话的执行目录与本项委托不一致。");
-    }
+    const current = projection.values?.workingDirectory;
+    const expected = binding.assistantDelegation ? await this.verifyDailyTaskDirectory(binding) : await realpath(binding.directory);
+    if (typeof current !== "string" || path.relative(expected, await realpath(current)))
+      throw Error("助理会话的执行目录与本项委托不一致。");
   }
   async verifyTaskExecutionPermissions(binding: TaskBinding) {
     const projection = await this.rpc("session/projections", { sessionId: binding.sessionId });
@@ -978,8 +1028,8 @@ export class DshTaskWorkspace {
   async verifyNativeFeedback(target:TaskTarget,value:{sessionId:string;seq:number;messageId:string;text:string}) {
     const b=await this.load(target);
     if(!b||b.sessionId!==value.sessionId||!Number.isSafeInteger(value.seq)||value.seq<0||typeof value.messageId!=='string'||!safeId.test(value.messageId)||typeof value.text!=='string')throw Error('习惯反馈来源无效。');
-    const page=await this.rpc('session/page',{address:{kind:'session',sessionId:b.sessionId},throughSeq:value.seq,maxMessages:10});
-    const event=page.records.map((r:any)=>r.event).find((e:any)=>e.seq===value.seq);
+    const { events } = await this.historyPage(b.sessionId, value.seq, 10);
+    const event = events.find(event => event.seq === value.seq);
     const text=(event?.data?.content||[]).filter((p:any)=>p.type==='text').map((p:any)=>p.text).join('\n');
     if(event?.type!=='user/message'||!['user','user-rpc'].includes(event.data.source?.kind)||event.data.id!==value.messageId||text!==value.text)throw Error('习惯反馈与原始会话不一致。');
   }

@@ -55,11 +55,8 @@ async function fixture(t) {
       lose = false;
       throw Error("response lost");
     }
-    if (method === "session/page") return { records: [], hasMore: false };
-    if (method === "session/list")
-      return {
-        items: [...sessions.keys()].map((sessionId) => ({ sessionId, running: false })),
-      };
+    if (method === "session/events") return { cursor: -1, records: [], hasMore: false };
+    if (method === "session/state") return { cursor: -1, running: false, pendingInput: [], queue: [] };
     return {};
   };
   const valid = async () => {
@@ -433,10 +430,10 @@ test("official turn reasons, pending approvals and hidden injected context are p
         exists = true;
         return { sessionId: a.sessionId };
       }
-      if (m === "session/page")
+      if (m === "session/events")
         return { records: events.map((event) => ({ event })), hasMore: false };
-      if (m === "session/list")
-        return { items: [{ sessionId: (await s.load(context)).sessionId, running }] };
+      if (m === "session/state")
+        return { cursor: events.at(-1).seq, running, pendingInput: running ? ["approval"] : [], queue: [] };
       return {};
     },
     async () => {},

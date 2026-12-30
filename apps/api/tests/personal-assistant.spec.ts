@@ -21,7 +21,7 @@ import { reminderRequest } from '../src/personal-time.js'
 import { nextRecurring,scheduledRequest } from '../src/recurring-time.js'
 import { personalWorkRequest } from '../src/personal-assistant.js'
 import { teamTreeRequest } from '../src/assistant-team-tree-intent.js'
-import { assistantWorkspaceRequest, workbenchArtifactRequest, workbenchRequestedMaterials } from '../src/assistant-workbench-intent.js'
+import { assistantWorkspaceRequest, delegationPdfPages, workbenchArtifactRequest, workbenchRequestedMaterials } from '../src/assistant-workbench-intent.js'
 import { readAssistantStickerReply } from '../src/assistant-sticker.js'
 import { agentCreationBoundary } from '../src/agent-creation.js'
 import { chatInputTokenBound } from '../src/chat-model-input.js'
@@ -2328,6 +2328,31 @@ describe('assistant task workspace setup over the regular private chat route',{t
   ['请把刚才发的附件带到工作台里','handoff'],
  ])('recognizes %s as an explicit workbench request', (text,kind)=>{
   expect(assistantWorkspaceRequest(text)).toBe(kind)
+ })
+
+ it.each<[string, number[] | null]>([
+  ['只读第2–4页', [2,3,4]],
+  ['只用２至４页', [2,3,4]],
+  ['读取第二页到第四页，另参考第六页', [2,3,4,6]],
+  ['只读“第2、4、6页”', [2,4,6]],
+  ['Read pages 2 through 4 and 6.', [2,3,4,6]],
+  ['输出为两页的 Word 报告', []],
+  ['根据原件写一份2至4页的报告', []],
+  ['只用最后几页', null],
+  ['只读2页', null],
+  ['只读第2页以后', null],
+  ['从第2页起', null],
+  ['不要读第3页', null],
+  ['阅读第2页或者第4页', null],
+  ['阅读第4–2页', null],
+  ['只用第199–201页', null],
+ ])('limits a PDF delegation to the explicit reading scope %s', (text,pages)=>{
+  expect(delegationPdfPages(text)).toEqual(pages)
+ })
+
+ it('keeps explicitly selected PDF pages as a separate bound',()=>{
+  expect(delegationPdfPages('只读第2至4页', [2,4])).toBeNull()
+  expect(delegationPdfPages('基于所选页撰写', [2,4])).toEqual([2,4])
  })
 
  it.each(['current review','1.0.17 review','1.0.17 unhandled first request'])('hands off the active HTML and its instructions from the %s',async mode=>{
