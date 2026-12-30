@@ -389,6 +389,41 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     ], figures: [{ ...surprise, sectionIndex: 1 }, ...measurements.map(item => ({ ...item, sectionIndex: 2 })),
       { ...figure, sectionIndex: 3 }, { ...second, sectionIndex: 3 }] });
     assert.ok(guard({ agent: pdf, name: 'exec_command' }));
+
+    const restartPdf = async () => {
+      events.get('session/event')(pdf.session, { type: 'turn/end' });
+      await advancePdf();
+      await registered.get('acceptcat_workbench_sources').execute({}, { agent: pdf, signal });
+      await advancePdf();
+    };
+    await restartPdf();
+    assert.match(taskContext.text({ scope: pdf }), /1 至 16 段.*20000 字.*同一 section 内/);
+    const completeOutline = [
+      ...Array.from({ length: 15 }, (_, index) => ({ section: `Component ${index + 1}`, goal: 'Record the source evidence.' })),
+      { section: 'Final checklist', goal: 'State what was verified.' },
+    ];
+    assert.match(await writePdfWord({ wordDraft: { action: 'start', title, outline: completeOutline.slice(3) } }),
+      /核对完整目录.*13 Final checklist/);
+
+    await restartPdf();
+    const oversized = [completeOutline[0], { ...completeOutline[0], heading: 'Second observation', goal: 'Record the comparison.' }, ...completeOutline.slice(1)];
+    await assert.rejects(writePdfWord({ wordDraft: { action: 'start', title, outline: oversized } }), /收到 17 段，最多 16 段.*同一 section 内/);
+    await advancePdf();
+    assert.match(taskContext.text({ scope: pdf }), /上次提交 17 段.*Final checklist/);
+    await assert.rejects(writePdfWord({ wordDraft: { action: 'start', title, outline: oversized.slice(0, -1) } }), /缺少.*Final checklist/);
+    await advancePdf();
+    const merged = [{ ...completeOutline[0], goal: 'Record the source evidence and the second observation.' }, ...completeOutline.slice(1)];
+    await writePdfWord({ wordDraft: { action: 'start', title, outline: merged } });
+    await advancePdf();
+    await writePdfWord({ wordDraft: { action: 'review' } });
+    await advancePdf();
+    assert.match(taskContext.text({ scope: pdf }), /还需写 16 段.*共剩 19985 字.*1249 字以内/);
+    for (const [index, entry] of merged.entries()) {
+      await append(index + 1, `${entry.goal} Evidence from source page ${index + 1}.`);
+      await advancePdf();
+    }
+    await writePdfWord({ wordDraft: { action: 'finish' } });
+    assert.deepEqual(requests.at(-1).body.document.sections.map(section => section.title), completeOutline.map(entry => entry.section));
   } finally { cleanup.forEach(dispose => dispose?.()); }
 });
 
