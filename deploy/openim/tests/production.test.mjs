@@ -24,6 +24,17 @@ const origin = 'https://chat.synthetic.test';
 const options = runtime => ({ runtime, origin, fileOrigin: 'https://files.chat.synthetic.test' });
 const repository = resolve(import.meta.dirname, '../../..');
 
+test('production and local use the history-scoped OpenIM image with no group history config override', () => {
+  const dockerfile = readFileSync(join(repository,'deploy/openim/server/Dockerfile'),'utf8');
+  const local = readFileSync(join(repository,'deploy/openim/compose.yaml'),'utf8');
+  const production = readFileSync(join(repository,'deploy/openim/compose.production.yaml'),'utf8');
+  assert.match(dockerfile,/com\.acceptcat\.research\.openim-policy="rap2"/);
+  assert.match(dockerfile,/enableHistoryForNewMembers[^\n]+false/);
+  assert.match(dockerfile,/COPY --from=policy-build .*openim-rpc-group\.yml .*openim-rpc-group\.yml/);
+  assert.match(local,/image: research-openim-server:3\.8\.3-patch\.15-rap2/);
+  assert.doesNotMatch(production,/openim-rpc-group\.yml|enableHistoryForNewMembers|research-openim-server:/);
+});
+
 test('production preparation refuses existing/synthetic data and preserves independent secrets on retry', () => {
   const dir = mkdtempSync(join(tmpdir(), 'rap-im-production-'));
   try {
@@ -75,7 +86,7 @@ test('real production CLI and HTTP: explicit current migration, private bootstra
     assert.equal(run('migrate').status, 0); assert.equal(run('migrate').status, 0);
     let db = new DatabaseSync(databasePath);
     try {
-      assert.equal(db.prepare('SELECT max(version) v FROM schema_migrations').get().v, 66);
+      assert.equal(db.prepare('SELECT max(version) v FROM schema_migrations').get().v, 69);
       assert.equal(db.prepare('SELECT count(*) n FROM members').get().n, 0);
       assert.equal(db.prepare('SELECT count(*) n FROM labs').get().n, 0);
     } finally { db.close(); }

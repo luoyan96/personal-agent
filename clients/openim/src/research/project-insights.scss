@@ -1,0 +1,78 @@
+.project-insight-notes,
+.project-insight-evidence,
+.project-insight-review {
+  margin-block: 12px;
+  overflow-wrap: anywhere;
+}
+
+.project-insight-evidence ul,
+.project-insight-notes ul {
+  margin: 8px 0;
+  padding-inline-start: 20px;
+  list-style: disc;
+}
+
+.project-insight-evidence li + li,
+.project-insight-notes li + li {
+  margin-block-start: 8px;
+}
+
+.project-insight-evidence p {
+  margin: 4px 0;
+  white-space: pre-wrap;
+}
+
+.project-insight-notes small {
+  display: block;
+}
+
+.project-insight-form {
+  display: grid;
+  gap: 12px;
+  margin-block: 12px;
+}
+
+.project-insight-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.project-insight-form button {
+  justify-self: start;
+}
+
+.project-scope-setting {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.research-group-directory {
+  display: flex;
+  flex-direction: column;
+  width: min(100%, 840px);
+  height: 100%;
+  margin-inline: auto;
+
+  .workspace-list-scroll {
+    padding-inline: 20px;
+  }
+}
+
+.research-group-members {
+  padding: 0;
+  list-style: none;
+
+  li {
+    border-bottom: 1px solid var(--directory-line, #dfe5eb);
+    padding-block: 12px;
+    overflow-wrap: anywhere;
+  }
+
+  p {
+    margin: 4px 0 0;
+    white-space: pre-wrap;
+  }
+}

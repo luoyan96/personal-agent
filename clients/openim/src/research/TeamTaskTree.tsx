@@ -15,6 +15,7 @@ import {
   UserOutlined,
 } from "@ant-design/icons";
 import { Alert, Button, Dropdown, Input } from "antd";
+import { Link } from "react-router-dom";
 import {
   Fragment,
   useEffect,
@@ -32,6 +33,8 @@ import type {
 import OIMAvatar from "@/components/OIMAvatar";
 import { useContactStore, useConversationStore, useUserStore } from "@/store";
 import { researchApi } from "./api";
+import { AssistantProgressScope, useProjectInsights } from "./AssistantProgressSettings";
+import { ProjectAnalysisButton } from "./ProjectInsights";
 import { isFullTask } from "./research-team";
 import { useResearchStore } from "./store";
 import { taskDate, taskDeadline } from "./TaskWeekSchedule";
@@ -232,7 +235,9 @@ export function TeamTaskTree({
   rowsTruncated,
 }: TeamTaskTreeProps) {
   const nodes = data?.nodes || noNodes;
+  const projectInsights = useProjectInsights();
   const byId = useMemo(() => new Map(nodes.map((node) => [node.id, node])), [nodes]);
+  const projectId = parentId && byId.get(parentId)?.kind === "project" ? parentId : undefined;
   const byTaskId = useMemo(
     () => new Map(rows.map((row) => [row.task.id, row])),
     [rows],
@@ -549,6 +554,11 @@ export function TeamTaskTree({
             {dependencies.edges.length > 0 && <Button aria-pressed={currentView === "dependencies"}
               onClick={() => setView("dependencies")}>依赖图</Button>}
             <Button aria-pressed={currentView === "tree"} onClick={() => setView("tree")}>归属树</Button>
+            {projectInsights && projectId && <>
+              <ProjectAnalysisButton key={projectId} labId={labId} projectId={projectId} onOpenTask={openTask} />
+              <AssistantProgressScope kind="project" id={projectId} />
+            </>}
+            {projectInsights && <Link to="/contact?view=research-group">课题组通讯录</Link>}
           </div>
           {statusCounts.size > 0 && <div className="team-project-progress" aria-label="读到的任务状态">
             {total > 0 && <span className="team-project-completed">已完成 {completed} 项，共 {total} 项正式任务</span>}

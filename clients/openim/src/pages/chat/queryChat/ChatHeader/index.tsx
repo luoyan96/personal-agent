@@ -3,7 +3,7 @@ import { SessionType } from "@openim/wasm-client-sdk";
 import { Button, Drawer, Layout, Tooltip } from "antd";
 import clsx from "clsx";
 import i18n, { t } from "i18next";
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import group_member from "@/assets/images/chatHeader/group_member.png";
 import launch_group from "@/assets/images/chatHeader/launch_group.png";
@@ -28,6 +28,8 @@ import ChatDetailsDrawer from "./ChatDetailsDrawer";
 import HistorySearch from "./HistorySearch";
 import { WorkbenchTaskInbox } from "@/research/WorkbenchTaskInbox";
 import { useGroupChatRoster } from "@/research/GroupChatRoster";
+import { AssistantMemoryControls } from "@/research/AssistantMemoryControls";
+import { subscribeServiceVersion, supportsPlatformKnowledge } from "@/research/service-version";
 
 const menuList = [
   {
@@ -59,7 +61,10 @@ const ChatHeader = () => {
   const [details, setDetails] = useState(false);
   const [history, setHistory] = useState(false);
   const [workbenchTasks, setWorkbenchTasks] = useState(false);
+  const [memoryOpen, setMemoryOpen] = useState(false);
   const actorGeneration = useResearchStore((s) => s.generation);
+  const actorId = useResearchStore((s) => s.actor?.member.id);
+  const memoryControlsSupported = useSyncExternalStore(subscribeServiceVersion, supportsPlatformKnowledge, supportsPlatformKnowledge);
   const singleSettingRef = useRef<OverlayVisibleHandle>(null);
   const groupSettingRef = useRef<OverlayVisibleHandle>(null);
 
@@ -88,6 +93,7 @@ const ChatHeader = () => {
     setHistory(false);
     setAboutMe(false);
     setWorkbenchTasks(false);
+    setMemoryOpen(false);
     if (singleSettingRef.current?.isOverlayOpen) {
       singleSettingRef.current?.closeOverlay();
     }
@@ -129,6 +135,8 @@ const ChatHeader = () => {
 
   const isSingleSession = currentConversation?.conversationType === SessionType.Single;
   const isGroupSession = currentConversation?.conversationType === SessionType.Group;
+  const memoryAssistantId = researchMode && isSingleSession && memoryControlsSupported &&
+    contact?.identity.kind === "personal_agent" && contact.identity.ownerMemberId === actorId && !contact.agentRuntime ? contact.id : undefined;
 
   return (
     <Layout.Header className="desktop-chat-header relative border-b border-b-[var(--gap-text)] !bg-white !px-3">
@@ -186,6 +194,7 @@ const ChatHeader = () => {
             </Button>
           )}
           {researchMode && isGroupSession && <TeamWorkPanel imID={currentConversation?.conversationID} />}
+          {memoryAssistantId && <Button type="text" size="small" onClick={() => setMemoryOpen(true)}>话题与记忆</Button>}
           <button
             type="button"
             className="desktop-chat-header-action"
@@ -256,6 +265,10 @@ const ChatHeader = () => {
         {workbenchTasks && isCoordinator && <WorkbenchTaskInbox />}
       </Drawer>
       <GroupSetting ref={groupSettingRef} />
+      <Drawer title="话题与记忆" width={620} open={memoryOpen && !!memoryAssistantId} onClose={() => setMemoryOpen(false)} destroyOnClose>
+        {memoryOpen && memoryAssistantId && <AssistantMemoryControls
+          key={`${actorGeneration}:${currentConversation?.conversationID}:${memoryAssistantId}`} assistantId={memoryAssistantId} />}
+      </Drawer>
       {(window.electronAPI || researchMode) && (
         <>
           <ChatDetailsDrawer

@@ -36,6 +36,13 @@ const allowedResolution = {
   constraint: ['obsolete'],
   open_question: ['done', 'obsolete'],
 } as const
+const sectionLimits = { decision: 20, open_question: 10, next: 10, constraint: 10 } as const
+
+export function assertTopicSectionLimits(entries: readonly StoredEntry[]) {
+  for (const section of TopicSection.options) {
+    if (entries.filter(entry => entry.section === section && entry.status === 'active').length > sectionLimits[section]) fail('PAYLOAD_TOO_LARGE')
+  }
+}
 
 /** Segment ordinals restart at 1 within each section and are only valid for one baseVersion. */
 export function displayIds(entries: readonly StoredEntry[]) {
@@ -96,9 +103,6 @@ export function planTopicPatch(entries: readonly StoredEntry[], patch: TopicVerb
       source_id: add.sourceMessageId ?? null,
     })
   }
-  const limits = { decision: 20, open_question: 10, next: 10, constraint: 10 } as const
-  for (const section of ['decision', 'open_question', 'next', 'constraint'] as const) {
-    if (planned.filter(row => row.section === section && row.status === 'active').length > limits[section]) fail('PAYLOAD_TOO_LARGE')
-  }
+  assertTopicSectionLimits(planned)
   return { entries: planned, context: patch.context }
 }

@@ -5,7 +5,7 @@ import type {
 } from '@research-agent-platform/contracts'
 import type { ChatService } from './chat.js'
 import { fail } from './errors.js'
-import { personalWork } from './workspace.js'
+import { personalWork,personalWorkContent } from './workspace.js'
 import { isMessageRetracted } from './chat-message-actions.js'
 import { teamHistoryPage, teamHistorySummary } from './team-task-chain-history.js'
 import { previewAssistantSteps, teamHandoffOptions } from './team-tree-proposal.js'
@@ -136,6 +136,10 @@ function teamContentRefs(s: ChatService, row: PointRow, fullTasks: Map<string, T
 function personalContentRefs(s: ChatService, row: PointRow, work: ReturnType<typeof personalWork>): TaskChainContentRef[] | undefined {
   if (work.summaryOnly || row.source_kind !== 'personal_task' || !['submitted', 'reviewed'].includes(row.action)) return undefined
   if (!row.message_ref_id || !row.message_ref_label || row.source_id !== work.id || isMessageRetracted(s, row.message_ref_id)) return undefined
+  try {
+    const content=personalWorkContent(s,work.id,row.message_ref_id)
+    return [{kind:content.kind,id:content.id,version:null,label:row.message_ref_label}]
+  } catch { /* Historical references point to an authorized chat message. */ }
   try {
     const message = s.projectedMessage(row.message_ref_id)
     if (message.conversationId !== work.conversationId || !message.text) return undefined

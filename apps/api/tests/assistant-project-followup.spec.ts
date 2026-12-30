@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { AssistantProjectWorker, assistantProject, authorizeProjectFollowupDelivery, createAssistantProject, resolveAssistantProjectDecision, stopAssistantProjectFollowup } from '../src/assistant-projects.js'
 import { openDatabase, transaction } from '../src/database.js'
 import { projectModelResult, setupAssistantProject } from './helpers/assistant-project-fixture.js'
+import { authorizeAssistantProactiveDelivery } from '../src/personal-priority-worker.js'
 
 type Fixture = Awaited<ReturnType<typeof setupAssistantProject>>
 
@@ -19,6 +20,29 @@ async function projectWithDeadline(t:Fixture,text:string,now:number){
 const timed=(t:Fixture,id:string)=>t.db.prepare("SELECT event_key,message_id,created_at FROM assistant_project_events WHERE project_id=? AND kind='decision' AND (event_key='deadline' OR event_key LIKE 'advance-check:%' OR json_extract(document,'$.timedFollowup')=1)").all(id)
 
 describe('authorized project follow-up',()=>{
+ it('pauses and resumes timed notices for one personal project without interrupting its authorized work',async()=>{
+  const t=await setupAssistantProject(),now=Date.now()
+  const {project}=await projectWithDeadline(t,'请持续跟进本轮合成稿件核对，材料按原稿处理。',now)
+  const params={kind:'personal_project',id:project.workTaskId}
+  const pause=await t.call('saveAssistantProgressScope',{expectedVersion:0,reduced:true},params)
+  expect(pause.status).toBe(200)
+  await new AssistantProjectWorker(t.db,t.config,()=>now).tick()
+  expect(assistantProject(t.s,project.id).commitments[0]?.status).toBe('running')
+  const due=Date.parse(project.checkAt!)+60_000
+  const worker=new AssistantProjectWorker(t.db,t.config,()=>due)
+  await worker.tick()
+  expect(timed(t,project.id)).toEqual([])
+  const resume=await t.call('saveAssistantProgressScope',{expectedVersion:pause.value.data.version,reduced:false},params)
+  expect(resume.status).toBe(200)
+  await worker.tick()
+  const notice=String(timed(t,project.id)[0]?.message_id)
+  const message=t.s.projectedMessage(notice)
+  expect(message.text).toContain('还有 1 项待交付')
+  expect(()=>authorizeAssistantProactiveDelivery(t.s,message,due)).not.toThrow()
+  expect((await t.call('saveAssistantProgressScope',{expectedVersion:resume.value.data.version,reduced:true},params)).status).toBe(200)
+  expect(()=>authorizeAssistantProactiveDelivery(t.s,message,due)).toThrow('FORBIDDEN')
+ })
+
  it('uses a local date-end checkpoint, waits through quiet hours after restart, and records one update from pending work',async()=>{
   const t=await setupAssistantProject(),now=Date.now()
   const settings=(await t.call('personalMemorySettings')).value.data

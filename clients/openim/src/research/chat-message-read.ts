@@ -203,13 +203,14 @@ export async function readChatMessage(
     return snapshot;
   };
   try {
+    const cached=fresh?undefined:await cachedChatRecord(conversationId,'message',messageId,parse);
     const value = await loadChatRecord(
       conversationId,
       "message",
       messageId,
       parse,
       () => fetchChatMessage(conversationId, messageId, sequence),
-      fresh,
+      fresh||cached?.details?.liveGroupSource===true,
     );
     if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
     // The complete sync snapshot is atomic in SQLite. Secondary in-memory

@@ -132,6 +132,45 @@ it('honors quiet hours, preserves silence, and suspends the lane when learning o
   expect(f.deliveries()).toEqual([])
 })
 
+it('rechecks saved follow-up policy during inference and again before sending a queued message', async () => {
+  const f = await fixture()
+  let now = start
+  let entered!: () => void
+  let release!: () => void
+  const started = new Promise<void>(resolve => { entered = resolve })
+  const waiting = new Promise<void>(resolve => { release = resolve })
+  const model = vi.fn<ModelCall>().mockImplementationOnce(async input => {
+    entered()
+    await waiting
+    return proposal(input)
+  }).mockImplementation(async input => proposal(input))
+  const worker = new AssistantProgressWorker(f.db, f.config, () => now, model)
+  const first = worker.tick()
+  await started
+  try {
+    const prefs = await f.call('assistantProgressPreferences')
+    const disabled = await f.call('saveAssistantProgressPreferences', { enabled: false, quietHours: null, timeZone: 'UTC', expectedVersion: prefs.version })
+    release()
+    expect(await first).toBe(true)
+    expect(f.deliveries()).toEqual([])
+    expect(f.schedule().last_skip).toBe('authority_changed')
+    const enabled = await f.call('saveAssistantProgressPreferences', { enabled: true, quietHours: null, timeZone: 'UTC', expectedVersion: disabled.version })
+    now += hour
+    expect(await worker.tick()).toBe(true)
+    const message = f.s.projectedMessage(String(f.deliveries()[0]?.message_id))
+    expect(authorizeAssistantProgressDelivery(f.s, message, now)).toBe(true)
+    await f.call('saveAssistantProgressScope', { reduced: true, expectedVersion: 0 }, { kind: 'personal_task', id: f.todo.id })
+    expect(() => authorizeAssistantProgressDelivery(f.s, message, now)).toThrow('FORBIDDEN')
+    expect((await f.call('assistantProgressScope', null, { kind: 'personal_task', id: f.todo.id })).reduced).toBe(true)
+    await f.call('saveAssistantProgressPreferences', { enabled: true, quietHours: { start: '22:00', end: '07:00' },
+      timeZone: 'Asia/Shanghai', expectedVersion: enabled.version })
+    now += hour
+    expect(await worker.tick()).toBe(true)
+    expect(f.schedule().last_skip).toBe('quiet')
+    expect(model).toHaveBeenCalledTimes(2)
+  } finally { release(); await first }
+})
+
 it('backs off failed model attempts and stops retrying the unchanged evidence', async () => {
   const f = await fixture()
   let now = start

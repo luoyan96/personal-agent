@@ -17,6 +17,7 @@ import { listTaskChains, readTaskChain } from './task-chain-read.js'
 import { ResearchLibraryService } from './research-library.js'
 import { interleaveCandidates, spreadByRecency } from './retrieval-candidates.js'
 import { assistantLabDirectory } from './assistant-lab-directory.js'
+import { confirmedLongMemory, searchLongMemoryIndex } from './assistant-long-memory.js'
 
 const query = z.string().trim().max(200)
 const id = z.string().trim().min(1).max(128)
@@ -244,7 +245,7 @@ export function relationshipRecallLabels(s: ChatService, assistantId: string, te
 
 function memories(s: ChatService, assistantId: string, request: z.infer<typeof memoryRead>): ReadData {
   const { query, ids, offset = 0, memoryScope: scope, exact } = request
-  type Candidate = { id: string; updatedAt: string; score: number; preference?: AssistantMemory; relationship?: true }
+  type Candidate = { id: string; updatedAt: string; score: number; preference?: AssistantMemory; relationship?: true; longTerm?: true }
   const terms = contextTerms(query)
   const score = (topic: string, body: string) => 2 * ownerTextScore(topic, terms) + ownerTextScore(body, terms)
   const relationshipOnly = scope === 'open_thread' || scope === 'relationship' && exact
@@ -257,6 +258,9 @@ function memories(s: ChatService, assistantId: string, request: z.infer<typeof m
     for (const note of relationshipOnly ? [] : confirmedOwnerMemoryIndex(s, terms.length > 0)) {
       candidates.push({ id: String(note.id), updatedAt: String(note.updated_at),
         score: terms.length ? score(String(note.topic), [note.summary, note.detail, note.payload_json].join(' ')) : 0 })
+    }
+    for (const memory of relationshipOnly ? [] : searchLongMemoryIndex(s, assistantId, query)) {
+      candidates.push({ id: memory.id, updatedAt: memory.updated_at, score: score(memory.title, memory.text), longTerm: true })
     }
     const relationship = scope ? relationshipMemoryReadIndex(s, assistantId, scope === 'open_thread') : []
     for (const record of exact ? exactRelationshipCandidates(relationship, query) : relationship) {
@@ -271,13 +275,18 @@ function memories(s: ChatService, assistantId: string, request: z.infer<typeof m
     }
   }
   let unavailable = false
-  const { records, sources, nextOffset } = candidatePage<RelationshipReadRecord | ReturnType<typeof compactMemory>>(candidates.length, offset, index => {
-    const {id, preference, relationship} = candidates[index]!
+  const { records, sources, nextOffset } = candidatePage<RelationshipReadRecord | ReturnType<typeof compactMemory> | NonNullable<ReturnType<typeof confirmedLongMemory>>>(candidates.length, offset, index => {
+    const {id, preference, relationship, longTerm} = candidates[index]!
     if (relationship || scope && ids) {
       const record = readRelationshipMemory(s, assistantId, id, scope === 'open_thread')
       if (record && (!exact || subjectPositions(normalizedMemoryText(query), record.subject).length))
         return { record, source: { ...source('relationship_memory', record), fingerprint: hash(JSON.stringify(record)) } }
       if (relationship || relationshipOnly) { unavailable = true; return undefined }
+    }
+    if (!relationshipOnly && (longTerm || ids)) {
+      const record = confirmedLongMemory(s, assistantId, id)
+      if (record) return { record, source: { ...source('long_memory', record), fingerprint: hash(JSON.stringify(record)) } }
+      if (longTerm) { unavailable = true; return undefined }
     }
     const value = preference ? (memoryCurrent(s, preference) ? memoryValue(s, preference, true) : undefined) : memory(s, id, true)
     if (!value) { unavailable = true; return undefined }
@@ -710,8 +719,9 @@ function deliveries(s: ChatService, taskId: string, scope: 'personal' | 'lab'): 
     const task = visible(() => personalWork(s, taskId))
     if (!task || task.summaryOnly || !personalTask(s, taskId)) return unavailable()
     const result = task.result
-    if (result && (!result.messageId || !messageCurrent(s, result.messageId) || !personalDeliveryFilesCurrent(s, result))) return unavailable()
-    return one({ taskId, version: task.version, latestOnly: true, result: result && { messageId: result.messageId, summary: clip(result.summary, 1000), accepted: result.accepted, changesRequested: result.changesRequested, reviewComment: clip(result.reviewComment) } }, source('personal_task', task))
+    if (result && (!result.deliverableId && (!result.messageId || !messageCurrent(s, result.messageId)) || !personalDeliveryFilesCurrent(s, result))) return unavailable()
+    return one({ taskId, version: task.version, latestOnly: true, result: result && { messageId: result.messageId,
+      ...(result.deliverableId?{deliverableId:result.deliverableId}:{}),summary: clip(result.summary, 1000), accepted: result.accepted, changesRequested: result.changesRequested, reviewComment: clip(result.reviewComment) } }, source('personal_task', task))
   }
   const task = visible(() => s.c.task(taskId))
   if (!task) return unavailable()
@@ -815,6 +825,7 @@ export function ownerPreviousReadScope(s: ChatService, group: { id:string; kind:
 function selectedSource(s: ChatService, turn: AgentTurn, input: TurnInput, ref: OwnerReadSource, request: OwnerReadRequest) {
   switch (ref.kind) {
     case 'memory': return memory(s, ref.id, ref.projection === 'memory_full_v2')
+    case 'long_memory': return confirmedLongMemory(s, turn.agentContactId, ref.id)
     case 'relationship_memory': return readRelationshipMemory(s, turn.agentContactId, ref.id, request.kind === 'search_memories' && request.memoryScope === 'open_thread')
     case 'topic': return topicCurrent(s, turn.agentContactId, ref.id)
     case 'message': {

@@ -79,7 +79,7 @@ export const SendChatMessage = z.strictObject({ text: Text, replyToMessageId: Id
     previousEnd = mention.end; seen.add(mention.contactId)
   }
 })
-export const ChatMessageDetails = z.strictObject({ message: ChatMessage, withdrawn: z.boolean(), version: Version, allowedActions: z.array(z.literal('withdraw')).max(1), replyTo: z.strictObject({ messageId: Id, sequence: z.number().int().positive(), senderContactId: Id.nullable(), text: z.string().max(500), withdrawn: z.boolean() }).nullable() })
+export const ChatMessageDetails = z.strictObject({ message: ChatMessage, withdrawn: z.boolean(), version: Version, liveGroupSource:z.literal(true).optional(), allowedActions: z.array(z.literal('withdraw')).max(1), replyTo: z.strictObject({ messageId: Id, sequence: z.number().int().positive(), senderContactId: Id.nullable(), text: z.string().max(500), withdrawn: z.boolean() }).nullable() })
 // Separate read keeps all legacy strict ChatMessage/ChatMessageDetails payloads
 // unchanged. This marker is host-written, never inferred from model text.
 export const WorkbenchResultReceipt=z.strictObject({

@@ -12,6 +12,7 @@ import { agentDeleted, requireActiveAgent } from './agent-lifecycle.js'
 import { deletionOwner, deletePersonalAgent } from './agent-removal.js'
 import { agentConsultation, consultationAvailability, consultationContact, consultationPolicy, updateAgentConsultation, visitorAgent } from './agent-consultation.js'
 import { agentStyleModelContent } from './agent-style.js'
+import { groupAudience, groupBoundary } from './group-sharing-sources.js'
 
 export const directoryCommands = ['deletePersonalAgent','importAgentProfile','exportAgentProfile',...connectionCommands,'chatContact','agentConsultation','updateAgentConsultation','updateContactProfile','createPersonalAgent','requestContact','contactRequests','decideContactRequest','revokeContact','revokeContactRequest','chatMemories','createChatMemory','reviseChatMemory','revokeChatMemory','chatMemoryHistory'] as const
 export class ContactDirectory {
@@ -101,6 +102,8 @@ export class ContactDirectory {
     const row=this.db.prepare('SELECT * FROM chat_memories WHERE id=?').get(id)
     if(!row)fail('NOT_FOUND')
     this.memoryScope(row.scope as ChatMemory['scope'],String(row.scope_id),write)
+    if(row.scope==='conversation'&&this.chat.rawConversation(String(row.scope_id)).kind==='group'&&
+      Date.parse(String(row.created_at))<=(groupBoundary(this.db,String(row.scope_id),this.actor.id)?.joinedAtMs??Number.MAX_SAFE_INTEGER))fail('NOT_FOUND')
     let mayWrite=true;try{this.memoryScope(row.scope as ChatMemory['scope'],String(row.scope_id),true)}catch{mayWrite=false}
     return ChatMemory.parse({id,scope:row.scope,scopeId:row.scope_id,content:row.content,source:row.source,status:row.status,version:row.version,createdByMemberId:row.created_by,createdAt:row.created_at,updatedAt:row.updated_at,allowedActions:mayWrite&&row.status==='active'?['edit','revoke']:[]})
   }
@@ -118,7 +121,8 @@ export class ContactDirectory {
     const agentId=agent.id, conversationId=conversation.id
     const privateAllowed=agent.identity.kind==='personal_agent' && agent.identity.ownerMemberId===this.actor.id && (conversation.kind==='personal'||conversation.kind==='direct')
     const consultation = conversation.kind === 'direct' && visitorAgent(this.chat, agent)
-    const rows=consultation?[]:this.db.prepare("SELECT id FROM chat_memories WHERE status='active' AND ((scope='conversation' AND scope_id=?) OR (scope='private_agent' AND scope_id=?)) ORDER BY id").all(conversationId,privateAllowed?agentId:'')
+    const rows=consultation?[]:this.db.prepare("SELECT id,created_at FROM chat_memories WHERE status='active' AND ((scope='conversation' AND scope_id=?) OR (scope='private_agent' AND scope_id=?)) ORDER BY id").all(conversationId,privateAllowed?agentId:'')
+    const audienceFloor=conversation.kind==='group'?groupAudience(this.db,conversationId).joinedAtMs:0
     const agentRows=privateAllowed?this.db.prepare("SELECT * FROM assistant_memories WHERE owner_id=? AND scope='agent' AND subject_id=? AND status='confirmed' ORDER BY id").all(this.actor.id,agentId):[]
     // Legacy private notes stay in chat_memories. New typed/compressed notes
     // retain their own authority, revisions and payload in assistant_memories.
@@ -126,7 +130,7 @@ export class ContactDirectory {
       const payload=JSON.parse(String(row.payload_json)) as {text?:string;value?:string}
       return {id:String(row.id),scope:'private_agent' as const,scopeId:agentId,topic:String(row.topic),type:String(row.type),content:String(row.detail??payload.text??payload.value??row.summary),source:row.source_label?String(row.source_label):null,status:'active' as const,version:Number(row.version),createdByMemberId:String(row.owner_id),createdAt:String(row.created_at),updatedAt:String(row.updated_at),allowedActions:[]}
     })
-    const memories=[...rows.map(row=>{const memory=this.memory(String(row.id));return {...memory,content:agentStyleModelContent(memory)}}),...notes].sort((a,b)=>a.id.localeCompare(b.id))
+    const memories=[...rows.filter(row=>!audienceFloor||Date.parse(String(row.created_at))>audienceFloor).map(row=>{const memory=this.memory(String(row.id));return {...memory,content:agentStyleModelContent(memory)}}),...notes].sort((a,b)=>a.id.localeCompare(b.id))
     const relation=consultation?undefined:this.relationRow(agent)
     // Coordinator recommendations depend on the bounded public roster. A changed
     // candidate profile cannot leave an older matching proposal publishable.

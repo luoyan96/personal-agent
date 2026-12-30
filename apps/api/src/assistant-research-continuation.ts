@@ -9,6 +9,7 @@ import { Collaboration } from './collaboration.js'
 import { ApiError } from './errors.js'
 import { hasLabMembership, selectedLab } from './lab-access.js'
 import { ResearchLibraryService } from './research-library.js'
+import { followupMessagePaused, taskProjectFollowupPaused } from './assistant-progress-policy.js'
 
 const lifetime = 48 * 60 * 60_000
 const prefix = 'research-decision:'
@@ -157,6 +158,7 @@ function taskEvidence(s: ChatService, labId: string, since: string, id?: string)
       const result = Deliverable.parse(JSON.parse(String(row.document)))
       if (result.review?.decision === 'changes_requested') return []
       const task = c.task(String(row.task_id))
+      if (taskProjectFollowupPaused(s.db, s.c.actor.id, task.id, labId)) return []
       const line = quote(result.summary)
       return line && !quotedOrPlanned.test(result.summary) && finding.test(line)
         ? [{kind:'task' as const,id:result.id,identity:`task:${result.id}`,createdAt:result.submittedAt,
@@ -177,6 +179,7 @@ function evidence(s: ChatService, conversationId: string, assistantId: string, a
 }
 
 function matches(s: ChatService, decision: Decision, item: Evidence) {
+  if (followupMessagePaused(s.db, s.c.actor.id, decision.source.messageId)) return false
   const source = s.projectedMessage(decision.source.messageId)
   if (decision.status !== 'active' || Date.parse(item.createdAt) <= Date.parse(source.createdAt) || !quote(decision.text,600)) return false
   if (item.replyTo === source.id || item.replyDecisionSource === source.id || matchesSubject(item.match,decision.subject)) return true

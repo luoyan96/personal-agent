@@ -997,6 +997,40 @@ describe('continuous local chat: actual HTTP/SQLite, synthetic ModelCall only',{
   })).toBe(true)
  })
 
+ it('looks up an older topic without activating it and resumes it only on an explicit named request',async()=>{
+  const s=await setup({ownerPrompt:true,desktopFiles:true})
+  const assistantId=s.own.agent.id
+  const prior=await s.call('createAssistantTopic',{assistantId,title:'合成参数对照',summary:'上一次的参数记录',add:[{section:'decision',text:'采用合成参数 17'}]})
+  const priorId=prior.value.data.id
+  expect((await s.call('closeAssistantTopic',{expectedVersion:1},priorId)).status).toBe(200)
+  const other=await s.call('createAssistantTopic',{assistantId,title:'当前论文校稿',summary:'当前处理论文'})
+  expect((await s.call('resumeAssistantTopic',{expectedVersion:2},priorId)).status).toBe(200)
+  const otherId=other.value.data.id
+  const paused=(await s.call('assistantTopic',null,otherId)).value.data
+  expect(paused.state).toBe('paused')
+  expect((await s.call('resumeAssistantTopic',{expectedVersion:paused.version},otherId)).status).toBe(200)
+
+  const read=await s.send('请查一下「合成参数对照」上次用了什么参数。')
+  let calls=0
+  expect(await s.tick(async input=>{
+    if(++calls===1)return result(JSON.stringify({kind:'read',request:{kind:'read_topic',id:priorId}}),{finishReason:'tool-calls'})
+    expect(JSON.parse(input.prompt).readResults[0].data.record.entries[0].text).toBe('采用合成参数 17')
+    return result(JSON.stringify({kind:'answer',answer:'上次用的合成参数是 17。'}))
+  })).toBe(true)
+  expect(await s.turn(read.turn.id)).toMatchObject({status:'succeeded'})
+  expect((await s.call('assistantTopic',null,otherId)).value.data.state).toBe('active')
+  expect((await s.call('assistantTopic',null,priorId)).value.data.state).toBe('paused')
+
+  const resumed=await s.send('继续「合成参数对照」这个话题。')
+  expect((await s.call('assistantTopic',null,priorId)).value.data.state).toBe('active')
+  expect((await s.call('assistantTopic',null,otherId)).value.data.state).toBe('paused')
+  expect(await s.tick(async input=>{
+    expect(JSON.parse(input.prompt).currentTopic).toMatchObject({id:priorId,decisions:['采用合成参数 17']})
+    return result(JSON.stringify({answer:'可以从参数 17 的结果接着讨论。'}))
+  })).toBe(true)
+  expect(await s.turn(resumed.turn.id)).toMatchObject({status:'succeeded'})
+ })
+
  it('stops repeated reads without emitting protocol text or extra messages',async()=>{
   const s=await setup({ownerPrompt:true,desktopFiles:true}),sent=await s.send('我的计划到哪一步了？')
   let calls=0

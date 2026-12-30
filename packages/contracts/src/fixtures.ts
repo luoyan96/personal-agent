@@ -129,6 +129,12 @@ export const endpointExamples = Object.fromEntries(Object.entries(routes).map(([
     priorityResponse.data = name === 'personalPriorities' ? [priority] : priority
   }
   if (name === 'refreshPersonalPriorities') (response as {data:unknown}).data = {status:'current', remaining:0}
+  if (name === 'saveTaskExploration' || name === 'taskExploration') {
+    const example = { question: '重复测量能否改善拟合？', boundary: '仅比较合成样本', nextStep: '核对离群点',
+      finding: '重复测量未改善拟合', findingKind: 'negative' }
+    if (name === 'saveTaskExploration') (request as {body:unknown}).body = { ...example, expectedVersion: 0 }
+    ;(response as {data:unknown}).data = { ...example, version: 1 }
+  }
   if (name === 'probePersonalModel') {
     const probeRequest = request as { body: unknown }
     const probeResponse = response as { data: unknown }

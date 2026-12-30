@@ -263,7 +263,7 @@ describe('durable assistant project coordination; synthetic local inputs',()=>{
   const project=transaction(t.db,()=>createAssistantProject(t.s,{...t.input,dueAt:null,dueDate:date,existingTaskIds:[linked.id],commitments:[{...t.input.commitments[0],kind:'human',contactId:t.s.human().id,dueAt:null,dueDate:date,existingTaskId:linked.id}]},{turnId:t.source.turn.id,messageId:t.source.message.id,conversationId:t.own.conversation.id},t.now()))
   await t.tick();await t.tick()
   linked=(await t.call('submitPersonalWorkResult',{expectedVersion:linked.version,text:'实际原稿已经提供。'},{id:linked.id})).value.data
-  const accepted=await t.call('reviewPersonalWorkResult',{expectedVersion:linked.version,messageId:linked.result.messageId,decision:'accept'},{id:linked.id})
+  const accepted=await t.call('reviewPersonalWorkResult',{expectedVersion:linked.version,deliverableId:linked.result.deliverableId,decision:'accept'},{id:linked.id})
   expect(accepted.status).toBe(200)
   const previous=new Date(Date.parse(date+'T00:00:00Z')-86400000).toISOString().slice(0,10)
   t.advance(Date.parse(previous+'T01:00:00Z')-t.now());await t.tick();await t.tick()
@@ -469,6 +469,6 @@ it('migrates the deployed 039 schema twice while preserving every old table and 
  const after=snapshot();delete before.schema_migrations;delete after.schema_migrations
  expect(after).toEqual(before)
  expect(db.prepare('SELECT count(*) n FROM schema_migrations WHERE version<=39 AND applied_at=?').get('2026-11-16T00:00:00Z')!.n).toBe(39)
- expect(db.prepare('SELECT max(version) n FROM schema_migrations').get()!.n).toBe(66)
+ expect(db.prepare('SELECT max(version) n FROM schema_migrations').get()!.n).toBe(69)
  expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
 }, process.env.CI && process.platform === 'win32' ? 45_000 : 30_000)

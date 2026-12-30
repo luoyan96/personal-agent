@@ -9,8 +9,6 @@ import {readConfig} from '../src/config.js'
 import {migrate,openDatabase} from '../src/database.js'
 import {createServer} from '../src/server.js'
 import {ChatWorker} from '../src/chat-worker.js'
-import {OpenImBridge} from '../src/openim-bridge.js'
-import {OpenImCallbacks} from '../src/openim-callback.js'
 import {serviceFor,type ModelCall,type ModelResult} from '../src/execution-worker.js'
 import {ChatService} from '../src/chat.js'
 import {listTaskChains} from '../src/task-chain-read.js'
@@ -72,32 +70,48 @@ describe('social workspace actual HTTP/SQLite; model and IM transport deliberate
   expect((await s.ok('capabilityPublications',null,{},0,`?limit=1&cursor=${encodeURIComponent(cursor)}`))).toEqual([]);expect((await s.call('capabilityPublication',null,{id:last.id})).status).toBe(404);expect((await s.call('withdrawCapability',{expectedVersion:a.version},{id:a.id},2)).status).toBe(404)
   expect(other.agent.id).not.toBe(agent.id)
  })
- it('creates cross-space social groups with direct group membership, task acceptance, real output and exact review',async()=>{
-  const s=await setup(),foreign=await s.human(1),agent=await s.ok('createPersonalAgent',profile),key=randomUUID()
-  expect((await s.call('createPersonalWorkTask',{title:'真实协作',goal:'共享当前目标',contactIds:[foreign.id,agent.id]})).status).toBe(403);await s.accept(foreign.id)
-  const task=await s.ok('createPersonalWorkTask',{title:'真实协作',goal:'分析共享的合成段落',contactIds:[foreign.id,agent.id],agentContactId:agent.id},{},0,'',key)
-  expect((await s.ok('createPersonalWorkTask',{title:'真实协作',goal:'分析共享的合成段落',contactIds:[foreign.id,agent.id],agentContactId:agent.id},{},0,'',key)).id).toBe(task.id)
-  const activation=randomUUID(),active=await s.ok('activatePersonalWorkTask',{expectedVersion:task.version},{id:task.id},0,'',activation);expect((await s.ok('activatePersonalWorkTask',{expectedVersion:task.version},{id:task.id},0,'',activation)).conversationId).toBe(active.conversationId)
-  expect(active.participants.find((p:{contactId:string})=>p.contactId===agent.id).status).toBe('accepted')
-  expect((await s.ok('chatConversation',null,{id:active.conversationId})).members.some((m:{contactId:string})=>m.contactId===agent.id)).toBe(false)
-  expect((await s.ok('chatInvitations')).some((i:{conversationId:string;invitedContactId:string})=>i.conversationId===active.conversationId&&i.invitedContactId===agent.id)).toBe(false)
-  expect((await s.call('chatConversation',null,{id:active.conversationId},1)).status).toBe(200)
+ it('keeps invitations and versioned delivery inside the task without creating or sending into a chat',async()=>{
+  const s=await setup(),foreign=await s.human(1),third=await s.human(2)
+  await s.accept(foreign.id);await s.accept(third.id,0,2)
+  const group=await s.ok('imCreateGroup',{title:'已有合成群',contactIds:[foreign.id],plan:null,sharedContext:{selectedText:null,artifactRefs:[]}})
+  const archived=await s.ok('sendChatMessage',{text:'旧聊天里的合成结果'},{id:group.id},1)
+  const snapshot=()=>s.db.prepare('SELECT document FROM chat_messages ORDER BY id').all()
+  const before=snapshot(),count=s.db.prepare('SELECT count(*) n FROM chat_conversations').get()!.n
+  const task=await s.ok('createPersonalWorkTask',{title:'合成协作任务',goal:'分析合成段落',contactIds:[foreign.id]})
+  const activation=randomUUID()
+  let active=await s.ok('activatePersonalWorkTask',{expectedVersion:task.version},{id:task.id},0,'',activation)
+  expect((await s.ok('activatePersonalWorkTask',{expectedVersion:task.version},{id:task.id},0,'',activation)).conversationId).toBeNull()
+  expect((await s.call('socialConversation',null,{id:task.id})).status).toBe(404)
   expect(await s.ok('personalWorkTask',null,{id:task.id},1)).toMatchObject({summaryOnly:true,goal:null,result:null,conversationId:null})
-  // Group membership is direct; only task commitment needs the participant's decision.
-  expect((await s.ok('chatInvitations',null,{},1)).filter((i:{conversationId:string})=>i.conversationId===active.conversationId)).toEqual([])
-  expect((await s.call('runPersonalWorkTask',{expectedVersion:active.version,agentContactId:agent.id},{id:task.id},1)).status).toBe(403)
-  let current=await s.ok('decidePersonalWorkTask',{expectedVersion:active.version,decision:'accept'},{id:task.id},1);expect(current.summaryOnly).toBe(false)
-  await s.ok('createPersonalMemory',{topic:'私有',content:'OWNER_PRIVATE_NOT_GROUP',scope:'general'});current=await s.ok('personalWorkTask',null,{id:task.id})
-  expect((await s.call('runPersonalWorkTask',{expectedVersion:current.version,agentContactId:agent.id},{id:task.id},1)).value.error.code).toBe('GROUP_AGENT_NOT_ALLOWED')
-  await s.ok('submitPersonalWorkResult',{expectedVersion:current.version,text:'实际合成用户提交的分析结果'},{id:task.id},1)
-  const output=await s.ok('personalWorkTask',null,{id:task.id});expect(output).toMatchObject({status:'awaiting_review',result:{accepted:false}})
-  expect((await s.call('reviewPersonalWorkResult',{expectedVersion:output.version,messageId:output.result.messageId,decision:'accept'},{id:task.id},1)).status).toBe(403)
-  expect((await s.call('reviewPersonalWorkResult',{expectedVersion:output.version,messageId:'wrong_result',decision:'accept'},{id:task.id})).status).toBe(409)
-  const complete=await s.ok('reviewPersonalWorkResult',{expectedVersion:output.version,messageId:output.result.messageId,decision:'accept'},{id:task.id});expect(complete).toMatchObject({status:'completed',result:{accepted:true}})
-  await s.restart();expect(await s.ok('personalWorkTask',null,{id:task.id},1)).toMatchObject({status:'completed',result:{accepted:true}});expect((await s.ok('workbench',null,{},1,'?category=completed')).some((c:{taskId:string})=>c.taskId===task.id)).toBe(true)
-  const bridge=new OpenImBridge(s.db,s.config),mapping=bridge.mapping(s.chat(1),complete.conversationId);expect(mapping.kind).toBe('group');expect(mapping.transportStatus).toBe('unavailable');const callback=new OpenImCallbacks(bridge);expect(callback.group(mapping.groupID).members).toHaveLength(3)
-  const relationship=(await s.ok('chatContact',null,{id:foreign.id})).relationship;await s.ok('revokeContact',{expectedVersion:relationship.version},{id:foreign.id})
-  expect((await s.call('chatConversation',null,{id:complete.conversationId},1)).status).toBe(200);expect((await s.call('personalWorkTask',null,{id:task.id},1)).status).toBe(404);expect(callback.group(mapping.groupID).members).toHaveLength(3)
+  expect((await s.ok('workbench',null,{},1,'?category=awaiting_me')).find((card:{taskId:string})=>card.taskId===task.id)).toMatchObject({summaryOnly:true,allowedActions:['accept','decline']})
+  // Exercise a historical group link. Further task invitations cannot grant its ACL.
+  s.db.prepare('UPDATE personal_work_tasks SET conversation_id=? WHERE id=?').run(group.id,task.id)
+  s.db.prepare('INSERT INTO social_groups VALUES (?,?) ON CONFLICT(conversation_id) DO UPDATE SET task_id=excluded.task_id').run(group.id,task.id)
+  s.db.prepare("UPDATE personal_work_tasks SET document=json_set(document,'$.resultMessageId',?) WHERE id=?").run(archived.message.id,task.id)
+  expect((await s.ok('personalWorkTask',null,{id:task.id})).result).toMatchObject({messageId:archived.message.id,summary:'旧聊天里的合成结果'})
+  active=await s.ok('invitePersonalWorkContact',{expectedVersion:active.version,contactId:third.id},{id:task.id})
+  expect((await s.call('chatConversation',null,{id:group.id},2)).status).toBe(404)
+  expect(await s.ok('chatInvitations',null,{},2)).toEqual([])
+  const current=await s.ok('decidePersonalWorkTask',{expectedVersion:active.version,decision:'accept'},{id:task.id},2)
+  expect(current).toMatchObject({summaryOnly:false,goal:'分析合成段落',conversationId:null,result:null})
+  const key=randomUUID(),submission={expectedVersion:current.version,text:'合成任务结果'}
+  const output=await s.ok('submitPersonalWorkResult',submission,{id:task.id},2,'',key)
+  expect(output).toMatchObject({status:'awaiting_review',result:{accepted:false,messageId:null}})
+  const deliverableId=output.result.deliverableId
+  expect((await s.ok('submitPersonalWorkResult',submission,{id:task.id},2,'',key)).result.deliverableId).toBe(deliverableId)
+  expect((await s.call('personalWorkContent',null,{id:task.id,contentId:deliverableId},1)).status).toBe(404)
+  expect((await s.call('reviewPersonalWorkResult',{expectedVersion:output.version,deliverableId,decision:'accept'},{id:task.id},2)).status).toBe(403)
+  expect((await s.call('reviewPersonalWorkResult',{expectedVersion:output.version,deliverableId:'wrong',decision:'accept'},{id:task.id})).status).toBe(409)
+  const complete=await s.ok('reviewPersonalWorkResult',{expectedVersion:output.version,deliverableId,decision:'accept',comment:'核对通过'},{id:task.id})
+  expect(complete).toMatchObject({status:'completed',result:{accepted:true,reviewComment:'核对通过'}})
+  expect(s.db.prepare('SELECT count(*) n FROM chat_conversations').get()!.n).toBe(count)
+  expect(snapshot()).toEqual(before)
+  await s.restart()
+  expect(await s.ok('personalWorkContent',null,{id:task.id,contentId:deliverableId},2)).toMatchObject({kind:'deliverable',text:'合成任务结果'})
+  expect((await s.ok('workbench',null,{},2,'?category=completed')).some((c:{taskId:string})=>c.taskId===task.id)).toBe(true)
+  const relationship=(await s.ok('chatContact',null,{id:third.id})).relationship;await s.ok('revokeContact',{expectedVersion:relationship.version},{id:third.id})
+  expect((await s.call('chatConversation',null,{id:group.id},1)).status).toBe(200)
+  expect((await s.call('personalWorkContent',null,{id:task.id,contentId:deliverableId},2)).status).toBe(404)
  })
  it('keeps social mentions explicit without personal memory or task creation',async()=>{
   const s=await setup(),foreign=await s.human(1);await s.accept(foreign.id);await s.ok('createPersonalMemory',{topic:'私有',content:'OWNER_PRIVATE_NOT_GROUP',scope:'general'});
@@ -116,22 +130,24 @@ describe('social workspace actual HTTP/SQLite; model and IM transport deliberate
   });expect((await s.ok('chatTurn',null,{id:sent.turn.id})).status).toBe('succeeded');
   expect(s.db.prepare('SELECT count(*) n FROM personal_work_tasks').get()!.n).toBe(0);
  })
- it('owner confirmation immediately enables the selected owned Agent; group membership is direct while task commitment stays separate',async()=>{
+ it('keeps mixed task activation silent and runs the selected owned Agent in a private task execution',async()=>{
   const s=await setup(),owned=await s.ok('createPersonalAgent',profile),human=await s.human(1),foreign=await s.ok('createPersonalAgent',{...profile,displayName:'好友的专家'},{},1)
   await s.accept(human.id);await s.ok('updateAgentConsultation',{expectedVersion:0,mode:'free'},{id:foreign.id},1)
   const body={title:'确认即可开始',goal:'分析当前合成文字',contactIds:[owned.id,human.id],agentContactId:owned.id}
   expect((await s.call('createPersonalWorkTask',{...body,contactIds:[...body.contactIds,foreign.id]})).status).toBe(403)
   const task=await s.ok('createPersonalWorkTask',body),active=await s.ok('activatePersonalWorkTask',{expectedVersion:task.version},{id:task.id})
-  const group=await s.ok('chatConversation',null,{id:active.conversationId})
-  // Everyone selected is a joined member immediately: no invitation round.
-  expect(group.members.find((m:{contactId:string})=>m.contactId===human.id).status).toBe('joined');for(const contactId of [owned.id,foreign.id])expect(group.members.some((m:{contactId:string})=>m.contactId===contactId)).toBe(false)
+  expect(active.conversationId).toBeNull()
+  expect(s.db.prepare('SELECT count(*) n FROM chat_messages').get()!.n).toBe(0)
   expect(s.db.prepare('SELECT status FROM personal_work_participants WHERE task_id=? AND contact_id=?').get(task.id,owned.id)!.status).toBe('accepted')
-  // Direct membership creates no invitation and does not accept the task.
-  expect(s.db.prepare('SELECT status FROM personal_work_participants WHERE task_id=? AND contact_id=?').get(task.id,human.id)!.status).toBe('invited')
-  expect((await s.ok('chatInvitations')).filter((i:{conversationId:string})=>i.conversationId===group.id)).toEqual([])
-  expect((await s.ok('chatInvitations',null,{},1)).filter((i:{conversationId:string})=>i.conversationId===group.id)).toEqual([])
-  expect((await s.call('chatConversation',null,{id:group.id},1)).status).toBe(200)
-  expect((await s.call('runPersonalWorkTask',{expectedVersion:active.version,agentContactId:owned.id},{id:task.id})).value.error.code).toBe('GROUP_AGENT_NOT_ALLOWED')
+  const accepted=await s.ok('decidePersonalWorkTask',{expectedVersion:active.version,decision:'accept'},{id:task.id},1)
+  expect((await s.call('runPersonalWorkTask',{expectedVersion:accepted.version,agentContactId:owned.id},{id:task.id},1)).status).toBe(403)
+  const run=await s.ok('runPersonalWorkTask',{expectedVersion:accepted.version,agentContactId:owned.id},{id:task.id})
+  await s.tick(async()=>model('站内助理的合成结果'))
+  expect((await s.ok('personalWorkTask',null,{id:task.id})).result.summary).toBe('站内助理的合成结果')
+  expect(await s.ok('personalWorkTask',null,{id:task.id},1)).toMatchObject({conversationId:null,turnId:null,result:null})
+  const conversationId=String(s.db.prepare('SELECT conversation_id FROM chat_turns WHERE id=?').get(run.turnId)!.conversation_id)
+  expect((await s.ok('chatConversations')).some((conversation:{id:string})=>conversation.id===conversationId)).toBe(false)
+  expect((await s.call('chatConversation',null,{id:conversationId},1)).status).toBe(404)
   expect((await s.call('imCreateGroup',{title:'禁止助手入群',contactIds:[owned.id],plan:null,sharedContext:{selectedText:null,artifactRefs:[]}})).value.error.code).toBe('GROUP_AGENT_NOT_ALLOWED')
  })
  it('assistant creates a real collaboration proposal and delegation work item, with no fake automatic membership/completion',async()=>{
@@ -154,7 +170,7 @@ describe('social workspace actual HTTP/SQLite; model and IM transport deliberate
   let release!:(r:ModelResult)=>void,entered!:()=>void;const enteredPromise=new Promise<void>(r=>{entered=r}),pending=s.tick(async()=>{entered();return new Promise<ModelResult>(r=>{release=r})});await enteredPromise
   expect((await s.call('cancelPersonalWorkTask',{expectedVersion:run.version},{id:task.id},1)).status).toBe(404);await s.ok('cancelPersonalWorkTask',{expectedVersion:run.version},{id:task.id});release(model('过时结果不得保存'));await pending
   const turn=await s.ok('chatTurn',null,{id:run.turnId});expect(turn).toMatchObject({status:'cancelled',outputMessageId:null,usage:{inputTokens:80,outputTokens:90}});expect((await s.ok('personalWorkTask',null,{id:task.id})).result).toBeNull();expect(Number(s.db.prepare("SELECT count(*) n FROM chat_messages WHERE json_extract(document,'$.origin')='model'").get()!.n)).toBe(0)
-  expect(active.conversationId).toBeTruthy()
+  expect(active.conversationId).toBeNull()
  })
 
  it('submits downloadable personal files through existing originals, checks exact versions, and preserves released strict readers',async()=>{
@@ -180,24 +196,21 @@ describe('social workspace actual HTTP/SQLite; model and IM transport deliberate
   legacyTask.parse(await old('submitPersonalWorkResult',submit,{id:task.id},key))
   legacyTask.parse(await old('personalWorkTask',null,{id:task.id}))
   for(const card of await old('workbench'))legacyCard.parse(card)
-  expect((await s.call('reviewPersonalWorkResult',{expectedVersion:result.version,messageId:'wrong_result',decision:'accept'},{id:task.id})).status).toBe(409)
-  expect((await s.call('reviewPersonalWorkResult',{expectedVersion:result.version,messageId:result.result.messageId,decision:'accept'},{id:task.id},1)).status).toBe(403)
-  const returnedMessageId=result.result.messageId
-  result=await s.ok('reviewPersonalWorkResult',{expectedVersion:result.version,messageId:returnedMessageId,decision:'request_changes',comment:'Revise slide four and show the sample size'},{id:task.id})
-  expect(result).toMatchObject({status:'ready',result:{messageId:returnedMessageId,changesRequested:true,reviewComment:'Revise slide four and show the sample size',sources:[source]}})
+  expect((await s.call('reviewPersonalWorkResult',{expectedVersion:result.version,deliverableId:'wrong_result',decision:'accept'},{id:task.id})).status).toBe(409)
+  expect((await s.call('reviewPersonalWorkResult',{expectedVersion:result.version,deliverableId:result.result.deliverableId,decision:'accept'},{id:task.id},1)).status).toBe(403)
+  const returnedMessageId=result.result.deliverableId
+  result=await s.ok('reviewPersonalWorkResult',{expectedVersion:result.version,deliverableId:returnedMessageId,decision:'request_changes',comment:'Revise slide four and show the sample size'},{id:task.id})
+  expect(result).toMatchObject({status:'ready',result:{deliverableId:returnedMessageId,changesRequested:true,reviewComment:'Revise slide four and show the sample size',sources:[source]}})
   expect(result.allowedActions).toContain('submit');expect(result.allowedActions).not.toContain('review')
-  expect((await s.call('reviewPersonalWorkResult',{expectedVersion:result.version,messageId:returnedMessageId,decision:'accept'},{id:task.id})).value.error.code).toBe('INVALID_STATE')
+  expect((await s.call('reviewPersonalWorkResult',{expectedVersion:result.version,deliverableId:returnedMessageId,decision:'accept'},{id:task.id})).value.error.code).toBe('INVALID_STATE')
   legacyTask.parse(await old('personalWorkTask',null,{id:task.id}));for(const card of await old('workbench'))legacyCard.parse(card)
-  // Recover the previously shipped JSON shape only while no new work exists.
-  const legacyDocument=JSON.parse(String(s.db.prepare('SELECT document FROM personal_work_tasks WHERE id=?').get(task.id)!.document));legacyDocument.resultMessageId=null;delete legacyDocument.resultReview.decision
-  s.db.prepare('UPDATE personal_work_tasks SET document=? WHERE id=?').run(JSON.stringify(legacyDocument),task.id)
   await s.restart();expect((await s.ok('personalWorkTask',null,{id:task.id},1)).result).toMatchObject({changesRequested:true,sources:[source],reviewComment:'Revise slide four and show the sample size'})
   const card=(await s.ok('workbench')).find((item:{taskId:string})=>item.taskId===task.id);expect(card.progress.label).toBe('待修改');expect(card.allowedActions).not.toContain('review')
   result=await s.ok('submitPersonalWorkResult',{expectedVersion:result.version,text:'Revised report.pptx',sources:[source]},{id:task.id})
-  expect(result.result).toMatchObject({changesRequested:false,reviewComment:null,sources:[source]});expect(result.result.messageId).not.toBe(returnedMessageId)
+  expect(result.result).toMatchObject({changesRequested:false,reviewComment:null,sources:[source]});expect(result.result.deliverableId).not.toBe(returnedMessageId)
   expect(result.allowedActions).toContain('review')
-  expect((await s.call('reviewPersonalWorkResult',{expectedVersion:result.version,messageId:returnedMessageId,decision:'accept'},{id:task.id})).value.error.code).toBe('VERSION_CONFLICT')
-  result=await s.ok('reviewPersonalWorkResult',{expectedVersion:result.version,messageId:result.result.messageId,decision:'accept',comment:'Verified the original file'},{id:task.id})
+  expect((await s.call('reviewPersonalWorkResult',{expectedVersion:result.version,deliverableId:returnedMessageId,decision:'accept'},{id:task.id})).value.error.code).toBe('VERSION_CONFLICT')
+  result=await s.ok('reviewPersonalWorkResult',{expectedVersion:result.version,deliverableId:result.result.deliverableId,decision:'accept',comment:'Verified the original file'},{id:task.id})
   expect(result.result.reviewComment).toBe('Verified the original file')
   legacyTask.parse(await old('personalWorkTask',null,{id:task.id}));for(const card of await old('workbench'))legacyCard.parse(card)
   await s.restart();expect((await s.ok('personalWorkTask',null,{id:task.id},1)).result.sources).toEqual([source])
@@ -211,16 +224,16 @@ describe('social workspace actual HTTP/SQLite; model and IM transport deliberate
   let task=await s.ok('createPersonalWorkTask',{title:'Restart after feedback',goal:'Produce a revised result',contactIds:[agent.id],agentContactId:agent.id})
   task=await s.ok('activatePersonalWorkTask',{expectedVersion:task.version},{id:task.id})
   task=await s.ok('submitPersonalWorkResult',{expectedVersion:task.version,text:'Original manual result'},{id:task.id})
-  const oldMessage=task.result.messageId
-  task=await s.ok('reviewPersonalWorkResult',{expectedVersion:task.version,messageId:oldMessage,decision:'request_changes',comment:'Old feedback must stay with the original'},{id:task.id})
+  const oldDelivery=task.result.deliverableId
+  task=await s.ok('reviewPersonalWorkResult',{expectedVersion:task.version,deliverableId:oldDelivery,decision:'request_changes',comment:'Old feedback must stay with the original'},{id:task.id})
   expect(task.result.changesRequested).toBe(true)
   task=await s.ok('runPersonalWorkTask',{expectedVersion:task.version,agentContactId:agent.id},{id:task.id})
   expect(task.result).toBeNull();expect(task.status).toBe('running')
   await s.tick(async()=>model('New synthetic model result'))
   task=await s.ok('personalWorkTask',null,{id:task.id})
   expect(task.result).toMatchObject({summary:'New synthetic model result',changesRequested:false,reviewComment:null,sources:[]})
-  expect(task.result.messageId).not.toBe(oldMessage)
-  expect((await s.call('reviewPersonalWorkResult',{expectedVersion:task.version,messageId:oldMessage,decision:'accept'},{id:task.id})).status).toBe(409)
+  expect(task.result.messageId).not.toBe(oldDelivery)
+  expect((await s.call('reviewPersonalWorkResult',{expectedVersion:task.version,deliverableId:oldDelivery,decision:'accept'},{id:task.id})).status).toBe(409)
  })
  it('task chain records personal work actions',async()=>{
   const s=await setup(),foreign=await s.human(1),third=await s.human(2);await s.accept(foreign.id);await s.accept(third.id,0,2)
@@ -235,7 +248,7 @@ describe('social workspace actual HTTP/SQLite; model and IM transport deliberate
   current=await s.ok('decidePersonalWorkTask',{expectedVersion:current.version,decision:'accept'},{id:task.id},1)
   current=await s.ok('submitPersonalWorkResult',{expectedVersion:current.version,text:'Synthetic personal result'},{id:task.id},1)
   expect(current.result).not.toBeNull()
-  current=await s.ok('reviewPersonalWorkResult',{expectedVersion:current.version,messageId:current.result!.messageId!,decision:'accept',comment:'Synthetic acceptance'},{id:task.id})
+  current=await s.ok('reviewPersonalWorkResult',{expectedVersion:current.version,deliverableId:current.result!.deliverableId!,decision:'accept',comment:'Synthetic acceptance'},{id:task.id})
   expect(current.status).toBe('completed')
   const recorded=points()
   expect(recorded.map(point=>point.action)).toEqual(['activated','invited','accepted','submitted','reviewed'])
@@ -244,8 +257,8 @@ describe('social workspace actual HTTP/SQLite; model and IM transport deliberate
   expect(recorded[3]).toMatchObject({from_status:'ready',to_status:'awaiting_review',source_kind:'personal_task'})
   expect(recorded[4]).toMatchObject({from_status:'awaiting_review',to_status:'completed',source_kind:'personal_task'})
   const view=await s.ok('taskChain',null,{id:chain.id})
-  expect(view.route.points.find((point:{action:string})=>point.action==='submitted').contentRefs).toMatchObject([{kind:'message',label:'个人任务结果'}])
-  expect(view.route.points.find((point:{action:string})=>point.action==='reviewed').contentRefs).toMatchObject([{kind:'message',label:'验收意见'}])
+  expect(view.route.points.find((point:{action:string})=>point.action==='submitted').contentRefs).toMatchObject([{kind:'deliverable',label:'个人任务结果'}])
+  expect(view.route.points.find((point:{action:string})=>point.action==='reviewed').contentRefs).toMatchObject([{kind:'review',label:'验收意见'}])
  })
  it('keeps manual todo actions in the owner chain and supports preexisting todos without invented history',async()=>{
   const s=await setup(),todo=await s.ok('createPersonalTodo',{title:'Synthetic manual todo'})
@@ -299,31 +312,32 @@ describe('social workspace actual HTTP/SQLite; model and IM transport deliberate
   expect((await s.call('taskChain',null,{id:chainId},2)).status).toBe(404)
   expect((await s.ok('taskChains',null,{},2,'?scope=personal&limit=100')).some((chain:{id:string})=>chain.id===chainId)).toBe(false)
  })
- it('task chain keeps each submitted message and review comment across resubmission',async()=>{
+ it('task chain keeps each submitted delivery and review comment across resubmission',async()=>{
   const s=await setup(),foreign=await s.human(1);await s.accept(foreign.id)
   let task=await s.ok('createPersonalWorkTask',{title:'Synthetic revision',goal:'Check both versions',contactIds:[foreign.id],agentContactId:null})
   const id=task.id
   task=await s.ok('activatePersonalWorkTask',{expectedVersion:task.version},{id})
   const summaryBefore=await s.ok('taskChain',null,{id},1,'?taskScope=personal')
   task=await s.ok('submitPersonalWorkResult',{expectedVersion:task.version,text:'Synthetic result one'},{id})
-  const firstId=task.result.messageId
+  const firstId=task.result.deliverableId
   const summaryAfter=await s.ok('taskChain',null,{id},1,'?taskScope=personal')
   expect(summaryAfter.header.updatedAt).toBe(summaryBefore.header.updatedAt)
   expect(summaryAfter.version).toBe(summaryBefore.version)
   expect(summaryAfter.route.points).toEqual([])
-  task=await s.ok('reviewPersonalWorkResult',{expectedVersion:task.version,messageId:firstId,decision:'request_changes',comment:'Review of first result'},{id})
+  task=await s.ok('reviewPersonalWorkResult',{expectedVersion:task.version,deliverableId:firstId,decision:'request_changes',comment:'Review of first result'},{id})
   const firstReviewId=String(s.db.prepare("SELECT message_ref_id FROM task_chain_points WHERE action='reviewed'").get()!.message_ref_id)
   task=await s.ok('submitPersonalWorkResult',{expectedVersion:task.version,text:'Synthetic result two'},{id})
-  const secondId=task.result.messageId
-  task=await s.ok('reviewPersonalWorkResult',{expectedVersion:task.version,messageId:secondId,decision:'accept'},{id})
+  const secondId=task.result.deliverableId
+  task=await s.ok('reviewPersonalWorkResult',{expectedVersion:task.version,deliverableId:secondId,decision:'accept'},{id})
   const view=await s.ok('taskChain',null,{id},0,'?taskScope=personal')
   expect(view.route.points.filter((point:{contentRefs?: unknown})=>point.contentRefs).map((point:{contentRefs:{id:string;label:string}[]})=>point.contentRefs[0])).toMatchObject([
    {id:firstId,label:'个人任务结果'},{id:firstReviewId,label:'修改意见'},{id:secondId,label:'个人任务结果'},{id:secondId,label:'验收结果'},
   ])
-  expect(s.db.prepare('SELECT document FROM chat_messages WHERE id=?').get(firstReviewId)!.document).toContain('Review of first result')
+  expect(await s.ok('personalWorkContent',null,{id,contentId:firstReviewId})).toMatchObject({kind:'review',text:'Review of first result'})
+  expect(await s.ok('personalWorkContent',null,{id,contentId:firstId})).toMatchObject({kind:'deliverable',text:'Synthetic result one'})
   // A legacy point has no immutable source proof. Never substitute the latest result.
   s.db.prepare('UPDATE task_chain_points SET message_ref_id=NULL,message_ref_label=NULL WHERE message_ref_id=?').run(firstId)
-  s.db.prepare('INSERT INTO chat_message_retractions VALUES (?,?,?)').run(firstReviewId,s.people[0]!.id,new Date().toISOString())
+  s.db.prepare('UPDATE task_chain_points SET message_ref_id=NULL,message_ref_label=NULL WHERE message_ref_id=?').run(firstReviewId)
   const updated=await s.ok('taskChain',null,{id},0,'?taskScope=personal')
   expect(updated.route.points.filter((point:{action:string})=>point.action==='submitted')[0].contentRefs).toBeUndefined()
   expect(updated.route.points.filter((point:{action:string})=>point.action==='reviewed')[0].contentRefs).toBeUndefined()
@@ -358,6 +372,6 @@ describe('social workspace actual HTTP/SQLite; model and IM transport deliberate
  it('020 adds only new tables/indexes and preserves all019 rows/checksums on repeated migration',async()=>{
   const s=await setup();await s.own();s.db.exec(rewindCompanionMigrations+'DROP TABLE IF EXISTS agent_consultations; DELETE FROM schema_migrations WHERE version=43; DROP TABLE IF EXISTS assistant_greetings; DELETE FROM schema_migrations WHERE version=42; DROP TABLE IF EXISTS assistant_topic_curator_jobs; DROP TABLE IF EXISTS assistant_topic_revisions; DROP TABLE IF EXISTS assistant_topics; DELETE FROM schema_migrations WHERE version=41; DROP TABLE IF EXISTS assistant_project_events; DROP TABLE IF EXISTS assistant_project_commitments; DROP TABLE IF EXISTS assistant_projects; DELETE FROM schema_migrations WHERE version=40; DROP VIEW IF EXISTS assistant_memory_index; DROP TABLE IF EXISTS assistant_memory_compression_jobs; DROP TABLE IF EXISTS assistant_memory_revisions; DROP TABLE IF EXISTS assistant_memories; DELETE FROM schema_migrations WHERE version>=37; DROP TABLE IF EXISTS assistant_feedback; DROP TABLE IF EXISTS group_dialogue_preferences; DELETE FROM schema_migrations WHERE version=36; DROP TABLE IF EXISTS group_notices; DROP TABLE IF EXISTS group_governance_events; DROP TABLE IF EXISTS group_retired_agents; DELETE FROM schema_migrations WHERE version=35; DROP TABLE IF EXISTS personal_work_rule_revisions; DROP TABLE IF EXISTS personal_work_rules; DELETE FROM schema_migrations WHERE version=34; DROP TABLE IF EXISTS team_library_repositories; DELETE FROM schema_migrations WHERE version=33; DROP TABLE IF EXISTS library_index_entries; DELETE FROM schema_migrations WHERE version=32; DROP TABLE task_handoffs; DELETE FROM schema_migrations WHERE version=31; DROP TABLE team_work; DROP TABLE work_executions; DROP TABLE work_devices; DELETE FROM schema_migrations WHERE version=30; DROP TABLE work_context_revisions; DROP TABLE work_context_records; DELETE FROM schema_migrations WHERE version=29; DROP TABLE chat_message_retractions; DROP TABLE chat_message_relations; DELETE FROM schema_migrations WHERE version=28; DROP TABLE deleted_personal_agents; DROP TABLE peer_library_signals; DROP TABLE peer_library_requests; DROP TABLE peer_library_devices; DROP TABLE chat_turn_lab_contexts; DROP TABLE research_collection_labs; DROP TABLE lab_member_invitations; DROP TABLE member_lab_contexts; DROP VIEW effective_lab_memberships; DROP TABLE lab_memberships; DROP TABLE feishu_library_sources; DROP TABLE feishu_previews; DROP TABLE feishu_connections; DROP TABLE feishu_oauth_states; DROP TABLE research_agent_bindings; DROP TABLE research_file_pages; DROP TABLE research_file_versions; DROP TABLE research_files; DROP TABLE research_collections; DROP TABLE installed_skill_uses; DROP TABLE installed_skill_versions; DROP TABLE installed_skills; DROP TABLE social_groups; DROP TABLE personal_work_participants; DROP TABLE personal_work_tasks; DROP TABLE capability_publications; DELETE FROM schema_migrations WHERE version>=20')
   const tables=s.db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(r=>String(r.name)),hashes=()=>Object.fromEntries(tables.map(t=>[t,createHash('sha256').update(JSON.stringify(s.db.prepare(`SELECT * FROM ${t} ${t==='schema_migrations'?'WHERE version<=19':''} ORDER BY rowid`).all())).digest('hex')]))
-  const before=hashes();migrate(s.db);migrate(s.db);expect(hashes()).toEqual(before);expect(s.db.prepare('SELECT max(version) v FROM schema_migrations').get()!.v).toBe(66);expect(s.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+  const before=hashes();migrate(s.db);migrate(s.db);expect(hashes()).toEqual(before);expect(s.db.prepare('SELECT max(version) v FROM schema_migrations').get()!.v).toBe(69);expect(s.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
  })
 })

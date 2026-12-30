@@ -18,6 +18,7 @@ import { recordTeamTaskChainPoint, type TeamTaskChainPointInput } from './task-c
 import { changeProgress, createProgress, currentTeamParticipant, readProgress, teamProgressCommands, teamProgressWritable } from './task-progress.js'
 import { TeamCoordination } from './team-coordination.js'
 import { revokeTaskWorkExecutions } from './work-execution-revocation.js'
+import { groupPlanSourceCurrent } from './group-sharing-sources.js'
 
 export const authorizedPlanSources=`NOT EXISTS(SELECT 1 FROM reuse_denials rd WHERE rd.target_kind='plan' AND rd.target_id=plans.id AND rd.member_id=plans.owner_id) AND NOT EXISTS (SELECT 1 FROM execution_jobs j,json_each(j.request_json,'$.inputs') ref
  LEFT JOIN artifacts f ON f.id=json_extract(ref.value,'$.id') LEFT JOIN tasks source ON source.id=f.task_id
@@ -63,7 +64,7 @@ export class Collaboration {
   changed() { this.db.exec("UPDATE runtime_meta SET value=CAST(value AS INTEGER)+1 WHERE key='revision'") }
   plan(planId: string): PlanModel {
     const row = this.db.prepare(`SELECT document FROM plans WHERE id=? AND owner_id=? AND lab_id=? AND ${authorizedPlanSources} AND NOT EXISTS(SELECT 1 FROM chat_invalid_plans invalid WHERE invalid.plan_id=plans.id)`).get(planId, this.actor.id, this.labId)
-    if (!row) fail('NOT_FOUND')
+    if (!row || !groupPlanSourceCurrent(this.db,planId,this.actor.id)) fail('NOT_FOUND')
     // Chat-generated private drafts retain live source authority independently of chat visibility.
     const chatSource=this.db.prepare('SELECT t.request_json FROM chat_plan_sources s JOIN chat_turns t ON t.id=s.turn_id WHERE s.plan_id=? AND t.owner_id=?').get(planId,this.actor.id)
     if(chatSource){
@@ -451,10 +452,15 @@ export class Collaboration {
     plans: ({ query }) => {
       const base = { kind: 'plans', status: query.status ?? 'draft', limit: query.limit ?? 30 }
       const cursor = this.cursor(base, query.cursor)
-      const rows = this.db.prepare(`SELECT document,id,json_extract(document,'$.createdAt') created FROM plans
+      const candidates = this.db.prepare(`SELECT document,id,json_extract(document,'$.createdAt') created FROM plans
         WHERE owner_id=? AND lab_id=? AND ${authorizedPlanSources} AND NOT EXISTS(SELECT 1 FROM chat_invalid_plans invalid WHERE invalid.plan_id=plans.id) AND (?='all' OR json_extract(document,'$.status')=?)
         AND (? IS NULL OR json_extract(document,'$.createdAt')<? OR (json_extract(document,'$.createdAt')=? AND id<?))
-        ORDER BY created DESC,id DESC LIMIT ?`).all(this.actor.id, this.labId, base.status, base.status, cursor?.last ?? null, cursor?.created ?? '', cursor?.created ?? '', cursor?.last ?? '', base.limit + 1)
+        ORDER BY created DESC,id DESC`).iterate(this.actor.id, this.labId, base.status, base.status, cursor?.last ?? null, cursor?.created ?? '', cursor?.created ?? '', cursor?.last ?? '')
+      const rows = []
+      for(const candidate of candidates){
+        if(groupPlanSourceCurrent(this.db,String(candidate.id),this.actor.id))rows.push(candidate)
+        if(rows.length>base.limit)break
+      }
       const last = rows[base.limit - 1]
       return { data: rows.slice(0, base.limit).map(r => { const p = Plan.parse(JSON.parse(String(r.document))); return PlanSummary.parse({ id: p.id, ownerId: p.ownerId, labId: p.labId, goal: p.goal, version: p.version, status: p.status, createdAt: p.createdAt }) }), nextCursor: rows.length > base.limit ? this.nextCursor(base, String(last!.id), String(last!.created)) : null }
     },

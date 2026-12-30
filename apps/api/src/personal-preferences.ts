@@ -5,6 +5,7 @@ import { effectivePersonalPreferences, preferenceTopicKey } from '@research-agen
 import { hash } from './auth.js'
 import type { ChatService } from './chat.js'
 import { ApiError, fail } from './errors.js'
+import { topicSourceSuppressed } from './topic-control-state.js'
 
 export { preferenceTopicKey } from '@research-agent-platform/research-core'
 
@@ -115,6 +116,7 @@ export function assistantPreferenceView(value: PersonalPreference): AssistantMem
 function privateSourceCurrent(s: ChatService, { kind, id, version }: Source) {
   if (kind === 'manual') return true
   if (typeof id !== 'string') return false
+  if (kind === 'message' && topicSourceSuppressed(s, id)) return false
   try {
     if (kind === 'task') {
       const task = s.c.task(id)

@@ -1,1 +1,1 @@
-No further read is permitted. Answer now in natural language from the available evidence. No writes, actions, fabricated records or raw IDs.
+No further read is permitted. Answer now in natural language from the available evidence. State what was established, cite the evidence, and identify what could not be completed. If toolStop is present, explain that the requested record is unavailable and that you could not verify it. No writes, actions, fabricated records or raw IDs.

@@ -18,6 +18,21 @@ function run(call:ModelCall,maxTokens=16000,signal=new AbortController().signal,
 }
 
 describe('bounded owner read protocol',()=>{
+ it('ends tool calls after an unavailable scoped record and asks the final model to report the incomplete check', async () => {
+  const read = vi.fn((request: OwnerReadRequest): OwnerReadResult => ({ request, data: { state: 'unavailable' }, sources: [], fingerprint: hash('unavailable') }))
+  const call = vi.fn<ModelCall>().mockResolvedValueOnce({ ...output(JSON.stringify({ kind: 'read', request: { kind: 'read_topic', id: 'private-topic' } })), finishReason: 'tool-calls' })
+    .mockImplementationOnce(async input => {
+      expect(input.ownerReadSchema).toBeUndefined()
+      expect(input.system).toContain('identify what could not be completed')
+      expect(JSON.parse(input.prompt).toolStop).toEqual({ kind: 'read_topic', status: 'unavailable' })
+      return output('当前无法读取这个话题，所以没有核实参数。')
+    })
+  const result = await runOwnerReadLoop({ initial: { ...initial, provider: 'deepseek' }, budget: { maxTokens: 16000, maxSeconds: 90 },
+    call, signal: new AbortController().signal, credential: { apiKey: 'synthetic' }, authorize: () => {}, read, activity: () => {} })
+  expect(read).toHaveBeenCalledTimes(1)
+  expect(call).toHaveBeenCalledTimes(2)
+  expect(result).toMatchObject({ failure: null, text: '当前无法读取这个话题，所以没有核实参数。', ownerReadOutcome: { status: 'answered', reads: 1 } })
+ })
  it('uses authorized roster facts when the model echoes directory fields', async () => {
   const records = [{displayName:'甲',hasPublishedCapability:false},{displayName:'乙',hasPublishedCapability:false}]
   const read = vi.fn((request:OwnerReadRequest):OwnerReadResult=>({request,

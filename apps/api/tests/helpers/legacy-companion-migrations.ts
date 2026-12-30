@@ -1,5 +1,23 @@
 /** Use only when simulating a historical schema from a fully migrated fixture. */
 export const rewindTaskExecutionMigrations = `
+  DROP TRIGGER group_join_boundary_update;
+  DROP TRIGGER group_join_boundary_insert;
+  DROP VIEW assistant_long_memory_current;
+  DROP TABLE task_explorations;
+  DROP TABLE assistant_progress_scopes;
+  DROP TABLE assistant_progress_preferences;
+  DROP TABLE task_communication_notes;
+  DROP TABLE group_shared_plan_sources;
+  DROP TABLE group_derived_message_sources;
+  DROP TABLE group_personal_references;
+  DROP TABLE group_shared_corrections;
+  DROP TABLE group_shared_versions;
+  DROP TABLE group_shared_entries;
+  DROP TABLE group_dialogue_preference_sources;
+  DROP TABLE group_native_message_times;
+  DROP TABLE group_join_boundaries;
+  DROP TABLE assistant_long_memory_revisions;
+  DROP TABLE assistant_topic_deletions;
   DROP TABLE task_working_file_names;
   DROP TABLE task_working_collections;
   DROP INDEX assistant_progress_evidence_delivery;
@@ -18,7 +36,7 @@ export const rewindTaskExecutionMigrations = `
   ALTER TABLE assignments DROP COLUMN role;
   CREATE UNIQUE INDEX one_lead_commitment ON assignments(task_id) WHERE status='accepted';
   CREATE UNIQUE INDEX one_pending_invitation ON assignments(task_id) WHERE status='pending';
-  DELETE FROM schema_migrations WHERE version BETWEEN 63 AND 66;
+  DELETE FROM schema_migrations WHERE version BETWEEN 63 AND 69;
 `
 export const rewindTaskHomeMigration = rewindTaskExecutionMigrations + `
   DROP TABLE personal_task_home_plans;

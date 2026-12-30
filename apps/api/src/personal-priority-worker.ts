@@ -3,6 +3,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import type { ChatMessage } from '@research-agent-platform/contracts'
 import { authorizeProactiveDelivery, policyFor, privateConversation, recentAssistantProgressDelivery, recordAssistantProactiveDelivery } from './assistant-greetings.js'
 import { authorizeAssistantProgressDelivery } from './assistant-progress-worker.js'
+import { authorizeProjectFollowupDelivery } from './assistant-projects.js'
 import { hash } from './auth.js'
 import { ChatService } from './chat.js'
 import type { Config } from './config.js'
@@ -13,6 +14,7 @@ import { hasLabMembership } from './lab-access.js'
 import { personalModelRuntime } from './personal-models.js'
 import { outsideQuiet } from './personal-followups.js'
 import { priorityReview, refreshPersonalPriorities } from './personal-priority.js'
+import { followupReady, progressScope, savedProgressPolicy, taskProjectFollowupPaused } from './assistant-progress-policy.js'
 
 const minute = 60_000
 const hour = 60 * minute
@@ -62,6 +64,13 @@ function policy(chat: ChatService) {
   return policyFor(chat.db, chat.c.actor.id, typeof deviceZone === 'string' ? deviceZone : null)
 }
 
+function pausedTask(chat: ChatService, item: Review, labId: string) {
+  if (!item.taskId) return false
+  const owner = chat.c.actor.id
+  return item.source === 'research_task' ? taskProjectFollowupPaused(chat.db, owner, item.taskId, labId)
+    : progressScope(chat.db, owner, 'personal_project', item.taskId).reduced
+}
+
 /** Shared transport authorization. A team grant, deadline or private-chat policy
  * may have changed after the message was recorded and before it is published. */
 export function authorizePriorityNotice(chat: ChatService, message: ChatMessage, at: number) {
@@ -69,17 +78,19 @@ export function authorizePriorityNotice(chat: ChatService, message: ChatMessage,
   if (!row) return false
   const currentPolicy = policy(chat)
   if (row.owner_id !== chat.c.actor.id || !message.senderContactId || currentPolicy.settings.mode !== 'contextual' ||
-    Date.parse(outsideQuiet(at, currentPolicy.timeZone, currentPolicy.quiet)) > at) fail('FORBIDDEN')
+    Date.parse(outsideQuiet(at, currentPolicy.timeZone, currentPolicy.quiet)) > at ||
+    !followupReady(chat.db, chat.c.actor.id, at)) fail('FORBIDDEN')
   const target = privateTarget(chat)
   if (!target || message.conversationId !== target.conversation.id || message.senderContactId !== target.assistant.id) fail('FORBIDDEN')
   const scope = scopedChat(chat.db, chat.config, chat.c.actor.id, String(row.lab_id))
   const item = priorityReview(scope.chat, at, { researchOnly: scope.researchOnly }).find(value => value.cardId === row.card_id)
-  if (!item || item.risk === 'none' || evidence(item) !== row.evidence) fail('FORBIDDEN')
+  if (!item || item.risk === 'none' || pausedTask(chat, item, String(row.lab_id)) || evidence(item) !== row.evidence) fail('FORBIDDEN')
   return true
 }
 
 export function authorizeAssistantProactiveDelivery(chat: ChatService, message: ChatMessage, at = chat.clock()) {
   if (!authorizeAssistantProgressDelivery(chat, message, at) && !authorizePriorityNotice(chat, message, at)) authorizeProactiveDelivery(chat, message, at)
+  authorizeProjectFollowupDelivery(chat, message.id, at)
 }
 
 function alertText(item: Review) {
@@ -90,19 +101,23 @@ function alertText(item: Review) {
 function remind(chat: ChatService, labId: string, review: Review[], at: number) {
   const settings = policy(chat)
   if (settings.settings.mode !== 'contextual') return
+  const progress = savedProgressPolicy(chat.db, chat.c.actor.id)
+  if (progress && !progress.enabled) return
   const target = privateTarget(chat)
   if (!target) return
   const owner = chat.c.actor.id
   const candidates = review.filter(item => item.risk === 'urgent' || item.risk === 'overdue' || item.risk === 'soon' && item.stalled).sort((a, b) => severity[b.risk] - severity[a.risk] ||
     (a.dueDate ?? '9999').localeCompare(b.dueDate ?? '9999') || a.cardId.localeCompare(b.cardId))
   const candidate = candidates.find(item => {
+    if (pausedTask(chat, item, labId)) return false
     const sent = chat.db.prepare('SELECT risk FROM personal_priority_notices WHERE owner_id=? AND card_id=? AND due_date=?')
       .all(owner, item.cardId, item.dueDate ?? '')
     return !sent.some(row => severity[row.risk as keyof typeof severity] >= severity[item.risk])
   })
   if (!candidate) return
   if (recentAssistantProgressDelivery(chat.db, owner, at)) return at + hour
-  const permitted = Date.parse(outsideQuiet(at, settings.timeZone, settings.quiet))
+  const permitted = Math.max(Date.parse(outsideQuiet(at, settings.timeZone, settings.quiet)),
+    progress ? Date.parse(outsideQuiet(at, progress.timeZone, progress.quietHours)) : at)
   if (permitted > at) return permitted
   const recent = chat.db.prepare('SELECT recorded_at FROM personal_priority_notices WHERE owner_id=? AND recorded_at>? ORDER BY recorded_at DESC LIMIT 2').all(owner, at - day)
   if (recent.length >= 2) return Number(recent[1]!.recorded_at) + day

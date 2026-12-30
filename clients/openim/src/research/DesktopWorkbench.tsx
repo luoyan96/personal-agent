@@ -402,7 +402,8 @@ export function DesktopWorkbench() {
     .filter(
       (c) =>
         c.allowedActions.includes("chat") &&
-        !(c.identity.kind === "human" && c.identity.memberId === actor?.member.id),
+        (c.identity.kind === "human" ? c.identity.memberId !== actor?.member.id :
+          c.identity.kind === "personal_agent" && c.identity.ownerMemberId === actor?.member.id && !c.agentRuntime),
     );
   const setTab = (value: WorkbenchTab) => {
     setSelected(undefined);

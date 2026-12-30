@@ -21,6 +21,7 @@ import { withRequestDeadline } from "@/research/request-deadline";
 import { emit } from "@/utils/events";
 import { ResearchConversationPanel } from "@/research/ResearchConversationPanel";
 import { AgentColleagueSettings } from "@/research/AgentColleagueSettings";
+import { PersonalGroupReferences } from "@/research/PersonalGroupReferences";
 
 type Props = {
   open: boolean;
@@ -305,6 +306,7 @@ export default function ChatDetailsDrawer({
       )}
       <div className="desktop-chat-detail-section">
         {mapping?.kind === "group" && open && <ResearchConversationPanel compact />}
+        {isCoordinator && open && <PersonalGroupReferences key={generation}/>}
         {contact?.identity.kind === "personal_agent" &&
           contact.allowedActions.includes("edit_profile") &&
           open && <AgentColleagueSettings contactId={contact.id} />}

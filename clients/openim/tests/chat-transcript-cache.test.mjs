@@ -37,6 +37,21 @@ test('read once, restart, then offline: full body and quote use SQLite with zero
   const local=await restarted.readChatMessage('group','m1',1);
   assert.equal(local.fact.text,'Synthetic full answer');assert.equal(local.details.replyTo.text,'Synthetic quoted question');assert.equal(requests,0);
 });
+test('source-linked group excerpts and embedded quotes are never restored without a fresh grant', async t=>{
+  const f=await fixture(t),reader=f.load();let requests=0;
+  transcriptFixture.api=async()=>{requests++;return {data:{...detail(),liveGroupSource:true}};};
+  assert.equal((await reader.readChatMessage('group','m1',1)).fact.text,'Synthetic full answer');
+  const disk=f.db.readRecord('group','message','m1');
+  assert.equal(disk.fact.text,null);
+  assert.equal(disk.details.replyTo,null);
+  await reader.readChatMessage('group','m1',1);
+  assert.equal(requests,2);
+  const restarted=f.restart();
+  transcriptFixture.api=async()=>{throw new Error('offline authorization unavailable');};
+  await assert.rejects(restarted.readChatMessage('group','m1',1),/offline authorization unavailable/);
+  transcriptFixture.api=async()=>({data:{...detail(),liveGroupSource:true,replyTo:null,message:{...fact(),text:'来源已不可读取'}}});
+  assert.equal((await restarted.readChatMessage('group','m1',1)).fact.text,'来源已不可读取');
+});
 test('overlapping message and quote cache misses share one network read', async t=>{
   const f=await fixture(t),reader=f.load();let requests=0;
   transcriptFixture.api=async()=>{requests++;await new Promise(r=>setImmediate(r));return {data:detail()};};

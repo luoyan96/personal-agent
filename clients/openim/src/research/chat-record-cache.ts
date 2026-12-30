@@ -136,21 +136,25 @@ export async function saveChatRecord(
     !(value as typeof previous)?.details?.withdrawn
   )
     return previous;
+  const projected = value as { fact?: {text?:string|null}; details?: {liveGroupSource?:boolean; message?:{text?:string|null};replyTo?:{text?:string}|null;withdrawn?:boolean} } | undefined;
+  const scoped=kind==='message'&&projected?.details?.liveGroupSource;
+  const diskValue=scoped?{...projected,fact:{...projected.fact,text:null},details:{...projected.details,message:{...projected.details?.message,text:null},replyTo:null}}:value;
   const stored = await local(
     (api, lease) =>
       owner === scope()
-        ? api.saveRecord(lease, conversation, kind, id, value)
+        ? api.saveRecord(lease, conversation, kind, id, diskValue)
         : Promise.resolve(undefined),
     true,
   );
   if (owner !== scope() || epochs.get(identity) !== epoch) return;
   unavailable.delete(identity);
-  values.set(identity, stored ?? value);
+  const accepted=scoped&&!(stored as typeof projected)?.details?.withdrawn?value:stored??value;
+  values.set(identity, accepted);
   if (values.size > 1000) values.delete(values.keys().next().value!);
   if (notify && owner === scope())
     for (const listener of listeners)
       listener({ generation: owner, conversation, kind, id });
-  return stored ?? value;
+  return accepted;
 }
 export async function dropChatRecord(
   conversation: string,

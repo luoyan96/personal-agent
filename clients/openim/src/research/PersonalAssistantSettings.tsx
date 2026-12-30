@@ -15,6 +15,7 @@ import type { Contact } from "@research-agent-platform/contracts";
 
 import OIMAvatar from "./ResearchAvatar";
 import { AgentConsultation } from "./AgentConsultation";
+import { AssistantProgressSettings, useProjectInsights } from "./AssistantProgressSettings";
 import { CompanionSettings } from "./CompanionMemoryDialog";
 import { PersonalAssistantProfile } from "./PersonalAssistantProfile";
 import { PersonalMemoryPanel } from "./PersonalMemoryPanel";
@@ -46,6 +47,12 @@ const pages = [
     Icon: BellOutlined,
   },
   {
+    id: "followup",
+    label: "主动跟进",
+    description: "设置个人助理跟进任务和项目的时机。",
+    Icon: BellOutlined,
+  },
+  {
     id: "consulting",
     label: "对外咨询",
     description: "决定其他人是否可以直接联系你的个人助理。",
@@ -72,7 +79,9 @@ function isOwnAssistant(contact: Contact, actorId?: string) {
 export function PersonalAssistantSettings() {
   const [params] = useSearchParams();
   const { hash } = useLocation();
-  const tab = pages.find((page) => page.id === params.get("assistantTab")) ?? pages[0];
+  const projectInsights = useProjectInsights();
+  const visiblePages = pages.filter(page => page.id !== "followup" || projectInsights);
+  const tab = visiblePages.find((page) => page.id === params.get("assistantTab")) ?? pages[0];
   const content = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     if (!content.current) return;
@@ -160,7 +169,7 @@ export function PersonalAssistantSettings() {
             </div>
           )}
           <nav aria-label="个人助理设置">
-            {pages.map(({ id, label, Icon }) => {
+            {visiblePages.map(({ id, label, Icon }) => {
               const next = new URLSearchParams(params);
               if (id === "habits") next.delete("assistantTab");
               else next.set("assistantTab", id);
@@ -220,6 +229,7 @@ export function PersonalAssistantSettings() {
                   onRetry={availability.refresh}
                 />
               ))}
+            {tab.id === "followup" && <AssistantProgressSettings />}
             {tab.id === "consulting" &&
               (contact ? <AgentConsultation contactId={contact.id} /> : contactStatus)}
             {tab.id === "profile" &&

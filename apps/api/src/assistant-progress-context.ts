@@ -16,6 +16,8 @@ import { hasLabMembership, selectedLab } from './lab-access.js'
 import { listPersonalPreferences, preferenceSourceCurrent } from './personal-preferences.js'
 import { currentTeamParticipant } from './task-progress.js'
 import { personalWork } from './workspace.js'
+import { followupMessagePaused, progressScope } from './assistant-progress-policy.js'
+import { projectTaskEvidence } from './project-analysis-evidence.js'
 
 export type AssistantProgressEvidence = {
   ref: string
@@ -31,6 +33,8 @@ export type AssistantProgressEvidence = {
   timeZone?: string
   checkpoint?: string
   progress?: { text: string; updatedAt: string }[]
+  projectFacts?: string[]
+  reducedFollowup?: true
   speaker?: 'owner' | 'assistant'
   replyToRef?: string
   subjectRefs?: string[]
@@ -87,13 +91,22 @@ function taskProgress(chat: ChatService, scope: 'personal' | 'team', taskId: str
 }
 
 function ownerMessage(chat: ChatService, conversationId: string, messageId: string) {
-  if (isMessageRetracted(chat, messageId) || relationshipSourceSuppressed(chat, messageId)) return undefined
+  if (isMessageRetracted(chat, messageId) || relationshipSourceSuppressed(chat, messageId) ||
+    followupMessagePaused(chat.db, chat.c.actor.id, messageId)) return undefined
   const message = readable(() => chat.projectedMessage(messageId))
   return message?.conversationId === conversationId && message.origin === 'human' &&
     message.senderContactId === chat.human().id ? message : undefined
 }
 
-function personalEvidence(chat: ChatService, conversationId: string): Versioned[] {
+function recentlyFollowed(chat: ChatService, reference: string, at: number) {
+  return Boolean(chat.db.prepare(`SELECT 1 FROM assistant_progress_deliveries d
+    JOIN im_message_outbox outbound ON outbound.message_id=d.message_id AND outbound.status IN ('sent','mirrored')
+    WHERE d.member_id=? AND d.created_at>=?
+    AND EXISTS (SELECT 1 FROM json_each(d.evidence_refs) WHERE value=?) LIMIT 1`)
+    .get(chat.c.actor.id, iso(at - 7 * day), reference))
+}
+
+function personalEvidence(chat: ChatService, conversationId: string, at: number): Versioned[] {
   const rows = chat.db.prepare(`SELECT w.id,w.version,p.id AS project_id,p.version AS project_version,
       json_extract(p.document,'$.dueDate') AS project_date,json_extract(p.document,'$.dueAt') AS project_instant,
       json_extract(p.document,'$.timeZone') AS project_zone
@@ -107,6 +120,10 @@ function personalEvidence(chat: ChatService, conversationId: string): Versioned[
     if (result.length === 6) break
     const task = readable(() => personalWork(chat, String(row.id)))
     if (!task || task.summaryOnly || ['cancelled', 'completed'].includes(task.status)) continue
+    if (row.project_id && progressScope(chat.db, chat.c.actor.id, 'personal_project', task.id).reduced) continue
+    const taskRef = ref(chat, 'personal_task', task.id)
+    const reduced = progressScope(chat.db, chat.c.actor.id, 'personal_task', task.id).reduced
+    if (reduced && recentlyFollowed(chat, taskRef, at)) continue
     if (task.workbenchJob?.failure === 'authority_changed' || task.workbenchJob?.failure === 'execution_stopped' ||
       task.turnId && chat.db.prepare("SELECT 1 FROM chat_turns WHERE id=? AND status='cancelled'").get(task.turnId)) continue
     if (task.sourceMessageId && !ownerMessage(chat, task.sourceConversationId ?? conversationId, task.sourceMessageId)) continue
@@ -116,7 +133,8 @@ function personalEvidence(chat: ChatService, conversationId: string): Versioned[
     const { progress, progressVersions } = taskProgress(chat, 'personal', task.id)
     result.push({
       item: {
-        ref: ref(chat, 'personal_task', task.id), kind: 'personal_task', status: task.status, title,
+        ref: taskRef, kind: 'personal_task', status: task.status, title,
+        ...(reduced ? { reducedFollowup: true } : {}),
         text: excerpt(task.notes || task.goal, 160),
         dueAt: row.project_instant ? String(row.project_instant) : undefined,
         dueDate: task.dueDate ?? (row.project_date ? String(row.project_date) : undefined),
@@ -130,12 +148,12 @@ function personalEvidence(chat: ChatService, conversationId: string): Versioned[
 }
 
 function teamProject(chat: ChatService, labId: string, node: string | null, task: string | null) {
-  return chat.db.prepare(`WITH RECURSIVE path(id,parent_id,title,kind,version,depth) AS (
-      SELECT id,parent_id,title,kind,version,0 FROM team_task_nodes WHERE lab_id=? AND (id=? OR task_id=?)
-      UNION ALL
-      SELECT parent.id,parent.parent_id,parent.title,parent.kind,parent.version,path.depth+1
-      FROM path JOIN team_task_nodes parent ON parent.id=path.parent_id AND parent.lab_id=? WHERE path.depth<16
-    ) SELECT title,version FROM path WHERE kind='project' ORDER BY depth LIMIT 1`).get(labId, node, task, labId)
+  return chat.db.prepare(`WITH RECURSIVE path(id,parent_id,title,kind,version) AS (
+      SELECT id,parent_id,title,kind,version FROM team_task_nodes WHERE lab_id=? AND (id=? OR task_id=?)
+      UNION
+      SELECT parent.id,parent.parent_id,parent.title,parent.kind,parent.version
+      FROM path JOIN team_task_nodes parent ON parent.id=path.parent_id AND parent.lab_id=? WHERE path.kind!='project'
+  ) SELECT id,title,version FROM path WHERE kind='project' LIMIT 1`).get(labId, node, task, labId)
 }
 
 function deadlineFields(schedule: ScheduleModel): Partial<AssistantProgressEvidence> {
@@ -149,7 +167,10 @@ function deadlineFields(schedule: ScheduleModel): Partial<AssistantProgressEvide
   }
 }
 
-function teamEvidence(chat: ChatService, c: Collaboration, labId: string): Versioned[] {
+function teamEvidence(chat: ChatService, c: Collaboration, labId: string, at: number): Versioned[] {
+  const paused = new Set(chat.db.prepare("SELECT target_id FROM assistant_progress_scopes WHERE member_id=? AND kind='project' AND reduced=1")
+    .all(c.actor.id).map(row => String(row.target_id)))
+  const projectsPaused = (project: ReturnType<typeof teamProject>) => Boolean(project && paused.has(String(project.id)))
   // Team-tree grants and collaboration task grants are distinct. The former
   // permits team drafts; the latter permits a member's live task projection.
   const drafts = chat.db.prepare(`SELECT id,title,draft,version,created_at FROM team_task_nodes
@@ -160,6 +181,7 @@ function teamEvidence(chat: ChatService, c: Collaboration, labId: string): Versi
     if (!title) return []
     const draft = TeamTaskDraft.parse(JSON.parse(String(row.draft)))
     const project = teamProject(chat, labId, String(row.id), null)
+    if (projectsPaused(project)) return []
     const deadline = draft.deadline
     return [{
       item: {
@@ -183,7 +205,10 @@ function teamEvidence(chat: ChatService, c: Collaboration, labId: string): Versi
     if (taskItems.length === 6) break
     const id = String(row.id)
     const project = teamProject(chat, labId, null, id)
+    if (projectsPaused(project)) continue
     const common = { ref: ref(chat, 'team_task', id), kind: 'team_task' as const, projectTitle: excerpt(project?.title, 70) }
+    const reduced = progressScope(chat.db, c.actor.id, 'task', id).reduced
+    if (reduced && recentlyFollowed(chat, common.ref, at)) continue
     if (row.access !== 'full') {
       const summary = readable(() => c.summary(id))
       const title = excerpt(summary?.title, 95)
@@ -191,6 +216,7 @@ function teamEvidence(chat: ChatService, c: Collaboration, labId: string): Versi
       taskItems.push({
         item: {
           ...common, title, status: summary.visibleStatus, text: excerpt(summary.summary, 160),
+          ...(reduced ? { reducedFollowup: true } : {}),
           assignment: 'invited', updatedAt: String(row.created_at), ...deadlineFields(summary.schedule),
         },
         version: [summary.version, summary.pendingInvitation.version, project?.version],
@@ -202,20 +228,37 @@ function teamEvidence(chat: ChatService, c: Collaboration, labId: string): Versi
     if (!task || !title || !currentTeamParticipant(task, c.actor.id)) continue
     const pending = chat.db.prepare("SELECT version FROM assignments WHERE task_id=? AND status='pending' AND role='lead'").get(id)
     const { progress, progressVersions } = taskProgress(chat, 'team', id)
+    const pausedTaskIds = new Set(paused.size ? task.dependencies.filter(edge =>
+      c.coordination.canReadDependency(edge.taskId) && projectsPaused(teamProject(chat, labId, null, edge.taskId))).map(edge => edge.taskId) : [])
+    const facts = project ? projectTaskEvidence(c, task, iso(at), pausedTaskIds) : undefined
+    const visible = project ? c.visible('lab') : undefined
+    const downstream = visible && project ? chat.db.prepare(`SELECT t.id ${visible.sql} AND acl.access='full'
+      AND EXISTS(SELECT 1 FROM task_dependencies e WHERE e.task_id=t.id AND e.upstream_id=?) ORDER BY t.id LIMIT 3`)
+      .all(...visible.values, id).flatMap(row => {
+        const nextId = String(row.id)
+        if (projectsPaused(teamProject(chat, labId, null, nextId))) return []
+        const next = projectTaskEvidence(c, c.task(nextId), iso(at))
+        return next.edges.filter(edge => edge.taskId === id)
+      }) : []
+    const projectFacts = facts && [facts.task.detail, ...facts.edges.slice(0, 3).map(edge => edge.detail), ...downstream.map(edge => edge.detail)]
+      .flatMap(fact => excerpt(fact, 180) ?? [])
     taskItems.push({
       item: {
         ...common, title, status: task.status, text: excerpt(task.blocker?.reason ?? task.goal, 160),
+        ...(reduced ? { reducedFollowup: true } : {}),
+        ...(projectFacts?.length ? { projectFacts } : {}),
         assignment: task.leadId ? task.leadId === c.actor.id ? 'self' : 'other' : pending ? 'invited' : 'unassigned',
         updatedAt: [task.updatedAt, ...progress.map(entry => entry.updatedAt)].sort().at(-1)!,
         ...deadlineFields(task.schedule), progress,
       },
-      version: [task.version, pending?.version, project?.version, progressVersions],
+      version: [task.version, pending?.version, project?.version, progressVersions, facts?.version, downstream],
     })
   }
   const emptyProjects = chat.db.prepare(`SELECT n.id,n.title,n.version,n.created_at FROM team_task_nodes n
     WHERE n.lab_id=? AND n.kind='project' AND n.created_by=?
     AND NOT EXISTS (SELECT 1 FROM team_task_nodes child WHERE child.lab_id=n.lab_id AND child.parent_id=n.id)
     ORDER BY n.created_at DESC,n.id LIMIT 2`).all(labId, c.actor.id).flatMap((row): Versioned[] => {
+    if (paused.has(String(row.id))) return []
     const title = excerpt(row.title, 95)
     return title ? [{
       item: { ref: ref(chat, 'team_project', row.id!), kind: 'team_project', status: 'empty_project', title, updatedAt: String(row.created_at) },
@@ -262,6 +305,7 @@ function chatEvidence(chat: ChatService, conversationId: string, assistantId: st
   return rows.flatMap((row): Versioned[] => {
     const raw = ChatMessage.parse(JSON.parse(String(row.document)))
     if (raw.resources.length || raw.actionIds.length || raw.files?.length) return []
+    if (followupMessagePaused(chat.db, chat.c.actor.id, raw.id)) return []
     const message = readable(() => chat.projectedMessage(raw.id))
     if (!message || message.files?.length) return []
     const owner = raw.origin === 'human'
@@ -397,10 +441,10 @@ export function loadAssistantProgressContext(chat: ChatService, conversationId: 
   const labId = selectedLab(chat.db, actor.id, actor.labId)
   const c = new Collaboration(chat.db, { ...actor, teamLabId: labId }, chat.c.blobRoot, chat.c.execution)
   const team = hasLabMembership(chat.db, actor.id, labId) && !chat.db.prepare('SELECT 1 FROM personal_spaces WHERE lab_id=?').get(labId)
-    ? teamEvidence(chat, c, labId) : []
+    ? teamEvidence(chat, c, labId, now) : []
   const candidates = [
     ...preferenceRecords(chat, conversationId), ...chatEvidence(chat, conversationId, assistantId, now),
-    ...personalEvidence(chat, conversationId), ...team, ...noteRecords(chat, conversationId), ...openThreads(chat, conversationId, assistantId, now),
+    ...personalEvidence(chat, conversationId, now), ...team, ...noteRecords(chat, conversationId), ...openThreads(chat, conversationId, assistantId, now),
   ]
   const outreach = outreachHistory(chat, conversationId, assistantId, now, excludeMessageId, candidates)
   const evidence: Versioned[] = []

@@ -368,7 +368,7 @@ test("the canvas keeps independent roots aligned, separates unclassified tasks a
   assert.deepEqual(collapsed.nodes.map(({ node }) => node.id), ["first", "project", "second", "third-task"]);
 });
 
-async function quickCreationFixture(deferred = false) {
+async function quickCreationFixture(deferred = false, insights = false) {
   const source = await readFile(new URL("../src/research/TeamTaskTree.tsx", import.meta.url), "utf8");
   const states = [], refs = [], calls = [], pending = [], layoutEffects = [], layoutDependencies = [];
   let cursor = 0, refCursor = 0, layoutCursor = 0;
@@ -396,6 +396,9 @@ async function quickCreationFixture(deferred = false) {
     },
     antd: { Input: "Input", Button: "Button", Alert: "Alert" },
     "./TeamTreeAssistPanel": { TeamTreeAssistPanel: "TeamTreeAssistPanel" },
+    "react-router-dom": { Link: "Link" },
+    "./AssistantProgressSettings": { useProjectInsights: () => insights, AssistantProgressScope: "AssistantProgressScope" },
+    "./ProjectInsights": { ProjectAnalysisButton: "ProjectAnalysisButton" },
     "./TeamTreePreviewCard": { teamTreeSavedLabel: () => "确认已保存" },
     "./api": { researchApi: async (...args) => {
       calls.push(args);
@@ -442,6 +445,21 @@ async function quickCreationFixture(deferred = false) {
     submit: () => render().find(({ type }) => type === "form").props.onSubmit({ preventDefault() {} }),
   };
 }
+
+test("the selected project links analysis and follow-up to the same plan group and exposes the shared directory", async () => {
+  const { props, render } = await quickCreationFixture(false, true);
+  props.data = { nodes: [
+    treeNode("direction", null, "direction", "方向"),
+    treeNode("project-selected", "direction", "project", "已选项目"),
+  ], truncated: false };
+  props.parentId = "project-selected";
+  const nodes = render();
+  assert.equal(nodes.find(node => node.type === "ProjectAnalysisButton").props.projectId, props.parentId);
+  assert.equal(nodes.find(node => node.type === "AssistantProgressScope").props.id, props.parentId);
+  assert.equal(nodes.find(node => node.type === "Link").props.to, "/contact?view=research-group");
+  props.parentId = "direction";
+  assert.equal(render().some(node => node.type === "ProjectAnalysisButton"), false);
+});
 
 test("quick creation sends only a root task title and reveals the saved draft in the unclassified strip", async () => {
   const { calls, props, draft, render } = await quickCreationFixture();

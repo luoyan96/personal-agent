@@ -15,6 +15,7 @@ async function load(file, imports = {}) {
       compilerOptions: {
         module: ts.ModuleKind.CommonJS,
         target: ts.ScriptTarget.ES2022,
+        jsx: ts.JsxEmit.ReactJSX,
       },
     }).outputText,
     {
@@ -35,6 +36,44 @@ const { isTaskNotice, splitTaskResources, taskStatusLabel, legacyTaskInvitation,
 
 const task = (id, version = 1) => ({ kind: "task", ref: { id, version } });
 const artifact = (id) => ({ kind: "artifact", ref: { id, version: 1 } });
+
+test("a historical text-only invitation shows the original and opens even a cancelled task only after selection", async () => {
+  const calls = [], navigation = [], values = [];
+  let cursor = 0;
+  const jsx = (type, props) => ({ type, props });
+  const { LegacyTaskInviteCard } = await load("../src/research/ResearchTaskCard.tsx", {
+    react: { useEffect() {}, useState(initial) {
+      const index = cursor++;
+      if (!(index in values)) values[index] = initial;
+      return [values[index], next => { values[index] = next; }];
+    } },
+    "react/jsx-runtime": { jsx, jsxs: jsx },
+    "react-router-dom": { useNavigate: () => path => navigation.push(path) },
+    antd: { Button: "Button" },
+    "./api": { researchApi: async (name, input) => {
+      calls.push({ name, query: input.query });
+      return { data: [{ taskId: "historical", title: "复核图表", source: "research_task", status: "cancelled",
+        owner: { displayName: "合成负责人" }, updatedAt: "2026-12-01T00:00:00Z" }], nextCursor: null };
+    } },
+    "./AssistantProgressSettings": { useProjectInsights: () => true },
+    "./usePersonalOperation": { usePersonalOperation: () => ({ capture: () => ({ isCurrent: () => true }) }) },
+    "./task-notice": { legacyTaskInvitation, taskStatusLabel },
+    "./NativeWorkbenchTaskButton": { NativeWorkbenchTaskButton: "NativeWorkbenchTaskButton" },
+    "./SafeMessageMarkdown": { default: "SafeMessageMarkdown" },
+    "./workbench-links": { workbenchTaskPath: (id, kind) => `/${kind}/${id}` },
+  });
+  const text = "合成负责人邀请你承接任务「复核图表」。请在任务待办中查看详情并决定是否接受。";
+  const flatten = node => Array.isArray(node) ? node.flatMap(flatten) : node && typeof node === "object"
+    ? [node, ...flatten(node.props?.children)] : [];
+  const render = () => { cursor = 0; return flatten(LegacyTaskInviteCard({ text })); };
+  assert.ok(render().some(node => node.props?.children === text));
+  render().find(node => node.type === "Button" && node.props.children === "查找历史任务").props.onClick();
+  await new Promise(setImmediate);
+  assert.equal(calls[0].query.taskHome, "v1");
+  assert.deepEqual(navigation, []);
+  render().find(node => node.type === "Button" && node.props.children !== "查找历史任务").props.onClick();
+  assert.deepEqual(navigation, ["/research/historical"]);
+});
 
 test("only a service notice that carries one task reference becomes a card", () => {
   assert.equal(

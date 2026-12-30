@@ -107,7 +107,7 @@ it('asks once and resumes the selected paused topic after a server and SQLite re
   expect(turn).toMatchObject({ status: 'succeeded', outputMessageId: expect.any(String) })
   const result = await s.call('chatMessageDetails', null, { id: selected.turn.conversationId, messageId: turn.outputMessageId })
   expect(result.message.text).toContain('两人独立标注')
-  expect(s.db.prepare('SELECT state FROM assistant_topics WHERE id=?').get(chosen)?.state).toBe('paused')
+  expect(s.db.prepare('SELECT state FROM assistant_topics WHERE id=?').get(chosen)?.state).toBe('active')
   expect(s.db.prepare('SELECT count(*) n FROM personal_work_tasks').get()?.n).toBe(0)
 })
 

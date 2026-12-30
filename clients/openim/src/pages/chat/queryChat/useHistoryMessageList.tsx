@@ -7,6 +7,8 @@ import { IMSDK } from "@/layout/MainContentWrap";
 import { matchesLocator, type MessageLocator } from "@/research/chat-timeline";
 import { withRequestDeadline } from "@/research/request-deadline";
 import { useResearchStore } from "@/research/store";
+import { inGroupHistory } from "@/research/group-history-scope";
+import { useGroupHistoryScope } from "@/research/useGroupHistoryScope";
 import { useConversationStore, useUserStore } from "@/store";
 import emitter, { emit } from "@/utils/events";
 
@@ -26,6 +28,9 @@ const INITIAL_LOAD_STATE = {
 
 export function useHistoryMessageList() {
   const { conversationID } = useParams();
+  const isGroup = useConversationStore(state=>state.currentConversation?.conversationID===conversationID&&!!state.currentConversation?.groupID);
+  const groupHistory = useGroupHistoryScope(conversationID,isGroup);
+  const latestGroupHistory = useLatest(groupHistory);
   const [loadState, setLoadState] = useState(INITIAL_LOAD_STATE);
   const latestLoadState = useLatest(loadState);
   const latestConversationID = useLatest(conversationID);
@@ -386,8 +391,9 @@ export function useHistoryMessageList() {
       userID === useUserStore.getState().selfInfo.userID;
     for (let page = 0; page < 100; page++) {
       if (!isCurrent()) return undefined;
+      const scope=latestGroupHistory.current;
       const found = latestLoadState.current.messageList.find((m) =>
-        matchesLocator(m, locator),
+        matchesLocator(m, locator)&&(!scope.enabled||!!scope.boundary&&inGroupHistory(m,scope.boundary)),
       );
       if (found) return found;
       if (options.localOnly) {
@@ -413,15 +419,20 @@ export function useHistoryMessageList() {
     return undefined;
   };
 
+  const currentState=renderedFor.current.conversationID===conversationID&&renderedFor.current.actorGeneration===actorGeneration?loadState:INITIAL_LOAD_STATE;
+  const boundary=groupHistory.boundary;
+  const scopedMessages=groupHistory.enabled?(boundary?currentState.messageList.filter(message=>inGroupHistory(message,boundary)):[]):currentState.messageList;
   return {
     SPLIT_COUNT,
-    loadState: renderedFor.current.conversationID === conversationID && renderedFor.current.actorGeneration === actorGeneration ? loadState : INITIAL_LOAD_STATE,
+    loadState: groupHistory.enabled?{...currentState,messageList:scopedMessages,
+      firstItemIndex:currentState.firstItemIndex+currentState.messageList.length-scopedMessages.length,
+      initLoading:currentState.initLoading||!boundary&&!groupHistory.error}:currentState,
     latestLoadState,
     conversationID,
     moreOldLoading,
     getMoreOldMessages,
     seekMessage,
-    historyError,
+    historyError:groupHistory.error||historyError,
     dismissHistoryError: () => setHistoryError(""),
     historySource,
   };

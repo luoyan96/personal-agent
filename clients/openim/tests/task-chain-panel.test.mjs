@@ -55,11 +55,12 @@ const assistantSteps = [{ id: "step_1", title: "处理样张", status: "running"
 const preview = { token: "signed_test_preview", labId: "active_lab" };
 
 function fixture({ taskScope = "lab", taskId = "task_1", absent = false, modern = false, oldServer = false,
-  steps = false, inLab = false, previewAvailable = false, openedByLink = false } = {}) {
+  steps = false, inLab = false, previewAvailable = false, openedByLink = false,taskDelivery = false } = {}) {
   const state = [];
   let cursor = 0;
   const listReads = [];
   const detailReads = [];
+  const contentReads = [];
   const apiCalls = [];
   const jsx = (type, props) => ({ type, props });
   const actor = { spaceKind: inLab ? "laboratory" : "personal", member: { id: "member_A", displayName: "当前用户", labId: "active_lab" } };
@@ -69,7 +70,9 @@ function fixture({ taskScope = "lab", taskId = "task_1", absent = false, modern 
   const taskDetail = (before, view, withDraft) => {
     if (absent) return null;
     if (taskScope === "personal") return {
-      ...detail, scope: "personal", unitId: taskId, route: { ...detail.route, nodes: [detail.route.nodes[0]] },
+      ...detail, scope: "personal", unitId: taskId, route: { ...detail.route, nodes: [detail.route.nodes[0]],
+        ...(taskDelivery?{points:[{...detail.route.points[0],sourceKind:'personal_task',sourceId:taskId,
+          contentRefs:[{kind:'deliverable',id:'task_delivery_1',version:null,label:'个人任务结果'}]}]}:{}) },
       ...(steps && view ? { assistantSteps } : {}), ...(withDraft && previewAvailable ? { teamDraft: preview } : {}),
     };
     const current = modern && !oldServer ? before ? modernOlder : modernDetail : before ? older : detail;
@@ -84,11 +87,12 @@ function fixture({ taskScope = "lab", taskId = "task_1", absent = false, modern 
   };
   class ResearchApiError extends Error { constructor(status) { super("unavailable"); this.status = status; } }
   const imports = {
-    antd: { Alert: "Alert", Button: "Button" },
+    antd: { Alert: "Alert", Button: "Button", Modal: "Modal" },
     react: {
       Suspense: "Suspense",
       lazy() { return props => imports["./TaskChainPoints"].TaskChainPoints(props); },
       useLayoutEffect() {},
+      useEffect() {},
       useRef(value) {
         const slot = cursor++;
         if (!(slot in state)) state[slot] = { current: value };
@@ -122,11 +126,12 @@ function fixture({ taskScope = "lab", taskId = "task_1", absent = false, modern 
           if (!data) throw new ResearchApiError(404);
           return { data };
         }
+        if(name==='personalWorkContent')return {data:{id:'task_delivery_1',kind:'deliverable',text:'合成归档结果'}};
         throw new Error(`unexpected API call ${name}`);
       },
     },
     "./useResearchRead": {
-      useResearchRead(read, identity) {
+      useResearchRead(read, identity, enabled) {
         if (identity === "task-chains") {
           listReads.push(read);
           return { data: [index], error: undefined, refresh: async () => {} };
@@ -134,6 +139,10 @@ function fixture({ taskScope = "lab", taskId = "task_1", absent = false, modern 
         if (identity.startsWith("task-chain:")) {
           detailReads.push(read);
           return { data: taskDetail(identity.endsWith(":latest") ? undefined : 2, identity.includes(":chain:")), error: undefined, refresh: async () => { refreshCount++; } };
+        }
+        if(enabled&&identity.startsWith('task-chain-content:')){
+          contentReads.push(read);
+          return {data:{data:{id:'task_delivery_1',kind:'deliverable',text:'合成归档结果'}},error:undefined};
         }
         return { data: undefined, error: undefined, refresh: async () => {} };
       },
@@ -177,7 +186,7 @@ function fixture({ taskScope = "lab", taskId = "task_1", absent = false, modern 
       },
     };
   };
-  return { render, listReads, detailReads, apiCalls, generation, refreshCount: () => refreshCount };
+  return { render, listReads, detailReads,contentReads, apiCalls, generation, refreshCount: () => refreshCount };
 }
 
 test("opens the task chain card on click and shows summary-only nodes without their history", async () => {
@@ -257,6 +266,20 @@ test("personal execution records and absent history use the same task detail ent
   summary.render(true).nodes.find(node => node.type === "button").props.onClick();
   assert.match(summary.render(true).text, /仅有摘要权限/);
   assert.doesNotMatch(summary.render(true).text, /禁止展示的摘要记录/);
+});
+
+test('personal result history reads the selected task-owned snapshot only on open',async()=>{
+  const f=fixture({taskScope:'personal',taskDelivery:true});
+  f.render(true).nodes.find(node=>node.type==='button').props.onClick();
+  const view=f.render(true);
+  assert.equal(f.contentReads.length,0);
+  view.button('个人任务结果').props.onClick();
+  assert.match(f.render(true).text,/合成归档结果/);
+  await f.contentReads.at(-1)(new AbortController().signal);
+  const request=f.apiCalls.at(-1);
+  assert.equal(request.name,'personalWorkContent');
+  assert.equal(request.options.params.id,'task_1');
+  assert.equal(request.options.params.contentId,'task_delivery_1');
 });
 
 test("modern team records show actual progress and references, paginate by stable point cursor, and retain the old service fallback", async () => {

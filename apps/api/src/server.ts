@@ -7,6 +7,7 @@ import {runWorkContext} from './work-context.js'
 import {workContextProjection} from './work-context-compat.js'
 import {runLibraryIndex} from './library-index.js'
 import {runTeamLibrary} from './team-library.js'
+import {runGroupSharing,type GroupSharingCommand} from './group-sharing.js'
 import { ReuseService, reuseCommands } from './reuse.js'
 import { registerLocalDsh, type DshTransport } from './local-dsh.js'
 import {labMembershipCommands,runLabMembership,type LabMembershipCommand} from './lab-membership.js'
@@ -65,14 +66,18 @@ import { refreshWorkbenchLiterature } from './workbench-literature-refresh.js'
 import { refreshPersonalPriorities } from './personal-priority.js'
 import { registerAndroidPushDevice, unregisterAndroidPushDevice } from './android-push-devices.js'
 import { readScopedMemory, writeScopedMemory } from './scoped-memory-context.js'
+import { isMemoryControlCommand, runMemoryControl } from './memory-control.js'
 import { previewTeamTree } from './team-tree-model.js'
 import { confirmTeamTree, prepareTeamHandoff } from './team-tree-proposal.js'
 import { teamTreeReceiptProjection } from './team-tree-compat.js'
 import { turnProgress } from './continuous-chat.js'
 import { prepareLiveTurnRevision, readLiveTurn, waitForLiveTurn } from './live-chat-turn.js'
 import { chatTextProjection, legacyDisplayProgress } from './chat-text-compat.js'
+import { analyzeProject, assistReview } from './project-insights.js'
+import { projectInsightStateCommands, runProjectInsightState } from './project-insight-settings.js'
 
-export function createServer(config: Config, options:{imClient?:OpenImClient;externalCall?:ExternalAgentCall;feishuTransport?:FeishuTransport;dshTransport?:DshTransport;literatureSearch?:ArxivSearch;literatureModel?:ModelCall;priorityModel?:ModelCall;teamTreeModel?:ModelCall;personalModelProbeTransport?:PersonalModelProbeTransport}={}) {
+export function createServer(config: Config, options:{imClient?:OpenImClient;externalCall?:ExternalAgentCall;feishuTransport?:FeishuTransport;dshTransport?:DshTransport;literatureSearch?:ArxivSearch;literatureModel?:ModelCall;priorityModel?:ModelCall;teamTreeModel?:ModelCall;personalModelProbeTransport?:PersonalModelProbeTransport;projectInsightModel?:ModelCall}={}) {
+  if(options.projectInsightModel&&config.mode!=='test')throw new Error('Injected project insight provider is test-only')
   if(options.dshTransport&&config.mode!=='test')throw new Error('Injected DSH transport is test-only')
   if(options.imClient&&config.mode!=='test')throw new Error('Injected OpenIM clients are test-only')
   if(options.externalCall&&config.mode!=='test')throw new Error('Injected external Agent clients are test-only')
@@ -163,6 +168,7 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
       if ('limit' in query && typeof query.limit === 'string' && /^\d+$/.test(query.limit)) query.limit = Number(query.limit)
       if ('afterSequence' in query && typeof query.afterSequence === 'string' && /^\d+$/.test(query.afterSequence)) query.afterSequence = Number(query.afterSequence)
       if ('beforeSeq' in query && typeof query.beforeSeq === 'string' && /^\d+$/.test(query.beforeSeq)) query.beforeSeq = Number(query.beforeSeq)
+      if (name === 'listAssistantLongMemory' && typeof query.offset === 'string' && /^\d+$/.test(query.offset)) query.offset = Number(query.offset)
       if(name==='researchFileContent')for(const field of ['version','offset','length'])if(typeof query[field]==='string'&&/^\d+$/.test(query[field] as string))query[field]=Number(query[field])
       if(name==='researchFileExcerpt')for(const field of ['version','pageNumber','start','end'])if(typeof query[field]==='string'&&/^\d+$/.test(query[field] as string))query[field]=Number(query[field])
       if((name==='upload'||name==='agentFileMessage') && typeof (request.body as {contentBase64?:unknown})?.contentBase64==='string' && (request.body as {contentBase64:string}).contentBase64.length>13981016) fail(name==='agentFileMessage'?'FILE_TOO_LARGE':'PAYLOAD_TOO_LARGE')
@@ -320,6 +326,20 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         reply.raw.once('close', () => { if (!reply.raw.writableEnded) controller.abort() })
         return previewTeamTree(connection, config, input, authorized, controller.signal, options.teamTreeModel)
       }
+      if (name === 'analyzeTeamProject' || name === 'assistTeamReview') {
+        const authorized = () => {
+          const actor = authenticate(connection, token)
+          requireCsrf(actor, request.headers['x-csrf-token'])
+          return new Collaboration(connection, actor, config.blobRoot)
+        }
+        const controller = new AbortController()
+        request.raw.once('aborted', () => controller.abort())
+        reply.raw.once('close', () => { if (!reply.raw.writableEnded) controller.abort() })
+        const result = name === 'analyzeTeamProject'
+          ? await analyzeProject(connection, config, parsed.data as RequestFor<'analyzeTeamProject'>, authorized, controller.signal, options.projectInsightModel)
+          : await assistReview(connection, config, parsed.data as RequestFor<'assistTeamReview'>, authorized, controller.signal, options.projectInsightModel)
+        return route.response.parse(result)
+      }
       if (name === 'assistantWorkbenchChatSourceContent') {
         const input = parsed.data as RequestFor<'assistantWorkbenchChatSourceContent'>
         const bytes = transaction(connection, () => {
@@ -413,6 +433,12 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
       const execute = () => {
         const actor = authenticate(connection, token)
         if (route.method !== 'GET') requireCsrf(actor, request.headers['x-csrf-token'])
+        if (projectInsightStateCommands.includes(name)) {
+          const chat = new ChatService(new Collaboration(connection, actor, config.blobRoot), config)
+          const result = runProjectInsightState(chat, name as Parameters<typeof runProjectInsightState>[1],
+            parsed.data as Parameters<typeof runProjectInsightState>[2])
+          return route.response.parse(result)
+        }
         if (name === 'confirmTeamTaskTree') return confirmTeamTree(new ChatService(new Collaboration(connection, actor, config.blobRoot), config), parsed.data as RequestFor<'confirmTeamTaskTree'>)
         if (name === 'prepareTeamTaskHandoff') {
           const includeDependencySuggestions = request.headers[teamHandoffCapabilityHeader.toLowerCase()] === teamHandoffCapabilityVersion
@@ -430,6 +456,7 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         }
         if (route.stage === 'MEMORY1') {
           const chat = new ChatService(new Collaboration(connection, actor, config.blobRoot), config)
+          if (isMemoryControlCommand(name)) return route.response.parse(runMemoryControl(chat, name, parsed.data as RequestFor<typeof name>))
           switch (name) {
             case 'personalScopedMemory':
               return routes.personalScopedMemory.response.parse({ data: readScopedMemory(chat, 'personal') })
@@ -490,6 +517,7 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         if(route.stage==='TEAM1')return route.response.parse(runTeamWork(new ChatService(collaboration,config),name as keyof typeof import('@research-agent-platform/contracts').teamWorkRoutes,parsed.data as RequestFor<keyof typeof import('@research-agent-platform/contracts').teamWorkRoutes>))
         if(route.stage==='INDEX1')return route.response.parse(runLibraryIndex(new ChatService(collaboration,config),name as keyof typeof import('@research-agent-platform/contracts').libraryIndexRoutes,parsed.data as RequestFor<keyof typeof import('@research-agent-platform/contracts').libraryIndexRoutes>))
         if(route.stage==='GITLIB1')return route.response.parse(runTeamLibrary(new ChatService(collaboration,config),name as keyof typeof import('@research-agent-platform/contracts').teamLibraryRoutes,parsed.data as RequestFor<keyof typeof import('@research-agent-platform/contracts').teamLibraryRoutes>))
+        if(route.stage==='GROUP2')return route.response.parse(runGroupSharing(new ChatService(collaboration,config),name as GroupSharingCommand,parsed.data as RequestFor<GroupSharingCommand>))
         if(route.stage==='CONTEXT1'){
           const modern=request.headers['x-acceptcat-work-rules']==='layers-v1'
           const body=parsed.data.body as {kind?:string;scope?:string}|null
@@ -503,7 +531,7 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
           const personalFileDelegation=request.headers['x-acceptcat-file-delegation']==='files-v1'
           const agentProgressActivity=request.headers['x-acceptcat-agent-progress']==='activity-v1'
           const semanticFileDelegation=personalFileDelegation&&request.headers['x-acceptcat-owner-file-routing']==='semantic-v1'
-          const result=new ChatService(collaboration,config,Date.now,{automaticWorkbenchEdit,personalFileDelegation,semanticFileDelegation,agentProgressActivity,legacyChatText:!longChatText,chatBudgetReason:name==='chatTranscriptSync'&&chatBudgetReason,chatModelReason:name==='chatTranscriptSync'&&chatModelReason}).run(name as ChatCommand,parsed.data as RequestFor<ChatCommand>)
+          const result=new ChatService(collaboration,config,Date.now,{automaticWorkbenchEdit,personalFileDelegation,semanticFileDelegation,agentProgressActivity,legacyChatText:!longChatText,chatBudgetReason:name==='chatTranscriptSync'&&chatBudgetReason,chatModelReason:name==='chatTranscriptSync'&&chatModelReason,liveGroupSource:request.headers['x-acceptcat-group-source']==='live-v1'}).run(name as ChatCommand,parsed.data as RequestFor<ChatCommand>)
           reconcileChat(connection,config)
           const personalTodos = request.headers['x-acceptcat-personal-todo'] === 'todo-v1'
           const todoEditing = personalTodos && request.headers['x-acceptcat-personal-todo-editing'] === 'todo-v2'

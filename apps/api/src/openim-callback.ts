@@ -145,6 +145,8 @@ export class OpenImCallbacks {
     if(body.groupID)id=this.group(body.groupID).group.id
     else{const contact=this.contact(body.recvID);id=(chat.handle('createDirectConversation',{params:{},query:{},headers:{},body:{contactId:contact.id}}) as {data:{id:string}}).data.id}
     const result=chat.message(id,{senderContactId:chat.human().id,origin:'human',text,mentions:[],resources:[],actionIds:[],turnId:null})
+    if(body.groupID && typeof body.sendTime==='number' && Number.isSafeInteger(body.sendTime) && body.sendTime>0)
+      this.db.prepare('INSERT INTO group_native_message_times VALUES (?,?)').run(result.id,body.sendTime)
     this.db.prepare("UPDATE im_message_outbox SET status='mirrored' WHERE message_id=?").run(result.id)
     this.db.prepare('UPDATE im_callback_receipts SET research_message_id=? WHERE event_key=?').run(result.id,key)
     if(this.db.prepare('SELECT 1 FROM im_callback_receipts WHERE event_key=?').get(hash(`revoke:${id}:${body.sendID}:${messageID}`)))retractMessage(chat,id,result.id)

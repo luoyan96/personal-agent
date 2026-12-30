@@ -11,10 +11,12 @@ import { personalModelKey, personalModelRuntime } from './personal-models.js'
 import { directModelReasoning, modelRoute } from './model-route.js'
 import { curatorSystem } from './topic-curator-prompt.js'
 import { TopicVerbPatch } from './topic-patch.js'
+import { mainAssistantConversation, topicCuratorCutoff, topicSourceSuppressed } from './topic-control-state.js'
 import { applyRelationshipCuration, expireRelationshipMemories, privateRelationshipMessage, relationshipCuratorInput, relationshipCuratorSystem, topicRelationshipSourcesCurrent, trackTopicRelationshipSources } from './assistant-relationship-memory.js'
 import { applyOutreachCuration, expireOutreachDrafts, outreachCuratorInput, outreachCuratorSystem } from './assistant-outreach.js'
 import { waitForWorkerDatabase } from './worker-database.js'
 import { syncScopedMemory } from './scoped-memory-sources.js'
+import { proposeLongMemory } from './assistant-long-memory.js'
 
 type Job = { id: string; owner_id: string; assistant_id: string; conversation_id: string; turn_id: string; attempts: number }
 
@@ -28,6 +30,10 @@ const CuratorOutput = z.strictObject({
   reason: z.enum(['smalltalk', 'duplicate', 'no_increment']).optional(),
 })
 type CuratorOutput = z.infer<typeof CuratorOutput>
+const LongMemoryCandidate = z.strictObject({
+  kind: z.enum(['knowledge', 'preference']), title: z.string().trim().min(1).max(120),
+  text: z.string().trim().min(1).max(1600), sourceMessageId: z.string().min(1).max(128),
+})
 type Result = { action: string; topicId?: string; version?: number; reason?: string; shaped?: ShapeCounts; bytes?: number; modelSource?: 'personal' }
 type ShapeCounts = { trimmed: number; dropped: number }
 
@@ -138,12 +144,14 @@ export class TopicCuratorWorker {
     if (!saved) return
     const turn = JSON.parse(String(saved.document)) as { agentContactId: string; inputMessageId: string; outputMessageId: string }
     const conversation = service.conversation(job.conversation_id, false)
-    if (conversation.kind !== 'personal' || conversation.ownerMemberId !== job.owner_id || turn.agentContactId !== job.assistant_id || !turn.outputMessageId) return
+    if (!mainAssistantConversation(service, conversation, job.assistant_id) || turn.agentContactId !== job.assistant_id || !turn.outputMessageId) return
     const input = service.projectedMessage(turn.inputMessageId), reply = service.projectedMessage(turn.outputMessageId)
+    const cutoff = topicCuratorCutoff(service, conversation.id)
+    if (input.sequence <= cutoff) return
     const humanId = service.human().id
     if (input.conversationId !== conversation.id || reply.conversationId !== conversation.id ||
       input.origin !== 'human' || input.senderContactId !== humanId ||
-      reply.origin !== 'model' || reply.senderContactId !== job.assistant_id ||
+      (reply.origin !== 'model' && (reply.origin !== 'service' || reply.turnId !== job.turn_id)) || reply.senderContactId !== job.assistant_id ||
       isMessageRetracted(service, input.id) || isMessageRetracted(service, reply.id)) return
 
     const request = JSON.parse(String(saved.request_json)) as TurnInput
@@ -164,17 +172,18 @@ export class TopicCuratorWorker {
         }
       : null
     const currentIds = (request.continuous?.messageIds ?? [input.id]).slice(-9)
-    const ids = service.db.prepare('SELECT id FROM chat_messages WHERE conversation_id=? AND sequence<? ORDER BY sequence DESC LIMIT ?')
-      .all(job.conversation_id, input.sequence, Math.max(0, 9 - currentIds.length)).map(value => String(value.id)).reverse()
+    const ids = service.db.prepare('SELECT id FROM chat_messages WHERE conversation_id=? AND sequence<? AND sequence>? ORDER BY sequence DESC LIMIT ?')
+      .all(job.conversation_id, input.sequence, cutoff, Math.max(0, 9 - currentIds.length)).map(value => String(value.id)).reverse()
     ids.push(...currentIds)
     ids.push(reply.id)
     const messages = ids.flatMap(id => {
       try {
-        if (isMessageRetracted(service, id)) return []
+        if (isMessageRetracted(service, id) || topicSourceSuppressed(service, id)) return []
         const message = service.projectedMessage(id)
+        if (message.sequence <= cutoff) return []
         const ownInput = message.origin === 'human' && message.senderContactId === humanId
         const ownReply = message.origin === 'model' && message.senderContactId === job.assistant_id
-        return message.conversationId === conversation.id && message.text && (ownInput || ownReply) && privateRelationshipMessage(service, message, { excludePageContext: true })
+        return message.conversationId === conversation.id && message.text && (ownInput || ownReply) && privateRelationshipMessage(service, message, { excludePageContext: true, allowTaskReferences: ownInput })
           ? [{ id: message.id, role: ownInput ? 'user' : 'assistant', text: message.text.slice(0, 1500) }]
           : []
       } catch { return [] }
@@ -300,7 +309,7 @@ export class TopicCuratorWorker {
       if (!text) { await waitForWorkerDatabase(() => this.fail(job, 'MODEL_UNAVAILABLE', { modelSource })); return true }
       const raw = parseJson(text)
       // The optional relationship and outreach results are validated independently of the topic patch.
-      const { relationship, outreach, ...topicOutput } = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {}
+      const { relationship, outreach, longMemoryCandidate, ...topicOutput } = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {}
       const shaped = shapeTopic(topicOutput)
       const parsed = CuratorOutput.safeParse(shaped.value)
       if (!parsed.success) throw new Error('INVALID_MODEL_OUTPUT')
@@ -338,6 +347,20 @@ export class TopicCuratorWorker {
         const result: Result = prepared.input!.relationshipOnly ? { action: 'relationship_only' } : this.apply(service, job, output)
         if (result.topicId && result.version) trackTopicRelationshipSources(service, result.topicId,
           prepared.input!.messages.map(message => message.id), sourceTopic)
+        const candidate = LongMemoryCandidate.safeParse(longMemoryCandidate)
+        if (candidate.success && !prepared.input!.relationshipOnly && result.action !== 'stale' &&
+            prepared.input!.currentUserMessageIds?.includes(candidate.data.sourceMessageId)) {
+          const { sourceMessageId, ...fields } = candidate.data
+          const evidence = prepared.input!.messages.find(message => message.id === sourceMessageId)
+          const explicit = evidence?.text.match(/(?:记住|请长期保留|设为长期记忆|设为长期偏好|\bremember\b)/iu)
+          const duplicate = service.db.prepare(`SELECT 1 FROM assistant_long_memory_current
+            WHERE owner_id=? AND assistant_id=? AND kind=? AND title=? AND text=? AND state<>'retired'`)
+            .get(job.owner_id, job.assistant_id, fields.kind, fields.title, fields.text)
+          if (explicit && !duplicate) proposeLongMemory(service, {
+            ...fields, assistantId: job.assistant_id,
+            sources: [{ kind: 'message', conversationId: job.conversation_id, messageId: sourceMessageId }],
+          })
+        }
         if (prepared.input!.relationship) {
           const conversation = service.conversation(job.conversation_id, false)
           applyRelationshipCuration(service, conversation, job.assistant_id,

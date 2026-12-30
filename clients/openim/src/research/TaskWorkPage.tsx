@@ -17,6 +17,8 @@ import { researchScopeLabels } from "./research-library-api";
 import SafeMessageMarkdown from "./SafeMessageMarkdown";
 import { taskEventRows } from "./task-dsh-events";
 import { TaskResultReview } from "./TaskResultReview";
+import { AssistantProgressScope } from "./AssistantProgressSettings";
+import { TaskExploration } from "./TaskExploration";
 import { deliveryFilename, deliveryDisplaySummary, stagedDeliveryNames } from "./task-delivery-command";
 import { useWorkspaceConversation } from "./workspace-api";
 import { TaskDeliveryPanel } from "./TaskDeliveryPanel";
@@ -27,6 +29,7 @@ import { TaskArchivePanel } from "./TaskArchivePanel";
 import { TaskExecutionStatus } from "./TaskExecutionStatus";
 import { TaskWorkingFilesSync } from "./TaskWorkingFilesSync";
 import { TaskKnowledgePanel } from "./TaskKnowledgePanel";
+import { TaskCommunicationPanel } from "./TaskCommunicationPanel";
 import { usePersonalOperation } from "./usePersonalOperation";
 import { useResearchRead } from "./useResearchRead";
 import { useWorkspaceAvailability } from "./useWorkspaceAvailability";
@@ -226,7 +229,7 @@ export function TaskWorkPage({
   const teamTask = detail.data?.teamTask;
   const {
     hasServerDelivery, latestDelivery, latestAccepted, completed, awaitingReview,
-    statusLabel, reviewMessageId, reviewDelivery, currentResult, returnedDelivery, returnedResult,
+    statusLabel, reviewMessageId, reviewPersonalDeliveryId, reviewDelivery, currentResult, returnedDelivery, returnedResult,
   } = taskWorkState(kind, serviceStatus, deliveries, personalResult, actions, teamTask?.completionMode);
   const canWork =
     kind === "research"
@@ -628,6 +631,8 @@ export function TaskWorkPage({
               </section>
             </>
           )}
+          <TaskExploration key={taskId} taskId={taskId} />
+          <AssistantProgressScope kind="personal_task" id={taskId} />
           {executionRecords}
           {todoSourceConversation && todoSourceMessage && (
             <section className="personal-todo-source" aria-label="来源">
@@ -804,10 +809,11 @@ export function TaskWorkPage({
           </article>
         </div>
         <TaskResultReview
-          key={`${taskId}:${version}:${reviewDelivery?.id || reviewMessageId}:${reviewDelivery?.version || ""}`}
+          key={`${taskId}:${version}:${reviewDelivery?.id || reviewPersonalDeliveryId || reviewMessageId}:${reviewDelivery?.version || ""}`}
           target={target}
           taskVersion={version}
           messageId={reviewMessageId}
+          personalDeliveryId={reviewPersonalDeliveryId}
           delivery={reviewDelivery}
           supportsComment={Boolean(
             "fileDeliverySupported" in task && task.fileDeliverySupported,
@@ -894,7 +900,7 @@ export function TaskWorkPage({
                   ? "待验收结果"
                   : "待核对结果"}
               </strong>
-              {reviewMessageId && reviewShortcut}
+              {(reviewMessageId||reviewPersonalDeliveryId) && reviewShortcut}
               {returnToAssistant}
             </div>
             <SafeMessageMarkdown
@@ -1105,6 +1111,9 @@ export function TaskWorkPage({
           }}>准备 v{(latestDelivery?.revision || 0) + 1} 交付</Button>
         )}
       </header>
+      {teamTask && <AssistantProgressScope kind="task" id={taskId} />}
+      {kind === "personal" && task && "sourceMessageId" in task && task.sourceMessageId &&
+        <AssistantProgressScope kind="personal_project" id={taskId} />}
       {workbenchJob && (workbenchJob.authorizationRequired || legacyWorkbenchConfirm) && version !== undefined && <div className="task-work-handoff">
         <Button type="primary" disabled={busy} onClick={()=>modal.confirm({
           title:"确认工作台委托",okText:"授权执行",cancelText:"返回任务",
@@ -1154,7 +1163,7 @@ export function TaskWorkPage({
           </Button>
           <span>
             {canActivate
-              ? "确认安排后开始工作；有真人协作成员时才创建群。"
+              ? "确认安排后，协作者可以在任务列表办理承接。"
               : teamTask?.completionMode === "direct" ? "确认开始后可记录进展，工作完成后直接办结。" : "确认开始后可记录进展，并在完成后提交验收。"}
           </span>
         </div>
@@ -1482,6 +1491,7 @@ export function TaskWorkPage({
         </details>
       </Section>
       {teamTask && (teamTask.completionMode === "direct" ? (serviceStatus === "completed" && teamTask.completionNote && <p>{teamTask.completionNote}</p>) : deliverySection)}
+      {teamTask && <TaskCommunicationPanel key={taskId} taskId={taskId}/>}
       {kind === "personal" && <Section
         {...focusProps("plan")}
         title="安排"

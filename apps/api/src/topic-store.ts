@@ -80,19 +80,19 @@ export function topicEntries(db: DatabaseSync, topicId: string): StoredEntry[] {
 
 /** Upsert planned rows by id. A new row carries an empty id and gets a fresh one here. */
 export function saveTopicEntries(db: DatabaseSync, topicId: string, entries: readonly StoredEntry[], version: number, at: string) {
-  const existing = new Map(db.prepare('SELECT id,text,status,resolution,position,source_kind,source_id FROM assistant_topic_entries WHERE topic_id=?').all(topicId)
+  const existing = new Map(db.prepare('SELECT id,section,text,status,resolution,position,source_kind,source_id FROM assistant_topic_entries WHERE topic_id=?').all(topicId)
     .map(row => [String(row.id), row]))
   for (const entry of entries) {
     const current = existing.get(entry.id)
     if (current) {
-      const unchanged = String(current.text) === entry.text && String(current.status) === entry.status &&
+      const unchanged = current.section === entry.section && String(current.text) === entry.text && String(current.status) === entry.status &&
         (current.resolution === null ? null : String(current.resolution)) === (entry.resolution ?? null) &&
         Number(current.position) === entry.position &&
         (current.source_kind === null ? null : String(current.source_kind)) === (entry.source_kind ?? null) &&
         (current.source_id === null ? null : String(current.source_id)) === (entry.source_id ?? null)
       if (unchanged) continue
-      db.prepare('UPDATE assistant_topic_entries SET text=?,status=?,resolution=?,position=?,source_kind=?,source_id=?,version=?,updated_at=? WHERE id=?')
-        .run(entry.text, entry.status, entry.resolution, entry.position, entry.source_kind, entry.source_id, version, at, entry.id)
+      db.prepare('UPDATE assistant_topic_entries SET section=?,text=?,status=?,resolution=?,position=?,source_kind=?,source_id=?,version=?,updated_at=? WHERE id=?')
+        .run(entry.section, entry.text, entry.status, entry.resolution, entry.position, entry.source_kind, entry.source_id, version, at, entry.id)
       continue
     }
     db.prepare(`INSERT INTO assistant_topic_entries

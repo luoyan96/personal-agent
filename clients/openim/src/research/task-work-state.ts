@@ -41,16 +41,17 @@ export function taskWorkState(
     actions.includes("review") && !personalResult?.changesRequested
       ? personalResult?.messageId
       : undefined;
+  const reviewPersonalDeliveryId=actions.includes('review')&&!personalResult?.changesRequested?personalResult?.deliverableId:undefined;
   const reviewDelivery =
     awaitingReview && actions.includes("review") && !latestDelivery?.review
       ? latestDelivery
       : undefined;
-  const currentResult = reviewDelivery || (reviewMessageId ? personalResult : undefined);
+  const currentResult = reviewDelivery || (reviewMessageId||reviewPersonalDeliveryId ? personalResult : undefined);
   const returnedDelivery = serviceStatus === "changes_requested" &&
     latestDelivery?.review?.decision === "changes_requested" ? latestDelivery : undefined;
   const returnedResult = returnedDelivery || (personalResult?.changesRequested ? personalResult : undefined);
   return {
     hasServerDelivery, latestDelivery, latestAccepted, completed, awaitingReview,
-    statusLabel, reviewMessageId, reviewDelivery, currentResult, returnedDelivery, returnedResult,
+    statusLabel, reviewMessageId, reviewPersonalDeliveryId, reviewDelivery, currentResult, returnedDelivery, returnedResult,
   };
 }

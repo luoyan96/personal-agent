@@ -12,6 +12,7 @@ import { ApiError, fail } from './errors.js'
 import { memorySettings } from './personal-memories.js'
 import { parts } from './personal-time.js'
 import { resumeTopicContext } from './topic-context.js'
+import { resumeOwnedTopic } from './assistant-topics.js'
 import { personalWork } from './workspace.js'
 import { relatedScore } from './dialogue-context.js'
 import { ownerIntakeEvidence } from './assistant-intake.js'
@@ -540,13 +541,15 @@ function continueWork(s: ChatService, candidate: Candidate, message: ChatMessage
 }
 
 function topicOutcome(s: ChatService, candidate: Candidate, agentId: string, auth: Authorization, start: StartTurn, intent: Intent): Outcome {
-  const topic = resumeTopicContext(s, agentId, candidate.id)
+  let topic = resumeTopicContext(s, agentId, candidate.id)
   if (!topic) return { turn: start(), response: unavailable }
   const lines = [`「${clip(topic.title)}」`, topic.context || topic.summary,
     ...topic.decisions.map(value => `已记录的决定 · ${value}`),
     ...topic.openQuestions.map(value => `待确认 · ${value}`),
     ...topic.next.map(value => `下一步 · ${value}`)]
-  if (intent === 'status') return { turn: start(), response: lines.filter(Boolean).join('\n') }
+  if (intent !== 'continue') return { turn: start(), response: lines.filter(Boolean).join('\n') }
+  resumeOwnedTopic(s, topic.id, topic.version)
+  topic = resumeTopicContext(s, agentId, candidate.id)!
   const turn = start({ assistantTopicResume: { id: topic.id, fingerprint: hash(JSON.stringify(topic)), requestMessageId: auth.original.id } })
   return turn.status === 'unavailable' ? { turn, response: [...lines, '当前模型暂不可用。'].filter(Boolean).join('\n') } : { turn }
 }
@@ -600,7 +603,14 @@ export function assistantContinuation(s: ChatService, group: Conversation, messa
   } else {
     // Keep explicit choices and unavailable-target checks synchronous. A reply
     // to a visible message without a pending selection is a semantic request.
-    if (request.semanticRouting && !replyUnavailable) return undefined
+    if (request.semanticRouting && !replyUnavailable) {
+      const topicName = intent === 'continue' && !replyTo && quotedName(text.split(/[，,。；;\n]/u)[0] ?? '')
+      if (topicName && !/[？?]\s*$/u.test(text)) {
+        const exact = candidateSet(s, message, agentId, undefined, 'continue', true).filter(item => titleMatch(topicName, item) === 4)
+        if (exact.length === 1 && exact[0]!.kind === 'topic') return topicOutcome(s, exact[0]!, agentId, auth, start, 'continue')
+      }
+      return undefined
+    }
     if (!intent) return replyTo && picked ? { turn: start(), response: '这次没有选中记录。可以回复原问题并填写完整名称或编号。' } : undefined
     action = intent
     if (replyUnavailable) return { turn: start(), response: unavailable }

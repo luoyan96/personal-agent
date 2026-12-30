@@ -6,7 +6,7 @@
 
 | 镜像 | 固定版本 |
 | --- | --- |
-| OpenIM Server 派生镜像 | `research-openim-server:3.8.3-patch.15-rap1`，由本目录源码构建 |
+| OpenIM Server 派生镜像 | `research-openim-server:3.8.3-patch.15-rap2`，由本目录源码构建 |
 | OpenIM Server 基础运行镜像 | `openim/openim-server:v3.8.3-patch.15` |
 | Go 构建基础 | `golang:1.22.12-alpine` |
 | MongoDB | `mongo:7.0.28` |

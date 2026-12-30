@@ -475,11 +475,14 @@ export async function runOwnerReadLoop(opts: {
     // A classifier can return a roster for a question about suitability. Give
     // synthesis one chance to obtain the published evidence without opening
     // other reads once the ordinary read loop is otherwise complete.
-    const canReadCapabilities = opts.labDirectory === 'roster' && !extraRead && step < maxCalls - 1 &&
+    const canReadCapabilities = !base.toolStop && opts.labDirectory === 'roster' && !extraRead && step < maxCalls - 1 &&
       !results.some(result => result.request.kind === 'read_lab_directory' && result.request.view === 'capabilities')
     const directoryInstructions = hasDirectoryRead ?
       '\nUse readResults for current lab facts. Rows give names and publication status (roster), or published skills and any requester label (capabilities). For a recommendation, name the matching peer and cite the specific published skill that supports the choice. If the published descriptions give no basis for a match, say so. Explain missing descriptions, partial pages and an unavailable lab plainly. Never infer skills from a name or publication status. Omit field labels, flags and IDs. Availability and agreement are unknown. Give suggestions in text; no invitations, assignments or tasks are created.' : ''
-    const protocolSystem=()=>initial.system+'\n'+ownerReadProtocol(initial,forceAnswer,canReadCapabilities)+memoryInstructions+directoryInstructions+(correction&&(!forceAnswer||correction!=='invalid_output')?'\n'+ownerReadCorrections[correction]:'')
+    const toolBudget = Math.max(0, (mayExtend ? maxPagedReads : maxReads) - results.length)
+    const protocolSystem=()=>initial.system+'\n'+ownerReadProtocol(initial,forceAnswer,canReadCapabilities)+memoryInstructions+directoryInstructions+
+      (!forceAnswer && (toolBudget <= 1 || step === maxCalls - 2) ? '\nThis is the final tool opportunity unless continuing the same authorized paginated query. Use it for the most important missing evidence.' : '')+
+      (correction&&(!forceAnswer||correction!=='invalid_output')?'\n'+ownerReadCorrections[correction]:'')
     let system=protocolSystem()
     const renderPrompt=()=>JSON.stringify({...base,...(results.length?{readResults:readProjection(results,selected)}:{})})
     let prompt=renderPrompt()
@@ -621,6 +624,11 @@ export async function runOwnerReadLoop(opts: {
     errorReason='read_failure'
     const value=await opts.read(request,ownerReadProgress[request.kind])
     results.push(value)
+    if ('id' in request && value.data && typeof value.data === 'object' && 'state' in value.data && value.data.state === 'unavailable') {
+      base.toolStop = { kind: request.kind, status: 'unavailable' }
+      finalSynthesis = true
+      continue
+    }
     if (upgradeRequest) finalSynthesis = !taskReadRequired && !opts.memorySearchScope && !continuesPage(value)
     if(opts.taskSearchScope==='specific'&&request.kind==='search_tasks'){
       const candidates=taskSelectionCandidates(value)

@@ -8,6 +8,7 @@ import { isResearchDecision, relationshipSourcesCurrent, topicRelationshipSource
 import { preferenceSourceCurrent, readPersonalPreferences } from './personal-preferences.js'
 import { appendMemoryEvents, readMemoryVersions, type MemoryEvent, type MemoryScope } from './scoped-memory-store.js'
 import { activeTopicBody, topicEntries } from './topic-store.js'
+import { topicSourceSuppressed } from './topic-control-state.js'
 
 type LegacyKind = 'preference' | 'assistant_preference' | 'relationship' | 'topic' | 'note' | 'project'
 const kinds = ['preference', 'assistant_preference', 'relationship', 'topic', 'note', 'project'] as const
@@ -113,6 +114,7 @@ function readableOwnAgent(s: ChatService, agentId: string, assistantId?: string)
 function privateSourceCurrent(s: ChatService, kind: unknown, id: unknown) {
   if (kind === 'manual') return true
   if (typeof id !== 'string') return false
+  if (kind === 'message' && topicSourceSuppressed(s, id)) return false
   if (kind === 'task') return !!visibleMemoryTask(s, id)
   const row = kind === 'message' ? s.db.prepare(`SELECT m.conversation_id FROM chat_messages m
     WHERE m.id=? AND NOT EXISTS(SELECT 1 FROM chat_message_retractions r WHERE r.message_id=m.id)`).get(id) : { conversation_id: id }
