@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { open, readFile } from "node:fs/promises";
 import path from "node:path";
-import { BrowserWindow } from "electron";
+import { BrowserWindow, type NativeImage } from "electron";
 import { researchPlugin } from "../utils/dshPlugin";
 const { workbenchHtmlEditMaxBytes } = require('./localDshRuntime') as typeof import('../../../../integrations/deepseek-harness/desktop/local-runtime');
 
@@ -86,8 +86,9 @@ export async function verifyAssistantWorkbenchOutput(file: string, format: Assis
   }
 }
 
-type Section = { title: string; body: string };
-type Document = { title: string; body?: string; sections?: Section[]; rows?: string[][] };
+type Section = { title: string; body: string; group?: string };
+type Figure = { caption: string; nodes: string[]; sectionIndex: number };
+type Document = { title: string; body?: string; sections?: Section[]; rows?: string[][]; figures?: unknown };
 type OfficeExporters = {
   makeDocx: (doc: { title: string; sections: { heading: string; body: string }[] }) => Buffer;
   makePptx: (doc: { title: string; slides: (Section & { layout: string })[] }) => Buffer;
@@ -157,13 +158,98 @@ async function officeExporters(home: string) {
   return await import(`data:text/javascript;base64,${bytes.toString('base64')}`) as OfficeExporters;
 }
 
-function wordDocument(document: Document, exporters: OfficeExporters) {
+function wordFigures(value: unknown, sectionCount: number): Figure[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 4) throw Error('Word 最多可插入 4 张结构示意图。');
+  const label = (text: unknown, limit: number): text is string => typeof text === 'string' && Boolean(text.trim()) &&
+    text.length <= limit && !/[\p{Cc}\p{Surrogate}\ufffe\uffff]|<\s*[!?/]?[a-z][^>]*>|\b(?:https?|ftp|file|data):|(?:^|\s)(?:[\\/]|[a-z]:[\\/])/iu.test(text);
+  let previous = 0;
+  return value.map(figure => {
+    if (!figure || typeof figure !== 'object' || Array.isArray(figure) ||
+        Object.keys(figure).some(key => !['caption', 'nodes', 'sectionIndex'].includes(key)) ||
+        !label(figure.caption, 100) || !Array.isArray(figure.nodes) || figure.nodes.length < 2 ||
+        figure.nodes.length > 7 || !figure.nodes.every((node: unknown) => label(node, 52)))
+      throw Error('请用图题和 2 至 7 个短文字节点描述示意图。');
+    const section = figure.sectionIndex === undefined ? sectionCount : figure.sectionIndex;
+    if (!Number.isInteger(section) || section < previous || section > sectionCount ||
+        (figure.sectionIndex !== undefined && section < 1))
+      throw Error('示意图须按正文顺序关联存在的章节。');
+    previous = section;
+    return { caption: figure.caption.trim(), nodes: figure.nodes.map((node: string) => node.trim()), sectionIndex: section };
+  });
+}
+
+async function renderWordFigures(figures: Figure[]) {
+  if (!figures.length) return [];
+  const width = 880;
+  const canvasHeight = 600;
+  const stage = new BrowserWindow({ show: false, useContentSize: true, width, height: canvasHeight,
+    webPreferences: { contextIsolation: true, sandbox: true, javascript: false, offscreen: true } });
+  const images: { png: Buffer; ratio: number }[] = [];
+  try {
+    for (const [index, { nodes }] of figures.entries()) {
+      const height = 20 + nodes.length * 62 + (nodes.length - 1) * 22;
+      const red = 234 + index * 3;
+      const arrows = '<div class="arrow" aria-hidden="true"></div>';
+      const boxes = nodes.map(node => `<div class="node">${markup(node)}</div>`).join(arrows);
+      const html = `<!doctype html><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<style>*{box-sizing:border-box}body{margin:0;background:#fff;color:#142a3c;padding:10px 24px;font:600 22px/26px "Microsoft YaHei UI",system-ui,sans-serif}.node{height:62px;display:grid;place-content:center;text-align:center;padding:3px 16px;overflow-wrap:anywhere;background:rgb(${red},245,250);border:2px solid #39738f;border-radius:8px}.arrow{height:22px;position:relative}.arrow:before,.arrow:after{content:"";position:absolute;left:50%;transform:translateX(-50%);top:0}.arrow:before{width:3px;height:13px;background:#39738f}.arrow:after{top:12px;border:6px solid transparent;border-top:8px solid #39738f}</style>${boxes}`;
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      let onPaint: (event: unknown, dirty: unknown, image: NativeImage) => void;
+      const painted = new Promise<NativeImage>((resolve, reject) => {
+        timeout = setTimeout(() => reject(Error('工作台未能生成完整的示意图。')), 6000);
+        onPaint = (_event, _dirty, image) => {
+          const size = image.getSize();
+          if (size.width < width / 2 || Math.abs(size.height / size.width - canvasHeight / width) > 0.02) return;
+          // The previous or blank frame can arrive first. Match the current
+          // fill color in both boxes before cropping to the diagram bounds.
+          const bitmap = image.toBitmap();
+          const x = Math.round(48 * size.width / width);
+          const scale = size.height / canvasHeight;
+          const box = (y: number) => {
+            const offset = (Math.round(y * scale) * size.width + x) * 4;
+            return bitmap[offset] === 250 && bitmap[offset + 1] === 245 && bitmap[offset + 2] === red;
+          };
+          if (box(36) && box(height - 36)) resolve(image.crop({ x: 0, y: 0, width: size.width, height: Math.round(height * scale) }));
+        };
+        stage.webContents.on('paint', onPaint);
+      });
+      try {
+        const [image] = await Promise.all([painted, stage.loadURL(`data:text/html;base64,${Buffer.from(html).toString('base64')}`)]);
+        const size = image.getSize();
+        const png = image.toPNG();
+        if (png.length < 1024 || png.length > 2 * 1024 * 1024) throw Error('工作台未能生成完整的示意图。');
+        images.push({ png, ratio: size.height / size.width });
+      } catch { throw Error('工作台未能生成完整的示意图。'); }
+      finally { clearTimeout(timeout); stage.webContents.removeListener('paint', onPaint!); }
+    }
+    return images;
+  } finally { stage.destroy(); }
+}
+
+function inlineFigure(pngName: string, relationship: string, number: number, caption: string, ratio: number) {
+  const cx = 5181600, cy = Math.round(cx * ratio);
+  return [
+    '<w:p><w:pPr><w:keepNext/><w:jc w:val="center"/></w:pPr><w:r><w:drawing>',
+    '<wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"',
+    ' xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"',
+    ' xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"',
+    ' xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" distT="0" distB="0" distL="0" distR="0">',
+    `<wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="${number}" name="Figure ${number}" descr="${caption}"/>`,
+    `<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic>`,
+    `<pic:nvPicPr><pic:cNvPr id="0" name="${pngName}"/><pic:cNvPicPr/></pic:nvPicPr>`,
+    `<pic:blipFill><a:blip r:embed="${relationship}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>`,
+    `<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm>`,
+    '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic>',
+    '</wp:inline></w:drawing></w:r></w:p>',
+    `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:sz w:val="20"/></w:rPr><w:t>${caption}</w:t></w:r></w:p>`,
+  ].join('');
+}
+
+async function wordDocument(document: Document, exporters: OfficeExporters) {
   const paragraph = (style: string, line: string) =>
-    `<w:p><w:pPr><w:pStyle w:val="${style}"/></w:pPr><w:r><w:t xml:space="preserve">${markup(line)}</w:t></w:r></w:p>`;
+    `<w:p><w:pPr><w:pStyle w:val="${style}"/>${style.startsWith('Heading') ? '<w:keepNext/>' : ''}</w:pPr><w:r><w:t xml:space="preserve">${markup(line)}</w:t></w:r></w:p>`;
   const paragraphs = (style: string, value: string) => value.split(/\r\n?|\n/u).map(line => paragraph(style, line)).join('');
-  const contents = paragraphs('Title', document.title) + (document.body !== undefined
-    ? paragraphs('BodyText', document.body)
-    : document.sections!.map(section => paragraphs('Heading1', section.title) + paragraphs('BodyText', section.body)).join(''));
   // Reuse the verified exporter's package, styles, and page setup. Supply the
   // actual paragraphs here because its section format always inserts numbers.
   const AdmZip = require("adm-zip");
@@ -172,6 +258,52 @@ function wordDocument(document: Document, exporters: OfficeExporters) {
   const body = /<w:body>[\s\S]*?(?=<w:sectPr>)/u;
   const main: string = zip.readAsText(part);
   if (!body.test(main)) throw Error('科研插件的 Word 文档结构无法核验。');
+  const figures = wordFigures(document.figures, document.sections?.length ?? 0);
+  const images = await renderWordFigures(figures);
+  if (document.sections?.some(section => section.group)) {
+    const part = 'word/styles.xml';
+    const styles: string = zip.readAsText(part);
+    if (!styles.includes('</w:styles>')) throw Error('Word 章节样式无法核验。');
+    const heading2 = '<w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/><w:next w:val="BodyText"/><w:qFormat/><w:pPr><w:keepNext/><w:spacing w:before="200" w:after="100"/><w:outlineLvl w:val="1"/></w:pPr><w:rPr><w:b/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr></w:style>';
+    if (!styles.includes('w:styleId="Heading2"')) zip.updateFile(part, Buffer.from(styles.replace('</w:styles>', heading2 + '</w:styles>')));
+  }
+  const diagrams = new Map<number, string>();
+  if (figures.length) {
+    const relPart = 'word/_rels/document.xml.rels';
+    const typesPart = '[Content_Types].xml';
+    const relationships: string = zip.readAsText(relPart), types: string = zip.readAsText(typesPart);
+    if (!relationships.includes('</Relationships>') || !types.includes('</Types>')) throw Error('Word 图片关系无法核验。');
+    let imageLinks = '';
+    figures.forEach((figure, index) => {
+      const { png, ratio } = images[index];
+      const number = index + 1, id = `rIdAssistantFigure${number}`, file = `assistant-figure-${number}.png`;
+      zip.addFile(`word/media/${file}`, png);
+      imageLinks += `<Relationship Id="${id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/${file}"/>`;
+      const caption = markup(`图${number}　${figure.caption}（工作台生成的结构示意）`);
+      diagrams.set(figure.sectionIndex, (diagrams.get(figure.sectionIndex) ?? '') + inlineFigure(file, id, number, caption, ratio));
+    });
+    zip.updateFile(relPart, Buffer.from(relationships.replace('</Relationships>', imageLinks + '</Relationships>')));
+    if (!types.includes('Extension="png"')) zip.updateFile(typesPart,
+      Buffer.from(types.replace('</Types>', '<Default Extension="png" ContentType="image/png"/></Types>')));
+  }
+  let previousGroup: string | undefined;
+  const structured = figures.length > 0 || (document.sections?.length ?? 0) > 1 || document.sections?.some(section => section.group);
+  const contents = paragraphs('Title', document.title) + (document.body !== undefined
+    ? paragraphs('BodyText', document.body) + (diagrams.get(0) ?? '')
+    : document.sections!.map((section, index) => {
+      const group = section.group?.trim();
+      const first = index === 0, documentTitle = document.title.trim(), sectionTitle = section.title.trim();
+      const heading = group && group !== previousGroup && (!first || group !== documentTitle) ? paragraphs('Heading1', group) : '';
+      previousGroup = group;
+      const title = group === sectionTitle || structured && first && sectionTitle === documentTitle
+        ? '' : paragraphs(group ? 'Heading2' : 'Heading1', section.title);
+      let text = section.body;
+      if (structured && first) {
+        const [line, ...later] = text.trimStart().split(/\r\n?|\n/u);
+        if (line.trim() === documentTitle && later.join('\n').trim()) text = later.join('\n');
+      }
+      return heading + title + paragraphs('BodyText', structured ? text.trimStart() : text) + (diagrams.get(index + 1) ?? '');
+    }).join(''));
   zip.updateFile(part, Buffer.from(main.replace(body, () => '<w:body>' + contents)));
   return zip.toBuffer() as Buffer;
 }
@@ -235,7 +367,8 @@ export async function renderAssistantWorkbenchOutput(format: Exclude<AssistantWo
   if (format === 'tex') return typeset(document.title, sections);
   const exporters = await officeExporters(home);
   if (format === 'docx') {
-    if (sections.some(section => !wordText(section.title, 200) || !wordText(section.body, wordTextLimit)) ||
+    if (sections.some(section => !wordText(section.title, 200) || !wordText(section.body, wordTextLimit) ||
+        (section.group !== undefined && !wordText(section.group, 200))) ||
         sections.reduce((length, section) => length + section.body.length, 0) > wordTextLimit)
       throw Error('Word 成果正文最多 20000 字，且必须可以完整写入。');
     return wordDocument(document, exporters);

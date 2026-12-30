@@ -312,11 +312,49 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     assert.doesNotMatch(assembled.sections[0].text, /exec_command/);
     assert.equal(await events.get('system-prompt/assemble')(original, { scope: html }, async () => original), original);
     await registered.get('acceptcat_workbench_sources').execute({}, { agent: pdf, signal });
-    await events.get('agent/pre-step')({ agent: pdf }, async () => {});
-    assert.match(taskContext.text({ scope: pdf }), /建立短计划|短标题和所需段数/);
+    const advancePdf = () => events.get('agent/pre-step')({ agent: pdf }, async () => {});
+    await advancePdf();
+    assert.match(taskContext.text({ scope: pdf }), /完整 outline/);
     await assert.rejects(writePdfWord({ title: 'Synthetic', body: 'One-shot PDF output' }), /先用 wordDraft start/);
-    await writePdfWord({ wordDraft: { action: 'start', title: 'Synthetic', partCount: 2 } });
+    const title = 'Synthetic structured report';
+    const outline = [
+      { section: 'Summary', goal: 'State the verified outcome.' },
+      { section: 'Evidence', heading: 'Measurement', goal: 'Explain the method.' },
+      { section: 'Evidence', heading: 'Measurement', goal: 'Record the numerical result.' },
+      { section: 'Flow', goal: 'Show the supported workflow.', figure: true },
+      { section: 'Missing evidence', goal: 'Mark the unavailable reference.', figure: true },
+    ];
+    await writePdfWord({ title, body: '', wordDraft: { action: 'start', title, outline, headings: [], body: '' } });
+    await assert.rejects(writePdfWord({ wordDraft: { action: 'review' } }), /每步只执行一次/);
+    await advancePdf();
+    assert.match(taskContext.text({ scope: pdf }), /核对完整目录.*Summary.*Evidence.*Flow.*Missing evidence/);
+    await assert.rejects(writePdfWord({ wordDraft: { action: 'append', part: 1, body: 'Before review' } }), /核对完整目录/);
+    await writePdfWord({ wordDraft: { action: 'review' } });
+    await advancePdf();
+    assert.match(taskContext.text({ scope: pdf }), /当前标题「Summary」.*剩余目录.*Missing evidence/);
     await assert.rejects(writePdfWord({ wordDraft: { action: 'append', part: 2, body: 'Future' } }), /写入第 1 段/);
+    const append = (part, body, auxiliary) => writePdfWord({ wordDraft: { action: 'append', part, body, ...auxiliary } });
+    await assert.rejects(append(1, '## Summary:'), /只有重复标题/);
+    await append(1, '## Summary:\n\nVerified result.');
+    await advancePdf();
+    await append(2, '**Measurement**\nRun each trial three times.');
+    await advancePdf();
+    await append(3, 'Measurement\nThe measured duration was 7 ms on page 3.');
+    await advancePdf();
+    await assert.rejects(append(4, 'Workflow supported by page 2.'), /另附结构示意/);
+    await assert.rejects(append(4, 'Workflow supported by page 2.', { figure: { caption: 'Flow', nodes: ['Input', 'https://example.invalid/extra'] } }), /提供图注/);
+    const figure = { caption: 'Synthesized workflow', nodes: ['Input', 'Measure', 'Record'] };
+    await append(4, 'Workflow supported by page 2.', { figure });
+    await advancePdf();
+    await append(5, 'Reference requires verification.', { figureGap: 'Source contains no readable image.' });
+    await advancePdf();
+    await writePdfWord({ title, sections: [], wordDraft: { action: 'finish', title, body: '' } });
+    assert.deepEqual(requests.at(-1).body.document, { title, sections: [
+      { group: 'Summary', title: 'Summary', body: 'Verified result.' },
+      { group: 'Evidence', title: 'Measurement', body: 'Run each trial three times.\nThe measured duration was 7 ms on page 3.' },
+      { group: 'Flow', title: 'Flow', body: 'Workflow supported by page 2.' },
+      { group: 'Missing evidence', title: 'Missing evidence', body: 'Reference requires verification.\n图示待补：Source contains no readable image.' },
+    ], figures: [{ ...figure, sectionIndex: 3 }] });
     assert.ok(guard({ agent: pdf, name: 'exec_command' }));
   } finally { cleanup.forEach(dispose => dispose?.()); }
 });

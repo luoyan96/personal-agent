@@ -1,0 +1,85 @@
+import { test } from 'node:test';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const require = createRequire(import.meta.url);
+const client = fileURLToPath(new URL('../', import.meta.url));
+const archive = path.join(client, 'tools/plugins/dsh-research-workbench-0.7.2-deepchat-cordis.tgz');
+const available = await stat(archive).then(value => value.isFile(), () => false);
+
+test('real Electron embeds drawn figures, safe captions and section hierarchy in Word', {
+  skip: !available && 'Pinned Office exporter bundle has not been prepared',
+}, async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'acceptcat-word-figures-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const plugin = path.join(root, 'profiles/web/node_modules/dsh-research-workbench');
+  await mkdir(path.join(plugin, 'lib/workbench'), { recursive: true });
+  for (const name of ['package.json', 'lib/workbench/office.js']) {
+    const bytes = execFileSync('tar', ['-xOf', archive, `package/${name}`], { windowsHide: true });
+    await writeFile(path.join(plugin, name), bytes);
+  }
+  const esbuild = createRequire(require.resolve('vite'))('esbuild');
+  await esbuild.build({ entryPoints: [path.join(client, 'electron/main/assistantWorkbenchOutput.ts')],
+    outfile: path.join(root, 'exporter.cjs'), bundle: true, platform: 'node', format: 'cjs', external: ['electron', './localDshRuntime'] });
+  await writeFile(path.join(root, 'localDshRuntime.js'), 'exports.workbenchHtmlEditMaxBytes = 65536;');
+  const runner = path.join(root, 'runner.cjs');
+  await writeFile(runner, `
+const { app, nativeImage } = require('electron');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const AdmZip = require(${JSON.stringify(require.resolve('adm-zip'))});
+const { renderAssistantWorkbenchOutput } = require('./exporter.cjs');
+app.on('window-all-closed', () => {});
+app.setPath('userData', path.join(__dirname, 'electron-data'));
+app.whenReady().then(async () => {
+  const value = {
+    title: '图文核对',
+    sections: [
+      { group: '处理步骤', title: '校验', body: '图文核对\\n检查输入。见图1。' },
+      { group: '处理步骤', title: '记录', body: '交回成果。见图2。' },
+    ],
+    figures: [
+      { caption: '资料处理流程', nodes: ['读取原件', '核对版本', '确认使用范围'], sectionIndex: 1 },
+      { caption: '结果确认流程', nodes: ['检查数据', '写出摘要'], sectionIndex: 2 },
+    ],
+  };
+  const output = await renderAssistantWorkbenchOutput('docx', value, __dirname);
+  const zip = new AdmZip(output);
+  const xml = zip.readAsText('word/document.xml');
+  assert.equal([...xml.matchAll(/图文核对/g)].length, 1);
+  assert.equal([...xml.matchAll(/w:val="Heading1"/g)].length, 1);
+  assert.equal([...xml.matchAll(/w:val="Heading2"/g)].length, 2);
+  assert.match(zip.readAsText('word/styles.xml'), /w:styleId="Heading2"/);
+  assert.match(xml, /图1　资料处理流程（工作台生成的结构示意）/);
+  assert.match(xml, /图2　结果确认流程（工作台生成的结构示意）/);
+  assert.ok(xml.indexOf('图1　') < xml.indexOf('交回成果'));
+  const relationships = zip.readAsText('word/_rels/document.xml.rels');
+  assert.match(zip.readAsText('[Content_Types].xml'), /Extension="png"/);
+  assert.doesNotMatch(relationships, /TargetMode="External"/);
+  for (const number of [1, 2]) {
+    assert.ok(relationships.includes('media/assistant-figure-' + number + '.png'));
+    const image = nativeImage.createFromBuffer(zip.readFile('word/media/assistant-figure-' + number + '.png'));
+    const size = image.getSize(), bitmap = image.toBitmap();
+    assert.ok(size.width >= 440);
+    const x = Math.round(48 * size.width / 880), y = Math.round(36 * size.width / 880);
+    assert.deepEqual([...bitmap.subarray((y * size.width + x) * 4, (y * size.width + x) * 4 + 3)], [250, 245, 231 + number * 3]);
+  }
+  for (const figure of [
+    { caption: 'file:///outside', nodes: ['a', 'b'] },
+    { caption: '图示', nodes: ['a', 'b'], sectionIndex: 3 },
+    { caption: '图示', nodes: ['a', 'b'], url: 'https://example.invalid' },
+    { caption: '<w:p/>', nodes: ['a', 'b'] },
+  ]) await assert.rejects(renderAssistantWorkbenchOutput('docx', { ...value, figures: [figure] }, __dirname));
+  const literal = await renderAssistantWorkbenchOutput('docx', { title: '逐字保留', body: '逐字保留\\n原始正文' }, __dirname);
+  assert.equal([...new AdmZip(literal).readAsText('word/document.xml').matchAll(/逐字保留/g)].length, 2);
+  app.exit(0);
+}).catch(error => { console.error(error); app.exit(1); });
+`);
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
+  execFileSync(require('electron'), [runner], { cwd: root, env, windowsHide: true, timeout: 30000 });
+});

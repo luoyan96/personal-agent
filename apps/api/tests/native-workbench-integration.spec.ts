@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { readFile, readdir, realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { crc32, deflateSync } from 'node:zlib'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import vm from 'node:vm'
 import ts from 'typescript'
@@ -63,6 +64,42 @@ function fourPagePdf() {
   })
   const xref = Buffer.byteLength(text)
   return Buffer.from(`${text}xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.join('')}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`)
+}
+
+type FixtureImage = {
+  getSize: () => { width: number; height: number }; toBitmap: () => Buffer; toPNG: () => Buffer;
+  crop: (size: { width: number; height: number }) => FixtureImage;
+}
+class FixtureWindow {
+  static fromWebContents = () => ({})
+  readonly webContents = new EventEmitter()
+  constructor(readonly options: { width: number; height: number }) {}
+  async loadURL(url: string) {
+    const html = Buffer.from(url.split(',', 2)[1]!, 'base64').toString()
+    const red = Number(/rgb\((\d+),245,250\)/u.exec(html)![1])
+    const painted = (width: number, height: number): FixtureImage => {
+      const pixels = Buffer.alloc(width * height * 4).fill(Buffer.from([250, 245, red, 255]))
+      return {
+        getSize: () => ({ width, height }), toBitmap: () => pixels,
+        crop: ({ width, height }: { width: number; height: number }) => painted(width, height),
+        toPNG: () => {
+          const scanlines = Buffer.alloc(height * (width * 4 + 1))
+          for (let y = 0; y < height; y++) pixels.copy(scanlines, y * (width * 4 + 1) + 1, y * width * 4, (y + 1) * width * 4)
+          const header = Buffer.alloc(13)
+          header.writeUInt32BE(width); header.writeUInt32BE(height, 4); header[8] = 8; header[9] = 6
+          const chunk = (type: string, bytes: Buffer) => {
+            const payload = Buffer.concat([Buffer.from(type), bytes]), length = Buffer.alloc(4), checksum = Buffer.alloc(4)
+            length.writeUInt32BE(bytes.length); checksum.writeUInt32BE(crc32(payload))
+            return Buffer.concat([length, payload, checksum])
+          }
+          return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', header),
+            chunk('IDAT', deflateSync(scanlines)), chunk('IEND', Buffer.alloc(0))])
+        },
+      }
+    }
+    this.webContents.emit('paint', null, null, painted(this.options.width, this.options.height))
+  }
+  destroy() {}
 }
 
 // Exercise actual main-process handlers without loading Electron or installing
@@ -173,7 +210,7 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
     }),
   }
   const electron = {
-    app: { getPath: () => userData, getAppPath: () => client }, BrowserWindow: { fromWebContents: () => ({}) }, ipcMain: { handle: (name: string, fn: any) => handlers.set(name, fn) },
+    app: { getPath: () => userData, getAppPath: () => client }, BrowserWindow: FixtureWindow, ipcMain: { handle: (name: string, fn: any) => handlers.set(name, fn) },
     dialog: { showOpenDialog: async () => ({ canceled: false, filePaths: picker }) }, shell: {},
     net: { request: () => request(body => {
       const { method, payload } = JSON.parse(body!), args = payload.args.request ?? payload.args._request; rpcCalls.push(method)
@@ -352,7 +389,7 @@ it.skipIf(!desktopPdfInstalled || !existsSync(officeArchive))('reads the full au
   const conversation = `chat/conversations/${f.conversation.id}`
   const sent = await f.call(conversation + '/agent-files', {
     filename: 'experiment-input.pdf', mediaType: 'application/pdf', contentBase64: fourPagePdf().toString('base64'),
-    text: '帮我根据这篇材料写一份实验报告，写好之后把 Word 文档发给我。',
+    text: '帮我根据这篇材料写一份实验报告，包含摘要、方法、结果和可复核的流程示意图。写好之后把 Word 文档发给我。',
   }, 0, delegationHeaders)
   expect(sent.statusCode, sent.body).toBe(201)
   const [{ taskId, requestId }] = (await f.call('me/workbench-jobs?edit=files-v1')).json().data
@@ -376,9 +413,24 @@ it.skipIf(!desktopPdfInstalled || !existsSync(officeArchive))('reads the full au
     excerpts: Array.from({ length: 4 }, (_, index) => ({ pageNumber: index + 1, text: `Synthetic experiment record ${index + 1}` })) })
   const title = '合成实验报告'
   const paragraphs = Array.from({ length: 5 }, (_, index) => `段落 ${index + 1}。` + '合成正文。'.repeat(360))
-  const stage = (wordDraft: unknown) => f.tools.get('acceptcat_workbench_write').execute({ wordDraft }, exec)
-  await stage({ action: 'start', title, partCount: paragraphs.length })
-  for (const [index, body] of paragraphs.entries()) await stage({ action: 'append', part: index + 1, body })
+  const stage = async (wordDraft: unknown) => {
+    await f.preStep(sessionId)
+    return f.tools.get('acceptcat_workbench_write').execute({ title, wordDraft }, exec)
+  }
+  const outline = [
+    { section: '摘要', goal: '概括实验目的。' },
+    { section: '方法与结果', heading: '实验方法', goal: '写出实验方法。' },
+    { section: '方法与结果', heading: '实验方法', goal: '补充执行条件。' },
+    { section: '方法与结果', heading: '量化结果', goal: '记录原件能够支持的结果。' },
+    { section: '流程示意', goal: '绘制基于原件的流程。', figure: true },
+  ]
+  await stage({ action: 'start', title, outline })
+  await stage({ action: 'review' })
+  for (const [index, body] of paragraphs.entries()) {
+    const item = outline[index]!
+    await stage({ action: 'append', part: index + 1, body: `## ${item.heading ?? item.section}\n\n${body}`,
+      ...(item.figure ? { figure: { caption: '合成流程', nodes: ['原件数据', '核对依据', '形成记录'] } } : {}) })
+  }
   expect(JSON.parse(await stage({ action: 'finish' }))).toEqual({ filename: title + '.docx' })
   f.events.push({ type: 'turn/start', seq: 1, data: { turn: 1 } },
     { type: 'user/message', seq: 2, data: { source: { kind: 'user-rpc', rpcId: requestId } } },
@@ -392,8 +444,11 @@ it.skipIf(!desktopPdfInstalled || !existsSync(officeArchive))('reads the full au
   const [, fileId] = completed.result.sources[0].locator.split(':')
   const download = await f.call('research-library/files/' + fileId + '/content?version=1')
   expect(download.statusCode).toBe(200)
-  const xml = new AdmZip(download.rawPayload).readAsText('word/document.xml')
-  expect([...xml.matchAll(/<w:t[^>]*>(.*?)<\/w:t>/gu)].map(([, text]) => text)).toEqual([title, ...paragraphs])
+  const docx = new AdmZip(download.rawPayload)
+  const xml = docx.readAsText('word/document.xml')
+  const text = [...xml.matchAll(/<w:t[^>]*>(.*?)<\/w:t>/gu)].map(([, paragraph]) => paragraph)
+  expect(text.slice(0, 11)).toEqual([title, '摘要', paragraphs[0], '方法与结果', '实验方法', paragraphs[1], paragraphs[2], '量化结果', paragraphs[3], '流程示意', paragraphs[4]])
+  expect(docx.getEntries().some((entry: {entryName: string}) => entry.entryName.startsWith('word/media/'))).toBe(true)
   const message = (await f.call(`${conversation}/messages/${completed.result.messageId}/details`)).json().data
   expect(message.replyTo.messageId).toBe(sent.json().data.message.id)
 }, 15000)
