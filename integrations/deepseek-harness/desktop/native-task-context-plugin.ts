@@ -37,6 +37,7 @@ export function apply(ctx, config) {
   const managedReads = new Map();
   const wordDrafts = new Map();
   const wordRecovery = new Set();
+  const savedWordOutputs = new Set();
   const call = async (operation, body) => {
     const response = await fetch(config.baseURL + '/acceptcat/' + operation, {
       method:'POST', headers:{'content-type':'application/json',authorization:'Bearer '+process.env.ACCEPTCAT_DSH_TOKEN},
@@ -82,7 +83,11 @@ export function apply(ctx, config) {
         const sessionId=exec.agent.session.id;
         const draft=document.wordDraft;
         const staged=wordDrafts.get(sessionId);
-        const save=async value=>JSON.stringify(await call('task-output',{sessionId,document:value}));
+        const save=async value=>{
+          const receipt=await call('task-output',{sessionId,document:value});
+          if(scopes.get(sessionId)==='docx')savedWordOutputs.add(sessionId);
+          return JSON.stringify(receipt);
+        };
         if(!draft){
           if(staged)throw Error('已有分段稿。请补齐分段，再用 wordDraft finish 提交。');
           return save(document);
@@ -156,9 +161,13 @@ export function apply(ctx, config) {
     wordRecovery.add(id);
     const draft=wordDrafts.get(id);
     return {kind:'retry',beforeResend:()=>{
-      const status=draft ? '已暂存的分段仍在。缺少的段号：'+draft.parts.flatMap((value,index)=>value?[]:[index+1]).join(', ')+'。' : '请先用 wordDraft start 列出短的分段计划。';
       const guidance=contexts.get(id)||'';
-      contexts.set(id,[guidance,'上次生成达到输出上限。'+status+'本次只调用一次短小的写作工具操作。将当前分段的正文控制在 1000 字以内，并于后续步骤补齐其余分段。'].filter(Boolean).join('\n\n'));
+      const missing=draft?.parts.flatMap((value,index)=>value?[]:[index+1])??[];
+      const status=savedWordOutputs.has(id) ? '成果已保存。请只给简短的交付说明。'
+        : draft&&!missing.length ? '所有分段已暂存。请用 wordDraft finish 保存。'
+        : missing.length ? '从未写完的段号 '+missing.join(', ')+' 继续。请一次只写一段，控制在 1000 字以内。'
+        : '请用 wordDraft start 列出短的分段计划。';
+      contexts.set(id,[guidance,'上次生成达到输出上限。'+status].filter(Boolean).join('\n\n'));
     }};
   });
   ctx.on('agent/pre-step', async ({agent}, next) => {
@@ -187,6 +196,7 @@ export function apply(ctx, config) {
         contexts.delete(session.id);
         wordDrafts.delete(session.id);
         wordRecovery.delete(session.id);
+        savedWordOutputs.delete(session.id);
       }
       return;
     }
@@ -198,7 +208,7 @@ export function apply(ctx, config) {
     feedback.set(session.id,pending);
     void pending.finally(()=>{if(feedback.get(session.id)===pending)feedback.delete(session.id);});
   });
-  ctx.effect(()=>()=>{contexts.clear();scopes.clear();managedReads.clear();wordDrafts.clear();wordRecovery.clear();});
+  ctx.effect(()=>()=>{contexts.clear();scopes.clear();managedReads.clear();wordDrafts.clear();wordRecovery.clear();savedWordOutputs.clear();});
 }
 `;
 
