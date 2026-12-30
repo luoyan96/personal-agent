@@ -323,7 +323,7 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     const outline = [
       { section: 'Summary', goal: 'State the verified outcome.' },
       { section: 'Evidence', heading: 'Measurement', goal: 'Explain the method.', figureCount: 3 },
-      { section: '2. Evidence', heading: '2.2 Measurement', goal: 'Record the numerical result.' },
+      { section: '2. Evidence', heading: '2.2 Measurement', goal: 'Record the numerical result and refer to Figures 1 and 2 in the source.', figureCount: 2 },
       { section: 'Flow', goal: '绘制两示意，使用已支持的步骤。' },
       { section: 'Missing evidence', goal: 'Mark the unavailable reference.', figure: true },
     ];
@@ -333,6 +333,7 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     await advancePdf();
     assert.match(taskContext.text({ scope: pdf }), /核对完整目录.*Summary.*Evidence.*Flow.*Missing evidence/);
     assert.match(taskContext.text({ scope: pdf }), /Flow（图示 2 张）/);
+    assert.doesNotMatch(taskContext.text({ scope: pdf }), /2\.2 Measurement（图示/);
     assert.doesNotMatch(taskContext.text({ scope: pdf }), /用准确单位/);
     await assert.rejects(writePdfWord({ wordDraft: { action: 'append', part: 1, body: 'Before review' } }), /核对完整目录/);
     const review = [
@@ -359,28 +360,33 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     const surprise = { caption: 'Figure 1: Overview', nodes: ['Start', 'Observe'] };
     await append(1, '## Summary:\n\nVerified result.', { figure: surprise });
     await advancePdf();
-    const measurements = ['Intake', 'Trial', 'Record'].map(caption => ({ caption, nodes: ['Start', 'Observe'] }));
+    const measurements = ['Intake', 'Trial', 'Record'].map(caption => ({ caption, nodes: ['Start', caption === 'Intake' ? 'Observe' : caption] }));
     await append(2, '**Measurement**\nRun each trial three times.', { figures: measurements });
     await advancePdf();
     await append(3, '## 2.2 Measurement\nThe measured duration was 7 ms on page 3.');
     await advancePdf();
     await assert.rejects(append(3, 'Previous part.'), /请仅提交当前段.*第 4 段/);
-    await assert.rejects(append(4, 'Workflow supported by page 2.'), /第 4 段.*2 张图/);
     await assert.rejects(append(4, 'Workflow supported by page 2.', { figures: [{ caption: 'Flow', nodes: ['Input', 'https://example.invalid/extra'] }, { caption: 'Second', gap: 'Unavailable' }] }), /逐张使用不同的图注/);
     const figure = { caption: 'Synthesized workflow', nodes: ['Input', 'Measure', 'Record'] };
     const second = { caption: 'Second workflow', nodes: ['Receive', 'Process'] };
-    await append(4, 'Workflow supported by page 2.', { figures: [figure, second] });
+    const completeBody = 'Workflow supported by page 2. '.repeat(68).slice(0, 2012).trimEnd();
+    assert.match(await append(4, completeBody, { figures: [figure] }), /第 4 段.*正文已暂存.*还缺 1 张/);
     await advancePdf();
-    await assert.rejects(append(5, '详见下图。', { figureGap: 'Source contains no readable image.' }), /本段目前没有插图/);
+    assert.match(taskContext.text({ scope: pdf }), /只调用一次 wordDraft append.*不传 body/);
+    assert.match(await append(4, 'Short diagram caption.', { figures: [{ ...figure, caption: 'Copy of first figure' }] }), /还缺 1 张/);
+    await advancePdf();
+    await append(4, undefined, { figures: [second] });
+    await advancePdf();
+    await assert.rejects(append(5, '详见下图。', { figureGap: 'Source contains no readable image.' }), /指向插图的一句说明不算正文/);
     await append(5, 'Reference requires verification.', { figureGap: 'Source contains no readable image.' });
     await advancePdf();
     await writePdfWord({ title, sections: [], wordDraft: { action: 'finish', title, body: '' } });
     assert.deepEqual(requests.at(-1).body.document, { title, sections: [
       { group: 'Summary', title: 'Summary', body: 'Verified result.' },
       { group: 'Evidence', title: 'Measurement', body: 'Run each trial three times.\nThe measured duration was 7 ms on page 3.' },
-      { group: 'Flow', title: 'Flow', body: 'Workflow supported by page 2.' },
+      { group: 'Flow', title: 'Flow', body: completeBody },
       { group: 'Missing evidence', title: 'Missing evidence', body: 'Reference requires verification.\n图示待补：Source contains no readable image.' },
-    ], figures: [{ ...surprise, caption: 'Overview', sectionIndex: 1 }, ...measurements.map(item => ({ ...item, sectionIndex: 2 })),
+    ], figures: [{ ...surprise, sectionIndex: 1 }, ...measurements.map(item => ({ ...item, sectionIndex: 2 })),
       { ...figure, sectionIndex: 3 }, { ...second, sectionIndex: 3 }] });
     assert.ok(guard({ agent: pdf, name: 'exec_command' }));
   } finally { cleanup.forEach(dispose => dispose?.()); }

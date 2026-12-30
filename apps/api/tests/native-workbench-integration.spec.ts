@@ -449,10 +449,10 @@ it.skipIf(!desktopPdfInstalled || !existsSync(officeArchive))('reads the full au
     const item = outline[index]!
     await stage({ action: 'append', part: index + 1, body: `## ${item.heading ?? item.section}\n\n${body}`,
       ...(index===outline.length-1 ? { figures: [
-        { caption: '合成流程', nodes: ['原件数据', '核对依据', '形成记录'] },
-        { caption: '复核流程', nodes: ['读取记录', '检查原件'] },
+        { caption: '图7　合成流程', nodes: ['原件数据', '核对依据', '形成记录'] },
       ] } : {}) })
   }
+  await stage({ action: 'append', part: outline.length, figures: [{ caption: '图9　复核流程', nodes: ['读取记录', '检查原件'] }] })
   expect(JSON.parse(await stage({ action: 'finish' }))).toEqual({ filename: title + '.docx' })
   f.events.push({ type: 'turn/start', seq: 1, data: { turn: 1 } },
     { type: 'user/message', seq: 2, data: { source: { kind: 'user-rpc', rpcId: requestId } } },
@@ -472,13 +472,13 @@ it.skipIf(!desktopPdfInstalled || !existsSync(officeArchive))('reads the full au
   expect(text.slice(0, 11)).toEqual([title, '摘要', paragraphs[0], '方法与结果', '实验方法', paragraphs[1], paragraphs[2], '量化结果', paragraphs[3], '流程示意', paragraphs[4]])
   expect(docx.getEntries().filter((entry: {entryName: string}) => entry.entryName.startsWith('word/media/') && !entry.entryName.endsWith('/'))).toHaveLength(2)
   const relationships = docx.readAsText('word/_rels/document.xml.rels')
-  for (const [index, caption, height] of [[1, '合成流程', 250], [2, '复核流程', 166]] as const) {
+  for (const [index, caption, height] of [[1, '图7　合成流程', 250], [2, '图9　复核流程', 166]] as const) {
     const png = docx.readFile(`word/media/assistant-figure-${index}.png`)
     expect(png.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a')
     expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([880, height])
     expect(relationships).toContain(`Target="media/assistant-figure-${index}.png"`)
     expect(xml.indexOf(`r:embed="rIdAssistantFigure${index}"`)).toBeGreaterThan(xml.indexOf('流程示意'))
-    expect(xml).toContain(`图${index}　${caption}（工作台生成的结构示意）`)
+    expect(xml).toContain(`${caption}（工作台生成的结构示意）`)
   }
   const message = (await f.call(`${conversation}/messages/${completed.result.messageId}/details`)).json().data
   expect(message.replyTo.messageId).toBe(sent.json().data.message.id)
