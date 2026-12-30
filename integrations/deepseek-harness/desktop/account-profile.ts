@@ -11,11 +11,12 @@ const deepSeekModels = [
   { id: 'deepseek-flash', name: 'DeepSeek Flash' },
   { id: 'deepseek-v4-pro', name: 'DeepSeek Pro' },
 ];
+export const isNativeDeepSeekModel = (model: unknown) => deepSeekModels.some(({ id }) => id === model);
 
 /** Official --patch overlay; the user's profile and installed plugin list remain owned by DSH. */
 export async function prepareAccountProfile(home: string, gateway: { baseURL: string; protocol: string; provider?: string; model: string; maxTokens: number }, avatar?: string) {
   // Use the documented DeepSeek context window only for the standard provider and IDs.
-  const knownDeepSeek = gateway.provider === 'deepseek' && deepSeekModels.some(({ id }) => id === gateway.model);
+  const knownDeepSeek = gateway.provider === 'deepseek' && isNativeDeepSeekModel(gateway.model);
   const contextWindow = knownDeepSeek ? 1048576 : 65536;
   const nativeDeepSeek = knownDeepSeek && gateway.protocol === 'anthropic-messages';
   const file = path.join(home, 'acceptcat-managed.patch.json');

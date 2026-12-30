@@ -1,4 +1,5 @@
 import { localDeviceId } from './device-identity';
+import { isNativeDeepSeekModel } from './account-profile';
 import { packAssistantWorkbenchContext, packWorkContext, validateHandoff, type WorkInputs, type ContextReceipt, type Handoff, type HandoffInput } from './work-memory';
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
@@ -156,6 +157,7 @@ export type DshTaskState = {
   binding: TaskBinding;
   assistantDocumentComposer?: true;
   phase: "ready" | "running" | "finished" | "interrupted" | "failed";
+  failureReason?: "output_limit";
   events: DshTaskEvent[];
   hasMore: boolean;
   needsApproval: boolean;
@@ -534,6 +536,21 @@ export class DshTaskWorkspace {
     await this.valid();
     return { phase: "finished" as const, binding, events: events.filter(event => event.seq > input.seq && event.seq < end.seq) };
   }
+  async configureAssistantWordMode(binding: TaskBinding, defaultModel: string) {
+    if (!binding.assistantManaged || !binding.sessionId.startsWith('acceptcat-job-') ||
+        binding.sessionId.startsWith('acceptcat-job-html-')) throw Error('当前工作台会话没有受管 Word 授权。');
+    const projection = await this.rpc('session/projections', { sessionId: binding.sessionId });
+    if (projection?.kind !== 'sequenced') throw Error('工作台无法核对本轮模型。');
+    const selection = projection.values.modelSelection;
+    const route = selection?.next ?? selection?.lastUsed ?? { provider: 'deepseek-official', model: defaultModel };
+    if (route.provider !== 'deepseek-official' || !isNativeDeepSeekModel(route.model) || route.reasoningEffort === 'off') return;
+    const { selected } = await this.rpc('session/selectModel', {
+      sessionId: binding.sessionId, provider: route.provider, model: route.model, reasoningEffort: 'off',
+    });
+    if (selected?.provider !== route.provider || selected?.model !== route.model || selected.reasoningEffort !== 'off')
+      throw Error('工作台未能应用本轮分段写作模式。');
+    await this.valid();
+  }
   async exclusive<T>(
     target: TaskTarget,
     operation: () => Promise<T>
@@ -769,6 +786,7 @@ export class DshTaskWorkspace {
     return {
       binding: b,
       phase,
+      ...(phase === "failed" && reason === "max-tokens" ? { failureReason: "output_limit" as const } : {}),
       events: visible,
       hasMore: page.hasMore,
       needsApproval: running && state.pendingInput.includes("approval"),

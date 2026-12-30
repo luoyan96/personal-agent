@@ -456,6 +456,12 @@ test("official turn reasons, pending approvals and hidden injected context are p
   assert.equal(state.needsApproval, false);
   events.at(-1).data.reason.kind = "aborted";
   assert.equal((await s.status(context)).phase, "interrupted");
+  events.at(-1).data.reason.kind = "max-tokens";
+  const limited = await s.status(context);
+  assert.equal(limited.phase, "failed");
+  assert.equal(limited.failureReason, "output_limit");
+  events.at(-1).data.reason.kind = "error";
+  assert.equal((await s.status(context)).failureReason, undefined);
 });
 
 const {packWorkContext}=module.exports;

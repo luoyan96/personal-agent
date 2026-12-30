@@ -230,6 +230,7 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     requests.push({ url, body });
     return { ok: true, json: async () => url.endsWith('task-context')
       ? { workbenchFormat: body.sessionId.startsWith('acceptcat-job-html-') ? 'html' : 'docx',
+        ...(body.sessionId==='acceptcat-job-pdf-fixture'?{stagedWord:true,content:'Synthetic scoped guidance'}:{}),
         ...(body.sessionId==='acceptcat-job-fixture'?{content:'{"learnedGuidance":[{"title":"Synthetic writing conventions"}]}'}:{}) }
       : url.endsWith('task-sources') ? {files:[],learnedGuidance:[{title:'Synthetic writing conventions'}]} : {} };
   };
@@ -298,6 +299,25 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     events.get('session/event')(agent.session,{type:'turn/end'});
     assert.equal(taskContext.text({scope:agent}),'');
     await assert.rejects(writeDraft({ action: 'finish' }), /仅用于 Word/);
+
+    const pdf = { session: { id: 'acceptcat-job-pdf-fixture' }, ctx: { tools: scopedTools } };
+    const writePdfWord = value => registered.get('acceptcat_workbench_write').execute(value, { agent: pdf, signal });
+    await events.get('agent/pre-step')({ agent: pdf }, async () => {});
+    assert.match(taskContext.text({ scope: pdf }), /只调用 acceptcat_workbench_sources/);
+    await assert.rejects(writePdfWord({ wordDraft: { action: 'start', title: 'Synthetic', partCount: 2 } }), /先用 acceptcat_workbench_sources/);
+    const original = { sections: [{ text: 'Use exec_command' }], contexts: ['scoped trusted state'], variables: {} };
+    const assembled = await events.get('system-prompt/assemble')(original, { scope: pdf }, async () => original);
+    assert.equal(assembled.contexts, original.contexts);
+    assert.match(assembled.sections[0].text, /只使用当前原生工具/);
+    assert.doesNotMatch(assembled.sections[0].text, /exec_command/);
+    assert.equal(await events.get('system-prompt/assemble')(original, { scope: html }, async () => original), original);
+    await registered.get('acceptcat_workbench_sources').execute({}, { agent: pdf, signal });
+    await events.get('agent/pre-step')({ agent: pdf }, async () => {});
+    assert.match(taskContext.text({ scope: pdf }), /建立短计划|短标题和所需段数/);
+    await assert.rejects(writePdfWord({ title: 'Synthetic', body: 'One-shot PDF output' }), /先用 wordDraft start/);
+    await writePdfWord({ wordDraft: { action: 'start', title: 'Synthetic', partCount: 2 } });
+    await assert.rejects(writePdfWord({ wordDraft: { action: 'append', part: 2, body: 'Future' } }), /写入第 1 段/);
+    assert.ok(guard({ agent: pdf, name: 'exec_command' }));
   } finally { cleanup.forEach(dispose => dispose?.()); }
 });
 

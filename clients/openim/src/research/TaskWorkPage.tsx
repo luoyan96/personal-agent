@@ -41,7 +41,7 @@ import { TaskWorkbenchExecution } from "./TaskWorkbenchExecution";
 import { SharedPersonalTaskPlan } from "./SharedPersonalTaskPlan";
 import { taskWorkbenchReturn } from "./task-workbench-route";
 import { taskFilePreviewLimit } from "./task-file-preview";
-import { taskStatusFailure, taskStatusRouteMatches } from "./task-status-read";
+import { taskRunFailureNotice, taskStatusFailure, taskStatusRouteMatches } from "./task-status-read";
 import { taskDate } from "./TaskWeekSchedule";
 import { TaskExecutionRecords } from "./TaskExecutionRecords";
 import { TaskProgressTimeline } from "./TaskProgressTimeline";
@@ -1118,7 +1118,7 @@ export function TaskWorkPage({
           )}
         </div>
         {!completed && Boolean(connectionError || state) && (
-          <span role="status">{connectionError ? "本机进度待核对" : state?.needsApproval ? "等待工具确认" : phases[state!.phase]}</span>
+          <span role="status">{connectionError ? "本机进度待核对" : state?.needsApproval ? "等待工具确认" : taskRunFailureNotice(state)?.title || phases[state!.phase]}</span>
         )}
         {kind === "research" && actions.includes("submit") && bridge?.taskStageDelivery && (
           <Button type="primary" disabled={busy} onClick={() => {
@@ -1166,7 +1166,7 @@ export function TaskWorkPage({
           <Button onClick={() => setShowTaskDetails(false)}>查看修改意见</Button>
         </div>
       )}
-      {!completed && !awaitingReview && <TaskExecutionStatus target={target} />}
+      {!completed && !awaitingReview && <TaskExecutionStatus target={target} failure={taskRunFailureNotice(state)} />}
       {!state && ((canStart && !canWork) || canClaim || canActivate) && (
         <div className="task-work-start" role="status">
           <Button

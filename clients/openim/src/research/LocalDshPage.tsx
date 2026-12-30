@@ -5,7 +5,7 @@ import { Link, useLocation, useNavigate, useSearchParams } from "react-router-do
 import { ExportOutlined } from "@ant-design/icons";
 import { TaskRevisionWorkbench, type WorkbenchRevision } from "./TaskRevisionWorkbench";
 import { FreeWorkspaceTransfer } from "./FreeWorkspaceTransfer";
-import { taskStatusFailure, taskStatusRouteMatches } from "./task-status-read";
+import { taskRunFailureNotice, taskStatusFailure, taskStatusRouteMatches } from "./task-status-read";
 import { taskDeliveryRoute, taskWorkbenchReturn } from "./task-workbench-route";
 import {
   workbenchTaskPath,
@@ -293,6 +293,12 @@ export function LocalDshPage() {
           const existing = await bridge.taskOpen(target, false);
           if (!(await verifyService())) return;
           if (!existing) throw Error("这台电脑还没有这次执行的会话。");
+          if (taskRunFailureNotice(existing)) {
+            setBrief({ ...details, scope: routeScope });
+            setWorkspace(existing);
+            setConnectedScope(routeScope);
+            return;
+          }
           navigate("/dsh", { replace: true });
           return;
         }
@@ -685,7 +691,7 @@ export function LocalDshPage() {
             </strong>
             <span>
               {busy ? "正在接入任务背景…" : attachedWorkspace?.needsApproval
-                ? "等待工具确认" : attachedWorkspace ? taskExecutionLabels[attachedWorkspace.phase]
+                ? "等待工具确认" : attachedWorkspace ? taskRunFailureNotice(attachedWorkspace)?.title || taskExecutionLabels[attachedWorkspace.phase]
                 : "任务背景尚未接上"}
             </span>
           </div>
