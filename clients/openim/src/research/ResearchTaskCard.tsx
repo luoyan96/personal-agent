@@ -9,6 +9,7 @@ import { legacyTaskInvitation, taskStatusLabel } from "./task-notice";
 import { usePersonalOperation } from "./usePersonalOperation";
 import { workbenchTaskPath } from "./workbench-links";
 import { NativeWorkbenchTaskButton } from "./NativeWorkbenchTaskButton";
+import { useProjectInsights } from "./AssistantProgressSettings";
 import type { WorkbenchMessageSource } from "./native-workbench-handoff";
 
 type ChatResource = ChatMessage["resources"][number];
@@ -103,6 +104,7 @@ function useTaskFacts(resource: ChatResource): {
 
 function TaskCardBody({ resource, source }: { resource: ChatResource; source?: WorkbenchMessageSource }) {
   const navigate = useNavigate();
+  const projectInsights = useProjectInsights();
   const { facts, failed, reload } = useTaskFacts(resource);
   const known = facts && facts.kind !== "unknown" ? facts : undefined;
   const unreadable = facts?.kind === "unknown";
@@ -126,7 +128,8 @@ function TaskCardBody({ resource, source }: { resource: ChatResource; source?: W
         <Button size="small" onClick={open}>
           {known ? "打开任务" : "重新读取"}
         </Button>
-        {known && <NativeWorkbenchTaskButton target={{ taskId: resource.ref.id, kind: known.kind }} source={source} />}
+        {known && (!projectInsights || source) &&
+          <NativeWorkbenchTaskButton target={{ taskId: resource.ref.id, kind: known.kind }} source={source} />}
       </div>
     </div>
   );
@@ -170,6 +173,7 @@ export function ResearchTaskCard({
  */
 export function LegacyTaskInviteCard({ text }: { text: string }) {
   const navigate = useNavigate();
+  const projectInsights = useProjectInsights();
   const operation = usePersonalOperation(true, `legacy-task-card:${text}`);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState("");
@@ -193,7 +197,7 @@ export function LegacyTaskInviteCard({ text }: { text: string }) {
       const seen = new Set<string>();
       do {
         const page = await researchApi("workbench", {
-          query: { category: "all", limit: 100, cursor },
+          query: { category: "all", limit: 100, cursor, ...(projectInsights ? { taskHome: "v1" } : {}) },
         });
         if (!isCurrent()) return;
         for (const task of page.data) {
@@ -212,7 +216,7 @@ export function LegacyTaskInviteCard({ text }: { text: string }) {
         if (cursor) seen.add(cursor);
       } while (cursor);
       const unique = [...new Map(found.map((task) => [task.id, task])).values()];
-      if (unique.length === 1)
+      if (unique.length === 1 && !projectInsights)
         navigate(workbenchTaskPath(unique[0].id, unique[0].kind));
       else if (unique.length) setMatches(unique);
       else setFailure("这条历史邀请的任务已结束或当前账号没有访问权限。");
@@ -228,18 +232,18 @@ export function LegacyTaskInviteCard({ text }: { text: string }) {
   return (
     <div className="mt-2 space-y-3 rounded-xl border border-slate-200 bg-white p-4">
       <p className="text-xs text-slate-500">{text.split("邀请你承接任务")[0]}发来的任务</p>
-      <p className="text-base font-medium">{legacyTaskInvitation(text)}</p>
+      <p className="text-base font-medium">{projectInsights ? text : legacyTaskInvitation(text)}</p>
       <Button type="primary" loading={busy} onClick={() => void open()}>
-        打开任务
+        {projectInsights ? "查找历史任务" : "打开任务"}
       </Button>
       {failure && (
         <p role="alert" className="text-sm text-amber-700">
           {failure}
         </p>
       )}
-      {matches.length > 1 && (
+      {matches.length > 0 && (
         <div>
-          <p>有几项同名任务，请选择</p>
+          <p>{matches.length > 1 ? "有几项同名任务，请选择" : "按标题找到以下任务，请核对"}</p>
           {matches.map((task) => (
             <Button
               key={task.id}

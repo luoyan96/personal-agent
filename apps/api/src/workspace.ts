@@ -25,7 +25,9 @@ import {revokeTaskWorkExecutions} from './work-execution-revocation.js'
 import {changeProgress,createProgress,personalProgressCommands,readProgress} from './task-progress.js'
 
 export type StoredWork={title:string;goal:string;contactIds:string[];agentContactId:string|null;sourceConversationId:string|null;sourceMessageId:string|null;messageId:string|null;turnId:string|null;resultMessageId:string|null;acceptedMessageId:string|null;personalTodo?:true;personalWorkspace?:true;expandedTeamTaskId?:string;privateCollectionIds?:string[];dueDate?:string|null;timeWindow?:PersonalWorkTask['timeWindow'];firstExecution?:PersonalWorkTask['firstExecution'];assistantExecutionPending?:true;notes?:string;planItems?:PersonalWorkTask['planItems'];references?:PersonalWorkTask['references'];resultSources?:{messageId:string;sources:NonNullable<PersonalWorkTask['result']>['sources']};resultReview?:{messageId:string;comment:string;decision?:'accept'|'request_changes'};workspaceSetup?:AssistantWorkspaceSetup}
+  & { deliveryId?: string; contents?: Record<string,TaskContent> }
 type ResultSources=NonNullable<PersonalWorkTask['result']>['sources']
+type TaskContent={kind:'deliverable';text:string;sources:ResultSources}|{kind:'review';text:string}
 const decode=(value:unknown)=>JSON.parse(String(value))
 const workbenchMediaTypes:Record<WorkbenchArtifactFormat|'html',string[]>={
  pptx:['application/vnd.openxmlformats-officedocument.presentationml.presentation'],
@@ -52,7 +54,7 @@ function viewerStatus(s:ChatService,row:Record<string,SQLOutputValue>){
  if(!own||!socialContactAllowed(s,String(row.owner_id),s.human().id))fail('NOT_FOUND')
  if(row.conversation_id&&own.status==='accepted'){
   const member=s.db.prepare('SELECT status FROM chat_members WHERE conversation_id=? AND contact_id=?').get(String(row.conversation_id),s.human().id)
-  if(!member||['revoked','declined'].includes(String(member.status)))fail('NOT_FOUND')
+  if(member&&['revoked','declined'].includes(String(member.status)))fail('NOT_FOUND')
  }
  return String(own.status)
 }
@@ -76,6 +78,20 @@ export function recordSocialWorkTurn(s:ChatService,taskId:string,messageId:strin
 }
 function save(s:ChatService,row:Record<string,SQLOutputValue>,doc:StoredWork,bump=true){
  s.db.prepare('UPDATE personal_work_tasks SET document=?,status=?,conversation_id=?,version=version+?,updated_at=? WHERE id=?').run(JSON.stringify(doc),row.status!,row.conversation_id??null,bump?1:0,instant(),row.id!)
+}
+function addTaskContent(doc:StoredWork,content:TaskContent){
+ const id=randomUUID()
+ const journal=doc.contents??={}
+ journal[id]=content
+ return id
+}
+export function personalWorkContent(s:ChatService,id:string,contentId:string){
+ const row=workRow(s,id)
+ if(!['owner','accepted'].includes(viewerStatus(s,row)))fail('NOT_FOUND')
+ const doc=decode(row.document) as StoredWork
+ const item=doc.contents?.[contentId]
+ if(!item)fail('NOT_FOUND')
+ return {id:contentId,kind:item.kind,text:item.text}
 }
 function latestTurn(s:ChatService,doc:StoredWork){
  const message=doc.messageId?s.db.prepare('SELECT document FROM chat_messages WHERE id=?').get(doc.messageId):null
@@ -109,16 +125,29 @@ export function personalWork(s:ChatService,id:string):PersonalWorkTask{
   }catch{return []}
  })
  const turn=full?latestTurn(s,doc):null
+ let visibleConversationId:string|null=null,legacyAgentConversation=false
+ if(full&&row.conversation_id){try{
+  const existing=s.conversation(String(row.conversation_id),false)
+  visibleConversationId=existing.id;legacyAgentConversation=existing.kind!=='group'
+ }catch{/* Task participation does not authorize the conversation. */}}
  const delegatedBlocked=!!(turn?.outputMessageId&&s.db.prepare("SELECT 1 FROM chat_turns WHERE id=? AND json_extract(request_json,'$.delegatedBlockMessageId')=?").get(turn.id,turn.outputMessageId))
  let result:PersonalWorkTask['result']=null
+ let ownerOnlyResult=false
  // Older feedback records cleared result/turn pointers after returning a result.
  // Recover only that detached review; any new message, run or submission wins.
  const returnedId=!doc.resultMessageId&&!doc.messageId&&!doc.turnId&&!doc.acceptedMessageId&&doc.resultReview&&!doc.resultReview.decision?doc.resultReview.messageId:null
  const resultId=doc.resultMessageId??(delegatedBlocked?null:turn?.outputMessageId)??returnedId
- if(full&&resultId){try{
+ const delivery=doc.deliveryId?doc.contents?.[doc.deliveryId]:undefined
+ if(full&&doc.deliveryId&&delivery?.kind==='deliverable'){
+  const review=doc.resultReview?.messageId===doc.deliveryId?doc.resultReview:undefined
+  result={messageId:null,deliverableId:doc.deliveryId,summary:delivery.text,accepted:review?.decision==='accept',changesRequested:review?.decision==='request_changes',sources:delivery.sources,reviewComment:review?.comment??null}
+ }else if(full&&resultId){try{
   const message=s.projectedMessage(resultId),projectText=viewer==='owner'?assistantProjectResultText(s,id,resultId):undefined
   const summary=projectText===undefined?message.text:projectText
-  if(message.conversationId===row.conversation_id&&summary)result={messageId:message.id,deliverableId:null,summary,accepted:doc.acceptedMessageId===message.id,changesRequested:doc.resultReview?.messageId===message.id&&(doc.resultReview.decision==='request_changes'||returnedId===message.id),sources:doc.resultSources?.messageId===message.id?doc.resultSources.sources:[],reviewComment:doc.resultReview?.messageId===message.id?doc.resultReview.comment:null}
+  const privateTaskOutput=viewer==='owner'&&message.origin==='model'&&(turn?.outputMessageId===message.id||doc.resultMessageId===message.id)&&
+   !!s.db.prepare("SELECT 1 FROM chat_conversations WHERE id=? AND scope_key LIKE ?").get(message.conversationId,`assistant-project-execution:personal-work:${id}:%`)
+  ownerOnlyResult=privateTaskOutput
+  if((message.conversationId===visibleConversationId||privateTaskOutput)&&summary)result={messageId:message.id,deliverableId:null,summary,accepted:doc.acceptedMessageId===message.id,changesRequested:doc.resultReview?.messageId===message.id&&(doc.resultReview.decision==='request_changes'||returnedId===message.id),sources:doc.resultSources?.messageId===message.id?doc.resultSources.sources:[],reviewComment:doc.resultReview?.messageId===message.id?doc.resultReview.comment:null}
  }catch{/* revoke never discloses a cached result */}}
  const project=s.db.prepare('SELECT id,status,updated_at FROM assistant_projects WHERE work_task_id=? AND owner_id=?').get(id,row.owner_id!)
  const workbenchJob=viewer==='owner'?(doc.workspaceSetup?.automaticEdit?automaticEditJob(s,id):project?assistantWorkbenchJob(s,id):undefined):undefined
@@ -142,11 +171,12 @@ export function personalWork(s:ChatService,id:string):PersonalWorkTask{
   if(viewer==='invited')actions.push('accept','decline')
   if(full){
    if(doc.workspaceSetup?canDeliverAssistantWorkspace(s,row)&&(!doc.workspaceSetup.automaticEdit||workbenchJob?.status==='blocked'||result?.changesRequested):!workbenchJob||['pending_device','blocked'].includes(workbenchJob.status)&&workbenchJob.failure!=='authority_changed')actions.push('submit')
-   if(status!=='running'&&!project&&!doc.workspaceSetup)actions.push('run')
+   if(status!=='running'&&!project&&!doc.workspaceSetup&&(legacyAgentConversation||viewer==='owner'&&members.some(member=>member.kind==='agent'&&member.status==='accepted')))actions.push('run')
    if(viewer==='owner'){
-    if(row.conversation_id&&isSocialGroup(s,String(row.conversation_id)))actions.push('invite')
+    if(!project&&!doc.workspaceSetup&&(!row.conversation_id||isSocialGroup(s,String(row.conversation_id))))actions.push('invite')
     actions.push('cancel')
-    if(result&&!result.changesRequested&&(!workbenchJob||status==='awaiting_review'))actions.push('review')
+    if(result&&!result.changesRequested&&(!workbenchJob||status==='awaiting_review')&&
+      (!ownerOnlyResult||!members.some(member=>member.kind==='human'&&member.contactId!==s.human().id&&['invited','accepted'].includes(member.status))))actions.push('review')
    }
   }
  }
@@ -155,7 +185,7 @@ export function personalWork(s:ChatService,id:string):PersonalWorkTask{
   personalWorkspace:doc.personalWorkspace,expandedTeamTaskId:doc.expandedTeamTaskId,
   ...(s.c.taskExecutionV1&&doc.timeWindow?{timeWindow:doc.timeWindow}:{}),
   ...(s.c.taskExecutionV1&&!doc.expandedTeamTaskId&&doc.firstExecution?{firstExecution:doc.firstExecution}:{}),
- }:{}),fileDeliverySupported:!doc.personalTodo,...(workbenchJob?{workbenchJob}:{}),conversationId:full?row.conversation_id:null,sourceConversationId:viewer==='owner'?doc.sourceConversationId:null,sourceMessageId:viewer==='owner'?doc.sourceMessageId:null,agentContactId:full?doc.agentContactId:null,turnId:full?turn?.id??null:null,result,version:row.version,createdAt:row.created_at,updatedAt:[String(row.updated_at),turn?.updatedAt??'',project?String(project.updated_at):''].sort().at(-1)!,allowedActions:actions})
+ }:{}),fileDeliverySupported:!doc.personalTodo,...(workbenchJob?{workbenchJob}:{}),conversationId:visibleConversationId,sourceConversationId:viewer==='owner'?doc.sourceConversationId:null,sourceMessageId:viewer==='owner'?doc.sourceMessageId:null,agentContactId:full?doc.agentContactId:null,turnId:visibleConversationId||viewer==='owner'?turn?.id??null:null,result,version:row.version,createdAt:row.created_at,updatedAt:[String(row.updated_at),turn?.updatedAt??'',project?String(project.updated_at):''].sort().at(-1)!,allowedActions:actions})
 }
 function todoDetail(s:ChatService,id:string):PersonalWorkTask {
  const task=personalWork(s,id)
@@ -173,6 +203,11 @@ export function recordPersonalTaskActivation(s:ChatService,taskId:string,detail=
 function validateContacts(s:ChatService,ids:string[]){
  if(new Set(ids).size!==ids.length)fail('VALIDATION_ERROR')
  for(const id of ids){const c=s.contact(id);if(c.identity.kind==='public_agent'||!socialContactAllowed(s,s.c.actor.id,id))fail('FORBIDDEN')}
+}
+function taskInvitationContact(s:ChatService,id:string){
+ const contact=s.contact(id)
+ if(contact.identity.kind!=='human'&&(contact.identity.kind!=='personal_agent'||contact.identity.ownerMemberId!==s.c.actor.id||contact.agentRuntime))fail('FORBIDDEN')
+ return contact
 }
 export function createWork(s:ChatService,body:RequestFor<'createPersonalWorkTask'>['body'],source?:{turnId:string;conversationId:string;messageId:string;personalTodo?:true}|{personalTodo:true;turnId?:never;conversationId?:never;messageId?:never},workspace?:RequestFor<'createPersonalTodo'>['body']['workspace']){
  validateContacts(s,body.contactIds)
@@ -428,7 +463,11 @@ export function workspaceHandle(s:ChatService,name:string,req:ChatRequest):unkno
   if(quadrant)initializePersonalPriority(s,task.id,quadrant)
   return {data:todoDetail(s,task.id)}
  }
- if(name==='createPersonalWorkTask')return {data:createWork(s,req.body as RequestFor<'createPersonalWorkTask'>['body'])}
+ if(name==='createPersonalWorkTask'){
+  const proposal=req.body as RequestFor<'createPersonalWorkTask'>['body']
+  for(const contactId of proposal.contactIds)taskInvitationContact(s,contactId)
+  return {data:createWork(s,proposal)}
+ }
  if(name==='expandPersonalTodo')return {data:expandPersonalTodo(s,id,req.body as RequestFor<'expandPersonalTodo'>['body'])}
  if(name==='completePersonalTodo'){completePersonalTodo(s,id,Number(body.expectedVersion));return {data:todoDetail(s,id)}}
  if(name==='reopenPersonalTodo'){reopenPersonalTodo(s,id,Number(body.expectedVersion));return {data:todoDetail(s,id)}}
@@ -447,6 +486,7 @@ export function workspaceHandle(s:ChatService,name:string,req:ChatRequest):unkno
   return {data:todoDetail(s,id)}
  }
  if(name==='socialConversation'){if(!row.conversation_id)fail('NOT_FOUND');return {data:s.conversation(String(row.conversation_id))}}
+ if(name==='personalWorkContent')return {data:personalWorkContent(s,id,(req.params as RequestFor<'personalWorkContent'>['params']).contentId)}
  if((personalProgressCommands as readonly string[]).includes(name)){
   if(viewer!=='owner'||!doc.personalTodo)fail('FORBIDDEN')
   if(row.status!=='active')fail('INVALID_STATE')
@@ -479,58 +519,83 @@ export function workspaceHandle(s:ChatService,name:string,req:ChatRequest):unkno
  if(chainNames.includes(name))chainBefore=personalWork(s,id).status
  if(name==='activatePersonalWorkTask'){
   if(row.status!=='proposed')fail('INVALID_STATE');validateContacts(s,doc.contactIds)
-  const people=doc.contactIds.filter(contactId=>s.contact(contactId).identity.kind==='human')
-  const group=people.length?s.newConversation('group',doc.title,people,null,[],id):
-    (doc.agentContactId||doc.contactIds.some(contactId=>s.contact(contactId).identity.kind==='personal_agent')?s.handle('createDirectConversation',{params:{},query:{},headers:{},body:{contactId:doc.agentContactId??doc.contactIds.find(contactId=>s.contact(contactId).identity.kind==='personal_agent')}}) as {data:Conversation}: {data:(s.handle('personalConversation',{params:{},query:{},headers:{},body:{}}) as {data:{conversation:Conversation}}).data.conversation}).data
-  row.status='active';row.conversation_id=group.id;save(s,row,doc)
-  // Private task activation never creates an assistant-only group. Existing
-  // task commitments are not converted into group assistant membership.
+  row.status='active';save(s,row,doc)
   for(const contactId of doc.contactIds){const c=s.contact(contactId);if(c.identity.kind==='personal_agent'&&c.identity.ownerMemberId===s.c.actor.id)s.db.prepare("UPDATE personal_work_participants SET status='accepted' WHERE task_id=? AND contact_id=?").run(id,contactId)}
-  // Only the explicitly shared task goal enters the social group, no other
-  // conversation history, attachments or memories are copied.
-  s.message(group.id,{senderContactId:null,origin:'service',text:doc.goal,mentions:[],resources:[],actionIds:[],turnId:null})
   chainEvent={action:'activated',detail:'激活个人任务'}
  }else if(name==='decidePersonalWorkTask'){
   if(row.status!=='active'||viewer!=='invited')fail('INVALID_STATE');s.db.prepare('UPDATE personal_work_participants SET status=? WHERE task_id=? AND contact_id=?').run(body.decision==='accept'?'accepted':'declined',id,s.human().id);save(s,row,doc)
   chainEvent={action:body.decision==='accept'?'accepted':'declined',detail:body.decision==='accept'?'接受邀请':'拒绝邀请'}
  }else if(name==='invitePersonalWorkContact'){
-  if(row.status!=='active'||!row.conversation_id)fail('INVALID_STATE');const contactId=String(body.contactId);validateContacts(s,[contactId]);if(s.db.prepare("SELECT 1 FROM personal_work_participants WHERE task_id=? AND contact_id=? AND status IN ('accepted','invited')").get(id,contactId))fail('INVALID_STATE')
-  s.inviteContact(String(row.conversation_id),contactId);s.db.prepare("INSERT INTO personal_work_participants VALUES (?,?,'invited') ON CONFLICT(task_id,contact_id) DO UPDATE SET status='invited'").run(id,contactId);doc.contactIds=[...new Set([...doc.contactIds,contactId])];save(s,row,doc)
+  if(!personalWork(s,id).allowedActions.includes('invite'))fail('INVALID_STATE')
+  const contactId=String(body.contactId);validateContacts(s,[contactId]);if(s.db.prepare("SELECT 1 FROM personal_work_participants WHERE task_id=? AND contact_id=? AND status IN ('accepted','invited')").get(id,contactId))fail('INVALID_STATE')
+  const contact=taskInvitationContact(s,contactId)
+  const participation=contact.identity.kind==='human'?'invited':'accepted'
+  s.db.prepare('INSERT INTO personal_work_participants VALUES (?,?,?) ON CONFLICT(task_id,contact_id) DO UPDATE SET status=excluded.status').run(id,contactId,participation)
+  doc.contactIds=[...new Set([...doc.contactIds,contactId])];save(s,row,doc)
   chainEvent={action:'invited',detail:'邀请参与者'}
  }else if(name==='runPersonalWorkTask'){
   if(doc.workspaceSetup||s.db.prepare('SELECT 1 FROM assistant_projects WHERE work_task_id=?').get(id))fail('INVALID_STATE')
-  if(!full||row.status!=='active'||!row.conversation_id)fail('FORBIDDEN');const group=s.conversation(String(row.conversation_id),false),contactId=String(body.agentContactId),contact=s.joinedAgent(group,contactId)
+  if(!full||row.status!=='active')fail('FORBIDDEN')
+  const contactId=String(body.agentContactId),contact=s.contact(contactId)
   if(contact.agentRuntime)fail('EXTERNAL_SCOPE_UNSUPPORTED')
-  if(contact.identity.kind!=='personal_agent'||!s.db.prepare('SELECT 1 FROM personal_work_participants WHERE task_id=? AND contact_id=?').get(id,contactId))fail('FORBIDDEN')
+  const membership=s.db.prepare('SELECT status FROM personal_work_participants WHERE task_id=? AND contact_id=?').get(id,contactId)
+  if(contact.identity.kind!=='personal_agent'||!membership)fail('FORBIDDEN')
   const latest=latestTurn(s,doc);if(latest&&['queued','running'].includes(latest.status))fail('INVALID_STATE')
-  doc.agentContactId=contactId;doc.resultMessageId=null;doc.acceptedMessageId=null;save(s,row,doc)
+  let group:Conversation
+  if(row.conversation_id&&s.rawConversation(String(row.conversation_id)).kind!=='group'){
+   group=s.conversation(String(row.conversation_id),false)
+   s.joinedAgent(group,contactId)
+  }else{
+   if(!owner||contact.identity.ownerMemberId!==s.c.actor.id||membership.status!=='accepted')fail('FORBIDDEN')
+   group=s.newConversation('direct',doc.title,[contactId],`assistant-project-execution:personal-work:${id}:${contactId}`)
+  }
+  doc.agentContactId=contactId;doc.resultMessageId=null;doc.acceptedMessageId=null;delete doc.deliveryId;save(s,row,doc)
   const message=s.message(group.id,{senderContactId:s.human().id,origin:'human',text:`@${contact.displayName}\n${doc.goal}`,mentions:[{contactId,start:0,end:contact.displayName.length+1}],resources:[],actionIds:[],turnId:null})
   const turn=s.newTurn(group,message,contactId,{budget:{maxTokens:4000,maxSeconds:90},context:[],conversationVersion:group.version,inputSequence:message.sequence,dailyChat:true,workTaskId:id,workTaskVersion:Number(row.version)+1})
   message.turnId=turn.id;s.db.prepare('UPDATE chat_messages SET document=? WHERE id=?').run(JSON.stringify(legacyChatMessage(message)),message.id);doc.messageId=message.id;doc.turnId=turn.id;save(s,{...row,version:Number(row.version)+1},doc,false)
   chainEvent={action:'run_requested',detail:'发起执行'}
  }else if(name==='submitPersonalWorkResult'){
-  if(!full||row.status!=='active'||!row.conversation_id)fail('FORBIDDEN');const group=s.conversation(String(row.conversation_id),false)
+  if(!full||row.status!=='active'||doc.personalTodo)fail('FORBIDDEN')
   const sources=(body.sources??[]) as ResultSources,edit=doc.workspaceSetup?.automaticEdit,job=edit?automaticEditJob(s,id):assistantWorkbenchJob(s,id)
   if(body.workbenchRequestId!==undefined&&(!owner||!job))fail('FORBIDDEN')
   if(edit&&body.workbenchRequestId===undefined&&job?.status!=='blocked'&&!personalWork(s,id).result?.changesRequested)fail('INVALID_STATE')
   checkResultSources(s,id,sources,job?.format)
-  const messageId=typeof body.workbenchRequestId==='string'?(edit?recordAutomaticEditResult(s,id,body.workbenchRequestId,sources[0]!.locator,String(body.text)):recordAssistantWorkbenchResult(s,id,body.workbenchRequestId))
-   :doc.workspaceSetup?recordAssistantWorkspaceResult(s,row,String(body.text))
-   :s.message(group.id,{senderContactId:s.human().id,origin:'human',text:String(body.text),mentions:[],resources:[],actionIds:[],turnId:null}).id
-  if(edit&&typeof body.workbenchRequestId==='string')edit.resultMessageId=messageId
-  if(job&&!edit&&body.workbenchRequestId===undefined)recordManualWorkbenchResult(s,id,messageId)
-  doc.resultMessageId=messageId;doc.resultSources={messageId,sources};doc.acceptedMessageId=null;save(s,row,doc)
-  chainEvent={action:'submitted',detail:'提交结果',messageRef:{id:messageId,label:'个人任务结果'}}
+  let contentId:string
+  if(doc.workspaceSetup||job){
+   const messageId=typeof body.workbenchRequestId==='string'?(edit?recordAutomaticEditResult(s,id,body.workbenchRequestId,sources[0]!.locator,String(body.text)):recordAssistantWorkbenchResult(s,id,body.workbenchRequestId))
+    :doc.workspaceSetup?recordAssistantWorkspaceResult(s,row,String(body.text))
+    :s.message(s.conversation(String(row.conversation_id),false).id,{senderContactId:s.human().id,origin:'human',text:String(body.text),mentions:[],resources:[],actionIds:[],turnId:null}).id
+   if(edit&&typeof body.workbenchRequestId==='string')edit.resultMessageId=messageId
+   if(job&&!edit&&body.workbenchRequestId===undefined)recordManualWorkbenchResult(s,id,messageId)
+   doc.resultMessageId=messageId;doc.resultSources={messageId,sources};delete doc.deliveryId
+   contentId=messageId
+  }else{
+   contentId=addTaskContent(doc,{kind:'deliverable',text:String(body.text),sources})
+   doc.deliveryId=contentId;doc.resultMessageId=null;delete doc.resultSources
+  }
+  doc.acceptedMessageId=null;save(s,row,doc)
+  chainEvent={action:'submitted',detail:'提交结果',messageRef:{id:contentId,label:'个人任务结果'}}
  }else if(name==='reviewPersonalWorkResult'){
-  if(row.status!=='active')fail('INVALID_STATE');const work=personalWork(s,id),current=work.result;if(!current||current.messageId!==body.messageId)fail('VERSION_CONFLICT');if(current.changesRequested||work.workbenchJob&&!work.allowedActions.includes('review'))fail('INVALID_STATE')
+  if(row.status!=='active')fail('INVALID_STATE')
+  const work=personalWork(s,id),current=work.result
+  const delivery=typeof body.deliverableId==='string'
+  const resultId=String(delivery?body.deliverableId:body.messageId)
+  if(!current||(delivery?current.deliverableId:current.messageId)!==resultId)fail('VERSION_CONFLICT')
+  if(current.changesRequested||!work.allowedActions.includes('review'))fail('INVALID_STATE')
   if(work.workbenchJob&&body.decision==='request_changes'&&!(typeof body.comment==='string'&&body.comment.trim()))fail('VALIDATION_ERROR')
   if(work.workbenchJob&&body.decision==='accept')checkResultSources(s,id,current.sources,work.workbenchJob.format)
-  doc.resultReview={messageId:String(body.messageId),comment:typeof body.comment==='string'?body.comment.trim():'',decision:body.decision as 'accept'|'request_changes'}
+  const comment=typeof body.comment==='string'?body.comment.trim():''
+  doc.resultReview={messageId:resultId,comment,decision:body.decision as 'accept'|'request_changes'}
   let reviewMessageId:string|null=null
-  if(typeof body.comment==='string'&&body.comment.trim()){reviewMessageId=s.message(String(row.conversation_id),{senderContactId:s.human().id,origin:'human',text:(body.decision==='accept'?'验收意见：':'修改意见：')+body.comment.trim(),mentions:[],resources:[],actionIds:[],turnId:null}).id}
-  if(body.decision==='accept'){row.status='completed';doc.acceptedMessageId=String(body.messageId)}else{doc.resultMessageId=String(body.messageId);doc.acceptedMessageId=null;doc.messageId=null;doc.turnId=null}save(s,row,doc)
-  if(body.decision==='request_changes'&&reviewMessageId){const project=s.db.prepare('SELECT id FROM assistant_projects WHERE work_task_id=? AND owner_id=?').get(id,s.c.actor.id);if(project)requestAssistantProjectRevision(s,String(project.id),reviewMessageId,String(body.comment).trim())}
-  chainEvent={action:'reviewed',detail:body.decision==='accept'?'验收通过':'退回修改',messageRef:{id:reviewMessageId??String(body.messageId),label:reviewMessageId?(body.decision==='accept'?'验收意见':'修改意见'):(body.decision==='accept'?'验收结果':'退回结果')}}
+  if(comment){
+   if(delivery||!row.conversation_id)reviewMessageId=addTaskContent(doc,{kind:'review',text:comment})
+   else reviewMessageId=s.message(String(row.conversation_id),{senderContactId:s.human().id,origin:'human',text:(body.decision==='accept'?'验收意见：':'修改意见：')+comment,mentions:[],resources:[],actionIds:[],turnId:null}).id
+  }
+  if(body.decision==='accept'){row.status='completed';doc.acceptedMessageId=delivery?null:resultId}
+  else if(!delivery){doc.resultMessageId=resultId;doc.acceptedMessageId=null;doc.messageId=null;doc.turnId=null}
+  save(s,row,doc)
+  if(body.decision==='request_changes'&&reviewMessageId){const project=s.db.prepare('SELECT id FROM assistant_projects WHERE work_task_id=? AND owner_id=?').get(id,s.c.actor.id);if(project)requestAssistantProjectRevision(s,String(project.id),reviewMessageId,comment)}
+  chainEvent={action:'reviewed',detail:body.decision==='accept'?'验收通过':'退回修改',messageRef:{id:reviewMessageId??resultId,label:reviewMessageId?(body.decision==='accept'?'验收意见':'修改意见'):(body.decision==='accept'?'验收结果':'退回结果')}}
  }else if(name==='cancelPersonalWorkTask'){
   if(['completed','cancelled'].includes(String(row.status)))fail('INVALID_STATE');row.status='cancelled';save(s,row,doc)
   revokeTaskWorkExecutions(s.db,'personal',id)

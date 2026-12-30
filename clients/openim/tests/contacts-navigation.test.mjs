@@ -4,11 +4,14 @@ import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 import ts from "typescript";
 
-async function fixture(pendingCount = 0) {
+async function fixture(pendingCount = 0, { projectInsights = false, labId, query = "" } = {}) {
   const state = [];
-  let cursor = 0, params = new URLSearchParams();
+  let cursor = 0, params = new URLSearchParams(query);
   const jsx = (type, props) => ({ type, props });
-  const actor = { generation: 1, actor: { member: { id: "synthetic-member" } } };
+  const actor = { generation: 1, actor: {
+    spaceKind: labId ? "laboratory" : "personal",
+    member: { id: "synthetic-member", labId },
+  } };
   const imports = {
     "react/jsx-runtime": { jsx, jsxs: jsx },
     react: {
@@ -28,6 +31,8 @@ async function fixture(pendingCount = 0) {
     "./usePersonalOperation": { usePersonalOperation: () => ({ capture: () => ({ isCurrent: () => true }) }) },
     "./useResearchContactChat": { useResearchContactChat: () => () => {} },
     "./contact-directory": { sortDirectoryContacts: value => value },
+    "./AssistantProgressSettings": { useProjectInsights: () => projectInsights },
+    "./ResearchGroupDirectory": { ResearchGroupDirectory: "ResearchGroupDirectory" },
     "./contact-requests": {
       pendingFriendRequestColor: "#b52732",
       pendingFriendRequestLabel: count => `${count} 条待处理的好友申请`,
@@ -77,6 +82,22 @@ test("the friend request shortcut exposes the count only while pending requests 
   const pending = locate((await fixture(105)).render());
   assert.equal(pending.props["aria-label"], "好友申请，105 条待处理的好友申请");
   assert.equal(text(pending), "好友申请99+");
+});
+
+test("the research group directory opens the current lab only when the service supports it", async () => {
+  const locate = tree => find(tree, node => node.type === "Link" && node.props.to === "/contact?view=research-group");
+  const labId = "synthetic-lab";
+  const allowed = await fixture(0, { projectInsights: true, labId });
+  assert.equal(text(locate(allowed.render())), "课题组通讯录");
+  const directory = await fixture(0, { projectInsights: true, labId, query: "view=research-group" });
+  assert.equal(directory.render().type, "ResearchGroupDirectory");
+  assert.equal(directory.render().props.labId, labId);
+  const oldService = await fixture(0, { labId, query: "view=research-group" });
+  const personal = await fixture(0, { projectInsights: true, query: "view=research-group" });
+  for (const route of [oldService, personal]) {
+    assert.equal(locate(route.render()), undefined);
+    assert.notEqual(route.render().type, "ResearchGroupDirectory");
+  }
 });
 
 async function pendingReader() {

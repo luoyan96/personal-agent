@@ -20,6 +20,7 @@ import { assistantWorkbenchJob, initializeAssistantWorkbench, reviseAssistantWor
 import { unquotedOwnerText, workbenchArtifactRequest } from './assistant-workbench-intent.js'
 import { memorySettings } from './personal-memories.js'
 import { outsideQuiet } from './personal-followups.js'
+import { followupReady, personalProjectFollowupPaused, savedProgressPolicy } from './assistant-progress-policy.js'
 import { ownerIntakeEvidence } from './assistant-intake.js'
 import type { TurnInput } from './chat.js'
 
@@ -180,7 +181,7 @@ export function stopAssistantProjectFollowup(s:ChatService,id:string,source:Proj
 }
 
 /** Recheck closure and authority before an already recorded timed update is sent. */
-export function authorizeProjectFollowupDelivery(s:ChatService,messageId:string){
+export function authorizeProjectFollowupDelivery(s:ChatService,messageId:string,at=s.clock()){
  const reply=s.db.prepare('SELECT reply_to_id FROM chat_message_relations WHERE message_id=?').get(messageId)
  if(!reply)return
  const notice=s.db.prepare(`SELECT project_id,commitment_id,e.document FROM assistant_projects p
@@ -188,13 +189,15 @@ export function authorizeProjectFollowupDelivery(s:ChatService,messageId:string)
     AND e.message_id=? AND e.kind='decision' AND (e.event_key='deadline' OR e.event_key LIKE 'advance-check:%' OR json_extract(e.document,'$.timedFollowup')=1)`).get(s.c.actor.id,reply.reply_to_id!,messageId)
  if(!notice)return
  const row=projectRow(s,String(notice.project_id)),work=personalWork(s,String(row.work_task_id))
+ if(personalProjectFollowupPaused(s.db,s.c.actor.id,work.id,String(row.source_message_id))||
+  !followupReady(s.db,s.c.actor.id,at))fail('FORBIDDEN')
  if(['completed','cancelled','awaiting_review'].includes(work.status)||!trackingAllowed(s,row,projectSource(s,row)))fail('FORBIDDEN')
  const targets=notice.commitment_id?[String(notice.commitment_id)]:decode<{blockerIds?:string[]}>(notice.document).blockerIds??[]
  for(const id of targets){
   const c=s.db.prepare('SELECT * FROM assistant_project_commitments WHERE id=? AND project_id=?').get(id,notice.project_id!)
   if(!c||c.status==='ready'||c.status==='cancelled')fail('FORBIDDEN')
   if(c.kind==='human'){
-   const current=evaluateHumanCommitment(s,actionContext(row),commitmentContext(c),s.clock())
+   const current=evaluateHumanCommitment(s,actionContext(row),commitmentContext(c),at)
    if(current.status==='completed'||current.delivered)fail('FORBIDDEN')
   }
  }
@@ -494,7 +497,8 @@ export class AssistantProjectWorker {
    return true
   }
   if(closed){fence(s,row,at);denyProjectFollowups(this.db,String(row.id),at);this.db.prepare('UPDATE assistant_projects SET status=?,next_at=?,version=version+1,updated_at=? WHERE id=?').run(work.status!,farFuture,at,row.id!);return true}
-  const tracking=trackingAllowed(s,row,sources),settings=tracking?memorySettings(s):null
+  const tracking=trackingAllowed(s,row,sources)&&!personalProjectFollowupPaused(this.db,s.c.actor.id,String(row.work_task_id),String(row.source_message_id))
+  const settings=tracking?(savedProgressPolicy(this.db,s.c.actor.id)??memorySettings(s)):null
   const deliveryAt=settings?outsideQuiet(now,settings.timeZone,settings.quietHours):at
   const quiet=deliveryAt>at
   const commitments=this.db.prepare('SELECT * FROM assistant_project_commitments WHERE project_id=? ORDER BY position').all(row.id!)

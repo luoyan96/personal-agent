@@ -32,7 +32,8 @@ export function chatMessageDetails(s: ChatService, conversationId: string, id: s
   }
   const own = message.origin === 'human' && message.senderContactId === s.human().id
   const withinWindow = s.clock() - Date.parse(message.createdAt) <= 120000
-  return ChatMessageDetails.parse({ message, replyTo, withdrawn, version: withdrawn ? 2 : 1, allowedActions: own && withinWindow && !withdrawn ? ['withdraw'] : [] })
+  const liveGroupSource = s.client.liveGroupSource && !!s.db.prepare(`SELECT 1 FROM group_derived_message_sources WHERE message_id IN (?,?) LIMIT 1`).get(id,String(sourceId??''))
+  return ChatMessageDetails.parse({ message, replyTo, withdrawn, version: withdrawn ? 2 : 1, ...(liveGroupSource?{liveGroupSource:true}:{}), allowedActions: own && withinWindow && !withdrawn ? ['withdraw'] : [] })
 }
 
 export function withdrawChatMessage(s: ChatService, conversationId: string, id: string, version: number) {

@@ -14,6 +14,7 @@ import { saveMemory } from './personal-memories.js'
 import { currentHabit, preferenceTopic } from './feedback-queue.js'
 import { waitForWorkerDatabase } from './worker-database.js'
 import { reusablePreferenceFeedback } from './preference-feedback.js'
+import { groupAudience, groupDerivedMessageCurrent, groupSourceMessagesCurrent } from './group-sharing-sources.js'
 
 const reflection = z.strictObject({
   evidence: z.string().trim().min(1).max(500),
@@ -42,10 +43,15 @@ function readSource(s: ChatService, row: Row) {
   if ((conversation.kind === 'group' ? conversation.id : '') !== row.scope ||
       message.origin !== 'human' || message.senderContactId !== s.human().id || isMessageRetracted(s, message.id)) return null
   if (!row.scope && !privateRelationshipMessage(s, message)) return null
+  if (row.scope) {
+    const audience=groupAudience(s.db,row.scope)
+    if(!groupSourceMessagesCurrent(s.db,row.scope,[message.id],audience.messageFloor,audience.joinedAtMs)||!groupDerivedMessageCurrent(s.db,message.id,s.c.actor.id,true))return null
+  }
   return message.text
 }
 
 function feedbackContext(s: ChatService, row: Row) {
+  if (row.scope) return {}
   if (row.kind === 'review') return { taskGoal: s.c.task(s.c.deliverable(row.source_id).taskId).goal.slice(0, 500) }
   if (row.kind !== 'chat') return {}
   const current = s.projectedMessage(row.source_id)
@@ -87,7 +93,7 @@ export class FeedbackWorker {
       if (!runtime.enabled) { finish(); return true }
       const context = feedbackContext(s, row)
       const result = await this.call({ ...modelRoute(runtime), model: runtime.model, system,
-        prompt: JSON.stringify({ source: row.kind, previous: prior.content, ...context, feedback }), maxTokens: 700,
+        prompt: JSON.stringify({ source: row.kind, previous: prior.sourceIds.length<64?prior.content:'', ...context, feedback }), maxTokens: 700,
         timeoutMs: 30000, ...directModelReasoning(runtime.provider) }, AbortSignal.timeout(32000), { apiKey: personalModelKey(this.db, s.c.actor, this.config) })
       if (result.failure) throw new Error('Model unavailable')
       const update = reflection.parse(parseModelJson(result.text))
@@ -106,6 +112,9 @@ export class FeedbackWorker {
             readSource(current, row)?.trim() !== text || JSON.stringify(feedbackContext(current, row)) !== JSON.stringify(context) || personalModelRuntime(this.db, current.c.actor, this.config).fingerprint !== runtime.fingerprint) return
         if (row.scope) {
           this.db.prepare('INSERT INTO group_dialogue_preferences VALUES(?,?,?) ON CONFLICT(member_id,conversation_id) DO UPDATE SET content=excluded.content').run(row.member_id,row.scope,update.summary)
+          const ids=[...new Set([...(prior.sourceIds.length<64?prior.sourceIds:[]),row.source_id])]
+          this.db.prepare(`INSERT INTO group_dialogue_preference_sources VALUES(?,?,?) ON CONFLICT(member_id,conversation_id)
+            DO UPDATE SET source_ids=excluded.source_ids`).run(row.member_id,row.scope,JSON.stringify(ids))
         } else {
           saveMemory(current, { topic: preferenceTopic, scope: 'general', content: update.summary }, 'feedback',
             row.kind === 'chat' ? current.projectedMessage(row.source_id) : null, latest.id ?? undefined, true)

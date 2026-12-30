@@ -32,6 +32,8 @@ import { readChatMessage } from "@/research/chat-message-read";
 import { researchPointer } from "@/research/chat-timeline";
 import { useChatRecordChanges } from "@/research/useChatRecordChanges";
 import { useResearchRead } from "@/research/useResearchRead";
+import { inGroupHistory } from "@/research/group-history-scope";
+import { useGroupHistoryScope } from "@/research/useGroupHistoryScope";
 
 interface IConversationProps {
   isActive: boolean;
@@ -62,6 +64,7 @@ const ConversationItem = ({ isActive, conversation }: IConversationProps) => {
     navigate(`/chat/${conversation.conversationID}`);
   };
 
+  const groupHistory=useGroupHistoryScope(conversation.conversationID,!!conversation.groupID);
   const latestMessage = useMemo(() => {
     if (!conversation.latestMsg) return undefined;
     try {
@@ -70,6 +73,7 @@ const ConversationItem = ({ isActive, conversation }: IConversationProps) => {
       return undefined;
     }
   }, [conversation.latestMsg]);
+  const previewAllowed=!groupHistory.enabled||!!latestMessage&&!!groupHistory.boundary&&inGroupHistory(latestMessage,groupHistory.boundary);
   const sdkCoordinator = useCoordinatorSdkSender(latestMessage?.sendID);
   const pointer = isCoordinator && latestMessage ? researchPointer(latestMessage) : undefined;
   const latest = useResearchRead(
@@ -86,11 +90,11 @@ const ConversationItem = ({ isActive, conversation }: IConversationProps) => {
     (sdkCoordinator && readableMessage(latestMessage, sdkCoordinator)) ||
     getConversationContent(latestMessage)
   );
-  const latestMessageContent = latest.data
+  const latestMessageContent = !previewAllowed?"":latest.data
     ? canonicalChatText(latest.data.fact, canonicalCoordinator)
     : sdkPreview || (conversation.latestMsg && !latestMessage ? t("messageDescription.catchMessage") : "");
 
-  const latestMessageTime = formatConversionTime(conversation.latestMsgSendTime, Boolean(window.electronAPI));
+  const latestMessageTime = previewAllowed?formatConversionTime(conversation.latestMsgSendTime, Boolean(window.electronAPI)):"";
 
   const mapping = useResearchStore((s) =>
     s.mappings.find((c) => c.imConversationID === conversation.conversationID),
@@ -214,7 +218,7 @@ const ConversationItem = ({ isActive, conversation }: IConversationProps) => {
       >
         <Badge
           size="small"
-          count={conversation.unreadCount}
+          count={previewAllowed?conversation.unreadCount:0}
           color={isMuted ? "rgba(0,0,0,0.25)" : undefined}
         >
           <OIMAvatar

@@ -22,6 +22,8 @@ import type { MessageItem } from "@openim/wasm-client-sdk";
 import { formatMessageTime } from "@/utils/imCommon";
 import { locateMessage, timelineScope } from "@/research/chat-timeline";
 import { useGroupChatRoster } from "@/research/GroupChatRoster";
+import { inGroupHistory } from "@/research/group-history-scope";
+import { useGroupHistoryScope } from "@/research/useGroupHistoryScope";
 
 type Result = {
   id: string;
@@ -44,6 +46,7 @@ export default function HistorySearch({
     s.mappings.find((m) => m.imConversationID === conversation?.conversationID),
   );
   const contacts = useResearchStore((s) => s.contacts);
+  const groupHistory=useGroupHistoryScope(conversation?.conversationID,!!conversation?.groupID);
   const roster = useGroupChatRoster();
   const capture = useAgentChatOperation();
   const operation = useRef<AgentChatOperation>();
@@ -147,6 +150,10 @@ export default function HistorySearch({
       (async () => {
         if (more && !localMore) return;
         try {
+          const boundary=groupHistory.enabled?(mapping?.kind==='group'?(await researchApi('groupHistoryBoundary',{
+            params:{id:mapping.researchConversationId},signal:scoped.signal,
+          })).data:undefined):undefined;
+          if(groupHistory.enabled&&!boundary)return;
           const response = await withRequestDeadline(
             () =>
               IMSDK.searchLocalMessages({
@@ -162,7 +169,7 @@ export default function HistorySearch({
           const messages =
             response.data.searchResultItems?.flatMap((item) => item.messageList) || [];
           found.push(
-            ...messages.flatMap((message) => {
+            ...messages.filter(message=>!boundary||inGroupHistory(message,boundary)).flatMap((message) => {
               const text = readableMessage(message);
               return text.toLocaleLowerCase().includes(term.toLocaleLowerCase())
                 ? [

@@ -10,6 +10,8 @@ import {isDatabaseBusy} from './worker-database.js'
 import {serviceFor} from './execution-worker.js'
 import type {Config} from './config.js'
 import {isGroupAssistant} from './group-governance.js'
+import {groupBoundary,groupDerivedMessageCurrent,groupMessageInScope,groupSourceMessagesCurrent,storeGroupMessageSources} from './group-sharing-sources.js'
+import type {GroupSharedReference} from '@research-agent-platform/contracts'
 
 function joinedHuman(db:DatabaseSync,groupId:string,memberId:string){
   return !!db.prepare(`SELECT 1 FROM chat_members m JOIN chat_contacts c ON c.id=m.contact_id AND c.kind='human'
@@ -20,14 +22,19 @@ export function noticeView(s:ChatService,id:string,recipient=false){
   const row=s.db.prepare(`SELECT n.*,f.display_name from_name,t.display_name to_name FROM group_notices n
     JOIN members f ON f.id=n.from_member_id JOIN members t ON t.id=n.to_member_id WHERE n.id=?`).get(id)
   if(!row)fail('NOT_FOUND')
-  if(!recipient||row.to_member_id!==s.c.actor.id)s.conversation(String(row.conversation_id),false)
+  const groupId=String(row.conversation_id),sourceId=String(row.source_message_id)
+  if(!recipient||row.to_member_id!==s.c.actor.id)s.conversation(groupId,false)
+  const boundary=groupBoundary(s.db,groupId,s.c.actor.id)
+  const metadata=s.db.prepare('SELECT sequence FROM chat_messages WHERE id=?').get(sourceId)
+  if(!groupMessageInScope(s.db,sourceId,Number(metadata?.sequence),boundary))fail('NOT_FOUND')
+  const sourceCurrent=groupSourceMessagesCurrent(s.db,groupId,[sourceId])&&(!row.receipt_message_id||groupDerivedMessageCurrent(s.db,String(row.receipt_message_id),s.c.actor.id))
   return GroupNotice.parse({id:row.id,conversationId:row.conversation_id,fromMemberId:row.from_member_id,toMemberId:row.to_member_id,
-    fromName:row.from_name,toName:row.to_name,kind:row.kind,text:row.status==='withdrawn'?'发起人已撤回这条转达。':row.text,sourceMessageId:row.source_message_id,messageId:row.message_id,
+    fromName:row.from_name,toName:row.to_name,kind:row.kind,text:row.status==='withdrawn'?'发起人已撤回这条转达。':sourceCurrent?row.text:'来源已不可读取。',sourceMessageId:row.source_message_id,messageId:row.message_id,
     status:row.status,createdAt:row.created_at,deliveredAt:row.delivered_at,respondedAt:row.responded_at,
     canWithdraw:row.from_member_id===s.c.actor.id&&joinedHuman(s.db,String(row.conversation_id),s.c.actor.id)&&['pending','delivered'].includes(String(row.status))})
 }
 /** Caller is the model-output transaction. Every request is validated before commit. */
-export function queueGroupNotice(s:ChatService,groupId:string,sourceId:string,agentId:string,raw:unknown){
+export function queueGroupNotice(s:ChatService,groupId:string,sourceId:string,agentId:string,raw:unknown,history:string[]=[],shared:GroupSharedReference[]=[]){
   const request: z.infer<typeof GroupNoticeRequest>=GroupNoticeRequest.parse(raw)
   if(!isGroupAssistant(s,agentId,groupId))fail('FORBIDDEN')
   const source=s.projectedMessage(sourceId),speaker=source.senderContactId?s.contact(source.senderContactId):null
@@ -46,6 +53,7 @@ export function queueGroupNotice(s:ChatService,groupId:string,sourceId:string,ag
   s.db.prepare(`INSERT INTO group_notices(id,conversation_id,from_member_id,to_member_id,kind,text,content_hash,source_message_id,status,created_at)
     VALUES (?,?,?,?,?,?,?,?,'pending',?)`).run(id,groupId,from,request.to,request.kind,request.text,digest,sourceId,now)
   const receipt=s.message(groupId,{noticeId:id,senderContactId:agentId,origin:'service',text:`转达请求已排队，尚未送达。发起人：${speaker.displayName}；收件人：${noticeView(s,id).toName}。\n${request.text}`,mentions:[],resources:[],actionIds:[],turnId:null})
+  storeGroupMessageSources(s.db,receipt.id,groupId,[sourceId,...history],shared)
   s.db.prepare('UPDATE group_notices SET receipt_message_id=? WHERE id=?').run(receipt.id,id)
   return {notice:noticeView(s,id),duplicate:false}
 }
@@ -75,12 +83,14 @@ export class GroupNoticeWorker{
     if(!row)return false
     claimedId=String(row.id)
     const groupId=String(row.conversation_id),from=String(row.from_member_id),to=String(row.to_member_id)
-    const valid=joinedHuman(this.db,groupId,from)&&joinedHuman(this.db,groupId,to)&&!this.db.prepare('SELECT 1 FROM chat_message_retractions WHERE message_id=?').get(row.source_message_id!)
+    const valid=joinedHuman(this.db,groupId,from)&&joinedHuman(this.db,groupId,to)&&!this.db.prepare('SELECT 1 FROM chat_message_retractions WHERE message_id=?').get(row.source_message_id!)&&
+      (!row.receipt_message_id||groupDerivedMessageCurrent(this.db,String(row.receipt_message_id),to))
     if(!valid){this.db.prepare("UPDATE group_notices SET status='cancelled',failure='permission_changed' WHERE id=?").run(row.id!);return true}
     const target=new Service(serviceFor(this.db,to,this.config).c,this.config)
     const result=target.handle('personalConversation',{params:{},query:{},headers:{},body:{}}) as {data:{conversation:{id:string};agent:{id:string}}}
     const sender=new Service(serviceFor(this.db,from,this.config).c,this.config),view=noticeView(sender,String(row.id)),group=sender.conversation(groupId,false)
     const message=target.message(result.data.conversation.id,{noticeId:String(row.id),senderContactId:result.data.agent.id,origin:'service',text:`群「${group.title}」中，${view.fromName}托群助理${view.kind==='ask'?'询问':'转告'}你：\n${view.text}\n引用回复这条通知后，群里只显示“已回应”，不会转发你的私聊正文。`,mentions:[],resources:[],actionIds:[],turnId:null})
+    storeGroupMessageSources(this.db,message.id,groupId,[String(row.receipt_message_id??row.source_message_id)],[])
     const now=new Date().toISOString()
     this.db.prepare("UPDATE group_notices SET status='delivered',message_id=?,delivered_at=? WHERE id=?").run(message.id,now,row.id!)
     sender.message(groupId,{noticeId:String(row.id),senderContactId:`group_assistant_${groupId}`,origin:'service',text:`已转达到${view.toName}的个人助理会话，时间 ${now}（不代表已读）。发起人：${view.fromName}。\n${view.text}`,mentions:[],resources:[],actionIds:[],turnId:null})

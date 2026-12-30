@@ -65,6 +65,7 @@ export const AssistantTopicWithEntries = AssistantTopic.omit({ body: true }).ext
   context: AssistantTopicBody.shape.context.removeDefault(),
   entries: z.array(AssistantTopicEntry).max(100),
 })
+export type AssistantTopicWithEntries = z.infer<typeof AssistantTopicWithEntries>
 
 /** Retrieval projection: title and summary only; detail is fetched by id. */
 export const AssistantTopicIndex = z.strictObject({

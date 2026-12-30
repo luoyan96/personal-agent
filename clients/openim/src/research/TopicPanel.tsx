@@ -9,7 +9,8 @@ import { ResearchApiError, researchApi } from "./api";
 import { subscribeServiceVersion, supportsClosedTopicResume } from "./service-version";
 import { useResearchRead } from "./useResearchRead";
 import { usePersonalOperation } from "./usePersonalOperation";
-import { TaskChainPanel } from "./TaskChainPanel";
+import { AssistantProgressScope } from "./AssistantProgressSettings";
+import { TopicCorrections, type TopicMemoryDraft } from "./TopicCorrections";
 import "./personal-memory.scss";
 
 const stateLabel = (state: AssistantTopicIndex["state"]) =>
@@ -75,7 +76,11 @@ function TopicEntries({
   );
 }
 
-function TopicDetail({ topic }: { topic: AssistantTopicIndex }) {
+function TopicDetail({ topic, onSaved, onRemember }: {
+  topic: AssistantTopicIndex;
+  onSaved: () => Promise<unknown>;
+  onRemember?: (draft: TopicMemoryDraft) => void;
+}) {
   const detail = useResearchRead(async (signal) => {
     const { data } = await researchApi("assistantTopic", {
       signal,
@@ -90,6 +95,7 @@ function TopicDetail({ topic }: { topic: AssistantTopicIndex }) {
   }, `assistant-topic-detail:${topic.id}:${topic.version}`);
   return (
     <div className="topic-detail">
+      <AssistantProgressScope key={topic.id} kind="topic" id={topic.id} />
       {detail.error ? (
         <Alert
           type="error"
@@ -106,7 +112,8 @@ function TopicDetail({ topic }: { topic: AssistantTopicIndex }) {
           }
         />
       ) : detail.data ? (
-        <TopicEntries context={detail.data.context} entries={detail.data.entries} />
+        onRemember ? <TopicCorrections topic={detail.data} onSaved={onSaved} onRemember={onRemember} />
+          : <TopicEntries context={detail.data.context} entries={detail.data.entries} />
       ) : (
         <p role="status" className="habit-row-meta">
           正在读取条目…
@@ -229,10 +236,12 @@ export function TopicPanel({
   assistantId,
   canViewEntries,
   canInspect,
+  onRemember,
 }: {
   assistantId: string;
   canViewEntries: boolean;
   canInspect: boolean;
+  onRemember?: (draft: TopicMemoryDraft) => void;
 }) {
   const operation = usePersonalOperation(true, `assistant-topics:${assistantId}`);
   const canResumeClosed = useSyncExternalStore(
@@ -307,7 +316,6 @@ export function TopicPanel({
         <TopicInspection key={operation.scope} assistantId={assistantId} />
       ) : (
         <>
-          <TaskChainPanel />
           <p className="text-xs text-slate-600">
             助理会在聊天里接着当前话题。点击「继续这个话题」可以切换。
           </p>
@@ -360,6 +368,8 @@ export function TopicPanel({
                   <TopicDetail
                     key={`${operation.scope}:${topic.version}`}
                     topic={topic}
+                    onSaved={async () => { invalidate(true); await refresh(); }}
+                    onRemember={onRemember}
                   />
                 )}
               </article>

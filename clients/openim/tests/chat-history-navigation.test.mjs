@@ -22,6 +22,7 @@ async function load(file, substitutes = {}) {
   return module.exports;
 }
 const deadline = await load("../src/research/request-deadline.ts");
+const groupHistoryScope = await load("../src/research/group-history-scope.ts", { "./chat-timeline": { researchPointer: message => message.pointer } });
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const page = (first, last) => Array.from({ length: last - first + 1 }, (_, i) => ({
   clientMsgID: `m${first + i}`, sendTime: first + i, seq: first + i, contentType: 101,
@@ -71,9 +72,11 @@ async function fixture() {
       f.sdkCalls.push(options); return f.sdk(options);
     } } },
     "@/research/chat-timeline": { matchesLocator: (message, locator) => message.clientMsgID === locator.clientMsgID },
+    "@/research/group-history-scope": groupHistoryScope,
+    "@/research/useGroupHistoryScope": { useGroupHistoryScope: () => f.scope ?? { enabled:false } },
     "@/research/request-deadline": deadline,
     "@/research/store": { useResearchStore: researchStore },
-    "@/store": { useUserStore: userStore, useConversationStore: { getState: () => ({}) } },
+    "@/store": { useUserStore: userStore, useConversationStore: Object.assign(selector=>selector({}),{getState:()=>({})}) },
     "@/utils/events": { default: { on() {}, off() {} }, emit() {} },
     "./chat-history-cache": {
       readCachedHistory: (...args) => { f.cacheCalls.push(args); return f.cache(...args); },
@@ -105,6 +108,29 @@ test("a fresh online transcript stays silent while the SDK history read is pendi
   assert.equal(f.render().historySource, "");
   sdk.resolve(history);
   await tick();
+});
+
+test("a group history lease covers cached and SDK pages only from the current join", async () => {
+  const f=await fixture();
+  f.scope={enabled:true};
+  f.mount();
+  await tick();
+  assert.equal(f.render().loadState.messageList.length,0);
+  f.scope={enabled:true,boundary:{joinedAtMs:33,messageFloor:11}};
+  assert.equal(f.render().loadState.messageList[0].clientMsgID,'m34');
+  assert.equal(await f.render().seekMessage({clientMsgID:'m24'},{localOnly:true}),undefined);
+  f.scope={enabled:true,error:'权限已变化'};
+  assert.equal(f.render().loadState.messageList.length,0);
+  assert.equal(f.render().historyError,'权限已变化');
+});
+
+test("a native quote or canonical pointer before the membership boundary cannot display older content", () => {
+  const boundary={joinedAtMs:33,messageFloor:11};
+  const compare=groupHistoryScope.inGroupHistory;
+  assert.equal(compare({sendTime:41,quoteElem:{quoteMessage:{sendTime:21}}},boundary),false);
+  assert.equal(compare({sendTime:40,pointer:{sequence:11}},boundary),false);
+  assert.equal(compare({sendTime:40,pointer:{sequence:12}},boundary),true);
+  assert.equal(compare({sendTime:41,quoteElem:{quoteMessage:{sendTime:37}}},boundary),true);
 });
 
 test("a late cache miss cannot replace a successful friend-notice history page", async t => {

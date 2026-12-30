@@ -5,6 +5,7 @@ import { chatInputTokenBound, chatReplyTokenReserve } from './chat-model-input.j
 import { topicRelationshipSourcesCurrent } from './assistant-relationship-memory.js'
 import { topicEntryVisibility } from './assistant-topics.js'
 import { topicEntries, topicSliceRows, type StoredEntry } from './topic-store.js'
+import { mainAssistantConversation } from './topic-control-state.js'
 
 /**
  * The active topic is selected by lifecycle, not by similarity: one personal
@@ -57,7 +58,7 @@ function readableEntries(s: ChatService, topicId: string) {
 export function topicEntrySnapshotCurrent(s: ChatService, assistantId: string, snapshot: TopicEntrySnapshot) {
   const row = s.db.prepare("SELECT version FROM assistant_topics WHERE id=? AND owner_id=? AND assistant_id=? AND state='active'")
     .get(snapshot.topicId, s.c.actor.id, assistantId)
-  return row?.version === snapshot.version &&
+  return row?.version === snapshot.version && topicRelationshipSourcesCurrent(s, snapshot.topicId) &&
     hash(JSON.stringify(readableEntries(s, snapshot.topicId))) === snapshot.entriesFingerprint
 }
 
@@ -118,7 +119,9 @@ export type TopicOptions = {
  */
 export function topicReference(s: ChatService, assistantId: string, conversationKind: string,
   options: TopicOptions = {}): TopicReference | undefined {
-  if (conversationKind !== 'personal' || !personalAgent(s, assistantId)) return undefined
+  if (!personalAgent(s, assistantId)) return undefined
+  if (conversationKind !== 'personal' && (conversationKind !== 'direct' || !options.conversationId ||
+      !mainAssistantConversation(s, s.conversation(options.conversationId, false), assistantId))) return undefined
   const active = s.db.prepare("SELECT id,version,title,summary,context,last_active_at FROM assistant_topics WHERE owner_id=? AND assistant_id=? AND state='active'")
     .get(s.c.actor.id, assistantId) as ActiveRow | undefined
   let reference: TopicReference = {}

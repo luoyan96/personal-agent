@@ -117,7 +117,7 @@ export function priorityReview(s:ChatService,now=Date.now(),options:{researchOnl
  const {indexed}=state(s,undefined,now)
  return [...indexed.values()].filter(({entry,active})=>active&&(!options.researchOnly||entry.card.source==='research_task')).map(({entry,item,pressure,priority,deadline})=>{
   const notify=!entry.card.summaryOnly&&entry.card.source!=='followup'
-  return {cardId:item.cardId,title:entry.card.title,dueDate:item.dueDate,deadlineAt:deadline?.at??null,risk:notify?pressure.risk:'none' as const,reason:notify?pressure.reason:'',stalled:notify&&pressure.stalled,
+  return {cardId:item.cardId,taskId:item.taskId,source:entry.card.source,title:entry.card.title,dueDate:item.dueDate,deadlineAt:deadline?.at??null,risk:notify?pressure.risk:'none' as const,reason:notify?pressure.reason:'',stalled:notify&&pressure.stalled,
    manual:priority.origin==='manual',quadrant:priority.quadrant,stale:priority.stale}
  })
 }

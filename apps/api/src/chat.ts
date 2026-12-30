@@ -11,6 +11,7 @@ import { checkDelegatedAssistantTurn, retryDelegatedAssistantRelay } from './ass
 import {PeerLibraryService} from './peer-library.js'
 import {authorizeGroupCommand,handleGroupCommand,chooseGroupLab,ensureGroupAssistant,groupAssistantContact,isGroupAssistant} from './group-governance.js'
 import { groupReplyLabSourceCurrent, type GroupReplyLabSource } from './group-assistant-context.js'
+import { groupAudience, groupBoundary, groupDerivedMessageCurrent, groupMessageInScope, groupSourceMessagesCurrent, personalGroupQuote, personalGroupQuoteReceipt } from './group-sharing-sources.js'
 import {chatMessageDetails,withdrawChatMessage,isMessageRetracted,linkMessageReply} from './chat-message-actions.js'
 import { syncTranscript } from './chat-transcript.js'
 import {hasLabMembership} from './lab-access.js'
@@ -58,12 +59,17 @@ import { revalidateOwnerRead, type OwnerReadReceipt } from './owner-chat-reads.j
 import type { ModelResult } from './execution-worker.js'
 import {dialogueSourcesCurrent,taskSourcesCurrent,type DialogueSelection} from './dialogue-context.js'
 import { scopedMemoryReferencesCurrent } from './scoped-memory-context.js'
+import { longMemoryRefsCurrent, type LongMemoryRef } from './assistant-long-memory.js'
+import { topicReplySurvivesCorrections, topicSourcesSuppressed } from './topic-control-state.js'
 import { assistantContinuation, continuationMayUseUnavailableReply, currentResumedTopic, type AssistantContinuationState, type AssistantTopicResume } from './assistant-continuation.js'
 import {workspaceCommands,workspaceAuthorize,workspaceHandle,workspaceReplay,isSocialGroup,socialContactAllowed,checkWorkTurn,personalWork,socialWorkContext,recordSocialWorkTurn} from './workspace.js'
 
 export type ChatCommand = keyof typeof chatRoutes | keyof typeof agentIntegrationRoutes | keyof typeof personalAssistantRoutes | keyof typeof assistantMemoryRoutes | keyof typeof assistantRelationshipMemoryRoutes | keyof typeof assistantTopicRoutes | keyof typeof workspaceRoutes | 'imCreateGroup' | 'imInviteContact'
 type Resource = z.infer<typeof ChatResource>
 export type TurnInput = DialogueSelection & {
+  groupPersonalQuoteId?: string
+  groupHabitSourceIds?: string[]
+  longMemoryRefs?: LongMemoryRef[]
   ownerSemanticRouteSources?: import('./owner-semantic-route.js').OwnerSemanticRouteSources
   ownerSemanticRouteDiagnostic?: import('./owner-semantic-route.js').OwnerSemanticRouteDiagnostic
   topicEntrySnapshot?: TopicEntrySnapshot
@@ -92,7 +98,7 @@ const encode = JSON.stringify
 type TurnInputChecks = { ignoreModelSelection?: boolean }
 export class ChatService {
   constructor(readonly c: Collaboration, readonly config: Config,readonly clock:()=>number=Date.now,
-    readonly client: { automaticWorkbenchEdit?: boolean; personalFileDelegation?: boolean; semanticFileDelegation?: boolean; agentProgressActivity?: boolean; chatBudgetReason?: boolean; chatModelReason?: boolean; readOnly?: boolean; legacyChatText?: boolean } = {}) {}
+    readonly client: { automaticWorkbenchEdit?: boolean; personalFileDelegation?: boolean; semanticFileDelegation?: boolean; agentProgressActivity?: boolean; chatBudgetReason?: boolean; chatModelReason?: boolean; liveGroupSource?:boolean; readOnly?: boolean; legacyChatText?: boolean } = {}) {}
   get db() { return this.c.db }
   get directory() { return new ContactDirectory(this) }
   get ai() { const r = labAiRuntime(this.db, this.c.actor.labId, this.config); return new AiService(this.c, r.enabled, r.model) }
@@ -283,6 +289,11 @@ export class ChatService {
     const input = decode(row.request_json) as TurnInput, turn = this.materializedTurn(row, input)
     if(exact && (input.continuous?.messageIds ?? [turn.inputMessageId]).some(id=>isMessageRetracted(this,id)))fail('VERSION_CONFLICT')
     const group = this.conversation(turn.conversationId, false)
+    if (exact && input.groupPersonalQuoteId && personalGroupQuote(this.db,input.groupPersonalQuoteId,group.id,this.c.actor.id)?.status!=='available')fail('VERSION_CONFLICT')
+    if (exact && group.kind==='group') {
+      const audience=groupAudience(this.db,group.id)
+      if(!groupSourceMessagesCurrent(this.db,group.id,[turn.inputMessageId,...(input.groupHabitSourceIds??[])],audience.messageFloor,audience.joinedAtMs))fail('VERSION_CONFLICT')
+    }
     const consultation = group.kind === 'direct' && visitorAgent(this, this.contact(turn.agentContactId))
     if (consultation && !group.members.some(member => member.contactId === turn.agentContactId && member.status === 'joined')) fail('NOT_FOUND')
     if (consultation && exact) {
@@ -307,6 +318,7 @@ export class ChatService {
     if(exact&&input.relationshipTopicIds?.some(id=>!topicPromptSourcesCurrent(this,id)))fail('VERSION_CONFLICT')
     if(exact&&input.topicEntrySnapshot&&!topicEntrySnapshotCurrent(this,turn.agentContactId,input.topicEntrySnapshot))fail('VERSION_CONFLICT')
     if(exact&&input.scopedMemoryRefs?.length&&!scopedMemoryReferencesCurrent(this,input.scopedMemoryRefs))fail('VERSION_CONFLICT')
+    if(exact&&input.longMemoryRefs?.length&&!longMemoryRefsCurrent(this,turn.agentContactId,input.longMemoryRefs))fail('VERSION_CONFLICT')
     if(exact&&input.ownerReadReceipts?.some(receipt=>!revalidateOwnerRead(this,turn,input,receipt)))fail('VERSION_CONFLICT')
     if(exact&&input.assistantTopicResume){
       if(!input.dailyChat||input.externalAgent||input.assistantMode||input.assistantProjectEntry||input.fileSource||input.context.length||input.skill||input.purpose||input.projectExecution||input.scheduledFollowupId)fail('FORBIDDEN')
@@ -445,9 +457,25 @@ export class ChatService {
   projectedMessage(id: string): ChatMessage {
     const row = this.db.prepare('SELECT document FROM chat_messages WHERE id=?').get(id); if (!row) fail('NOT_FOUND')
     const m = ChatMessage.parse(decode(row.document)); const group = this.conversation(m.conversationId, false)
+    if(group.kind==='group' && !groupMessageInScope(this.db,id,m.sequence,groupBoundary(this.db,group.id,this.c.actor.id)))fail('NOT_FOUND')
     if(isMessageRetracted(this,id))return {...m,text:'这条消息已撤回',mentions:[],resources:[],actionIds:[],turnId:null,files:undefined}
+    if(!groupDerivedMessageCurrent(this.db,id,this.c.actor.id))return {...m,text:'这条消息引用的群记录已不可读取。',mentions:[],resources:[],actionIds:[],turnId:null,files:undefined}
+    if(m.origin==='service'&&m.text===personalGroupQuoteReceipt&&group.kind==='personal'){
+      const quote=personalGroupQuote(this.db,id,group.id,this.c.actor.id)
+      if(quote?.status==='available')m.text=`群共享摘录 · 版本 ${quote.ref.version}\n${quote.text}`
+    }
     if (m.origin === 'model' && m.turnId) {
       const {turn,input}=this.checkTurnInput(m.turnId,false)
+      if(group.kind==='group'){
+        const boundary=groupBoundary(this.db,group.id,this.c.actor.id)!
+        const messages=[turn.inputMessageId,...(input.dialogueSources??[]).map(source=>source.id)]
+        if(!groupSourceMessagesCurrent(this.db,group.id,messages,boundary.messageFloor,boundary.joinedAtMs))
+          return {...m,text:'这条回复引用的群记录已不可读取。',mentions:[],resources:[],actionIds:[],turnId:null,files:undefined}
+      }
+      if (!topicReplySurvivesCorrections(this,input.relationshipTopicIds ?? [],input.inputSequence,input.topicReplyEntryIds) ||
+          topicSourcesSuppressed(this,[turn.inputMessageId,...(input.dialogueSources ?? []).map(source=>source.id)]) ||
+          input.longMemoryRefs?.length && !longMemoryRefsCurrent(this,turn.agentContactId,input.longMemoryRefs))
+        return {...m,text:'这条回复所用的记忆已变化，可重新查询。',resources:[],actionIds:[],turnId:null}
       if(input.groupReplyLabSource && !groupReplyLabSourceCurrent(this,group,input.groupReplyLabSource))
         return {...m,text:'这条回复所用的课题组记录已不可读取。',resources:[],actionIds:[],turnId:null}
       if(input.ownerReadReceipts?.length && (!this.db.prepare('SELECT 1 FROM chat_turns WHERE id=? AND owner_id=?').get(m.turnId,this.c.actor.id) ||
@@ -802,7 +830,8 @@ export class ChatService {
     }
     if (name === 'chatMessages') {
       if (req.query.cursor && req.query.afterSequence !== undefined) fail('VALIDATION_ERROR')
-      return this.page(name, { ...req.query, search: id }, this.db.prepare('SELECT id FROM chat_messages WHERE conversation_id=? AND sequence>? ORDER BY sequence').all(id, req.query.afterSequence ?? 0).map(r => String(r.id)), id => this.projectedMessage(id))
+      const floor = this.rawConversation(id).kind==='group' ? groupBoundary(this.db,id,this.c.actor.id)?.messageFloor??Number.MAX_SAFE_INTEGER : 0
+      return this.page(name, { ...req.query, search: id }, this.db.prepare('SELECT id FROM chat_messages WHERE conversation_id=? AND sequence>? ORDER BY sequence').all(id, Math.max(floor,req.query.afterSequence??0)).map(r => String(r.id)), id => this.projectedMessage(id))
     }
     if (name === 'sendChatMessage'||name==='agentChatMessage'||name==='agentFileMessage') {
       const group=this.conversation(id)
@@ -826,6 +855,7 @@ export class ChatService {
         if (!group.members.some(m => m.contactId === contact.id && m.status === 'joined') || input.text.slice(mention.start, mention.end) !== `@${contact.displayName}`) fail('VALIDATION_ERROR')
       }
       for (const resource of input.context) this.checkResource(resource, id, true)
+      if(group.kind==='group'&&input.intent==='ask_agent'&&!(input.agentContactIds??[input.agentContactId!]).some(target=>input.mentions.some(mention=>mention.contactId===target)))fail('VALIDATION_ERROR')
       if (input.agentContactIds) return sendGroupAgents(this,group,input)
       if (input.intent === 'ask_agent') this.joinedAgent(group, input.agentContactId!)
       const external=!consultation&&input.agentContactId&&connectionRow(this,input.agentContactId)?.configured===1
@@ -872,6 +902,16 @@ export class ChatService {
           !(error instanceof ApiError) || !['VALIDATION_ERROR', 'NOT_FOUND', 'FORBIDDEN'].includes(error.code)) throw error
         replyTo = undefined
         replyUnavailable = true
+      }
+      if(ownsAssistant&&agent&&replyTo&&!input.context.length){
+        const quote=personalGroupQuote(this.db,replyTo,group.id,this.c.actor.id)
+        if(quote){
+          if(quote.status!=='available')fail('NOT_FOUND')
+          const turn=this.newTurn(group,message,agent.id,{budget:{maxTokens:16000,maxSeconds:90},context:[],conversationVersion:group.version,inputSequence:message.sequence,dailyChat:true,groupPersonalQuoteId:replyTo})
+          message.turnId=turn.id
+          this.db.prepare('UPDATE chat_messages SET document=? WHERE id=?').run(encode(legacyChatMessage(message)),message.id)
+          return {data:{message:this.projectedMessage(message.id),turn:this.turn(turn.id)}}
+        }
       }
       if(canContinue&&(!replyUnavailable||continuationReplyUnavailable)){
         const continued = assistantContinuation(this, group, message, agent.id, {
@@ -1044,7 +1084,7 @@ export class ChatService {
       for (const ref of input.context) this.checkResource(ref, group.id, true)
       const projected=this.turn(id);if(!projected.allowedActions.includes('retry'))fail('INVALID_STATE')
       const message = this.projectedMessage(turn.inputMessageId)
-      const {scopedMemoryRefs,ownerReadReceipts,ownerReadProgress,ownerSemanticRouteSources,ownerSemanticRouteDiagnostic,modelInputDiagnostic,modelOutputDiagnostic,...previous}=input
+      const {scopedMemoryRefs,longMemoryRefs,ownerReadReceipts,ownerReadProgress,ownerSemanticRouteSources,ownerSemanticRouteDiagnostic,modelInputDiagnostic,modelOutputDiagnostic,...previous}=input
       const retried=this.newTurn(group,message,turn.agentContactId,{...previous,budget:body.budget,conversationVersion:group.version},String(row.root_id))
       message.turnId=retried.id;this.db.prepare('UPDATE chat_messages SET document=? WHERE id=?').run(encode(legacyChatMessage(message)),message.id)
       if(input.delegatedByTurnId)retryDelegatedAssistantRelay(this,input.delegatedByTurnId,turn,retried)

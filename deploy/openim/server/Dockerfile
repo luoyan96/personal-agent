@@ -23,11 +23,14 @@ RUN git apply --check /tmp/rap-auth.patch \
 # that launcher here as well, so service startup needs no module network.
 RUN CGO_ENABLED=0 mage -compile /openim-server/_output/rap-mage \
     && /openim-server/_output/rap-mage -l
+RUN sed -i -E 's/^([[:space:]]*enableHistoryForNewMembers:[[:space:]]*)true[[:space:]]*$/\1false/' config/openim-rpc-group.yml \
+    && grep -Eq '^[[:space:]]*enableHistoryForNewMembers:[[:space:]]*false[[:space:]]*$' config/openim-rpc-group.yml
 # Keep the fixed upstream runtime/configuration layout, replace every compiled
 # service so both synchronous and asynchronous callbacks use the trusted context.
 FROM openim/openim-server:v3.8.3-patch.15
 LABEL org.opencontainers.image.source="https://github.com/openimsdk/open-im-server" \
       org.opencontainers.image.revision="865bb89517b48493ef9b1b5d9fde87fe0cb05cc7" \
-      com.acceptcat.research.openim-policy="rap1"
+      com.acceptcat.research.openim-policy="rap2"
 COPY --from=policy-build /openim-server/_output /openim-server/_output
+COPY --from=policy-build /openim-server/config/openim-rpc-group.yml /openim-server/config/openim-rpc-group.yml
 ENTRYPOINT ["sh", "-c", "/openim-server/_output/rap-mage start && exec tail -f /dev/null"]

@@ -94,7 +94,9 @@ export function handleGroupCommand(s:ChatService,name:ChatCommand,req:ChatReques
   }
   const group=s.conversation(req.params.id!,false)
   if(group.kind!=='group')fail('NOT_FOUND')
-  if(name==='groupNotices')return {data:s.db.prepare('SELECT id FROM group_notices WHERE conversation_id=? ORDER BY created_at DESC,id DESC LIMIT 100').all(group.id).map(row=>noticeView(s,String(row.id)))}
+  if(name==='groupNotices')return {data:s.db.prepare('SELECT id FROM group_notices WHERE conversation_id=? ORDER BY created_at DESC,id DESC LIMIT 100').all(group.id).flatMap(row=>{
+    try{return [noticeView(s,String(row.id))]}catch{return []}
+  })}
   if(name==='withdrawGroupNotice')return {data:withdrawNotice(s,group.id,req.params.noticeId!)}
   if(name==='groupSettings')return {data:{conversation:group,labName:group.labId?String(s.db.prepare('SELECT name FROM labs WHERE id=?').get(group.labId)?.name):null,
     assistantContactId:`group_assistant_${group.id}`,canTakeOver:canTakeOverGroup(s,group)}}

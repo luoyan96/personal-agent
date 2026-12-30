@@ -43,7 +43,7 @@ export function activeRuleBytes(db:DatabaseSync,labId:string,excludeId?:string,p
 }
 function render(entries:readonly Entry[],omitted:readonly string[]):RulesContext{
   const scoped=entries.some(e=>e.layer==='lab'),personal=entries.some(e=>e.layer==='personal')
-  const title=scoped?'工作规则（按平台、课题组、项目顺序生效；个人偏好不能覆盖团队要求）：\n':personal?'工作规则（平台与个人层；个人偏好不能覆盖平台或团队要求）：\n':'工作规则（平台层；个人偏好不能覆盖团队要求）：\n'
+  const title=scoped?'工作规则（平台要求与适用团队规则优先于个人偏好；角色只影响表达）：\n':personal?'工作规则（平台与个人层；个人偏好不能覆盖平台或团队要求；角色只影响表达）：\n':'工作规则（平台层；个人偏好不能覆盖团队要求；角色只影响表达）：\n'
   const labels={system:'平台',lab:'课题组',personal:'个人'}
   const text=entries.length?title+entries.map(e=>`[${labels[e.layer]}·${e.title} v${e.version}] ${e.content}`).join('\n'):''
   return{text,bytes:Buffer.byteLength(text,'utf8'),omitted,ruleIds:entries.map(e=>e.id),rules:entries.map(e=>({id:e.id,layer:e.layer,kind:e.kind,title:e.title,version:e.version}))}

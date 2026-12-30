@@ -4,6 +4,10 @@ import OIMAvatar from "@/components/OIMAvatar";
 import { useContactStore, useConversationStore, useUserStore } from "@/store";
 import { useResearchStore } from "./store";
 import { ProgressReferenceLink } from "./TaskProgressTimeline";
+import { Alert, Button, Modal } from "antd";
+import { useEffect, useState } from "react";
+import { researchApi } from "./api";
+import { useResearchRead } from "./useResearchRead";
 import "./task-chain-records.scss";
 
 const rawStatusLabel: Record<string, string> = {
@@ -25,6 +29,10 @@ export function TaskChainPoints({ points, memberNames, teamHistory = false, comp
   completeTeamHistory?: boolean;
 }) {
   const actor = useResearchStore(state => state.actor);
+  const [content,setContent]=useState<{taskId:string;contentId:string;label:string}>();
+  useEffect(()=>setContent(undefined),[actor?.member.id]);
+  const read=useResearchRead(signal=>researchApi('personalWorkContent',{params:{id:content!.taskId,contentId:content!.contentId},signal}),
+    `task-chain-content:${content?.taskId}:${content?.contentId}`,!!content);
   const contacts = useResearchStore(state => state.contacts);
   const selfUserId = useResearchStore(state => state.sessionActorId === state.actor?.member.id ? state.session?.user?.userID : undefined);
   const friends = useContactStore(state => state.friendList);
@@ -52,6 +60,7 @@ export function TaskChainPoints({ points, memberNames, teamHistory = false, comp
   }
   if (!points.length) return <p className="task-chain-muted">暂无可查看的执行记录。</p>;
   return (
+    <>
     <ol className={`task-chain-points${teamHistory ? " team-task-chain-points" : ""}`}>
       {(teamHistory ? [...points].sort((a, b) => Date.parse(b.occurredAt) - Date.parse(a.occurredAt) || b.seq - a.seq) : points).map(point => {
         const progress = teamHistory ? point.progress : undefined;
@@ -83,7 +92,9 @@ export function TaskChainPoints({ points, memberNames, teamHistory = false, comp
               <ul className="task-chain-content-refs">
                 {refs.map(ref => (
                   <li key={`${ref.kind}:${ref.id}:${ref.version ?? ""}`}>
-                    {contentKindLabel[ref.kind]}{ref.label ? `：${ref.label}` : ""}
+                    {point.sourceKind==='personal_task'&&point.sourceId&&(ref.kind==='deliverable'||ref.kind==='review')
+                      ? <Button type="link" size="small" onClick={()=>setContent({taskId:point.sourceId!,contentId:ref.id,label:ref.label??contentKindLabel[ref.kind]})}>{ref.label??contentKindLabel[ref.kind]}</Button>
+                      : <>{contentKindLabel[ref.kind]}{ref.label ? `：${ref.label}` : ""}</>}
                   </li>
                 ))}
               </ul>
@@ -92,5 +103,11 @@ export function TaskChainPoints({ points, memberNames, teamHistory = false, comp
         );
       })}
     </ol>
+    <Modal title={content?.label} open={!!content} onCancel={()=>setContent(undefined)} footer={null}>
+      {read.error&&<Alert type="error" message={read.error}/>}
+      {read.loading&&!read.data&&<p>正在读取任务记录…</p>}
+      {read.data&&<p className="whitespace-pre-wrap">{read.data.data.text}</p>}
+    </Modal>
+    </>
   );
 }

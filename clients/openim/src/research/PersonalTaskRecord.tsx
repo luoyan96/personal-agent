@@ -16,6 +16,8 @@ import { NativeWorkbenchTaskButton } from "./NativeWorkbenchTaskButton";
 import { PersonalTaskExpansion, type TaskExpansionOptions } from "./PersonalTaskExpansion";
 import { workbenchTaskPath } from "./workbench-links";
 import { startFirstPersonalExecution } from "./CreatePersonalWorkspace";
+import { AssistantProgressScope } from "./AssistantProgressSettings";
+import { TaskExploration } from "./TaskExploration";
 import "./personal-task-record.scss";
 
 type RecordDetails = {
@@ -249,6 +251,10 @@ export function PersonalTaskRecord({ taskId, task, loading, error, progressAvail
         onCreate={canEdit ? recordProgress : undefined} onUpdate={canEdit ? editProgress : undefined} onDelete={canEdit ? deleteProgress : undefined} /> :
         <Alert type="info" message="服务更新后即可记录进展、计划及参考链接。" />}
       <Collapse expandIconPosition="end" items={[{ key: "details", label: <span className="personal-record-details-label"><FileTextOutlined /> 计划、期限与参考资料</span>, children: details }]} />
+      {task.personalTodo && <>
+        <TaskExploration taskId={taskId} />
+        <AssistantProgressScope kind="personal_task" id={taskId} />
+      </>}
       <TaskExecutionRecords taskId={taskId} scope="personal" label="查看任务链" showChain
         refreshKey={`${task.version}:${task.progressEntries?.map(entry => `${entry.id}:${entry.version}`).join("|") ?? ""}`} />
       {task.sourceConversationId && task.sourceMessageId && <section className="personal-record-source">

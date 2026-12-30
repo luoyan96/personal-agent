@@ -19,6 +19,8 @@ import type { OverlayVisibleHandle } from "@/hooks/useOverlayVisible";
 import { ContactFinder } from "./ContactFinder";
 import type { Contact } from "@research-agent-platform/contracts";
 import { ContactDirectoryRow } from "./ContactDirectoryRow";
+import { ResearchGroupDirectory } from "./ResearchGroupDirectory";
+import { useProjectInsights } from "./AssistantProgressSettings";
 import { readCombinedDirectoryPage, sortDirectoryContacts, type DirectoryCursor } from "./contact-directory";
 import { useContactStars } from "./useContactStars";
 import { usePersonalOperation } from "./usePersonalOperation";
@@ -33,6 +35,9 @@ const DirectorySkillLibrary = lazy(() => import("./DirectorySkillLibrary").then(
 export function ResearchContacts() {
   const [params, setParams] = useSearchParams();
   const requestedView = params.get("view");
+  const projectInsights = useProjectInsights();
+  const directoryLab = useResearchStore((state) => state.actor?.spaceKind === "laboratory" ? state.actor.member.labId : undefined);
+  const groupView = projectInsights && directoryLab && requestedView === "research-group";
   const library = params.get("panel") === "skills";
   const [search, setSearch] = useState("");
   const [adding, setAdding] = useState(false);
@@ -56,7 +61,7 @@ export function ResearchContacts() {
       query: { view, scope: "local", limit: 50, cursor: next, search: search.trim() }, signal,
     }), "people", signal, cursor),
     `${filterKey}:${JSON.stringify(cursor) || ""}`,
-    !library,
+    !library && !groupView,
   );
   useLayoutEffect(() => {
     setAdding(false);
@@ -125,6 +130,7 @@ export function ResearchContacts() {
     if (agent) next.set("contact", agent);
     setParams(next);
   };
+  if (groupView && directoryLab) return <ResearchGroupDirectory key={`${generation}:${directoryLab}`} labId={directoryLab} />;
   return (
     <div className={`social-workspace desktop-contacts-content${library ? " is-skill-library" : ""}`}>
       <div className={`workspace-split${selectedContact ? " has-selected-contact" : ""}`}>
@@ -152,6 +158,9 @@ export function ResearchContacts() {
             />
           </div>
           <nav className="workspace-contact-shortcuts" aria-label="通讯录入口">
+            {projectInsights && directoryLab && <Link to="/contact?view=research-group">
+              <TeamOutlined aria-hidden="true" /><span>课题组通讯录</span><RightOutlined />
+            </Link>}
             <Link
               to="/contact/newFriends"
               aria-label={pendingFriends ? `好友申请，${pendingFriendRequestLabel(pendingFriends)}` : undefined}

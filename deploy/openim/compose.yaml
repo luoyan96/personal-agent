@@ -78,7 +78,7 @@ services:
     build:
       context: ./server
       dockerfile: Dockerfile
-    image: research-openim-server:3.8.3-patch.15-rap1
+    image: research-openim-server:3.8.3-patch.15-rap2
     init: true
     ports:
       - "127.0.0.1:15001:10001"

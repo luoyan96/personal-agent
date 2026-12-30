@@ -12,6 +12,7 @@ import { ApiError, fail } from './errors.js'
 import { assistantProactiveSettings } from './assistant-greetings.js'
 import { topicReplyEntriesCurrent } from './assistant-topics.js'
 import { declinedPersonalManagement } from './personal-command-intent.js'
+import { topicDeleted, topicReplySurvivesCorrections, topicSourceSuppressed, topicSourcesSuppressed } from './topic-control-state.js'
 
 type Kind = z.infer<typeof AssistantRelationshipMemoryKind>
 type Row = {
@@ -52,16 +53,19 @@ export function relationshipLearningVersion(s: ChatService, conversation: Conver
 }
 
 export function relationshipSourceSuppressed(s: ChatService, messageId: string) {
-  return !!s.db.prepare('SELECT 1 FROM assistant_relationship_memories WHERE owner_id=? AND message_id=? AND source_suppressed=1')
+  return topicSourceSuppressed(s, messageId) || !!s.db.prepare('SELECT 1 FROM assistant_relationship_memories WHERE owner_id=? AND message_id=? AND source_suppressed=1')
     .get(s.c.actor.id, messageId)
 }
 
 export function topicRelationshipSourcesCurrent(s: ChatService, topicId: string) {
+  if (topicDeleted(s, topicId)) return false
   return !s.db.prepare(`SELECT 1 FROM assistant_topic_memory_sources source
     JOIN assistant_topics topic ON topic.id=source.topic_id AND topic.owner_id=?
     WHERE source.topic_id=? AND (
       EXISTS (SELECT 1 FROM chat_message_retractions WHERE message_id=source.message_id) OR
-      EXISTS (SELECT 1 FROM assistant_relationship_memories r WHERE r.owner_id=topic.owner_id AND r.message_id=source.message_id AND r.source_suppressed=1))
+      EXISTS (SELECT 1 FROM assistant_relationship_memories r WHERE r.owner_id=topic.owner_id AND r.message_id=source.message_id AND r.source_suppressed=1) OR
+      EXISTS (SELECT 1 FROM assistant_topic_deletions d JOIN assistant_topics corrected ON corrected.id=d.topic_id AND corrected.owner_id=topic.owner_id
+        JOIN json_each(d.source_ids) suppressed ON suppressed.value=source.message_id WHERE d.topic_id<>topic.id))
     LIMIT 1`).get(s.c.actor.id, topicId)
 }
 
@@ -126,6 +130,7 @@ function row(s: ChatService, id: string) {
 
 function liveSource(s: ChatService, value: Row) {
   try {
+    if (topicSourceSuppressed(s, value.message_id)) return false
     const conversation = s.conversation(value.conversation_id, false)
     if (!privateAssistant(s, conversation, value.assistant_id)) return false
     const source = s.projectedMessage(value.message_id)
@@ -223,8 +228,8 @@ export function safeRelationshipText(text: string) {
   return !/```|https?:\/\/|(?:^|\s)[a-z]:[\\/]|(?:^|\s)\/(?:home|users|tmp)\/|\b(?:api[_ -]?key|password|access[_ -]?token|bearer\s+|secret[_ -]?key)\b|(?:不要|别)(?:记住|保存|记录)|仅供|只是(?:举例|引用)|(?:密钥|令牌|密码)[：:=]|\b(?:do not|don['’]t|never)\s+(?:save|remember|store|record)\b|\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{12,}|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})\b/i.test(text)
 }
 
-export function privateRelationshipMessage(s: ChatService, message: ChatMessage, { excludePageContext = false, completionOnly = false } = {}) {
-  if (legacyOwnerReadFallback(message) || !message.text || message.resources.length || message.mentions.length ||
+export function privateRelationshipMessage(s: ChatService, message: ChatMessage, { excludePageContext = false, completionOnly = false, allowTaskReferences = false } = {}) {
+  if (legacyOwnerReadFallback(message) || !message.text || message.resources.some(ref => !allowTaskReferences || ref.kind !== 'task') || message.mentions.length ||
     !safeRelationshipText(message.text) || declinedPersonalManagement(message.text, completionOnly) || sensitiveFact.test(message.text) || relationshipSourceSuppressed(s, message.id)) return false
   if (message.turnId) {
     const receipt = s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(message.turnId)
@@ -233,9 +238,9 @@ export function privateRelationshipMessage(s: ChatService, message: ChatMessage,
       // Page replies may quote evidence available only to the foreground turn.
       if (input.pageContext && (message.origin === 'model' || excludePageContext)) return false
       if (input.memoryReceipt || input.followupReceipt || input.scheduledFollowupId || input.externalAgent || input.consultationVersion !== undefined ||
-        input.fileSource || input.fileDocument || (message.origin === 'model' && input.librarySnapshot) || input.context?.length || input.skill || input.purpose ||
+        input.fileSource || input.fileDocument || (message.origin === 'model' && input.librarySnapshot) || input.context?.some(ref => !allowTaskReferences || ref.kind !== 'task') || input.skill || input.purpose ||
         input.delegatedByTurnId || input.projectExecution || input.intakeOutputLimitRecovery || input.workTaskId) return false
-      if (message.origin === 'model' && (input.ownerReadReceipts?.length || input.scopedMemoryRefs?.length || !relationshipDerivedContextCurrent(s, input))) return false
+      if (message.origin === 'model' && (input.ownerReadReceipts?.length || input.scopedMemoryRefs?.length || input.longMemoryRefs?.length || !relationshipDerivedContextCurrent(s, input))) return false
     }
   }
   return true
@@ -470,6 +475,8 @@ export function relationshipDerivedContextCurrent(s: ChatService, input: TurnInp
     JOIN assistant_relationship_memories r ON r.message_id=source.value WHERE r.owner_id=? AND r.source_suppressed=1 LIMIT 1`)
     .get(JSON.stringify(input.dialogueSources.map(source => source.id)), s.c.actor.id)
   return !suppressed &&
+    !topicSourcesSuppressed(s, input.dialogueSources?.map(source => source.id) ?? []) &&
+    topicReplySurvivesCorrections(s, input.relationshipTopicIds ?? [], input.inputSequence, input.topicReplyEntryIds) &&
     (!input.relationshipMemorySources || relationshipSourcesCurrent(s, input.relationshipMemorySources)) &&
     (!input.topicReplyEntryIds?.length || topicReplyEntriesCurrent(s, input.topicReplyEntryIds)) &&
     !input.relationshipTopicIds?.some(id => !topicPromptSourcesCurrent(s, id))

@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { routes, type RequestFor, type ResponseFor, type RouteName } from '@research-agent-platform/contracts'
 import { provisionTestAccounts } from '../src/auth.js'
 import { readConfig } from '../src/config.js'
@@ -30,7 +30,7 @@ type CallOptions = {
   key?: string
 }
 
-async function setup(teamTreeModel?: ModelCall) {
+async function setup(teamTreeModel?: ModelCall, projectInsightModel?: ModelCall) {
   const directory = mkdtempSync(join(tmpdir(), 'team-task-tree-'))
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }))
   const master = join(directory, 'synthetic.key')
@@ -38,7 +38,7 @@ async function setup(teamTreeModel?: ModelCall) {
   const config = readConfig({
     NODE_ENV: 'test', DATABASE_PATH: join(directory, 'db.sqlite'),
     BLOB_ROOT: join(directory, 'blobs'), APP_ORIGIN: 'http://127.0.0.1:4498',
-    ...(teamTreeModel && { B3_AI_ENABLED: '1', LAB_CREDENTIAL_KEY_FILE: master }),
+    ...((teamTreeModel || projectInsightModel) && { B3_AI_ENABLED: '1', LAB_CREDENTIAL_KEY_FILE: master }),
   })
   mkdirSync(config.blobRoot)
   const db = openDatabase(config.databasePath, true)
@@ -47,11 +47,11 @@ async function setup(teamTreeModel?: ModelCall) {
   seed(db, 'test')
   await provisionTestAccounts(db, 'test', credentials)
   const clients = new Map<Actor, { cookie: string; csrf: string }>()
-  let app = createServer(config, {teamTreeModel})
+  let app = createServer(config, {teamTreeModel, projectInsightModel})
   cleanups.push(() => app.close())
   const restart = async () => {
     await app.close()
-    app = createServer(config, {teamTreeModel})
+    app = createServer(config, {teamTreeModel, projectInsightModel})
   }
   async function call<K extends RouteName>(name: K, options: CallOptions = {}) {
     const route = routes[name]
@@ -94,6 +94,139 @@ async function setup(teamTreeModel?: ModelCall) {
     (await ok('editTeamTaskNode', { actor, params: { ...lab, nodeId }, body })).data
   return { call, ok, create, edit, tree, db, restart }
 }
+
+const insightModelResult = (value: unknown) => ({
+  text: JSON.stringify(value), failure: null, inputTokens: 100, outputTokens: 50, elapsedMs: 10,
+})
+const syntheticPersonalModel = { name: '合成分析模型', provider: 'deepseek', model: 'deepseek-flash', enabled: true, apiKey: 'synthetic-analysis-only' }
+
+it('analyzes a selected project from current visible facts and rejects unissued citation keys without changing work', async () => {
+  const model = vi.fn<ModelCall>().mockResolvedValueOnce(insightModelResult({
+    risks: [{ text: '检查已确认的计划日期', refs: ['t1'] }], suggestions: [{ text: '先考虑可以准备的部分', refs: ['t1'] }],
+  })).mockResolvedValueOnce(insightModelResult({ risks: [{ text: '看不到的材料', refs: ['t99'] }], suggestions: [] }))
+  const s = await setup(undefined, model)
+  await s.ok('createPersonalModel', { body: syntheticPersonalModel })
+  const root = await s.create('project', '材料核对', null)
+  const leaf = await s.create('task', '可见任务', root.id)
+  const hidden = await s.create('task', '不可见正式任务隐藏标识', root.id, 'C')
+  const activate = async (nodeId: string, actor?: Actor) => {
+    const draft = await s.edit(nodeId, { expectedVersion: 1,
+      draft: { deliverable: '合成提交', acceptanceCriteria: '列明校验范围', memberId: `member_${actor ?? 'A'}` } }, actor)
+    return (await s.ok('activateTeamTaskNode', { actor, params: { ...lab, nodeId }, body: { expectedVersion: draft.version } })).data
+  }
+  const active = await activate(leaf.id)
+  await activate(hidden.id, 'C')
+  const before = s.db.prepare('SELECT id,status,version,document FROM tasks ORDER BY id').all()
+  const call = { params: { ...lab, projectId: root.id } }
+  const analysis = (await s.ok('analyzeTeamProject', call)).data
+  expect(analysis.state).toBe('ready')
+  expect(analysis.evidence).toMatchObject([{ ref: 't1', title: '可见任务', taskId: active.taskId }])
+  expect(model.mock.calls[0]?.[0].prompt).not.toContain('不可见正式任务隐藏标识')
+  expect(analysis.suggestions[0]?.refs).toEqual(['t1'])
+  expect((await s.ok('analyzeTeamProject', call)).data).toMatchObject({ state: 'invalid_model_response', risks: [], suggestions: [] })
+  expect(s.db.prepare('SELECT id,status,version,document FROM tasks ORDER BY id').all()).toEqual(before)
+  expect((await s.ok('analyzeTeamProject', { ...call, actor: 'B' })).data).toMatchObject({ state: 'no_evidence' })
+})
+
+it('uses current dependency facts to identify a waiting downstream task and the upstream owner', async () => {
+  const s = await setup()
+  const root = await s.create('project', '对照研究', null)
+  const placement = await s.create('direction', '测量分组', root.id)
+  const plan = (await s.ok('createPlan', { body: {
+    labId: lab.id, goal: '对照顺序', unresolvedQuestions: [],
+    proposedItems: [
+      { id: 'control', title: '准备样本', dependencies: [] },
+      { id: 'compare', title: '比较图表', dependencies: ['control'] },
+    ].map(item => ({ ...item, goal: item.title, deliverable: '合成数据表', acceptanceCriteria: '保留来源',
+      allocation: { kind: 'self' }, schedule, inputArtifactIds: [], budget: null })),
+  } })).data
+  const confirmed = (await s.ok('confirmPlan', { params: { id: plan.id }, body: { expectedVersion: plan.version } })).data
+  for (const taskId of confirmed.taskIds) await s.ok('placeTeamTask', { params: lab, body: { taskId, parentId: placement.id } })
+  const { data } = await s.ok('analyzeTeamProject', { params: { ...lab, projectId: root.id } })
+  expect(data.state).toBe('model_unavailable')
+  expect(data.evidence.find(item => item.sourceKind === 'dependency')).toMatchObject({
+    title: '准备样本', taskId: confirmed.taskIds[0], detail: expect.stringContaining('「准备样本」→「比较图表」'),
+  })
+  expect(data.evidence.find(item => item.sourceKind === 'dependency')?.detail).toContain('所需成果未满足')
+  expect(data.evidence.find(item => item.sourceKind === 'dependency')?.detail).toContain('上游负责人')
+})
+
+it('assists only the designated reviewer for the bound revision, reads exact text and keeps human approval separate', async () => {
+  const model = vi.fn<ModelCall>(async () => insightModelResult({ checks: [
+    { status: 'supported', text: '说明和文本附件都声明了对照样本。', refs: ['e1', 'e4'] },
+  ] }))
+  const s = await setup(undefined, model)
+  await s.ok('createPersonalModel', { body: syntheticPersonalModel })
+  const root = await s.create('project', '合成验收', null)
+  const leaf = await s.create('task', '核对对照样本', root.id)
+  const draft = await s.edit(leaf.id, { expectedVersion: 1,
+    draft: { deliverable: '对照样本记录', acceptanceCriteria: '列明对照样本', memberId: 'member_A' } })
+  const active = (await s.ok('activateTeamTaskNode', { params: { ...lab, nodeId: leaf.id }, body: { expectedVersion: draft.version } })).data
+  const params = { id: active.taskId! }
+  const taskVersion = async () => {
+    const task = (await s.ok('task', { params })).data
+    return 'task' in task ? task.task.version : task.version
+  }
+  await s.ok('start', { params, body: { expectedVersion: await taskVersion() } })
+  const artifact = (await s.ok('upload', { body: { taskId: params.id, expectedVersion: await taskVersion(),
+    filename: '对照样本.txt', mediaType: 'text/plain', contentBase64: Buffer.from('合成对照样本 XZ-42').toString('base64') } })).data
+  const delivery = (await s.ok('submit', { params, body: { expectedVersion: await taskVersion(), summary: '已记录对照样本',
+    artifactRefs: [artifact.id], sources: [{ kind: 'url', locator: 'https://example.com/synthetic-source', label: '外部描述' }] } })).data
+  const deliveryParams = { id: delivery.id }
+  const binding = { deliveryVersion: delivery.version, taskVersion: await taskVersion(), revision: delivery.revision }
+  expect((await s.call('assistTeamReview', { params: deliveryParams, body: { ...binding, reviewSessionId: randomUUID() } })).status).toBe(403)
+  const review = (await s.ok('beginTeamReview', { params: deliveryParams,
+    body: { expectedVersion: binding.deliveryVersion, expectedTaskVersion: binding.taskVersion, revision: binding.revision } })).data
+  const body = { ...binding, taskVersion: await taskVersion(), reviewSessionId: review.id }
+  const { data } = await s.ok('assistTeamReview', { params: deliveryParams, body })
+  expect(data).toMatchObject({ state: 'ready', revision: 1, checks: [{ status: 'supported', refs: ['e1', 'e4'] }] })
+  expect(data.gaps).toContain('外部引用的原文及其结论需要人工核对。')
+  expect(model.mock.calls[0]?.[0].prompt).toContain('合成对照样本 XZ-42')
+  expect(model.mock.calls[0]?.[0].prompt).not.toContain('https://example.com')
+  expect((await s.call('assistTeamReview', { actor: 'B', params: deliveryParams, body })).status).toBe(404)
+  expect((await s.call('assistTeamReview', { params: deliveryParams, body: { ...body, revision: body.revision + 1 } })).status).toBe(409)
+  expect(s.db.prepare('SELECT count(*) n FROM reviews').get()?.n).toBe(0)
+  expect(await taskVersion()).toBe(body.taskVersion)
+
+  let modelOpened!: () => void
+  let release!: () => void
+  const called = new Promise<void>(resolve => { modelOpened = resolve })
+  const blocked = new Promise<void>(resolve => { release = resolve })
+  model.mockImplementationOnce(async () => {
+    modelOpened()
+    await blocked
+    return insightModelResult({ checks: [{ status: 'supported', text: '给出迟到的结论', refs: ['e1', 'e4'] }] })
+  })
+  const reading = s.call('assistTeamReview', { params: deliveryParams, body })
+  await called
+  try {
+    await s.ok('revokeArtifact', { params: { id: artifact.id }, body: { expectedVersion: artifact.version, reason: '撤回授权' } })
+  } finally { release() }
+  const late = await reading
+  expect(late.status).toBe(409)
+  expect(JSON.stringify(late.value)).not.toContain('给出迟到的结论')
+})
+
+it('persists owner-only exploration findings on the same cancelled task, pages the public directory, and preserves replay', async () => {
+  const s = await setup()
+  const task = (await s.ok('createPersonalTodo', { body: { title: '探索校准参数' } })).data
+  const params = { id: task.id }
+  const body = { expectedVersion: 0, question: '校准参数能否改善结果？', boundary: '仅核对合成样本',
+    nextStep: '比较同批结果', findingKind: 'negative', finding: '没有改善；保留原观察' }
+  const key = randomUUID()
+  const first = (await s.ok('saveTaskExploration', { params, body, key })).data
+  expect((await s.ok('saveTaskExploration', { params, body, key })).data).toEqual(first)
+  expect((await s.call('saveTaskExploration', { params, body: { ...body, finding: '覆盖发现' }, key })).status).toBe(409)
+  expect((await s.call('taskExploration', { actor: 'B', params })).status).toBe(404)
+  await s.ok('cancelPersonalWorkTask', { params, body: { expectedVersion: task.version } })
+  expect((await s.ok('taskExploration', { params })).data).toMatchObject({ findingKind: 'negative', finding: body.finding, version: 1 })
+  const part = await s.ok('publicLabDirectory', { params: lab, query: { limit: 1 } })
+  expect(part.nextCursor).toBeTruthy()
+  const next = await s.ok('publicLabDirectory', { params: lab, query: { limit: 1, cursor: part.nextCursor! } })
+  expect(next.data[0]?.id).not.toBe(part.data[0]?.id)
+  expect(Object.keys(part.data[0]!).sort()).toEqual(['capabilityDescription', 'displayName', 'id'])
+  expect((await s.call('publicLabDirectory', { params: { id: 'different_lab' } })).status).toBe(404)
+})
 
 it('persists flexible branches, supports versioned edits, fences topology and paginates the selected lab', async () => {
   const s = await setup()

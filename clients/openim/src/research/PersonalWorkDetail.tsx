@@ -8,6 +8,7 @@ import { usePersonalOperation } from "./usePersonalOperation";
 import { useWorkspaceConversation, workspaceApi } from "./workspace-api";
 import SafeMessageMarkdown from "./SafeMessageMarkdown";
 import { TaskExecutionRecords } from "./TaskExecutionRecords";
+import { TaskResultReview } from "./TaskResultReview";
 
 import { workspaceStatusLabel, workspaceMemberLabel } from "./workspace-labels";
 export { workspaceStatusLabel, workspaceMemberLabel } from "./workspace-labels";
@@ -106,10 +107,12 @@ export function PersonalWorkDetail({
     task.allowedActions.includes(name);
   const eligible = contacts
     .map((c) => c.contact)
-    .filter((c) => c.allowedActions.includes("chat"));
-  const agents = eligible.filter(
+    .filter((c) => c.allowedActions.includes("chat") && (c.identity.kind==='human'||
+      c.identity.kind==='personal_agent'&&c.identity.ownerMemberId===actor?.member.id&&!c.agentRuntime));
+  const agents = contacts.map(item=>item.contact).filter(
     (c) =>
-      c.identity.kind !== "human" &&
+      c.identity.kind === "personal_agent" && c.allowedActions.includes('chat') &&
+      (task.conversationId||c.identity.ownerMemberId===actor?.member.id) &&
       !c.agentRuntime &&
       task.participants.some((p) => p.contactId === c.id && p.status === "accepted"),
   );
@@ -129,7 +132,7 @@ export function PersonalWorkDetail({
       {!embedded &&
         (task.summaryOnly ? (
           <p className="workspace-task-goal">
-            接受任务后可查看获准目标与结果；群聊邀请独立处理。
+            接受任务后可查看获准目标与结果。
           </p>
         ) : (
           <div className="workspace-task-goal">
@@ -202,7 +205,7 @@ export function PersonalWorkDetail({
             onClick={() =>
               confirm(
                 "确认这项协作安排？",
-                "个人任务留在本人的工作范围；有真人协作成员时才创建群。任务承接仍由对方确认。",
+                "协作者可以在任务列表查看邀请，承接后阅读获准的目标与结果。",
                 () =>
                   researchApi("activatePersonalWorkTask", {
                     params: { id: task.id },
@@ -230,7 +233,7 @@ export function PersonalWorkDetail({
                         body: { expectedVersion: task.version, decision },
                       }),
                     decision === "accept"
-                      ? "已接受任务；群邀请需单独处理。"
+                      ? "已接受任务。"
                       : "已拒绝任务。",
                   )
                 }
@@ -267,7 +270,7 @@ export function PersonalWorkDetail({
               <section>
                 <h3>请 Agent 处理</h3>
                 <p className="workspace-muted">
-                  将当前完整目标交给已加入的站内 Agent，使用你的模型。结果仍需验收。
+                  将当前完整目标交给你选定的站内 Agent，使用你的模型。协作成果可在任务中单独提交。
                 </p>
                 <Select
                   aria-label="执行任务的 Agent"
@@ -331,51 +334,10 @@ export function PersonalWorkDetail({
             {!embedded &&
               allowed("review") &&
               !task.result?.changesRequested &&
-              task.result?.messageId && (
-                <section>
-                  <h3>核对当前结果</h3>
-                  <Button
-                    disabled={busy}
-                    type="primary"
-                    onClick={() =>
-                      confirm(
-                        "接受当前结果？",
-                        "这会将上方这一版结果标记为已验收，任务随之完成。",
-                        () =>
-                          researchApi("reviewPersonalWorkResult", {
-                            params: { id: task.id },
-                            body: {
-                              expectedVersion: task.version,
-                              messageId: task.result!.messageId!,
-                              decision: "accept",
-                            },
-                          }),
-                        "当前结果已验收，任务已完成。",
-                      )
-                    }
-                  >
-                    确认验收
-                  </Button>
-                  <Button
-                    disabled={busy}
-                    onClick={() =>
-                      void command(
-                        () =>
-                          researchApi("reviewPersonalWorkResult", {
-                            params: { id: task.id },
-                            body: {
-                              expectedVersion: task.version,
-                              messageId: task.result!.messageId!,
-                              decision: "request_changes",
-                            },
-                          }),
-                        "已退回修改，可以在任务聊天里说明具体建议。",
-                      )
-                    }
-                  >
-                    要求修改
-                  </Button>
-                </section>
+              (task.result?.messageId||task.result?.deliverableId) && (
+                <TaskResultReview target={{kind:'personal',taskId:task.id}} taskVersion={task.version}
+                  messageId={task.result?.messageId} personalDeliveryId={task.result?.deliverableId}
+                  supportsComment={task.fileDeliverySupported} onChanged={async()=>{await read.refresh();await onChanged();}} />
               )}
             {allowed("invite") && (
               <section>

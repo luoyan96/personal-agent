@@ -27,6 +27,11 @@ export function supportsTeamTaskAdjustments() {
   const [major, minor] = version.split(".").map(Number);
   return major === 0 && minor >= 77;
 }
+export function supportsPlatformKnowledge() {
+  if (!version) return false;
+  const [major, minor] = version.split(".").map(Number);
+  return major === 0 && minor >= 79;
+}
 export function supportsTeamCoordination() {
   if (!version) return false;
   const [major, minor] = version.split(".").map(Number);

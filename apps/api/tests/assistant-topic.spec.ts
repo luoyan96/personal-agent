@@ -11,6 +11,7 @@ import { ChatService } from '../src/chat.js'
 import { serviceFor } from '../src/execution-worker.js'
 import { applyTopicPatch } from '../src/assistant-topics.js'
 import { fitTopicIndex, topicReference } from '../src/topic-context.js'
+import { fitLongMemory, longMemoryRefsCurrent } from '../src/assistant-long-memory.js'
 
 const cleanup: (() => unknown | Promise<unknown>)[] = []
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close() })
@@ -48,6 +49,109 @@ async function fixture() {
   }
   return { db, config, call, member }
 }
+
+it('keeps one assistant conversation and projects authorized task references separately from a corrected topic', { timeout: 30000 }, async () => {
+  const s = await fixture(), owner = await s.member('owner'), other = await s.member('other')
+  const first = await s.call('createDirectConversation', owner, { contactId: owner.agentId })
+  const second = await s.call('createDirectConversation', owner, { contactId: owner.agentId })
+  expect(first.status, first.text).toBe(200)
+  expect(second.value.data.id).toBe(first.value.data.id)
+  const main = await s.call('personalConversation', owner, {})
+  expect(main.status, main.text).toBe(200)
+  const { conversation, agent } = main.value.data
+  const lab = (await s.call('createLab', owner, { name: 'Synthetic references' })).value.data
+  const items = ['alignment', 'metrics'].map(id => ({ id, title: `Synthetic ${id}`, goal: 'Compare records', deliverable: 'Report',
+    acceptanceCriteria: 'Evidence present', allocation: { kind: 'self' }, dependencies: [], inputArtifactIds: [], budget: null,
+    schedule: { suggested: null, hardDeadline: null, committed: null, estimatedHumanHours: null, checkpoint: null } }))
+  const plan = await s.call('createPlan', owner, { labId: lab.id, goal: 'Synthetic comparison', proposedItems: items, unresolvedQuestions: [] })
+  expect(plan.status, plan.text).toBe(201)
+  const confirmed = await s.call('confirmPlan', owner, { expectedVersion: plan.value.data.version }, { id: plan.value.data.id })
+  const taskIds = confirmed.value.data.taskIds as string[]
+  expect(taskIds).toHaveLength(2)
+  const getTasks = () => Promise.all(taskIds.map(id => s.call('task', owner, null, { id }).then(reply => reply.value.data.task)))
+  const tasks = await getTasks()
+  const sent = await s.call('sendChatMessage', owner, { text: 'SYNTHETIC_OLD_PARAMETER',
+    context: tasks.map(task => ({ kind: 'task', ref: { id: task.id, version: task.version } })) }, { id: conversation.id })
+  expect(sent.status, sent.text).toBe(201)
+  const message = sent.value.data.message
+  const topic = (await s.call('createAssistantTopic', owner, { assistantId: agent.id, title: 'Synthetic active topic',
+    summary: 'SYNTHETIC_OLD_PARAMETER', add: [{ section: 'decision', text: 'SYNTHETIC_OLD_PARAMETER', sourceMessageId: message.id }] }, {}, entryView)).value.data
+  const params = { id: topic.id }
+  const entries = await s.call('assistantTopicSources', owner, null, params)
+  expect(entries.status, entries.text).toBe(200)
+  expect(entries.value.data.entries).toEqual([expect.objectContaining({ source: expect.objectContaining({ kind: 'message', id: message.id }),
+    tasks: expect.arrayContaining(tasks.map(task => ({ id: task.id, title: task.title, version: task.version }))) })])
+  expect((await s.call('assistantTopicSources', other, null, params)).status).toBe(404)
+  const correction = { action: 'replace_entry', expectedVersion: 1, entryId: topic.entries[0].id, section: 'constraint', text: 'SYNTHETIC_NEW_PARAMETER' }
+  const changed = await s.call('correctAssistantTopic', owner, correction, params)
+  expect(changed.status, changed.text).toBe(200)
+  expect((await s.call('correctAssistantTopic', owner, correction, params)).status).toBe(409)
+  const history = await s.call('assistantTopicHistory', owner, null, params, entryView)
+  expect(history.value.data.topic.entries).toEqual([expect.objectContaining({ section: 'constraint', text: 'SYNTHETIC_NEW_PARAMETER' })])
+  expect(history.text).toContain('SYNTHETIC_NEW_PARAMETER')
+  expect(history.text).not.toContain('SYNTHETIC_OLD_PARAMETER')
+  expect(await getTasks()).toEqual(tasks)
+  const original = await s.call('chatMessageDetails', owner, null, { id: conversation.id, messageId: message.id })
+  expect(original.value.data.message.text).toBe('SYNTHETIC_OLD_PARAMETER')
+  const deletionKey = randomUUID()
+  const deletion = { action: 'delete_topic', expectedVersion: 2 }
+  expect((await s.call('correctAssistantTopic', owner, deletion, params, '', deletionKey)).value.data).toMatchObject({ id: topic.id, deleted: true, version: 3 })
+  expect((await s.call('correctAssistantTopic', owner, deletion, params, '', deletionKey)).status).toBe(200)
+  expect((await s.call('resumeAssistantTopic', owner, { expectedVersion: 3 }, params)).status).toBe(404)
+  expect((await s.call('assistantTopic', owner, null, params, entryView)).status).toBe(404)
+  expect((await s.call('assistantTopics', owner, null, {}, `?assistantId=${agent.id}`)).value.data).toEqual([])
+})
+
+it('confirms, merges, replaces and retires structured memory with current source versions', { timeout: 30000 }, async () => {
+  const s = await fixture(), owner = await s.member('owner'), other = await s.member('other')
+  const { value } = await s.call('createDirectConversation', owner, { contactId: owner.agentId })
+  const service = new ChatService(serviceFor(s.db, owner.id, s.config).c, s.config)
+  const fit = () => fitLongMemory(service, value.data, owner.agentId, 'spectral alignment', 'Owner system', '{}', 16000, 0)
+  const oldTopic = (await s.call('createAssistantTopic', owner, { assistantId: owner.agentId, title: 'Spectral alignment',
+    summary: 'Synthesis methods', add: [{ section: 'decision', text: 'Spectral alignment method A' }] }, {}, entryView)).value.data
+  const source = { kind: 'topic_entry', topicId: oldTopic.id, entryId: oldTopic.entries[0].id, version: 1 }
+  const draft = { assistantId: owner.agentId, kind: 'knowledge', title: 'Spectral alignment', text: 'Method A baseline', sources: [source] }
+  const key = randomUUID()
+  const first = await s.call('proposeAssistantLongMemory', owner, draft, {}, '', key)
+  expect(first.status, first.text).toBe(200)
+  const entry = first.value.data
+  expect(entry.state).toBe('candidate')
+  expect(fit()).toBeUndefined()
+  expect((await s.call('listAssistantLongMemory', other, null, {}, `?assistantId=${owner.agentId}`)).status).toBe(404)
+  expect((await s.call('proposeAssistantLongMemory', owner, draft, {}, '', key)).value.data.id).toBe(entry.id)
+  const change = (id: string, action: unknown) => s.call('changeAssistantLongMemory', owner, action, { id })
+  expect((await change(entry.id, { action: 'confirm', expectedVersion: 1 })).value.data.state).toBe('active')
+  const insert = s.db.prepare(`INSERT INTO assistant_long_memory_revisions VALUES(?,1,?,?,'knowledge',?,?,?,'[]',NULL,'2099-01-01T00:00:00.000Z')`)
+  for (let i = 0; i < 105; i++) insert.run(`candidate_${i}`, owner.id, owner.agentId, 'candidate', 'Unrelated synthetic candidate', 'Unrelated text')
+  for (let i = 0; i < 401; i++) insert.run(`active_${i}`, owner.id, owner.agentId, 'active', 'Unrelated confirmed record', 'Unrelated text')
+  const page = (query = '') => s.call('listAssistantLongMemory', owner, null, {}, `?assistantId=${owner.agentId}${query}`)
+  expect((await page()).value.data.every((memory: { state: string }) => memory.state === 'candidate')).toBe(true)
+  const older = await page('&offset=100')
+  expect(older.status, older.text).toBe(200)
+  expect(older.value.data).toHaveLength(100)
+  expect((await page('&search=alignment%20spectral')).value.data).toMatchObject([{ id: entry.id, version: 2 }])
+  await s.call('closeAssistantTopic', owner, { expectedVersion: 1 }, { id: oldTopic.id })
+  expect((await s.call('createAssistantTopic', owner, { assistantId: owner.agentId, title: 'New topic', summary: 'Synthetic independent topic' })).status).toBe(201)
+  expect(fit()?.prompt).toContain('Method A baseline')
+  expect(fit()?.refs).toEqual([{ id: entry.id, version: 2 }])
+  const second = (await s.call('proposeAssistantLongMemory', owner, { ...draft, title: 'Spectral detail', sources: [] })).value.data
+  expect((await change(second.id, { action: 'confirm', expectedVersion: 1 })).status).toBe(200)
+  const merged = await change(entry.id, { action: 'merge', expectedVersion: 2, mergedId: second.id, mergedVersion: 2, title: draft.title, text: 'Combined method A' })
+  expect(merged.status, merged.text).toBe(200)
+  expect(merged.value.data).toMatchObject({ version: 3, sources: [source] })
+  expect(longMemoryRefsCurrent(service, owner.agentId, [{ id: entry.id, version: 2 }])).toBe(false)
+  expect((await change(entry.id, { action: 'replace', expectedVersion: 3, title: draft.title, text: 'Corrected method B' })).status).toBe(200)
+  expect(fit()?.prompt).toContain('Corrected method B')
+  expect(fit()?.prompt).not.toContain('Combined method A')
+  expect((await s.call('correctAssistantTopic', owner, { action: 'delete_topic', expectedVersion: 2 }, { id: oldTopic.id })).status).toBe(200)
+  const list = await page('&offset=500')
+  expect(list.value.data).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id: entry.id, version: 4, sourceStatus: 'unavailable', text: '', sources: [] }),
+    expect.objectContaining({ id: second.id, version: 3, state: 'retired', mergedInto: entry.id }),
+  ]))
+  expect(fit()).toBeUndefined()
+  expect((await change(entry.id, { action: 'retire', expectedVersion: 4 })).value.data.state).toBe('retired')
+})
 
 it('creates one active topic, versions edits and keeps closed topics readable', { timeout: 30000 }, async () => {
   const s = await fixture(), owner = await s.member('owner')

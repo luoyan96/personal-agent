@@ -5,6 +5,7 @@ import { modelAgentProfile } from './agent-roles.js'
 import { privateRelationshipMessage, relationshipSubjectClosed, safeRelationshipText, topicRelationshipSourcesCurrent } from './assistant-relationship-memory.js'
 import type { ChatService } from './chat.js'
 import { isMessageRetracted } from './chat-message-actions.js'
+import { followupMessagePaused, progressScope, savedProgressPolicy } from './assistant-progress-policy.js'
 
 const lifetimeMs = 48 * 60 * 60_000
 const key = (value: string) => value.normalize('NFKC').toLowerCase().replace(/[\p{P}\p{S}\s]+/gu, '')
@@ -41,6 +42,7 @@ function latestOwnerMessage(chat: ChatService, conversationId: string) {
 }
 
 function chatSource(chat: ChatService, conversationId: string, id: string) {
+  if (followupMessagePaused(chat.db, chat.c.actor.id, id)) return
   const source = chat.projectedMessage(id)
   if (source.conversationId === conversationId && source.origin === 'human' && source.senderContactId === chat.human().id &&
     !isMessageRetracted(chat, id) && privateRelationshipMessage(chat, source)) return source
@@ -49,7 +51,9 @@ function chatSource(chat: ChatService, conversationId: string, id: string) {
 export function outreachCuratorInput(chat: ChatService, conversationId: string, assistantId: string,
   sourceMessageIds: string[], anchorId: string, policyVersion: number) {
   const mode = chat.db.prepare('SELECT mode FROM assistant_proactive_settings WHERE member_id=?').get(chat.c.actor.id)?.mode ?? 'contextual'
-  if (mode !== 'contextual' || latestOwnerMessage(chat, conversationId) !== anchorId || !sourceMessageIds.includes(anchorId)) return undefined
+  if (mode !== 'contextual' || savedProgressPolicy(chat.db, chat.c.actor.id)?.enabled === false ||
+    followupMessagePaused(chat.db, chat.c.actor.id, anchorId) ||
+    latestOwnerMessage(chat, conversationId) !== anchorId || !sourceMessageIds.includes(anchorId)) return undefined
   const assistant = chat.contact(assistantId)
   return { sourceMessageIds, anchorId, policyVersion, profileVersion: assistant.profile.version, personality: modelAgentProfile(assistant).personality }
 }
@@ -88,6 +92,7 @@ export function currentOutreach(chat: ChatService, conversationId: string, assis
     (draft.anchor_message_id !== draft.source_message_id && !chatSource(chat, conversationId, draft.anchor_message_id))) return undefined
   if (relationshipSubjectClosed(chat, conversationId, assistantId, draft.detail, draft.source_message_id)) return undefined
   if (draft.topic_id) {
+    if (progressScope(chat.db, chat.c.actor.id, 'topic', draft.topic_id).reduced) return undefined
     const topic = chat.db.prepare("SELECT version FROM assistant_topics WHERE id=? AND owner_id=? AND assistant_id=? AND state!='closed'")
       .get(draft.topic_id, chat.c.actor.id, assistantId)
     if (topic?.version !== draft.topic_version || !topicRelationshipSourcesCurrent(chat, draft.topic_id)) return undefined

@@ -2,6 +2,7 @@ import { AssistantProactiveSettings, QuietHours, Timezone, type ChatMessage, typ
 import type { DatabaseSync } from 'node:sqlite'
 import { modelAgentProfile } from './agent-roles.js'
 import { currentOutreach } from './assistant-outreach.js'
+import { followupReady } from './assistant-progress-policy.js'
 import { currentResearchContinuation, groundedContinuationText, isResearchContinuation, nextResearchContinuation } from './assistant-research-continuation.js'
 import { safeRelationshipText } from './assistant-relationship-memory.js'
 import { ChatService } from './chat.js'
@@ -214,6 +215,7 @@ export function authorizeProactiveDelivery(chat: ChatService, message: ChatMessa
   if (nextAllowedMinute(nowMinute, policy.quiet) !== nowMinute) fail('FORBIDDEN')
   const conversation = privateConversation(chat, message.conversationId, message.senderContactId)
   if (stored.context_key === null) return
+  if (!followupReady(chat.db, memberId, at)) fail('FORBIDDEN')
   if (policy.settings.mode !== 'contextual' || !policy.settings.learnFromChat) fail('FORBIDDEN')
   if (typeof stored.context_key === 'string' && isResearchContinuation(stored.context_key)) {
     const current = currentResearchContinuation(chat, conversation, message.senderContactId, policy.settings.version, at, stored.context_key)
@@ -386,7 +388,8 @@ export class AssistantGreetingWorker {
       if (explicitReminderNearby(this.db, row.member_id, at)) return {}
       const recent = recentContextualDelivery(this.db, row.member_id, date, at)
       if (recent && !isMorning) return {}
-      if (!recent && policy.settings.learnFromChat) {
+      const followup = !recent && policy.settings.learnFromChat && followupReady(this.db, row.member_id, at)
+      if (followup) {
         const research = nextResearchContinuation(chat, conversation, assistantId, policy.settings.version, at)
         if (research && !hasMatchingReminder(this.db, row.member_id, research.detail)) {
           const request = this.modelDraft(chat, assistant, policy, at, researchSystem, {
@@ -395,7 +398,7 @@ export class AssistantGreetingWorker {
           if (request) return { request: { ...request, kind: 'research', contextKey: research.context_key, window: isMorning ? morning : afternoon } }
         }
       }
-      const draft = !recent && policy.settings.learnFromChat
+      const draft = followup
         ? currentOutreach(chat, conversation.id, assistantId, policy.settings.version, at) : undefined
       const seen = draft && this.db.prepare('SELECT 1 FROM assistant_proactive_deliveries WHERE member_id=? AND (context_key=? OR source_message_id=?)')
         .get(row.member_id, draft.context_key, draft.source_message_id)
@@ -473,6 +476,7 @@ export class AssistantGreetingWorker {
     const policy = policyFor(this.db, row.member_id, row.device_time_zone)
     const local = parts(at, policy.timeZone), date = localDate(local), minute = localMinute(local)
     if (policy.settings.mode !== 'contextual' || !policy.settings.learnFromChat || policy.settings.version !== request.policyVersion ||
+      !followupReady(this.db, row.member_id, at) ||
       policy.timeZone !== request.timeZone || localDate(parts(Date.parse(request.claimedAt), policy.timeZone)) !== date ||
       minute < request.window.start || minute >= request.window.end || nextAllowedMinute(minute, policy.quiet) !== minute) return
     const target = this.target(row)

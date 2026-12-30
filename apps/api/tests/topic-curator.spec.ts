@@ -15,6 +15,7 @@ import { TopicCuratorWorker } from '../src/topic-curator-worker.js'
 import { ChatWorker } from '../src/chat-worker.js'
 import { expireRelationshipMemories, fitRelationshipContext, relationshipReminder } from '../src/assistant-relationship-memory.js'
 import { topicReference } from '../src/topic-context.js'
+import { correctTopic } from '../src/assistant-topics.js'
 
 const cleanup: (() => void)[] = []
 afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn() })
@@ -66,6 +67,35 @@ function enableLearning(f: Awaited<ReturnType<typeof fixture>>) {
   const settings = f.call('assistantProactiveSettings').data
   f.call('updateAssistantProactiveSettings', { expectedVersion: settings.version, mode: settings.mode, learnFromChat: true })
 }
+
+it('drops an in-flight topic split when the owner deletes its input topic', { timeout: 30000 }, async () => {
+  const f = await fixture()
+  const turnId = f.queue('合成待整理记录 DELETED_TOPIC_CANARY')
+  const worker = new TopicCuratorWorker(f.db, f.config, Date.now, async () => {
+    transaction(f.db, () => correctTopic(f.service, f.topic.id, { action: 'delete_topic', expectedVersion: 1 }))
+    return result({ action: 'new_topic', title: '试图重新整理', summary: 'DELETED_TOPIC_CANARY' })
+  })
+  expect(await worker.tick()).toBe(true)
+  expect(JSON.parse(f.job(turnId).result_json!)).toMatchObject({ action: 'stale' })
+  expect(topicReference(f.service, f.agent.id, 'personal', { includeIndex: true })).toBeUndefined()
+  expect(f.db.prepare('SELECT id FROM assistant_topics WHERE assistant_id=?').all(f.agent.id)).toEqual([{ id: f.topic.id }])
+})
+
+it('puts a long-memory proposal into the owner confirmation queue with original message provenance', { timeout: 30000 }, async () => {
+  const f = await fixture()
+  const turnId = f.queue('请记住光谱图统一用共同基线。')
+  const worker = new TopicCuratorWorker(f.db, f.config, Date.now, async request => {
+    const input = JSON.parse(request.prompt)
+    return result({ action: 'no_change', reason: 'no_increment', longMemoryCandidate: {
+      kind: 'knowledge', title: '光谱图基线', text: '光谱图使用共同基线。', sourceMessageId: input.currentUserMessageIds[0],
+    } })
+  })
+  expect(await worker.tick()).toBe(true)
+  expect(f.job(turnId).status).toBe('succeeded')
+  const candidate = f.db.prepare('SELECT kind,state,title,sources FROM assistant_long_memory_current').get()
+  expect(candidate).toMatchObject({ kind: 'knowledge', state: 'candidate', title: '光谱图基线' })
+  expect(JSON.parse(String(candidate?.sources))).toEqual([{ kind: 'message', conversationId: f.conversation.id, messageId: expect.any(String) }])
+})
 
 it('learns only the owner’s sourced statement from a page turn and honors the learning setting', { timeout: 30000 }, async () => {
   const f = await fixture()

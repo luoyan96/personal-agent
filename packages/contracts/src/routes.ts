@@ -1,5 +1,6 @@
 import {teamLibraryRoutes} from './team-library.js'
 import {teamWorkRoutes} from './team-work.js'
+import {groupSharingRoutes} from './group-sharing.js'
 import {workContextRoutes} from './work-context.js'
 import {libraryIndexRoutes} from './library-index.js'
 import { z } from 'zod'
@@ -17,12 +18,14 @@ import { personalModelRoutes } from './personal-models.js'
 import { personalAssistantRoutes } from './personal-assistant.js'
 import { assistantMemoryRoutes } from './assistant-memory.js'
 import { scopedMemoryRoutes } from './scoped-memory.js'
+import { memoryControlRoutes } from './memory-control.js'
 import { assistantRelationshipMemoryRoutes } from './assistant-relationship-memory.js'
 import { assistantTopicRoutes } from './assistant-topic.js'
 import { assistantLiteratureRoutes } from './assistant-literature.js'
 import { workspaceRoutes } from './workspace.js'
 import { communityRoutes } from './community.js'
 import { researchTeamRoutes } from './research-team.js'
+import { projectInsightRoutes } from './project-insights.js'
 import { ConfirmTeamTaskTree, CreateTeamTaskNode, EditTeamTaskNode, TeamHandoffLookup, TeamTaskNode, TeamTreeConfirmation, TeamTreePreview } from './team-task-tree.js'
 import { taskChainRoutes } from './task-chain.js'
 import { TaskProgressEntry, TaskProgressInput, TaskProgressList } from './task-progress.js'
@@ -146,7 +149,7 @@ const foundationRoutes = {
   knowledge: route('GET', '/tasks/{id}/knowledge', 'B4', id, pagination, z.null(), m.page(m.Knowledge), 200, 'Task ACL and explicit authorized conclusions only.'),
   feedback: route('POST', '/tasks/{id}/feedback-sharing', 'B4', id, empty, version.extend({ deliverableId: m.Id, revision: m.Version, decision: z.enum(['share_selected', 'decline', 'revoke']), selectedText: m.Text.nullable(), purpose: z.literal('public_capability_improvement') }), m.data(m.Sharing), 200, 'Rights holder only; separate from review; only selected text; revoke stops future reuse, cannot erase prior copies. Detailed revision policy gated at B4.'),
 } as const
-export const routes: typeof teamLibraryRoutes & typeof teamWorkRoutes & typeof workContextRoutes & typeof libraryIndexRoutes & typeof peerLibraryRoutes & typeof labMembershipRoutes & typeof foundationRoutes & typeof communityRoutes & typeof researchLibraryRoutes & typeof feishuRoutes & typeof skillRoutes & typeof personalAssistantRoutes & typeof assistantMemoryRoutes & typeof scopedMemoryRoutes & typeof assistantRelationshipMemoryRoutes & typeof assistantTopicRoutes & typeof assistantLiteratureRoutes & typeof workspaceRoutes & typeof researchTeamRoutes & typeof taskChainRoutes & typeof agentIntegrationRoutes & typeof personalModelRoutes & typeof openImRoutes & typeof chatRoutes & typeof feishuLibraryRoutes = { ...teamLibraryRoutes, ...teamWorkRoutes, ...workContextRoutes, ...libraryIndexRoutes, ...peerLibraryRoutes, ...labMembershipRoutes, ...communityRoutes, ...researchLibraryRoutes, ...feishuRoutes, ...skillRoutes, ...personalAssistantRoutes, ...assistantMemoryRoutes, ...scopedMemoryRoutes, ...assistantRelationshipMemoryRoutes, ...assistantTopicRoutes, ...assistantLiteratureRoutes, ...workspaceRoutes, ...researchTeamRoutes, ...taskChainRoutes, ...agentIntegrationRoutes, ...personalModelRoutes, ...openImRoutes, ...chatRoutes, ...foundationRoutes, ...feishuLibraryRoutes }
+export const routes: typeof groupSharingRoutes & typeof teamLibraryRoutes & typeof teamWorkRoutes & typeof workContextRoutes & typeof libraryIndexRoutes & typeof peerLibraryRoutes & typeof labMembershipRoutes & typeof foundationRoutes & typeof communityRoutes & typeof researchLibraryRoutes & typeof feishuRoutes & typeof skillRoutes & typeof personalAssistantRoutes & typeof assistantMemoryRoutes & typeof scopedMemoryRoutes & typeof memoryControlRoutes & typeof assistantRelationshipMemoryRoutes & typeof assistantTopicRoutes & typeof assistantLiteratureRoutes & typeof workspaceRoutes & typeof researchTeamRoutes & typeof projectInsightRoutes & typeof taskChainRoutes & typeof agentIntegrationRoutes & typeof personalModelRoutes & typeof openImRoutes & typeof chatRoutes & typeof feishuLibraryRoutes = { ...groupSharingRoutes, ...teamLibraryRoutes, ...teamWorkRoutes, ...workContextRoutes, ...libraryIndexRoutes, ...peerLibraryRoutes, ...labMembershipRoutes, ...communityRoutes, ...researchLibraryRoutes, ...feishuRoutes, ...skillRoutes, ...personalAssistantRoutes, ...assistantMemoryRoutes, ...scopedMemoryRoutes, ...memoryControlRoutes, ...assistantRelationshipMemoryRoutes, ...assistantTopicRoutes, ...assistantLiteratureRoutes, ...workspaceRoutes, ...researchTeamRoutes, ...projectInsightRoutes, ...taskChainRoutes, ...agentIntegrationRoutes, ...personalModelRoutes, ...openImRoutes, ...chatRoutes, ...foundationRoutes, ...feishuLibraryRoutes }
 export type RouteName = keyof typeof routes
 export type RequestFor<K extends RouteName> = z.input<(typeof routes)[K]['request']>
 export type ResponseFor<K extends RouteName> = z.output<(typeof routes)[K]['response']>

@@ -1,4 +1,5 @@
 import {ResearchGroupSettings} from "./ResearchGroupSettings";
+import {GroupSharingPanel} from "./GroupSharingPanel";
 import { Alert, Button, Modal, Spin } from "antd";
 import { useEffect, useState } from "react";
 import { useGroupChatRoster } from "./GroupChatRoster";
@@ -141,6 +142,7 @@ export function ResearchGroupMembers({
   return (
     <section data-testid="canonical-group-members">
       <ResearchGroupSettings key={group.id} group={group} contacts={contacts} onRefresh={roster.refresh} />
+      <GroupSharingPanel key={`sharing:${group.id}`} group={group}/>
       <p className="mb-2 text-sm">
         群主：{owner?.contact?.displayName || "成员资料暂不可见"}
       </p>

@@ -576,7 +576,7 @@ it('finds current personal and collaborative work ahead of newer closed tasks wh
   f.call(f.owner, 'revokeContact', { expectedVersion: relationship.version }, f.other.human().id)
   expect(f.peer.current(peerSearch)).toBe(false)
   expect(f.peer.read({ kind: 'read_task', scope: 'personal', id: review.id }).data).toEqual({ state: 'unavailable' })
-  f.call(f.owner, 'reviewPersonalWorkResult', { expectedVersion: review.version, messageId: review.result.messageId, decision: 'accept' }, review.id)
+  f.call(f.owner, 'reviewPersonalWorkResult', { expectedVersion: review.version, deliverableId: review.result.deliverableId, decision: 'accept' }, review.id)
   expect(f.own.current(broad)).toBe(false)
 })
 
@@ -628,7 +628,7 @@ it('uses task, plan, chain and delivery authorities with summary and revocation 
   const delivery = f.own.read({ kind: 'read_deliveries', id: work.id, scope: 'personal' })
   expect(JSON.stringify(delivery.data)).toContain('DELIVERY_CANARY')
   expect(f.peer.read({ kind: 'read_task', id: work.id, scope: 'personal' }).data).toEqual({ state: 'unavailable' })
-  f.call(f.owner, 'reviewPersonalWorkResult', { expectedVersion: submitted.version, messageId: submitted.result.messageId, decision: 'accept' }, work.id)
+  f.call(f.owner, 'reviewPersonalWorkResult', { expectedVersion: submitted.version, deliverableId: submitted.result.deliverableId, decision: 'accept' }, work.id)
   expect(f.own.current(delivery)).toBe(false)
   expect(JSON.stringify(f.own.read({ kind: 'read_deliveries', id: work.id, scope: 'personal' }).data)).toContain('"accepted":true')
   expect(confirmed).toBeDefined()

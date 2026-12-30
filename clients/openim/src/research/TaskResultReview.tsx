@@ -3,6 +3,8 @@ import { useRef, useState } from "react";
 import { researchApi } from "./api";
 import { usePersonalOperation } from "./usePersonalOperation";
 import { supportsTeamCoordination } from "./service-version";
+import { useProjectInsights } from "./AssistantProgressSettings";
+import { AssistedReviewPanel } from "./ProjectInsights";
 import type { TaskTarget } from "../../../../integrations/deepseek-harness/desktop/task-workspace";
 
 /** Keep the exact result and task versions beside the result being reviewed. */
@@ -10,6 +12,7 @@ export function TaskResultReview({
   target,
   taskVersion,
   messageId,
+  personalDeliveryId,
   delivery,
   onChanged,
   supportsComment = true,
@@ -19,6 +22,7 @@ export function TaskResultReview({
   target: TaskTarget;
   taskVersion: number;
   messageId?: string | null;
+  personalDeliveryId?: string | null;
   delivery?: { id: string; version: number; revision: number };
   onChanged: () => Promise<void>;
   supportsComment?: boolean;
@@ -30,10 +34,11 @@ export function TaskResultReview({
   const [busy, setBusy] = useState(false),
     [error, setError] = useState("");
   const flight = useRef(false);
+  const projectInsights = useProjectInsights();
   const operation = usePersonalOperation(
     true,
     `review:${target.kind}:${target.taskId}:${
-      messageId || delivery?.id
+      personalDeliveryId || messageId || delivery?.id
     }:${taskVersion}`,
   );
   const teamReview = target.kind === "research" && delivery;
@@ -54,12 +59,12 @@ export function TaskResultReview({
     setBusy(true);
     setError("");
     try {
-      if (target.kind === "personal" && messageId)
+      if (target.kind === "personal" && (personalDeliveryId||messageId))
         await researchApi("reviewPersonalWorkResult", {
           params: { id: target.taskId },
           body: {
             expectedVersion: taskVersion,
-            messageId,
+            ...(personalDeliveryId?{deliverableId:personalDeliveryId}:{messageId:messageId!}),
             decision,
             ...(supportsComment && comment.trim() ? { comment: comment.trim() } : {}),
           },
@@ -120,6 +125,9 @@ export function TaskResultReview({
         {error && <Alert type="error" message={error} action={<Button onClick={() => void onChanged()}>读取当前版本</Button>} />}
       </> : <>
       {stagedReview && <p>正在审阅 v{teamReview.revision}</p>}
+      {projectInsights && reviewSessionId && <AssistedReviewPanel key={reviewSessionId} id={teamReview.id} binding={{
+        taskVersion, deliveryVersion: teamReview.version, revision: teamReview.revision, reviewSessionId,
+      }} />}
       <label className="task-review-comment">审阅意见{requiresComment ? "（必填）" : "（选填）"}
         <Input.TextArea value={comment} rows={3} maxLength={8000} disabled={busy} onChange={(event) => setComment(event.target.value)} placeholder="请记录核对结果或需要修改的内容" />
       </label>

@@ -4,6 +4,7 @@ import type { ChatMessage } from '@research-agent-platform/contracts'
 import { explicitReminderNearby, hasMatchingReminder, policyFor, privateConversation,
   recordAssistantProactiveDelivery, waitUntilIdle } from './assistant-greetings.js'
 import { loadAssistantProgressContext } from './assistant-progress-context.js'
+import { defaultProgressQuietHours, savedProgressPolicy } from './assistant-progress-policy.js'
 import type { AssistantProgressEvidence } from './assistant-progress-context.js'
 import { decideAssistantProgress, type AssistantProgressDecision } from './assistant-progress-decision.js'
 import { hash } from './auth.js'
@@ -23,7 +24,6 @@ const scanInterval = hour
 const minimumReviewGap = 15 * minute
 const deliveryLifetime = 2 * hour
 const maxFailures = 5
-const defaultQuiet = { start: '22:00', end: '08:00' }
 const iso = (at: number) => new Date(at).toISOString()
 const normalizedText = (text: string) => text.normalize('NFKC').toLowerCase().replace(/[\p{P}\p{S}\s]/gu, '')
 
@@ -54,14 +54,18 @@ function scope(chat: ChatService) {
   if (!row) return
   const policy = policyFor(chat.db, memberId, row.device_time_zone as string | null)
   if (policy.settings.mode !== 'contextual' || !policy.settings.learnFromChat) return
+  const preferences = savedProgressPolicy(chat.db, memberId)
+  if (preferences && !preferences.enabled) return
+  const scopes = chat.db.prepare('SELECT kind,target_id,version FROM assistant_progress_scopes WHERE member_id=? ORDER BY kind,target_id').all(memberId)
   const model = personalModelRuntime(chat.db, chat.c.actor, chat.config)
   if (model.source !== 'personal' || !model.enabled) return
   const assistant = chat.contact(String(row.assistant_id))
   if (assistant.identity.kind !== 'personal_agent' || assistant.identity.ownerMemberId !== memberId) return
   const conversation = privateConversation(chat, String(row.conversation_id), assistant.id)
-  const timing = { timeZone: policy.timeZone, quietHours: policy.quiet ?? defaultQuiet }
+  const timing = preferences ? { timeZone: preferences.timeZone, quietHours: preferences.quietHours }
+    : { timeZone: policy.timeZone, quietHours: policy.quiet ?? defaultProgressQuietHours }
   const authority = hash(JSON.stringify([memberId, conversation.id, conversation.version, assistant.id,
-    assistant.profile.version, row.account_version, policy.settings.version, timing, model.fingerprint]))
+    assistant.profile.version, row.account_version, policy.settings.version, timing, preferences?.version, scopes, model.fingerprint]))
   return { conversation, assistant, authority, timing }
 }
 type Scope = NonNullable<ReturnType<typeof scope>>
@@ -118,7 +122,9 @@ export class AssistantProgressWorker {
       JOIN personal_model_settings m ON m.member_id=r.member_id AND m.default_configuration_id IS NOT NULL
       JOIN personal_model_configurations c ON c.id=m.default_configuration_id AND c.member_id=r.member_id AND c.enabled=1
       LEFT JOIN assistant_proactive_settings p ON p.member_id=r.member_id
+      LEFT JOIN assistant_progress_preferences preferences ON preferences.member_id=r.member_id
       WHERE r.next_at<=? AND r.lease_until<=? AND COALESCE(p.mode,'contextual')='contextual' AND COALESCE(p.learn_from_chat,1)=1
+        AND COALESCE(preferences.enabled,1)=1
       ORDER BY r.next_at,r.member_id LIMIT 1`)
     if (!due.get(at, at)) return false
     const write = <T>(operation: () => T) => waitForWorkerDatabase(() => transaction(this.db, operation))

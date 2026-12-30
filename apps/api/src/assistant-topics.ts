@@ -10,17 +10,21 @@ import {
   TopicCuratorAction,
   TopicCuratorFailure,
   assistantTopicRoutes,
+  type AssistantTopicCorrection,
+  type AssistantTopicSources,
   type AssistantTopicInspection,
   type TopicCuratorJob,
   type AssistantTopic as AssistantTopicValue,
 } from '@research-agent-platform/contracts'
 import type { ActorFacts } from '@research-agent-platform/constitution'
-import { fail } from './errors.js'
+import { ApiError, fail } from './errors.js'
 import { assertAllowed } from './subjects.js'
 import type { ChatService, ChatRequest } from './chat.js'
 import { relationshipSourceSuppressed, topicRelationshipSourcesCurrent } from './assistant-relationship-memory.js'
 import { isMessageRetracted } from './chat-message-actions.js'
-import { displayIds, planTopicPatch, TopicVerbPatch } from './topic-patch.js'
+import { assertTopicSectionLimits, displayIds, planTopicPatch, TopicVerbPatch } from './topic-patch.js'
+import { topicCorrectionVersion, topicDeleted } from './topic-control-state.js'
+import { ResearchLibraryService } from './research-library.js'
 import {
   activeTopicBody, legacyTopicProjection, legacyTopicNotes, normalizeEntryText, planLegacyTopicEntries,
   saveTopicEntries, topicBodyBytes, topicBodyLimit, topicEntries, type StoredEntry,
@@ -70,13 +74,20 @@ export function agentOwner(s: ChatService, assistantId: string) {
 
 function row(s: ChatService, id: string): Row {
   const value = s.db.prepare('SELECT * FROM assistant_topics WHERE id=? AND owner_id=?').get(id, s.c.actor.id) as Row | undefined
-  if (!value) fail('NOT_FOUND')
+  if (!value || topicDeleted(s, id)) fail('NOT_FOUND')
   agentOwner(s, value.assistant_id)
   return value
 }
 
 function entryView({ id, section, text, status, resolution, position }: StoredEntry) {
   return { id, section, text, status, resolution, position }
+}
+
+function readable<T>(read: () => T): T | undefined {
+  try { return read() } catch (error) {
+    if (error instanceof ApiError && ['NOT_FOUND', 'FORBIDDEN', 'VERSION_CONFLICT', 'INVALID_STATE'].includes(error.code)) return undefined
+    throw error
+  }
 }
 
 const unavailableTopic = { title: '话题来源不可用', summary: '来源已撤回或无法读取' }
@@ -89,15 +100,21 @@ export function topicEntryVisibility(s: ChatService) {
     let readable = false
     if (!isMessageRetracted(s, messageId) && !relationshipSourceSuppressed(s, messageId)) {
       try {
-        s.projectedMessage(messageId)
-        readable = true
+        const projection = s.projectedMessage(messageId)
+        const source = s.db.prepare("SELECT json_array_length(document,'$.resources') AS resource_count FROM chat_messages WHERE id=?").get(messageId)
+        readable = !!source && Number(source.resource_count) === projection.resources.length
       } catch { /* A missing or inaccessible chat source cannot support a visible entry. */ }
     }
     messages.set(messageId, readable)
     return readable
   }
-  const entry = (value: StoredEntry) => value.status !== 'revoked' &&
-    (value.source_kind !== 'message' || (!!value.source_id && message(value.source_id)))
+  const entry = (value: StoredEntry) => {
+    if (value.status === 'revoked') return false
+    if (value.source_kind === 'message') return !!value.source_id && message(value.source_id)
+    if (value.source_kind === 'task') return !!value.source_id && !!readable(() => s.c.task(value.source_id!))
+    if (value.source_kind === 'material') return !!value.source_id && !!readable(() => new ResearchLibraryService(s.db, s.c.actor).file(value.source_id!))
+    return true
+  }
   return { message, entry }
 }
 
@@ -115,6 +132,27 @@ export function topicReplyEntriesCurrent(s: ChatService, ids: string[]) {
   return rows.length === ids.length &&
     [...new Set(rows.map(row => row.topic_id))].every(id => topicRelationshipSourcesCurrent(s, id)) &&
     rows.every(topicEntryVisibility(s).entry)
+}
+
+export function readTopicSources(s: ChatService, id: string): AssistantTopicSources {
+  const topic = row(s, id)
+  const visibility = topicVisibility(s, id)
+  const versions = new Map(s.db.prepare('SELECT id,version FROM assistant_topic_entries WHERE topic_id=?').all(id)
+    .map(entry => [String(entry.id), Number(entry.version)]))
+  const visible = new Set(snapshot(s, topic, visibility).entries.map(entry => entry.id))
+  return { id, version: topic.version, entries: visibility.entries.filter(entry => visible.has(entry.id)).map(entry => {
+    const message = entry.source_kind === 'message' && entry.source_id ? readable(() => s.projectedMessage(entry.source_id!)) : undefined
+    const fields = new Set(message?.resources.filter(resource => resource.kind === 'task').map(resource => resource.ref.id))
+    if (entry.source_kind === 'task' && entry.source_id) fields.add(entry.source_id)
+    const tasks = Array.from(fields).flatMap(taskId => {
+      const task = readable(() => s.c.task(taskId))
+      return task ? [{ id: task.id, version: task.version, title: task.title }] : []
+    })
+    const source: AssistantTopicSources['entries'][number]['source'] = message ? { kind: 'message', id: message.id, conversationId: message.conversationId, sequence: message.sequence }
+      : entry.source_id && (entry.source_kind === 'task' || entry.source_kind === 'material') ? { kind: entry.source_kind, id: entry.source_id }
+      : entry.source_kind === 'manual' ? { kind: 'manual' } : null
+    return { entryId: entry.id, version: versions.get(entry.id)!, source, tasks }
+  }) }
 }
 
 function topicVisibility(s: ChatService, id: string) {
@@ -380,6 +418,71 @@ export function ensureActiveTopic(s: ChatService, assistantId: string, title: st
   return createTopic(s, { assistantId, title, summary }, 'curator', subject)
 }
 
+export function resumeOwnedTopic(s: ChatService, id: string, expectedVersion: number) {
+  const current = row(s, id)
+  s.c.checkVersion(current.version, expectedVersion)
+  if (current.state === 'active') return current
+  pauseActiveTopic(s, current.assistant_id, { owner: true }, 'owner')
+  return writeState(s, current, { state: 'active', origin: 'owner' })
+}
+
+export function correctTopic(s: ChatService, id: string, input: AssistantTopicCorrection) {
+  const current = row(s, id)
+  s.c.checkVersion(current.version, input.expectedVersion)
+  const entries = topicEntries(s.db, id)
+  const deleteTopic = input.action === 'delete_topic'
+  if (!deleteTopic && !topicRelationshipSourcesCurrent(s, id)) fail('INVALID_STATE')
+  const sourceIds = new Set<string>()
+  const hideSource = (entry: StoredEntry) => {
+    if (entry.source_kind === 'message' && entry.source_id) sourceIds.add(entry.source_id)
+  }
+  if (input.action === 'replace_entry' || input.action === 'delete_entry') {
+    const entry = entries.find(entry => entry.id === input.entryId)
+    if (!entry || !topicEntryVisibility(s).entry(entry)) fail('NOT_FOUND')
+    hideSource(entry)
+    if (input.action === 'replace_entry') {
+      const section = input.section ?? entry.section
+      if (entries.some(other => other.id !== entry.id && other.status === 'active' && other.section === section &&
+        normalizeEntryText(other.text) === normalizeEntryText(input.text))) fail('VALIDATION_ERROR')
+      if (section !== entry.section) {
+        entry.position = 1 + entries.filter(other => other.section === section).reduce((max, other) => Math.max(max, other.position), -1)
+        entry.section = section
+      }
+      entry.text = input.text
+      entry.status = 'active'
+      entry.resolution = null
+      entry.source_kind = 'manual'
+      entry.source_id = null
+    } else {
+      entry.status = 'revoked'
+      entry.resolution = null
+    }
+  }
+  if (deleteTopic) {
+    for (const entry of entries) hideSource(entry)
+    for (const source of s.db.prepare('SELECT message_id FROM assistant_topic_memory_sources WHERE topic_id=?').all(id)) sourceIds.add(String(source.message_id))
+  }
+  const redact = input.action === 'replace_entry' || input.action === 'delete_entry'
+  const title = input.action === 'rename' ? input.title : redact ? '已纠正的话题' : undefined
+  if (!deleteTopic) assertTopicSectionLimits(entries)
+  const body = activeTopicBody(redact ? '' : current.context, entries, redact ? [] : legacyTopicNotes(current.body_json))
+  if (!deleteTopic) assertBody(body)
+  const updated = deleteTopic ? writeState(s, current, { state: 'closed', origin: 'owner', active: false })
+    : writeContent(s, current, { title, ...(redact ? { summary: '条目已由本人更正。' } : {}) },
+      body, entries, 'owner', redact ? '{"notes":[]}' : null)
+  const conversation = s.db.prepare(`SELECT c.id,COALESCE(MAX(m.sequence),0) sequence FROM chat_conversations c
+    JOIN chat_members member ON member.conversation_id=c.id AND member.contact_id=? AND member.status='joined'
+    LEFT JOIN chat_messages m ON m.conversation_id=c.id
+    WHERE c.owner_id=? AND (c.scope_key LIKE 'personal:%' OR c.scope_key=?)
+    GROUP BY c.id ORDER BY c.kind='personal' DESC LIMIT 1`)
+    .get(current.assistant_id, s.c.actor.id, `agentdirect:${s.c.actor.id}:${current.assistant_id}`)
+  const privateSources = conversation ? s.db.prepare(`SELECT message.id FROM json_each(?) source
+    JOIN chat_messages message ON message.id=source.value AND message.conversation_id=?`).all(JSON.stringify([...sourceIds]), String(conversation.id)) : []
+  s.db.prepare('INSERT INTO assistant_topic_deletions VALUES(?,?,?,?,?,?)')
+    .run(id, updated.version, Number(deleteTopic), conversation?.id ?? null, conversation?.sequence ?? 0, JSON.stringify(privateSources.map(source => source.id)))
+  return { id, version: updated.version, deleted: deleteTopic }
+}
+
 export function authorizeAssistantTopic(s: ChatService, name: string, req: ChatRequest) {
   if (req.params.id) { row(s, req.params.id); return }
   const body = (req.body ?? {}) as { assistantId?: string }
@@ -396,7 +499,8 @@ export function readAssistantTopicInspection(s: ChatService, assistantId: string
   if (contact.identity.kind !== 'personal_agent' || contact.identity.ownerMemberId !== ownerId) fail('NOT_FOUND')
 
   const topics = (s.db.prepare(`SELECT id,assistant_id,title,title_status,summary,context,state,origin,version,created_at,updated_at,last_active_at
-    FROM assistant_topics WHERE owner_id=? AND assistant_id=?
+    FROM assistant_topics t WHERE owner_id=? AND assistant_id=?
+      AND NOT EXISTS(SELECT 1 FROM assistant_topic_deletions d WHERE d.topic_id=t.id AND d.removed=1)
     ORDER BY CASE WHEN state='active' THEN 0 ELSE 1 END,last_active_at DESC,id DESC LIMIT 20`)
     .all(ownerId, assistantId) as Omit<Row, 'body_json'>[]).map(topic => {
     const visibility = topicVisibility(s, topic.id)
@@ -430,7 +534,7 @@ export function readAssistantTopicInspection(s: ChatService, assistantId: string
 export function handleAssistantTopic(s: ChatService, name: string, req: ChatRequest): unknown {
   if (name === 'assistantTopics') {
     const query = req.query as { assistantId: string; state?: string }
-    const ids = s.db.prepare("SELECT id FROM assistant_topics WHERE owner_id=? AND assistant_id=? AND (?='all' OR state=?) ORDER BY CASE state WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END,last_active_at DESC,id DESC")
+    const ids = s.db.prepare("SELECT id FROM assistant_topics t WHERE owner_id=? AND assistant_id=? AND (?='all' OR state=?) AND NOT EXISTS(SELECT 1 FROM assistant_topic_deletions d WHERE d.topic_id=t.id AND d.removed=1) ORDER BY CASE state WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END,last_active_at DESC,id DESC")
       .all(s.c.actor.id, query.assistantId, query.state ?? 'all', query.state ?? 'all').map(value => String(value.id))
     return s.page(name as keyof typeof assistantTopicRoutes, req.query, ids, id => indexView(s, row(s, id)))
   }
@@ -460,16 +564,14 @@ export function handleAssistantTopic(s: ChatService, name: string, req: ChatRequ
     // A closed topic is finished, not deleted. Resume puts it back into the single
     // active slot, so a closed topic never stays active alongside another one.
     if (current.state !== 'paused' && current.state !== 'closed') fail('INVALID_STATE')
-    s.c.checkVersion(current.version, input.expectedVersion)
-    pauseActiveTopic(s, current.assistant_id, { owner: true }, 'owner')
-    return receipt(writeState(s, current, { state: 'active', origin: 'owner' }))
+    return receipt(resumeOwnedTopic(s, current.id, input.expectedVersion))
   }
   if (name === 'assistantTopicHistory') {
     const current = row(s, req.params.id!)
     const visibility = topicVisibility(s, current.id)
     const { data: topic } = receipt(current, visibility)
     if (!visibility.current) return { data: { topic, revisions: [] } }
-    const revisions = s.db.prepare('SELECT document FROM assistant_topic_revisions WHERE topic_id=? ORDER BY version DESC LIMIT 100').all(topic.id).reverse().flatMap(entry => {
+    const revisions = s.db.prepare('SELECT document FROM assistant_topic_revisions WHERE topic_id=? AND version>=? ORDER BY version DESC LIMIT 100').all(topic.id, topicCorrectionVersion(s, topic.id)).reverse().flatMap(entry => {
       const parsed = TopicRevision.safeParse(JSON.parse(String(entry.document)))
       return parsed.success ? [view(visibleRevision(parsed.data, visibility), includeEntries)] : []
     })
