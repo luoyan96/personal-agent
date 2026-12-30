@@ -6,6 +6,7 @@ import type { ChangeProposalModel, DependencyImpactModel, RequestFor, TaskModel 
 import type { Collaboration } from './collaboration.js'
 import { fail } from './errors.js'
 import { pendingHandoff } from './task-handoffs.js'
+import { ReuseService } from './reuse.js'
 
 export const coordinationCommands = ['proposeChange', 'decideChange', 'withdraw', 'cancelTask', 'revokeAccess', 'upload', 'artifact', 'content', 'revokeArtifact', 'events'] as const
 export type CoordinationCommand = typeof coordinationCommands[number]
@@ -78,7 +79,9 @@ export class Coordination {
     for (const d of dependencies) {
       if (d.kind !== 'accepted_deliverable') fail('NOT_IMPLEMENTED')
       if (d.taskId === task.id) fail('VALIDATION_ERROR')
-      if(!this.db.prepare("SELECT 1 FROM tasks t JOIN task_access a ON a.task_id=t.id AND a.member_id=? AND a.access='full' WHERE t.id=? AND t.lab_id=?").get(authorId,d.taskId,this.c.labId)) fail('NOT_FOUND')
+      const dependency=this.db.prepare("SELECT json_extract(t.document,'$.completionMode') AS completion_mode FROM tasks t JOIN task_access a ON a.task_id=t.id AND a.member_id=? AND a.access='full' WHERE t.id=? AND t.lab_id=?").get(authorId,d.taskId,this.c.labId)
+      if(!dependency) fail('NOT_FOUND')
+      if(dependency.completion_mode==='direct') fail('VALIDATION_ERROR')
       const cycle = this.db.prepare(`WITH RECURSIVE chain(id) AS (SELECT ? UNION SELECT e.upstream_id FROM task_dependencies e JOIN chain c ON e.task_id=c.id) SELECT 1 FROM chain WHERE id=?`).get(d.taskId,task.id)
       if (cycle) fail('VALIDATION_ERROR')
     }
@@ -123,12 +126,22 @@ export class Coordination {
     }
   }
   stopDispatch(taskId: string) { this.db.prepare("UPDATE outbox SET status='cancelled' WHERE aggregate_id=? AND status IN ('pending','leased')").run(taskId) }
+  cancelReplacement(task: TaskModel) {
+    const handoff=pendingHandoff(this.db,task.id)
+    if(!handoff?.retains_lead) return
+    const offer=Assignment.parse(JSON.parse(String(this.db.prepare('SELECT document FROM assignments WHERE id=?').get(handoff.offer_id!)!.document)))
+    offer.status='cancelled';offer.version++;this.c.saveAssignment(offer)
+    this.db.prepare("DELETE FROM task_access WHERE task_id=? AND member_id=? AND access='summary'").run(task.id,offer.memberId!)
+    this.db.prepare("UPDATE task_handoffs SET status='cancelled' WHERE offer_id=?").run(offer.id)
+    this.db.prepare("UPDATE outbox SET status='cancelled' WHERE aggregate_id=? AND kind='transfer_invitation_created' AND status IN ('pending','leased')").run(task.id)
+  }
   endMember(task: TaskModel, memberId: string, status: 'withdrawn'|'cancelled', transferTo: string|null = null) {
+    if(task.leadId===memberId) this.cancelReplacement(task)
     for (const row of this.db.prepare("SELECT document FROM assignments WHERE task_id=? AND member_id=? AND status IN ('accepted','pending')").all(task.id,memberId)) {
       const a = Assignment.parse(JSON.parse(String(row.document))),handoff=pendingHandoff(this.db,task.id)
       if(handoff?.offer_id===a.id) {
         this.db.prepare("UPDATE task_handoffs SET status='cancelled' WHERE offer_id=?").run(a.id)
-        if(![task.initiatorId,task.reviewerId,...task.participantIds].includes(String(handoff.from_member_id)))this.db.prepare("UPDATE task_access SET access='revoked' WHERE task_id=? AND member_id=?").run(task.id,handoff.from_member_id!)
+        if(!handoff.retains_lead&&!([task.initiatorId,task.reviewerId,...task.participantIds].includes(String(handoff.from_member_id))))this.db.prepare("UPDATE task_access SET access='revoked' WHERE task_id=? AND member_id=?").run(task.id,handoff.from_member_id!)
       }
       a.status=status;a.transferToMemberId=transferTo;a.version++;this.c.saveAssignment(a)
     }
@@ -145,17 +158,23 @@ export class Coordination {
     proposeChange: ({params,body}) => {
       const t=this.c.task(params.id);this.c.checkVersion(t.version,body.expectedVersion)
       const beforeStatus=t.status
-      if (!t.leadId || this.db.prepare("SELECT 1 FROM change_proposals WHERE task_id=? AND status='pending'").get(t.id)) fail('INVALID_STATE')
-      if (body.proposedLeadId && body.proposedLeadId!==t.leadId) fail('NOT_IMPLEMENTED')
+      if (!t.leadId || pendingHandoff(this.db,t.id) || this.db.prepare("SELECT 1 FROM change_proposals WHERE task_id=? AND status='pending'").get(t.id)) fail('INVALID_STATE')
+      const replacement=body.proposedLeadId && body.proposedLeadId!==t.leadId ? body.proposedLeadId : null
+      if (replacement) this.replacementAssignment(t,replacement)
       if (Number(this.db.prepare('SELECT count(*) n FROM change_proposals WHERE task_id=?').get(t.id)!.n)>=100) fail('VALIDATION_ERROR')
-      this.c.validateSchedule(body.schedule,true);this.validateDependencies(t,body.dependencies)
+      const scopeChange=!replacement
+      if (scopeChange) {
+        this.c.validateSchedule(body.schedule,true)
+        if(encode(t.dependencies)!==encode(body.dependencies))this.validateDependencies(t,body.dependencies)
+      }
       const {expectedVersion: _expectedVersion,...terms}=body
-      const p=ChangeProposal.parse({ ...terms,id:randomUUID(),taskId:t.id,expectedTaskVersion:t.version+1,proposedLeadId:t.leadId,createdBy:this.c.actor.id,createdAt:now(),requiredMemberIds:[...new Set([t.initiatorId,t.reviewerId,t.leadId])],decisions:[{memberId:this.c.actor.id,decision:'accepted',at:now()}],status:'pending',version:1 })
+      const agreedTerms=replacement ? {goal:t.goal,acceptanceCriteria:t.acceptanceCriteria,schedule:t.schedule,dependencies:t.dependencies} : {}
+      const p=ChangeProposal.parse({ ...terms,...agreedTerms,id:randomUUID(),taskId:t.id,expectedTaskVersion:t.version+1,proposedLeadId:replacement??t.leadId,createdBy:this.c.actor.id,createdAt:now(),requiredMemberIds:[...new Set(scopeChange?[t.initiatorId,t.reviewerId,t.leadId]:[t.initiatorId,t.leadId])],decisions:[{memberId:this.c.actor.id,decision:'accepted',at:now()}],status:'pending',version:1 })
       // Request's expectedVersion is not part of persisted proposal shape.
       this.db.prepare('INSERT INTO change_proposals VALUES (?,?,?,?,?)').run(p.id,t.id,p.status,p.version,encode(p))
       this.db.prepare('INSERT INTO change_decisions VALUES (?,?,?)').run(p.id,this.c.actor.id,encode(p.decisions[0]))
       this.touch(t,'change_proposed');this.c.outbox(t,'change_proposed')
-      this.c.recordTaskChain(t, {action:'change_proposed', fromStatus:beforeStatus, sourceKind:'change_proposal', sourceId:p.id, sourceVersion:p.version, detail:'提出任务变更'})
+      this.c.recordTaskChain(t, {action:'change_proposed', fromStatus:beforeStatus, sourceKind:'change_proposal', sourceId:p.id, sourceVersion:p.version, detail:replacement?'申请更换承接人':'提出任务变更'})
       if (p.requiredMemberIds.length===1) {
         this.apply(p,t)
         this.c.recordTaskChain(t, {action:'change_decided', fromStatus:beforeStatus, sourceKind:'change_proposal', sourceId:p.id, sourceVersion:p.version, detail:'变更已通过'})
@@ -261,12 +280,36 @@ export class Coordination {
       return {data:rows.slice(0,base.limit).map(r=>TaskEvent.parse(JSON.parse(String(r.document)))),nextCursor:rows.length>base.limit?this.c.nextCursor(base,String(rows[base.limit-1]!.sequence)):null}
     },
   }
+  replacementAssignment(task: TaskModel, memberId: string) {
+    if (!['ready','in_progress','changes_requested','in_review'].includes(task.status) ||
+      this.db.prepare("SELECT 1 FROM assignments WHERE task_id=? AND status='pending'").get(task.id)) fail('INVALID_STATE')
+    const previous=this.db.prepare("SELECT id FROM assignments WHERE task_id=? AND member_id=? AND status='accepted'").get(task.id,task.leadId)
+    if (!previous) fail('INVALID_STATE')
+    this.c.member(memberId)
+    if (this.db.prepare("SELECT 1 FROM task_access WHERE task_id=? AND member_id=? AND access='revoked'").get(task.id,memberId)) fail('FORBIDDEN')
+    if (Number(this.db.prepare('SELECT count(*) n FROM assignments WHERE task_id=?').get(task.id)!.n)>=100) fail('VALIDATION_ERROR')
+    return String(previous.id)
+  }
+  private applyReplacement(p: ChangeProposalModel,t: TaskModel,memberId: string) {
+    const previous=this.replacementAssignment(t,memberId)
+    const reuse=new ReuseService(this.c)
+    const refs=this.db.prepare("SELECT conclusion_id,revision FROM reuse_closure WHERE target_kind='task' AND target_id=?").all(t.id)
+    reuse.range(refs.map(row=>reuse.conclusion(String(row.conclusion_id),Number(row.revision))),[memberId])
+    const schedule={...t.schedule,committed:null}
+    const priorSummary=String(this.db.prepare('SELECT summary_document FROM tasks WHERE id=?').get(t.id)!.summary_document)
+    const offer=this.c.createAssignment(t,'invitation',memberId,p.scope,schedule)
+    this.db.prepare("INSERT INTO task_handoffs VALUES(?,?,?,?,?,?,?,'pending')").run(offer.id,t.id,previous,t.leadId,t.status,encode(t.schedule),priorSummary)
+    p.status='accepted';this.saveProposal(p);this.touch(t,'change_decided')
+    this.c.outbox(t,'transfer_invitation_created',{taskId:t.id,requestedBy:t.initiatorId,offerId:offer.id})
+  }
   apply(p: ChangeProposalModel,t: TaskModel) {
-    this.validateDependencies(t,p.dependencies,p.createdBy);this.c.validateSchedule(p.schedule,true)
+    if (p.proposedLeadId && p.proposedLeadId!==t.leadId) { this.applyReplacement(p,t,p.proposedLeadId); return }
     const changedDependencies=encode(t.dependencies)!==encode(p.dependencies)
+    if(changedDependencies)this.validateDependencies(t,p.dependencies,p.createdBy)
+    this.c.validateSchedule(p.schedule,true)
     t.goal=p.goal;t.acceptanceCriteria=p.acceptanceCriteria;t.schedule=p.schedule;t.dependencies=p.dependencies
     for(const row of this.db.prepare("SELECT document FROM assignments WHERE task_id=? AND status='accepted'").all(t.id)) {const a=Assignment.parse(JSON.parse(String(row.document)));a.commitment={scope:p.scope,schedule:p.schedule,acceptedAt:now()};a.version++;this.c.saveAssignment(a)}
-    if (['completed','in_review'].includes(t.status)) {t.status='changes_requested';t.blocker=null}
+    if (['completed','in_review'].includes(t.status)) {t.status='changes_requested';t.blocker=null;delete t.completionNote}
     p.status='accepted';this.saveProposal(p);if(changedDependencies)this.edges(t);this.touch(t,'change_decided')
     this.db.prepare("UPDATE tasks SET summary_document=json_set(summary_document,'$.deliverable',?,'$.acceptanceCriteria',?,'$.schedule',json(?)) WHERE id=?").run(p.scope,p.acceptanceCriteria,encode(p.schedule),t.id)
     this.stopDispatch(t.id);this.impact(t,'changed')

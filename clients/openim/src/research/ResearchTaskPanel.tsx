@@ -1,10 +1,10 @@
-import type { ResponseFor } from "@research-agent-platform/contracts";
 import { Alert, App, Button, Input, Select, Space } from "antd";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
-import { researchApi, supportsTaskHandoffs } from "./api";
-import { teamNextStep } from "./research-team";
+import { researchApi } from "./api";
+import { TeamTaskAdjustments } from "./TeamTaskAdjustments";
+import { collectTeamMembers, teamNextStep } from "./research-team";
 import { ResearchTeamAccountHint } from "./ResearchTeamAccountHint";
 import { useResearchStore } from "./store";
 import { planDate } from "./task-planning";
@@ -41,32 +41,18 @@ export function ResearchTaskPanel({
     [comment, setComment] = useState("");
   const [inviteId, setInviteId] = useState(""),
     [inviteScope, setInviteScope] = useState("");
-  const [transferToMemberId, setTransferToMemberId] = useState(""),
-    [transferScope, setTransferScope] = useState("");
   const [dependencyTitles, setDependencyTitles] = useState<{ identity: string; titles: Map<string, string> }>();
   const members = useResearchRead(
-    async (signal) => {
-      const list: ResponseFor<"members">["data"] = [];
-      const seen = new Set<string>();
-      let cursor: string | undefined;
-      do {
-        const page = await researchApi("members", {
-          params: { id: actor!.member.labId }, query: { limit: 100, cursor }, signal,
-        });
-        list.push(...page.data);
-        cursor = page.nextCursor || undefined;
-        if (cursor && seen.has(cursor)) throw new Error("成员列表未能完整读取，请重试。");
-        if (cursor) seen.add(cursor);
-      } while (cursor);
-      return { data: list };
-    },
+    async (signal) => ({ data: await collectTeamMembers(cursor => researchApi("members", {
+      params: { id: actor!.member.labId }, query: { limit: 100, cursor }, signal,
+    })) }),
     `task-members:${actor?.member.labId}`,
     Boolean(actor),
   );
   const people = Object.fromEntries(
     (members.data?.data || []).map((m) => [m.id, m.displayName]),
   );
-  const name = (id: string | null) => (id ? people[id] || id : "尚未承接");
+  const name = (id: string | null) => (id ? people[id] || "成员姓名暂不可读" : "尚未承接");
   const operation = usePersonalOperation(true, `research-task:${taskId}`);
   const dependencyIds = JSON.stringify(
     data?.data && "task" in data.data
@@ -109,8 +95,6 @@ export function ResearchTaskPanel({
     setComment("");
     setInviteId("");
     setInviteScope("");
-    setTransferToMemberId("");
-    setTransferScope("");
     return () => {
       dialogs.current.forEach((dialog) => dialog.destroy());
       dialogs.current = [];
@@ -126,7 +110,7 @@ export function ResearchTaskPanel({
       }),
     );
   };
-  const command = async (run: () => Promise<unknown>) => {
+  const command = async (run: () => Promise<unknown>, propagate = false) => {
     if (inFlight.current) return;
     const { isCurrent } = operation.capture();
     if (!isCurrent()) return;
@@ -142,6 +126,7 @@ export function ResearchTaskPanel({
       if (!isCurrent()) return;
       setFailure(err instanceof Error ? err.message : "操作失败");
       await refresh();
+      if (propagate) throw err;
     } finally {
       if (isCurrent()) {
         setBusy(false);
@@ -235,7 +220,7 @@ export function ResearchTaskPanel({
   );
   return (
     <div className="research-task-detail space-y-3">
-      <h3 className="text-base font-bold">{task.title}</h3>
+      {!embedded && <><h3 className="text-base font-bold">{task.title}</h3>
       <div className="workspace-card-actions">
         {(params.get("task") !== task.id || params.get("taskKind") !== "research") && (
           <Button onClick={() => navigate(workbenchTaskPath(task.id, "research"))}>
@@ -259,15 +244,15 @@ export function ResearchTaskPanel({
           )}
       </div>
       <p>
-        {task.status === "completed" && latest?.review?.decision !== "accepted"
-          ? "已结束 · 验收记录待核对"
-          : taskStateLabels[task.status]}{" "}
+        {task.status === "completed" && task.completionMode === "direct" ? "已完成"
+          : task.status === "completed" && latest?.review?.decision !== "accepted"
+            ? "已结束 · 验收记录待核对" : taskStateLabels[task.status]}{" "}
         · 任务版本 {task.version}
       </p>
-      {!embedded && (
+      {(
         <>
           <p className="whitespace-pre-wrap">目标：{task.goal}</p>
-          <p className="whitespace-pre-wrap">验收要求：{task.acceptanceCriteria}</p>
+          {task.completionMode !== "direct" && <p className="whitespace-pre-wrap">验收要求：{task.acceptanceCriteria}</p>}
           <div className="research-task-next">
             <strong>下一步</strong>
             <p>{teamNextStep(task, actor?.member.id)}</p>
@@ -314,12 +299,20 @@ export function ResearchTaskPanel({
               } · ${a.commitment?.scope}`,
           )
           .join("；") || "尚无已接受承接"}
-      </p>
+      </p></>}
       {assignments
         .filter((a) => a.status === "pending")
         .map((a) => (
-          <p key={a.id}>
+          <div key={a.id}>
             已邀请 {name(a.memberId)}，待本人确认承接
+            {a.memberId === actor?.member.id && (["accepted", "declined"] as const).map(decision => (
+              <Button key={decision} disabled={busy} onClick={() => confirm({
+                title: decision === "accepted" ? "确认承接这项任务？" : "拒绝这次邀请？",
+                onOk: () => command(() => researchApi("invitationDecision", { params: { id: a.id }, body: {
+                  expectedVersion: a.version, expectedTaskVersion: task.version, decision, comment: null,
+                } })),
+              })}>{decision === "accepted" ? "接受任务" : "拒绝邀请"}</Button>
+            ))}
             {allowed("cancel_invitation") && (
               <Button
                 size="small"
@@ -343,7 +336,7 @@ export function ResearchTaskPanel({
                 撤销邀请
               </Button>
             )}
-          </p>
+          </div>
         ))}
       {assignments
         .filter((a) => a.status === "declined")
@@ -409,64 +402,15 @@ export function ResearchTaskPanel({
           </Button>
         </details>
       )}
-      {allowed("withdraw") && !supportsTaskHandoffs() && (
-        <Alert
-          type="info"
-          message="当前后台还未支持任务转交，请联系课题组维护者更新服务。"
-        />
-      )}
-      {allowed("withdraw") && supportsTaskHandoffs() && (
-        <details className="research-task-operation">
-          <summary>转交任务</summary>
-          <ResearchTeamAccountHint />
-          <Select
-            aria-label="承接成员"
-            showSearch optionFilterProp="label"
-            placeholder="选择转交的成员"
-            value={transferToMemberId || undefined}
-            options={(members.data?.data || [])
-              .filter((m) => m.id !== actor?.member.id)
-              .map((m) => ({
-                value: m.id,
-                label: m.displayName,
-              }))}
-            onChange={setTransferToMemberId}
-            disabled={busy}
-          />
-          <Input.TextArea
-            aria-label="剩余范围"
-            placeholder="转交后由对方完成的范围"
-            value={transferScope}
-            onChange={(e) => setTransferScope(e.target.value)}
-            maxLength={8000}
-            disabled={busy}
-          />
-          <Button
-            disabled={busy || !transferToMemberId || !transferScope.trim()}
-            onClick={() =>
-              confirm({
-                title: "转交任务？",
-                okText: "转交任务",
-                content: "任务将转给这位成员，由对方决定是否承接。对方接受前可以撤销。",
-                onOk: () =>
-                  command(() =>
-                    researchApi("withdraw", {
-                      params: { id: task.id },
-                      body: {
-                        expectedVersion: task.version,
-                        transferToMemberId: transferToMemberId,
-                        remainingScope: transferScope.trim(),
-                        reason: "转交任务",
-                      },
-                    }),
-                  ),
-              })
-            }
-          >
-            转交任务
-          </Button>
-        </details>
-      )}
+      {!embedded && <TeamTaskAdjustments key={operation.scope} task={task} changes={value.changes || []}
+        assignmentScope={assignments.find(assignment => assignment.status === "accepted")?.commitment?.scope}
+        actorId={actor?.member.id} names={new Map(Object.entries(people))} busy={busy} command={command} />}
+      {!embedded && allowed("complete") && <Button type="primary" disabled={busy} onClick={() => confirm({
+        title: "确认这项任务已完成？", okText: "完成任务",
+        onOk: () => command(() => researchApi("completeTeamTask", {
+          params: { id: task.id }, body: { expectedVersion: task.version },
+        })),
+      })}>完成任务</Button>}
       {failure && <Alert type="error" message={failure} />}
       {allowed("start") && !embedded && (
         <Button

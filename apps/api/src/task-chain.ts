@@ -12,6 +12,7 @@ export type TaskChainPointAction =
   | 'started'
   | 'submitted'
   | 'reviewed'
+  | 'completed'
   | 'cancelled'
   | 'access_revoked'
   | 'withdrawn'

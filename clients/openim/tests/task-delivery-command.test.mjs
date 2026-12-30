@@ -68,7 +68,7 @@ function panelHost(overrides = {}) {
       },
     },
     "react/jsx-runtime": { jsx, jsxs: jsx },
-    antd: { Alert: "Alert", Button: "Button", Input: { TextArea: "TextArea", Search: "Search" } },
+    antd: { Alert: "Alert", Button: "Button", Checkbox: "Checkbox", Input: { TextArea: "TextArea", Search: "Search" } },
     "@ant-design/icons": { CloudUploadOutlined: "UploadIcon", MessageOutlined: "MessageIcon", PaperClipOutlined: "AttachIcon" },
   };
   const module = { exports: {} };
@@ -105,11 +105,11 @@ test("personal tasks preserve exact text submission alongside file selection", a
   assert.equal(nodes(tree).some(node => node.props?.className === "task-delivery-output-options"), true);
   assert.equal(button(tree, "确认提交"), undefined);
   assert.ok(button(tree, "选择文件"));
-  assert.ok(button(tree, "让助理帮我交"));
+  assert.ok(button(tree, "按描述选文件"));
   nodes(tree).find(node => node.type === "TextArea").props.onChange({ target: { value: "  Exact personal result\nwith evidence.  " } });
   tree = host.render();
-  assert.equal(button(tree, "提交文字成果").props.disabled, false);
-  button(tree, "提交文字成果").props.onClick();
+  assert.equal(button(tree, "确认提交").props.disabled, false);
+  button(tree, "确认提交").props.onClick();
   await settle();
   assert.deepEqual(calls, [[[], "Exact personal result\nwith evidence."]]);
   assert.equal(nodes(host.render()).find(node => node.type === "TextArea").props.value, "");
@@ -124,6 +124,27 @@ test("personal tasks can explicitly confirm a selected file", async () => {
   button(host.render(), "确认提交").props.onClick();
   await settle();
   assert.deepEqual(calls, [["report.pdf"]]);
+});
+
+test("the same confirmation submits only the responsible person's checked text and files", async () => {
+  const calls = [], previews = [];
+  const host = panelHost({
+    outputs: [{ name: "chart.png", size: 72 }, { name: "draft.txt", size: 50 }],
+    previewFile: name => previews.push(name),
+    summary: "Suggested draft",
+    onSummaryChange() {},
+    submit: async (...args) => calls.push(plain(args)),
+  });
+  const checkbox = (tree, name) => nodes(tree).find(node => node.type === "Checkbox" && textOf(node).includes(name));
+  const preview = nodes(host.render()).find(node => node.props?.["aria-label"] === "预览 chart.png");
+  preview.props.onClick();
+  checkbox(host.render(), "chart.png").props.onChange();
+  checkbox(host.render(), "随本次交付提交文字").props.onChange({ target: { checked: false } });
+  assert.deepEqual(previews, ["chart.png"]);
+  assert.deepEqual(calls, []);
+  button(host.render(), "确认提交").props.onClick();
+  await settle();
+  assert.deepEqual(calls, [[["chart.png"], null]]);
 });
 
 
@@ -196,7 +217,7 @@ test("successive drops keep the selected files, deduplicate by staged name, and 
   });
   drop(host, ["a", "b", "a"]); await settle();
   assert.deepEqual(batches, [["a", "b"]]);
-  button(host.render(), "让助理帮我交").props.onClick();
+  button(host.render(), "按描述选文件").props.onClick();
   prepare(host, "提交a.pdf");
   drop(host, ["c", "a"]); await settle();
   drop(host, ["d", "e", "f"]); await settle();
@@ -218,11 +239,12 @@ test("same-name versions show origin, size, identity, and reveal the exact path 
     revealFile: name => revealed.push(name),
     submit: async names => delivered.push(plain(names)),
   });
-  button(host.render(), "让助理帮我交").props.onClick();
+  button(host.render(), "按描述选文件").props.onClick();
   prepare(host, "提交报告.pdf和chart.png");
   const choiceTree = host.render();
-  assert.equal(button(choiceTree, "确认提交"), undefined);
-  const choices = nodes(choiceTree).filter(node => node.props?.className === "task-delivery-choice");
+  assert.equal(button(choiceTree, "确认提交").props.disabled, true);
+  const choices = nodes(choiceTree).filter(node => node.props?.className === "task-delivery-choice" &&
+    nodes(node).some(item => item.props.children === "在文件夹中查看"));
   assert.equal(choices.length, 2);
   assert.match(textOf(choices[0]), /报告.pdf.*从电脑选入 · 2.0 KiB · 版本 aaaaaaaaaaaa/);
   assert.match(textOf(choices[1]), /报告.pdf.*从电脑选入 · 2.0 KiB · 版本 bbbbbbbbbbbb/);
@@ -287,10 +309,10 @@ test("summaries show delivered filenames without integrity staging paths", () =>
 test("personal result text and assistant file instructions do not overwrite each other", async () => {
   const calls = [], host = panelHost({ target: { kind: "personal", taskId: "personal_synthetic" }, submit: async (...args) => calls.push(plain(args)) });
   nodes(host.render()).find(node => node.type === "TextArea").props.onChange({ target: { value: "Actual personal findings" } });
-  button(host.render(), "让助理帮我交").props.onClick();
+  button(host.render(), "按描述选文件").props.onClick();
   nodes(host.render()).find(node => node.type === "Search").props.onChange({ target: { value: "Submit report.pdf" } });
   assert.equal(nodes(host.render()).find(node => node.type === "TextArea").props.value, "Actual personal findings");
-  button(host.render(), "提交文字成果").props.onClick(); await settle();
+  button(host.render(), "确认提交").props.onClick(); await settle();
   assert.deepEqual(calls, [[[], "Actual personal findings"]]);
   assert.equal(nodes(host.render()).find(node => node.type === "Search").props.value, "Submit report.pdf");
 });
@@ -299,6 +321,6 @@ test("old personal services show their upgrade requirement and preserve text del
   const host = panelHost({ target: { kind: "personal", taskId: "personal_synthetic" }, filesSupported: false });
   const tree = host.render();
   assert.equal(button(tree, "选择文件"), undefined);
-  assert.ok(button(tree, "提交文字成果"));
+  assert.ok(nodes(tree).some(node => node.type === "TextArea"));
   assert.ok(nodes(tree).some(node => node.type === "Alert" && /升级配套后台/.test(node.props.message)));
 });

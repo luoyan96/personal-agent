@@ -25,7 +25,6 @@ function DelegateCard({ receipt }: { receipt: Extract<PersonalAssistantReceipt, 
     {read.error && <p className="text-xs text-amber-800">当前回复状态未能核对：{read.error}</p>}
     <CreatedAgentChatButton created={receipt} delegated />
     <AssistantWorkTaskButton conversationId={receipt.conversationId} turnId={receipt.turnId} />
-    <AssistantWorkTaskButton conversationId={receipt.conversationId} turnId={receipt.turnId} native />
     <details className="text-xs text-slate-500"><summary>安排详情</summary><p>当前需求已保存到该 Agent 的稳定私聊。此安排最多使用剩余 {receipt.budget.maxTokens} Token / {receipt.budget.maxSeconds} 秒，不另增本轮预算。</p></details>
   </div>;
 }

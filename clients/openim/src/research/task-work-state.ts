@@ -1,4 +1,4 @@
-import type { DeliverableModel, PersonalWorkTask, TaskStatus } from "@research-agent-platform/contracts";
+import type { DeliverableModel, PersonalWorkTask, TaskModel, TaskStatus } from "@research-agent-platform/contracts";
 import type { TaskTarget } from "../../../../integrations/deepseek-harness/desktop/task-workspace";
 import { taskStateLabels, workspaceStatusLabel } from "./workspace-labels";
 
@@ -9,6 +9,7 @@ export function taskWorkState(
   deliveries: DeliverableModel[],
   personalResult: PersonalWorkTask["result"] | undefined,
   actions: string[],
+  completionMode?: TaskModel["completionMode"],
 ) {
   const hasServerDelivery = deliveries.length > 0 || Boolean(personalResult);
   const latestDelivery = deliveries.reduce<(typeof deliveries)[number] | undefined>(
@@ -24,10 +25,9 @@ export function taskWorkState(
   const completed = serviceStatus === "completed" || serviceStatus === "cancelled";
   const awaitingReview = ["in_review", "awaiting_review"].includes(serviceStatus);
   const statusLabel =
-    serviceStatus === "completed" &&
-    kind === "research" &&
-    latestDelivery?.review?.decision !== "accepted"
-      ? "已结束 · 验收记录待核对"
+    serviceStatus === "completed" && kind === "research"
+      ? completionMode === "direct" ? "已完成"
+        : latestDelivery?.review?.decision === "accepted" ? "已验收" : "已结束 · 验收记录待核对"
       : kind === "personal"
       ? serviceStatus === "cancelled"
         ? workspaceStatusLabel.cancelled

@@ -2,11 +2,11 @@ import {z} from 'zod'
 import {Id, Text, Version, Task, TaskSummary, Deliverable, Assignment, Snapshot, ErrorResponse, errorStatus} from './models.js'
 
 export const ResearchWorkspaceRow = z.strictObject({
-  task: z.union([Task, TaskSummary]), planGoal: Text.nullable(),
+  task: z.union([Task, TaskSummary]), planGoal: Text.nullable(), expectedDeliverable: Text.optional(),
   latestDeliverable: Deliverable.nullable(), acceptedAssignment: Assignment.nullable(),
   pendingInvitation: Assignment.nullable(), nextActions: z.array(z.string().max(80)).max(20), overdue: z.boolean(),
 }).superRefine((row,ctx)=>{
-  if('projection' in row.task&&(row.planGoal!==null||row.latestDeliverable!==null||row.acceptedAssignment!==null||row.pendingInvitation!==null))ctx.addIssue({code:'custom',message:'Summary-only task cannot disclose private planning, delivery or commitment records'})
+  if('projection' in row.task&&(row.planGoal!==null||row.expectedDeliverable!==undefined||row.latestDeliverable!==null||row.acceptedAssignment!==null||row.pendingInvitation!==null))ctx.addIssue({code:'custom',message:'Summary-only task cannot disclose private planning, delivery or commitment records'})
 })
 export const ResearchWorkspaceSummary = z.strictObject({
   total: z.number().int().nonnegative(), unassigned: z.number().int().nonnegative(),

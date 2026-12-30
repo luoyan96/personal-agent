@@ -146,6 +146,7 @@ function todos(s: ChatService, conversationId: string): TodoRow[] {
     FROM personal_work_tasks task LEFT JOIN chat_turns turn ON turn.id=task.source_turn_id
     LEFT JOIN chat_messages source ON source.id=json_extract(task.document,'$.sourceMessageId') AND source.conversation_id=?
     WHERE task.owner_id=? AND task.status IN ('active','completed') AND json_extract(task.document,'$.personalTodo')=1
+      AND json_extract(task.document,'$.expandedTeamTaskId') IS NULL
     ORDER BY task.updated_at DESC, task.id`).all(conversationId, s.c.actor.id) as TodoRow[]
 }
 

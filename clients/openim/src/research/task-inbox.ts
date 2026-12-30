@@ -53,6 +53,8 @@ export function workbenchNextAction(card: WorkbenchCard): string {
   if (card.personalTodo && actions.includes("complete")) return "标为完成";
   if (card.personalTodo && actions.includes("reopen")) return "重新打开";
   if (card.personalTodo && card.status === "completed") return "已完成";
+  if (card.completionMode === "direct" && card.status === "completed") return "已办结";
+  if (actions.includes("complete")) return "标为完成";
   if (card.status === "completed") return "查看已验收成果";
   if (card.status === "cancelled") return "查看历史记录";
   if (actions.includes("accept") || actions.includes("decide")) return "确认是否承接";

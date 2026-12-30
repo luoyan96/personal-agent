@@ -13,7 +13,7 @@ export type WorkbenchView = {
 const id = (value: string | null) =>
   value && /^[A-Za-z0-9_-]{1,96}$/.test(value) ? value : undefined;
 
-export function workbenchView(params: URLSearchParams): WorkbenchView {
+export function workbenchView(params: URLSearchParams, defaultTaskHome: "list" | "matrix" = "list"): WorkbenchView {
   const requested = params.get("view");
   const planId = id(params.get("plan")),
     requestId = id(params.get("planning"));
@@ -23,13 +23,16 @@ export function workbenchView(params: URLSearchParams): WorkbenchView {
   );
   const tab: WorkbenchTab =
     requested === "team" ? "team" : history ? "history" : "tasks";
+  const requestedLayout = params.get("layout");
+  const filter = params.get("category") === "completed" ? "completed" : "all";
   return {
     tab,
-    layout: params.get("layout") === "week" ? "week" :
-      tab === "tasks" && params.get("layout") !== "list" ? "matrix" : "list",
+    layout: tab === "tasks" && filter === "completed" ? "list" :
+      requestedLayout === "week" && tab !== "history" ? "week" : tab !== "tasks" ? "list" :
+      requestedLayout === "list" || requestedLayout === "matrix" ? requestedLayout : defaultTaskHome,
     planId,
     requestId,
-    filter: params.get("category") === "completed" ? "completed" : "all",
+    filter,
   };
 }
 

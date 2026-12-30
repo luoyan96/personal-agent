@@ -5,6 +5,7 @@ import type {
 import { Alert, Button, Drawer, Input, Modal, Select } from "antd";
 import { useRef, useState } from "react";
 import { researchApi } from "./api";
+import { supportsTeamTaskAdjustments } from "./service-version";
 import { currentTimeZone } from "./personal-time";
 import { taskDate, taskDateTime } from "./TaskWeekSchedule";
 import { teamNodeLabel, teamParentOptions } from "./team-task-tree";
@@ -192,6 +193,7 @@ function nodeFields(node: TeamTaskNodeModel) {
     goal: draft?.goal || "",
     deliverable: draft?.deliverable || "",
     acceptanceCriteria: draft?.acceptanceCriteria || "",
+    completionMode: draft?.completionMode || "formal",
     memberId: draft?.memberId || "",
     date: draft?.deadline
       ? draft.deadline.kind === "date"
@@ -222,6 +224,8 @@ export function TeamTaskNodeEditor({
   const [fields, setFields] = useState(() => nodeFields(node));
   const originalFields = nodeFields(original);
   const draft = Boolean(node.draft);
+  const supportsCompletionMode = supportsTeamTaskAdjustments();
+  const direct = fields.completionMode === "direct";
   const linked = Boolean(node.taskId);
   const latest = node.version <= original.version;
   const editable = node.canEdit;
@@ -258,6 +262,9 @@ export function TeamTaskNodeEditor({
                 goal: trimmed(fields.goal),
                 deliverable: trimmed(fields.deliverable),
                 acceptanceCriteria: trimmed(fields.acceptanceCriteria),
+                ...(supportsCompletionMode && fields.completionMode !== originalFields.completionMode && {
+                  completionMode: direct ? "direct" as const : "formal" as const,
+                }),
                 memberId: fields.memberId || null,
                 ...(fields.date !== originalFields.date && {
                   deadline: fields.date
@@ -279,7 +286,7 @@ export function TeamTaskNodeEditor({
     editable &&
     latest &&
     !dirty &&
-    Boolean(original.draft?.deliverable && original.draft?.acceptanceCriteria);
+    (direct || Boolean(original.draft?.deliverable && original.draft?.acceptanceCriteria));
   const activate = () => {
     if (!canActivate) return;
     return change.run(
@@ -380,7 +387,13 @@ export function TeamTaskNodeEditor({
         </label>
         {draft && (
           <>
-            {draftFields.map(({ name, label }) => (
+            {supportsCompletionMode && <label>
+              完成方式
+              <Select aria-label="完成方式" value={fields.completionMode} disabled={!editable || change.busy}
+                options={[{ value: "direct", label: "直接办结" }, { value: "formal", label: "提交成果并验收" }]}
+                onChange={(value) => update("completionMode", value)} />
+            </label>}
+            {draftFields.filter(({ name }) => !direct || name === "goal").map(({ name, label }) => (
               <label key={name}>
                 {label}
                 <Input.TextArea
@@ -418,7 +431,7 @@ export function TeamTaskNodeEditor({
                 <span className="team-tree-form-context">{instantDeadline}</span>
               )}
             </label>
-            {editable &&
+            {editable && !direct &&
               (!fields.deliverable.trim() || !fields.acceptanceCriteria.trim()) && (
                 <p className="team-tree-form-context">
                   填写并保存交付物和验收标准后，即可安排执行。

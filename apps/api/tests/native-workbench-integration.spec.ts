@@ -2,7 +2,7 @@ import { randomBytes, randomUUID, createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { createRequire } from 'node:module'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { readFile, readdir, realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -24,6 +24,7 @@ const loadDesktop = (name: string) => import(pathToFileURL(path.join(repo, 'inte
 const nativeRuntime: any = { WorkContext, ScopedMemorySnapshot, WorkbenchSetupGrant, WorkspaceSetupChatOriginal, workbenchHtmlEditMaxBytes,
   ...await loadDesktop('task-workspace.ts'), ...await loadDesktop('work-memory.ts'), ...await loadDesktop('assistant-day-workspace.ts'),
   ...await loadDesktop('team-execution.ts'), ...await loadDesktop('native-task-context.ts'), ...await loadDesktop('local-material-files.ts'),
+  ...await loadDesktop('task-file-preview.ts'),
   ...await loadDesktop('device-identity.ts'),
   ...await loadDesktop('native-task-context-plugin.ts'),
   ...await loadDesktop('assistant-document-composer.ts'),
@@ -57,9 +58,16 @@ function nativeModule(file: string, dependencies: Record<string, unknown>, timer
   return module.exports
 }
 
-async function fixture(advertiseScopedMemory = true, renderWord?: (title: string, body: string) => Buffer, bundledOffice = false) {
+async function fixture(advertiseScopedMemory = true, renderWord?: (title: string, body: string) => Buffer, bundledOffice = false, workspaceAlias = false) {
   const root = mkdtempSync(path.join(tmpdir(), 'native-workbench-integration-'))
   cleanup.push(() => rmSync(root, { recursive: true, force: true }))
+  let userData = root
+  if (workspaceAlias) {
+    const physical = path.join(root, 'native-user-data')
+    mkdirSync(physical)
+    userData = path.join(root, 'native-user-data-alias')
+    symlinkSync(physical, userData, 'junction')
+  }
   const master = path.join(root, 'synthetic-master.key')
   writeFileSync(master, randomBytes(32).toString('hex'), { mode: 0o600 })
   const config = readConfig({ NODE_ENV: 'test', DATABASE_PATH: path.join(root, 'platform.sqlite'), BLOB_ROOT: path.join(root, 'blobs'), APP_ORIGIN: 'http://127.0.0.1:4498', LAB_CREDENTIAL_KEY_FILE: master })
@@ -108,6 +116,7 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
   const sessions = new Map<string, string>(), events: any[] = [], rpcCalls: string[] = [], businessCalls: any[] = [], selected: string[] = [], timers: ReturnType<typeof setInterval>[] = []
   const prompts: any[] = []
   let route = `#/dsh?task=${task.id}&taskKind=personal`, running = false, valid = true, currentActor = 0
+  let permissionMode = 'workspace-write'
   const work = path.join(root, 'work'); mkdirSync(work)
   const material = path.join(root, 'selected-material.txt'); writeFileSync(material, 'VERIFIED MATERIAL CONTENT')
   let picker = [work]
@@ -134,14 +143,14 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
     }),
   }
   const electron = {
-    app: { getPath: () => root, getAppPath: () => client }, BrowserWindow: { fromWebContents: () => ({}) }, ipcMain: { handle: (name: string, fn: any) => handlers.set(name, fn) },
+    app: { getPath: () => userData, getAppPath: () => client }, BrowserWindow: { fromWebContents: () => ({}) }, ipcMain: { handle: (name: string, fn: any) => handlers.set(name, fn) },
     dialog: { showOpenDialog: async () => ({ canceled: false, filePaths: picker }) }, shell: {},
     net: { request: () => request(body => {
       const { method, payload } = JSON.parse(body!), args = payload.args.request ?? payload.args._request; rpcCalls.push(method)
       let value: any = {}
       if (method === 'workspace/create') value = { workspace: { workspaceId: args.path, title: path.basename(args.path) } }
       if (method === 'session/create') { sessions.set(args.sessionId, args.workspaceId); value = { sessionId: args.sessionId } }
-      if (method === 'session/projections') value = sessions.has(args.sessionId) ? { kind: 'sequenced', asOfSeq: Math.max(0, ...events.map(event => event.seq)), values: { permissions: { currentValue: 'workspace-write' }, workingDirectory: sessions.get(args.sessionId) } } : null
+      if (method === 'session/projections') value = sessions.has(args.sessionId) ? { kind: 'sequenced', asOfSeq: Math.max(0, ...events.map(event => event.seq)), values: { permissions: { currentValue: permissionMode }, workingDirectory: sessions.get(args.sessionId) } } : null
       if (method === 'session/page') value = { records: events.filter(event => event.seq <= args.throughSeq).slice(-args.maxMessages).map(event => ({ event })), hasMore: false }
       if (method === 'session/list') value = { items: [...sessions.keys()].map(sessionId => ({ sessionId, running })) }
       if (method === 'session/prompt') { prompts.push(args); running = true }
@@ -214,12 +223,145 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
     return preStep(sessionId)
   }
   return { root, db, call, target, account, ipc, htmlSource, hooks, relay, poll, events, prompts, tools, toolGuard: (input: unknown) => toolGuard(input), rpcCalls, businessCalls, selected, preStep, assembleTools, feedback, registrations, warnings, conversation, message, work, material, sessions,
-    set: (value: { route?: string; running?: boolean; valid?: boolean; actor?: number; picker?: string[]; workbenchEnabled?: boolean }) => { if (value.route !== undefined) route = value.route; if (value.running !== undefined) running = value.running; if (value.valid !== undefined) valid = value.valid; if (value.actor !== undefined) currentActor = value.actor; if (value.picker) picker = value.picker; if (value.workbenchEnabled !== undefined) workbenchEnabled = value.workbenchEnabled },
+    set: (value: { route?: string; running?: boolean; valid?: boolean; actor?: number; picker?: string[]; workbenchEnabled?: boolean; permissionMode?: string }) => { if (value.route !== undefined) route = value.route; if (value.running !== undefined) running = value.running; if (value.valid !== undefined) valid = value.valid; if (value.actor !== undefined) currentActor = value.actor; if (value.picker) picker = value.picker; if (value.workbenchEnabled !== undefined) workbenchEnabled = value.workbenchEnabled; if (value.permissionMode !== undefined) permissionMode = value.permissionMode },
   }
 }
 
 const editHeaders = { 'x-acceptcat-workbench-edit': 'html-v1', 'x-acceptcat-workbench-jobs': 'jobs-v1', 'x-acceptcat-task-files': 'files-v1' }
 const delegationHeaders = { ...editHeaders, 'x-acceptcat-file-delegation': 'files-v1' }
+
+it.each([false, true])('previews the exact native authorization, starts on the task route and reopens the same session (workspace alias: %s)', async workspaceAlias => {
+  const f = await fixture(true, undefined, false, workspaceAlias)
+  const taskId = f.target.taskId
+  f.set({ route: '#/workbench?task=' + taskId + '&taskKind=personal' })
+  const preview = await f.ipc('task-dsh-execution-preview')
+  expect(preview).toMatchObject({ device: expect.any(String), directory: expect.any(String),
+    goal: '比较方法，汇报依据和限制', version: expect.any(Number), fingerprint: expect.stringMatching(/^[a-f0-9]{64}$/) })
+  expect(f.sessions.size).toBe(0)
+  expect(f.prompts).toHaveLength(0)
+  const requestId = randomUUID()
+  await expect(f.ipc('task-dsh-prompt', 'Unconfirmed', requestId)).rejects.toThrow('预览并确认')
+  await expect(f.ipc('task-dsh-execute', 'Compare methods', requestId, { ...preview, version: preview.version - 1 })).rejects.toThrow('重新预览')
+  expect(f.sessions.size).toBe(0)
+  f.set({ permissionMode: 'danger-full-access' })
+  await expect(f.ipc('task-dsh-execute', 'Compare methods', requestId, preview)).rejects.toThrow('工作目录写入权限')
+  expect(f.businessCalls.some(call => call.url.endsWith('/claim'))).toBe(false)
+  expect(f.prompts).toHaveLength(0)
+  f.set({ permissionMode: 'workspace-write' })
+  const receipt = await f.ipc('task-dsh-execute', 'Compare methods', requestId, preview)
+  expect(receipt).toMatchObject({ requestId, phase: 'running' })
+  expect(f.businessCalls.find(call => call.url.endsWith('/claim'))?.body)
+    .toMatchObject({ requestId, expectedVersion: preview.version })
+  expect(f.prompts).toHaveLength(1)
+  expect(f.prompts[0].content[0].text).toContain('Compare methods')
+  const state = await f.ipc('task-dsh-status')
+  f.set({ route: '#/dsh?task=' + taskId + '&taskKind=personal' })
+  const reopened = await f.ipc('task-dsh-open', false)
+  expect(reopened.binding.sessionId).toBe(state.binding.sessionId)
+  expect(reopened.binding.directory).toBe(preview.directory)
+  expect(f.sessions.size).toBe(1)
+  expect(f.prompts).toHaveLength(1)
+  writeFileSync(path.join(reopened.binding.directory, 'literal.md'), '<script>throw new Error()</script>')
+  expect(await f.ipc('task-dsh-output', 'literal.md')).toMatchObject({
+    mediaType: 'text/plain', preview: '<script>throw new Error()</script>',
+  })
+})
+
+it('requires a fresh native authorization after choosing a different physical workspace', async () => {
+  const f = await fixture()
+  const planned = await f.ipc('task-dsh-execution-preview')
+  const opened = await f.ipc('task-dsh-open', true)
+  const current = await f.ipc('task-dsh-execution-preview')
+  expect(current.directory).toBe(await realpath(f.work))
+  expect(current.directory).toBe(opened.binding.directory)
+  expect(current.fingerprint).not.toBe(planned.fingerprint)
+  await expect(f.ipc('task-dsh-execute', 'Compare methods', randomUUID(), planned)).rejects.toThrow('重新预览')
+  expect(f.businessCalls.some(call => call.url.endsWith('/claim'))).toBe(false)
+  expect(f.prompts).toHaveLength(0)
+})
+
+it('returns a team result to the same workspace with the exact original review and keeps both submitted versions', async () => {
+  const f = await fixture()
+  const headers = { 'x-acceptcat-task-home': 'v1' }
+  const requireStatus = async (route: string, status: number, body?: unknown) => {
+    const response = await f.call(route, body, 0, headers)
+    expect(response.statusCode, response.body).toBe(status)
+    return response.json().data
+  }
+  const plan = await requireStatus('plans', 201, { labId: 'lab_synthetic', goal: 'Synthetic two-round delivery',
+    unresolvedQuestions: [], proposedItems: [{ id: 'item_1', title: 'Reviewable draft', goal: 'Compare methods',
+      deliverable: 'One text file', acceptanceCriteria: 'Cite the discarded method', allocation: { kind: 'self' },
+      dependencies: [], inputArtifactIds: [], budget: null,
+      schedule: { suggested: null, hardDeadline: null, committed: null, estimatedHumanHours: null, checkpoint: null },
+    }] })
+  const confirmed = await requireStatus('plans/' + plan.id + '/confirm', 200, { expectedVersion: plan.version })
+  Object.assign(f.target, { kind: 'research', taskId: confirmed.taskIds[0] })
+  const taskPath = 'tasks/' + f.target.taskId
+  const route = '#/workbench?task=' + f.target.taskId + '&taskKind=research'
+  const ready = await requireStatus(taskPath, 200)
+  await requireStatus(taskPath + '/start', 200, { expectedVersion: ready.task.version })
+  f.set({ route })
+  const original = await f.ipc('task-dsh-open', true)
+  const file = path.join(original.binding.directory, 'draft.txt')
+  writeFileSync(file, 'First synthetic result')
+  const staged = await f.ipc('task-dsh-stage-output', 'draft.txt')
+  expect((await requireStatus(taskPath, 200)).deliverables).toHaveLength(0)
+  await f.ipc('task-dsh-submit', 'First result', staged)
+  const submitted = await requireStatus(taskPath, 200)
+  const first = submitted.deliverables[0]
+  await requireStatus('deliverables/' + first.id + '/review', 200, {
+    expectedVersion: first.version, expectedTaskVersion: submitted.task.version, revision: 1,
+    decision: 'changes_requested', comment: 'Cite the discarded method.',
+  })
+  const preview = await f.ipc('task-dsh-execution-preview')
+  expect(preview.inputs).toContainEqual(expect.objectContaining({ title: '当前退回修改意见' }))
+  const requestId = randomUUID()
+  const run = await f.ipc('task-dsh-execute', 'Revise the same file', requestId, preview)
+  expect((await f.ipc('task-dsh-status')).binding.sessionId).toBe(original.binding.sessionId)
+  expect(f.prompts[0].content[0].text).toContain('Cite the discarded method.')
+  expect(f.prompts[0].content[0].text).toContain(first.sources[0].locator)
+  f.events.push({ seq: 1, time: Date.now(), type: 'user/message', data: { source: { kind: 'user-rpc', rpcId: requestId } } },
+    { seq: 2, time: Date.now(), type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  f.set({ running: false })
+  await requireStatus('work-execution/research/' + f.target.taskId + '/report', 200,
+    { executionId: run.id, requestId, deviceId: run.deviceId, phase: 'finished' })
+  writeFileSync(file, 'Revised synthetic result')
+  await f.ipc('task-dsh-submit', 'Revised result', await f.ipc('task-dsh-stage-output', 'draft.txt'))
+  const final = await requireStatus(taskPath, 200)
+  const versions = final.deliverables.sort((a: {revision: number}, b: {revision: number}) => a.revision - b.revision)
+  expect(versions).toMatchObject([
+    { revision: 1, summary: 'First result', sources: first.sources, review: { comment: 'Cite the discarded method.' } },
+    { revision: 2, summary: 'Revised result', review: null },
+  ])
+  expect(versions[1].sources[0].locator).not.toBe(first.sources[0].locator)
+})
+
+it('permits the direct team lead to delegate locally without submitting or completing the task', async () => {
+  const f = await fixture()
+  const headers = { 'x-acceptcat-task-home': 'v1' }
+  const planResponse = await f.call('plans', { labId: 'lab_synthetic', goal: 'Synthetic quick task',
+    unresolvedQuestions: [], proposedItems: [{ id: 'item_1', title: 'Research note', goal: 'List method ideas',
+      allocation: { kind: 'self' }, completionMode: 'direct', deliverable: 'List ideas', acceptanceCriteria: 'Work complete',
+      dependencies: [], inputArtifactIds: [], budget: null,
+      schedule: { suggested: null, hardDeadline: null, committed: null, estimatedHumanHours: null, checkpoint: null },
+    }] }, 0, headers)
+  expect(planResponse.statusCode, planResponse.body).toBe(201)
+  const plan = planResponse.json().data
+  const confirmed = await f.call('plans/' + plan.id + '/confirm', { expectedVersion: plan.version }, 0, headers)
+  expect(confirmed.statusCode, confirmed.body).toBe(200)
+  Object.assign(f.target, { kind: 'research', taskId: confirmed.json().data.taskIds[0] })
+  const taskPath = 'tasks/' + f.target.taskId
+  f.set({ route: '#/workbench?task=' + f.target.taskId + '&taskKind=research' })
+  const before = (await f.call(taskPath, undefined, 0, headers)).json().data.task
+  expect(before.allowedActions).toContain('complete')
+  expect(before.allowedActions).not.toContain('submit')
+  const preview = await f.ipc('task-dsh-execution-preview')
+  expect((await f.ipc('task-dsh-execute', 'List ideas', randomUUID(), preview)).phase).toBe('running')
+  await expect(f.ipc('task-dsh-submit', 'Provisional ideas', [])).rejects.toThrow('当前任务不能提交成果')
+  const after = (await f.call(taskPath, undefined, 0, headers)).json().data
+  expect(after.task).toMatchObject({ status: before.status, version: before.version })
+  expect(after.deliverables).toHaveLength(0)
+})
 
 it.skipIf(!existsSync(officeArchive))('delivers the title and exact body from the private Word request', async () => {
   const f = await fixture(true, undefined, true)

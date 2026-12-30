@@ -124,6 +124,52 @@ async function upload(taskId:string, client=clients.B, text='Synthetic attachmen
 async function download(id:string,client:Client) {return fetch(new URL(routes.content.path.replace('{id}',id),address),{headers:{cookie:client.cookie}})}
 
 describe('B2b A6–A9: transaction database and two actual HTTP processes',()=>{
+  it('opens a reassignment request for the initiator and retains the current lead through refusal and approval', async () => {
+    const { taskIds: [id] }=await createConfirmed()
+    await accept(id!)
+    const reference={params:{id:id!}}
+    const requestReplacement=()=>propose(id!,{proposedLeadId:'member_C',scope:'Agreed successor scope'},clients.B)
+    const decideAsSuccessor=async (decision:'accepted'|'declined')=>{
+      const invited=await request('task',{...reference,client:clients.C})
+      expect(invited.status).toBe(200)
+      const summary=invited.value.data
+      if(!('projection' in summary)||!summary.pendingInvitation)throw new Error('Expected successor summary')
+      expect(summary).toMatchObject({visibleStatus:'ready',deliverable:'Agreed successor scope'})
+      expect(JSON.stringify(summary)).not.toContain('RESTRICTED_INPUT_SENTINEL')
+      const inbox=await request('actionItems',{client:clients.C,params:{id:'lab_synthetic'}})
+      expect(inbox.value.data).toContainEqual(expect.objectContaining({kind:'invitation_response',task:expect.objectContaining({id})}))
+      return request('invitationDecision',{client:clients.C,params:{id:summary.pendingInvitation.id},body:{expectedVersion:summary.pendingInvitation.version,expectedTaskVersion:summary.version,decision,comment:null}})
+    }
+    const first=await requestReplacement()
+    expect(first.status).toBe(201)
+    expect(first.value.data).toMatchObject({status:'pending',requiredMemberIds:['member_A','member_B']})
+    expect((await request('task',{...reference,client:clients.C})).status).toBe(404)
+    expect((await decide(first.value.data.id,1,'accepted',clients.A)).status).toBe(200)
+    expect((await detail(id!)).task).toMatchObject({leadId:'member_B',status:'ready'})
+    expect((await decideAsSuccessor('declined')).status).toBe(200)
+    expect((await detail(id!)).task).toMatchObject({leadId:'member_B',status:'ready'})
+    const second=await requestReplacement()
+    expect(second.status).toBe(201)
+    expect((await decide(second.value.data.id,1,'accepted',clients.A)).status).toBe(200)
+    expect((await decideAsSuccessor('accepted')).status).toBe(200)
+    const switched=await detail(id!)
+    expect(switched.task).toMatchObject({leadId:'member_C',status:'ready',goal:'RESTRICTED_INPUT_SENTINEL'})
+    expect(switched.assignments).toContainEqual(expect.objectContaining({memberId:'member_B',status:'transferred'}))
+    expect((await request('task',{...reference,client:clients.B})).status).toBe(404)
+  })
+
+  it('a direct completion removes a pending reassignment invitation atomically', async () => {
+    const step={...item('invitation'),completionMode:'direct' as const}
+    const { taskIds: [id] }=await createConfirmed([step]);await accept(id!)
+    const change=await propose(id!,{proposedLeadId:'member_C'},clients.B)
+    expect((await decide(change.value.data.id,1,'accepted',clients.A)).status).toBe(200)
+    expect((await request('task',{client:clients.C,params:{id:id!}})).status).toBe(200)
+    expect((await command('completeTeamTask',id!,clients.B)).status).toBe(200)
+    expect((await detail(id!)).task).toMatchObject({leadId:'member_B',status:'completed'})
+    expect((await request('task',{client:clients.C,params:{id:id!}})).status).toBe(404)
+    expect((await detail(id!)).assignments).toContainEqual(expect.objectContaining({memberId:'member_C',status:'cancelled'}))
+  })
+
   it('A6 rejects self/indirect dependency cycles and unsupported dependency kinds',async()=>{
     const {taskIds}=await createConfirmed([item('self','up'),item('self','down')]);const [up,down]=taskIds as [string,string]
     expect((await propose(down,{dependencies:[{taskId:down,kind:'accepted_deliverable',requiredRevision:1}]})).status).toBe(400)
@@ -298,7 +344,7 @@ describe('B2b A6–A9: transaction database and two actual HTTP processes',()=>{
       const tables=[...Object.keys(selectors),'member_availability'],before=tables.map(t=>JSON.stringify(legacy.prepare(`SELECT * FROM ${t} ORDER BY rowid`).all()))
       migrate(legacy);migrate(legacy)
       expect(tables.map(t=>JSON.stringify(legacy.prepare(`SELECT * FROM ${t} ORDER BY rowid`).all()))).toEqual(before)
-      expect(legacy.prepare('SELECT count(*) n FROM schema_migrations').get()!.n).toBe(61)
+      expect(legacy.prepare('SELECT count(*) n FROM schema_migrations').get()!.n).toBe(62)
       expect(legacy.prepare('SELECT document FROM task_versions WHERE task_id=?').get(id)!.document).toBe(legacy.prepare('SELECT document FROM tasks WHERE id=?').get(id)!.document)
       expect(legacy.prepare('SELECT count(*) n FROM assignment_versions').get()!.n).toBe(1)
       const original=databasePath;databasePath=legacyPath

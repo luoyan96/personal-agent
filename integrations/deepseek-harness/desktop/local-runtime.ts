@@ -7,6 +7,7 @@ export { DshTaskWorkspace, taskKey } from './task-workspace';
 export { assistantDaysDirectory, assistantDayKey, assistantDailyRecordName, localDelegationDate } from './assistant-day-workspace';
 export { localDeviceId } from './device-identity';
 export { hashLocalFile, originalLimit } from './local-material-files';
+export { taskFileContents, taskFilePreviewLimit } from './task-file-preview';
 // Bundle the shared wire schemas into this CJS entry: Electron 22 cannot require the ESM contracts package.
 export { LocalDshConfiguration, localDshPaths } from "../../../packages/contracts/src/local-dsh";
 export { TeamRepositoryBinding, TeamLibraryManifest, TeamLibraryEntry, TeamLibraryPath } from "../../../packages/contracts/src/team-library";

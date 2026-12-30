@@ -1,6 +1,5 @@
 import {
   CalendarOutlined,
-  AppstoreOutlined,
   CheckOutlined,
   CloseOutlined,
   DownOutlined,
@@ -8,25 +7,24 @@ import {
   FileTextOutlined,
   FolderOutlined,
   LockOutlined,
-  MenuOutlined,
   PlusOutlined,
   RedoOutlined,
   SearchOutlined,
   StarOutlined,
   TeamOutlined,
 } from "@ant-design/icons";
-import { Alert, Button, Dropdown, Input, Segmented, type InputRef } from "antd";
+import { Alert, Button, Dropdown, Input, type InputRef } from "antd";
 import { useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import type { PersonalPriority, WorkbenchCard } from "@research-agent-platform/contracts";
+import type { PersonalPriority, ResearchWorkspaceRow, WorkbenchCard } from "@research-agent-platform/contracts";
 import { researchApi } from "./api";
-import { todoDateGroups, workbenchNextAction } from "./task-inbox";
-import { taskDate } from "./TaskWeekSchedule";
+import { workbenchNextAction } from "./task-inbox";
+import { personalTaskKey, taskHasEnded, taskHomeEntries, taskHomeSections, type PersonalTaskHome } from "./personal-task-home";
 import { usePersonalOperation } from "./usePersonalOperation";
 import { PersonalPriorityMatrix, type PriorityQuadrant, type PriorityPatch } from "./PersonalPriorityMatrix";
 import { PersonalPriorityInspector } from "./PersonalPriorityInspector";
 import { usePersonalPriorities } from "./usePersonalPriorities";
-import type { WorkbenchLayout } from "./workbench-view";
 import "./personal-task-list.scss";
+import "./personal-task-home.scss";
 
 export const taskSortLabels = {
   recent: "按更新时间",
@@ -60,11 +58,17 @@ export function PersonalTaskList({
   priorityAvailable,
   priorities,
   cards,
-  groups,
+  researchRows,
+  changeDecisions,
+  localApprovals,
+  today,
+  planned,
+  onPlan,
+  defaultLayout,
+  accountPreferences,
+  onDefaultLayout,
   deadline,
   deadlineLabel,
-  activeCount,
-  completedCount,
   truncated,
   completed,
   writable,
@@ -73,6 +77,8 @@ export function PersonalTaskList({
   search,
   searchOpen = false,
   externalMatrixHeader = false,
+  showPriorityInspector = true,
+  detailActions,
   matrixToolbarExtra,
   sort,
   notices,
@@ -81,8 +87,6 @@ export function PersonalTaskList({
   memberName,
   onSearch,
   onSort,
-  onCategory,
-  onLayout,
   onOpenWeek,
   onCloseDetail,
   onSelect,
@@ -94,11 +98,17 @@ export function PersonalTaskList({
   priorityAvailable: boolean;
   priorities: ReturnType<typeof usePersonalPriorities>;
   cards: WorkbenchCard[];
-  groups: ReturnType<typeof todoDateGroups>;
+  researchRows?: ReadonlyMap<string, ResearchWorkspaceRow>;
+  changeDecisions?: ReadonlySet<string>;
+  localApprovals?: ReadonlySet<string>;
+  today: string;
+  planned: ReadonlySet<string>;
+  onPlan: (key: string, planned: boolean) => Promise<void>;
+  defaultLayout?: PersonalTaskHome;
+  accountPreferences: boolean;
+  onDefaultLayout?: (layout: PersonalTaskHome) => Promise<void>;
   deadline: (card: WorkbenchCard) => string | undefined;
   deadlineLabel?: (card: WorkbenchCard) => string | undefined;
-  activeCount: number;
-  completedCount: number;
   truncated: boolean;
   completed: boolean;
   writable: boolean;
@@ -107,6 +117,8 @@ export function PersonalTaskList({
   search: string;
   searchOpen?: boolean;
   externalMatrixHeader?: boolean;
+  showPriorityInspector?: boolean;
+  detailActions?: ReactNode;
   matrixToolbarExtra?: ReactNode;
   sort: TaskSort;
   notices: ReactNode;
@@ -115,8 +127,6 @@ export function PersonalTaskList({
   memberName: (card: WorkbenchCard) => string;
   onSearch: (value: string) => void;
   onSort: (value: TaskSort) => void;
-  onCategory: (completed: boolean) => void;
-  onLayout: (layout: WorkbenchLayout) => void;
   onOpenWeek: () => void;
   onCloseDetail: () => void;
   onSelect: (card: WorkbenchCard) => void;
@@ -124,16 +134,21 @@ export function PersonalTaskList({
   onCreated: (id: string) => void;
   onStateChanged: (card: WorkbenchCard) => void;
 }) {
-  const now = new Date();
-  const today = taskDate(now);
+  const now = new Date(`${today}T12:00:00`);
   const todayLabel = `${now.getMonth() + 1} 月 ${now.getDate()} 日 · 周${"日一二三四五六"[now.getDay()]}`;
   const [title, setTitle] = useState("");
   const [busy, setBusy] = useState("");
   const [failure, setFailure] = useState("");
   const [failureKey, setFailureKey] = useState("");
   const [pendingOpen, setPendingOpen] = useState<boolean>();
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [localFailure, setLocalFailure] = useState("");
+  const [planning, setPlanning] = useState(false);
+  const planInFlight = useRef(false);
   const titleInput = useRef<InputRef>(null);
   const boardPane = useRef<HTMLElement>(null);
+  const boardScroll = useRef<HTMLDivElement>(null);
+  const scrollBeforeDetail = useRef<number>();
   const detailPane = useRef<HTMLElement>(null);
   const closeTools = useRef<HTMLDivElement>(null);
   const selectionTrigger = useRef<HTMLElement>();
@@ -141,21 +156,24 @@ export function PersonalTaskList({
   const inFlight = useRef<symbol>();
   const operation = usePersonalOperation(true, "personal-todo-list");
   const matrix = layout === "matrix";
-  const selectedCard = cards.find(matches);
+  const entries = taskHomeEntries(cards, researchRows, changeDecisions, completed, operation.actorId, localApprovals);
+  const matrixCards = entries.filter((entry) => entry.actionable).map(({ card }) => card);
+  const groups = completed ? [{ id: "completed", label: "已结束", items: entries }] : taskHomeSections(entries, today, planned, deadline);
+  const selectedCard = (matrix ? matrixCards : cards).find(matches);
   const selectedPriority = selectedCard && priorities.data?.entries.get(selectedCard.id);
-  const unclassifiedCount = cards.filter((card) => !priorities.data?.entries.get(card.id)?.quadrant).length;
-  const showUnclassified = !priorityAvailable || !!search.trim() || (pendingOpen ?? (unclassifiedCount === cards.length && unclassifiedCount > 0));
-  const hasMatrixDetail = matrix && Boolean(children);
-  const inspectorFailure = hasMatrixDetail && failureKey === selectedCard?.id ? failure : "";
+  const unclassifiedCount = matrixCards.filter((card) => !priorities.data?.entries.get(card.id)?.quadrant).length;
+  const showUnclassified = !priorityAvailable || !!search.trim() || (pendingOpen ?? true);
+  const hasDetail = Boolean(children);
+  const inspectorFailure = showPriorityInspector && matrix && hasDetail && failureKey === selectedCard?.id ? failure : "";
   useLayoutEffect(() => {
     if (detailPane.current) detailPane.current.scrollTop = 0;
   }, [selectedCard?.id]);
   useLayoutEffect(() => {
-    if (!hasMatrixDetail) return;
+    if (!hasDetail) return;
     const small = window.matchMedia("(max-width: 880px)");
     const updateOverlay = () => {
       boardPane.current?.toggleAttribute("inert", small.matches);
-      if (small.matches) closeTools.current?.querySelector("button")?.focus();
+      if (small.matches) closeTools.current?.querySelector<HTMLButtonElement>('button[aria-label="关闭任务详情"]')?.focus();
     };
     updateOverlay();
     small.addEventListener("change", updateOverlay);
@@ -163,7 +181,7 @@ export function PersonalTaskList({
       small.removeEventListener("change", updateOverlay);
       boardPane.current?.removeAttribute("inert");
     };
-  }, [hasMatrixDetail]);
+  }, [hasDetail]);
   useLayoutEffect(() => {
     inFlight.current = undefined;
     setBusy("");
@@ -171,6 +189,22 @@ export function PersonalTaskList({
     setFailureKey("");
     setPendingOpen(undefined);
   }, [operation.scope]);
+
+  const savePreference = async (save: () => Promise<void>) => {
+    if (!operation.actorId || planInFlight.current) return;
+    const { isCurrent } = operation.capture();
+    planInFlight.current = true;
+    setPlanning(true);
+    setLocalFailure("");
+    try {
+      await save();
+    } catch (failure) {
+      if (isCurrent()) setLocalFailure(failure instanceof Error ? failure.message : "无法保存个人设置，请重试。");
+    } finally {
+      planInFlight.current = false;
+      setPlanning(false);
+    }
+  };
 
   const write = async <T,>(key: string, action: () => Promise<T>, done: (result: T) => void) => {
     const { isCurrent } = operation.capture();
@@ -223,11 +257,18 @@ export function PersonalTaskList({
     createTodo(title.trim());
   };
   const toggle = (card: WorkbenchCard) => {
-    if (!card.personalTodo || !card.taskId) return;
+    if (!card.taskId) return;
+    const taskId = card.taskId;
+    if (card.source === "research_task" && card.allowedActions.includes("complete")) {
+      void write(card.id, () => researchApi("completeTeamTask", {
+        params: { id: taskId }, body: { expectedVersion: card.version },
+      }), () => onStateChanged(card));
+      return;
+    }
+    if (!card.personalTodo) return;
     const action = card.allowedActions.includes("complete") ? "completePersonalTodo" :
       card.allowedActions.includes("reopen") ? "reopenPersonalTodo" : undefined;
     if (!action) return;
-    const taskId = card.taskId;
     void write(card.id, () => researchApi(action, {
       params: { id: taskId },
       body: { expectedVersion: card.version },
@@ -237,13 +278,18 @@ export function PersonalTaskList({
     void write(priority.cardId, () => researchApi("updatePersonalPriority", {
       body: { cardId: priority.cardId, expectedVersion: priority.version, ...patch },
     }), () => done?.());
-  const selectMatrixTask = (card: WorkbenchCard) => {
+  const selectTask = (card: WorkbenchCard) => {
     if (document.activeElement instanceof HTMLElement) selectionTrigger.current = document.activeElement;
+    scrollBeforeDetail.current ??= boardScroll.current?.scrollTop;
     onSelect(card);
   };
-  const closeMatrixDetail = () => {
+  const closeDetail = () => {
     onCloseDetail();
-    requestAnimationFrame(() => { if (selectionTrigger.current?.isConnected) selectionTrigger.current.focus(); });
+    requestAnimationFrame(() => {
+      if (selectionTrigger.current?.isConnected) selectionTrigger.current.focus({ preventScroll: true });
+      if (boardScroll.current && scrollBeforeDetail.current !== undefined) boardScroll.current.scrollTop = scrollBeforeDetail.current;
+      scrollBeforeDetail.current = undefined;
+    });
   };
   const sortMenu = {
     selectedKeys: [sort],
@@ -251,13 +297,19 @@ export function PersonalTaskList({
       ...Object.entries(taskSortLabels).map(([key, label]) => ({ key, label })),
       { type: "divider" as const },
       { key: "refresh", label: "刷新" },
-      ...(matrix ? [{ key: "category", label: completed ? `待办 (${activeCount})` : `已完成 (${completedCount})` }] : []),
+      ...(!completed && onDefaultLayout && operation.actorId ? [
+        { type: "divider" as const },
+        { key: "default-list", label: accountPreferences ? "默认打开我的任务" : "在此设备默认打开我的任务", disabled: planning || defaultLayout === "list" },
+        { key: "default-matrix", label: accountPreferences ? "默认打开四象限" : "在此设备默认打开四象限", disabled: planning || defaultLayout === "matrix" },
+      ] : []),
     ],
     onClick: ({ key }: { key: string }) => {
       if (key === "refresh") {
         void onRefresh();
         if (matrix && priorityAvailable) void priorities.reload();
-      } else if (key === "category") onCategory(!completed);
+      } else if (key === "default-list" || key === "default-matrix") {
+        if (onDefaultLayout) void savePreference(() => onDefaultLayout(key === "default-list" ? "list" : "matrix"));
+      }
       else onSort(key as TaskSort);
     },
   };
@@ -273,13 +325,11 @@ export function PersonalTaskList({
   const priorityMessage = priorities.error ? `优先级读取失败 · ${priorities.error}` : priorities.status?.running ? priorities.status.label :
     priorities.loading || !priorities.data ? "正在读取任务优先级…" : priorities.status?.label;
   return (
-    <section className={`personal-task-list${matrix ? " matrix-layout" : ""}`} aria-label="我的待办">
+    <section className={`personal-task-list${matrix ? " matrix-layout" : ""}`} aria-label="我的任务">
       {(!matrix || !externalMatrixHeader) && <header className="personal-task-list-heading">
-        <div><h2>我的待办</h2><time dateTime={today}>{todayLabel}</time></div>
+        <div><h2>{completed ? "已结束" : "我的任务"}</h2><time dateTime={today}>{todayLabel}</time></div>
         <div>
           {searchInput}
-          <Segmented aria-label="待办展示方式" value={layout} options={[{ value: "matrix", label: "四象限", icon: <AppstoreOutlined /> }, { value: "list", label: "列表", icon: <MenuOutlined /> }]}
-            onChange={(value) => onLayout(value as WorkbenchLayout)} />
           <Button icon={<CalendarOutlined aria-hidden />} onClick={onOpenWeek}>周安排</Button>
         </div>
       </header>}
@@ -287,15 +337,15 @@ export function PersonalTaskList({
         {externalMatrixHeader && (searchOpen || !!search.trim()) && <div className="personal-matrix-search">{searchInput}</div>}
         {!completed && writable ? quickInput : <div className="personal-matrix-active-label">{completed ? "已完成" : "待办"}</div>}
         <div className="personal-matrix-toolbar-actions">
-          <Button className="priority-pending-button" aria-pressed={showUnclassified} icon={<FolderOutlined aria-hidden />}
+          {unclassifiedCount > 0 && <Button className="priority-pending-button" aria-pressed={showUnclassified} icon={<FolderOutlined aria-hidden />}
             onClick={() => setPendingOpen(!showUnclassified)} disabled={!unclassifiedCount || !priorityAvailable || !priorities.data}>
-            待分类 <span className="priority-pending-count">{priorityAvailable && !priorities.data ? "…" : unclassifiedCount}</span></Button>
+            待分类 <span className="priority-pending-count">{priorityAvailable && !priorities.data ? "…" : unclassifiedCount}</span></Button>}
           {priorityAvailable && <Button type="primary" icon={<StarOutlined aria-hidden />} loading={priorities.status?.running || priorities.loading}
             disabled={Boolean(busy) || (!priorities.error && !priorities.needsRefresh)}
             onClick={() => { if (priorities.error) void priorities.reload(); else void priorities.classify(); }}>
             {priorities.error ? "重新读取" : "AI 整理"}</Button>}
           <Dropdown trigger={["click"]} menu={sortMenu}>
-            <Button icon={<DownOutlined />} aria-label="任务排序" title="排序、刷新及完成状态" loading={loading} />
+            <Button icon={<DownOutlined />} aria-label="排序和视图设置" title="排序、刷新和默认视图" loading={loading} />
           </Dropdown>
           {matrixToolbarExtra}
         </div>
@@ -303,46 +353,49 @@ export function PersonalTaskList({
       <div className={`personal-task-split${children ? " has-detail" : ""}${matrix ? " is-matrix" : ""}`}>
         <aside ref={boardPane} aria-label={matrix ? "任务四象限" : "任务列表"}>
           {!matrix && <div className="personal-task-list-controls">
-            <div className="personal-task-views" role="group" aria-label="完成状态">
-              <button type="button" aria-pressed={!completed} onClick={() => onCategory(false)}>
-                待办{loaded && !truncated && <span>{activeCount}</span>}
-              </button>
-              <button type="button" aria-pressed={completed} onClick={() => onCategory(true)}>
-                已完成{loaded && !truncated && <span>{completedCount}</span>}
-              </button>
+            <div className="personal-task-views">
               <Dropdown trigger={["click"]} menu={sortMenu}>
-                <Button type="text" size="small" aria-label="任务排序" title="任务排序" loading={loading} icon={<DownOutlined />} />
+                <Button type="text" size="small" aria-label="排序和视图设置" title="排序、刷新和默认视图" loading={loading} icon={<DownOutlined />} />
               </Dropdown>
             </div>
-            {writable && quickInput}
+            {!completed && writable && quickInput}
           </div>}
-          <div className={`personal-task-groups${matrix ? " priority-matrix-scroll" : ""}`}>
+          <div ref={boardScroll} className={`personal-task-groups${matrix ? " priority-matrix-scroll" : ""}`}>
             {notices}
+            {localFailure && <Alert type="error" message={localFailure} />}
             {failure && !inspectorFailure && <Alert type="error" message={failure} />}
             {matrix ? <>
               {!priorityAvailable ? <Alert type="warning" showIcon message="四象限安排需要更新服务端，现有任务仍可查看。" /> :
                 priorityMessage && (priorities.error || priorities.needsRefresh || priorities.loading || !priorities.data) &&
                 <div className="priority-board-toolbar" role="status"><StarOutlined aria-hidden />{priorityMessage}</div>}
               {priorities.data?.truncated && <Alert type="warning" message="当前仅显示已读取的优先级。" />}
-              <PersonalPriorityMatrix key={operation.scope} cards={cards} entries={priorities.data?.entries} loaded={loaded} writable={writable}
+              <PersonalPriorityMatrix key={operation.generation} cards={matrixCards} entries={priorities.data?.entries} loaded={loaded} writable={writable}
                 available={priorityAvailable} completed={completed} busy={busy} failure={failure} scope={operation.scope}
                 showUnclassified={showUnclassified} deadlineLabel={deadlineLabel}
                 onDismissFailure={() => setFailure("")}
                 deadline={deadline} matches={matches} renderOrigin={(card) => <TaskOrigin compact card={card} memberName={memberName(card)} />}
-                onSelect={selectMatrixTask} onToggle={toggle} onCreate={(quadrant, value, done) => createTodo(value, quadrant, done)}
+                onSelect={selectTask} onToggle={toggle} onCreate={(quadrant, value, done) => createTodo(value, quadrant, done)}
                 onUpdate={updatePriority} />
             </> : groups.filter((group) => group.items.length > 0).map((group) => (
-              <section className="personal-task-group" key={group.label} aria-label={group.label}>
-                {!completed && <h3>{group.label}{!truncated && <span>{group.items.length}</span>}</h3>}
-                <ul>
-                  {group.items.map((card) => {
+              <section className="personal-task-group" key={group.id} aria-label={group.label}>
+                {!completed && <h3><button type="button" className="personal-task-section-toggle" aria-expanded={!collapsed.has(group.id)}
+                  aria-controls={`personal-task-section-${group.id}`} onClick={() => setCollapsed((current) => {
+                    const next = new Set(current);
+                    if (!next.delete(group.id)) next.add(group.id);
+                    return next;
+                  })}>
+                  <DownOutlined aria-hidden />{group.label}{!truncated && <span>{group.items.length}</span>}
+                </button></h3>}
+                <ul id={`personal-task-section-${group.id}`} hidden={collapsed.has(group.id)}>
+                  {group.items.map(({ card, actionable, decisions, waiting }) => {
                     const selected = matches(card);
                     const due = deadline(card);
                     const done = card.status === "completed";
-                    const canToggle = card.personalTodo && card.taskId &&
-                      card.allowedActions.some((action) => action === "complete" || action === "reopen");
+                    const plannedToday = planned.has(personalTaskKey(card));
+                    const canToggle = card.taskId && (actionable && card.allowedActions.includes("complete") ||
+                      card.personalTodo && card.allowedActions.includes("reopen"));
                     return (
-                      <li className="personal-task-row" key={card.id} data-selected={selected}>
+                      <li className="personal-task-row" key={personalTaskKey(card)} data-selected={selected}>
                         {canToggle ? (
                           <button type="button" className="personal-task-check" data-completed={done}
                             disabled={Boolean(busy)}
@@ -356,35 +409,46 @@ export function PersonalTaskList({
                           </span>
                         )}
                         <button type="button" className="personal-task-row-main" aria-current={selected || undefined}
-                          title={workbenchNextAction(card)} onClick={() => onSelect(card)}>
+                          title={decisions.join(" · ") || waiting || workbenchNextAction(card)} onClick={() => selectTask(card)}>
                           <span className="personal-task-row-copy">
                             <strong>{card.title}</strong>
                             <TaskOrigin card={card} memberName={memberName(card)} />
+                            {!completed && (decisions.length > 0 || waiting) && <small className="personal-task-next">{[...decisions, waiting].filter(Boolean).join(" · ")}</small>}
+                            {completed && <small className="personal-task-next">{card.status === "cancelled" ? "已取消" : card.completionMode === "direct" ? "已办结" : card.result?.accepted ? "已验收" : "已完成"}</small>}
                           </span>
                           {due && (
-                            <time dateTime={due} data-today={!done && due === today} data-overdue={!done && due < today}>
-                              {due === today ? "今天" : `${Number(due.slice(5, 7))}/${Number(due.slice(8))}`}
+                            <time dateTime={due} data-today={!taskHasEnded(card) && due === today} data-overdue={!taskHasEnded(card) && due < today}>
+                              {due === today ? "今天到期" : `${Number(due.slice(5, 7))}/${Number(due.slice(8))}`}
                             </time>
                           )}
                         </button>
+                        {!completed && operation.actorId && (plannedToday || actionable && due !== today) &&
+                          <Button type="text" size="small" className="personal-task-today-action"
+                            disabled={planning}
+                            title={plannedToday ? "移出个人今日安排" : "安排到今天（保留任务原期限）"}
+                            aria-label={`${plannedToday ? "移出今天安排" : "安排到今天"}：${card.title}`}
+                            onClick={() => void savePreference(() => onPlan(personalTaskKey(card), !plannedToday))}>{plannedToday ? "移出今天" : "安排到今天"}</Button>}
                       </li>
                     );
                   })}
                 </ul>
               </section>
             ))}
-            {loaded && !groups.some((group) => group.items.length > 0) && (!matrix || search.trim()) && (
+            {loaded && (matrix ? Boolean(search.trim()) && !matrixCards.length : !groups.some((group) => group.items.length > 0)) && (
               <div className="personal-task-empty" role="status">
                 <FileTextOutlined aria-hidden />
-                <p>{search.trim() ? "没有找到匹配的任务" : completed ? "暂无已完成任务" : "暂无待办"}</p>
+                <p>{search.trim() ? "没有找到匹配的任务" : completed ? "暂无已结束任务" : "暂无任务"}</p>
                 {search.trim() && <Button onClick={() => onSearch("")}>清除搜索</Button>}
               </div>
             )}
           </div>
         </aside>
-        {children && <main className="workspace-detail-pane" aria-label="任务详情" ref={detailPane}>
-          {matrix && <div className="priority-detail-tools" ref={closeTools}><Button type="text" icon={<CloseOutlined />} aria-label="关闭任务详情" onClick={closeMatrixDetail} /></div>}
-          {matrix && selectedCard && <PersonalPriorityInspector key={`${operation.scope}:${selectedCard.id}:${selectedPriority?.version ?? "unknown"}`}
+        {children && <main className="workspace-detail-pane personal-task-detail-pane" aria-label="任务详情" ref={detailPane}>
+          <div className="personal-task-detail-tools" ref={closeTools}>
+            {detailActions}
+            <Button type="text" icon={<CloseOutlined />} aria-label="关闭任务详情" onClick={closeDetail} />
+          </div>
+          {matrix && showPriorityInspector && selectedCard && <PersonalPriorityInspector key={`${operation.scope}:${selectedCard.id}:${selectedPriority?.version ?? "unknown"}`}
             card={selectedCard} priority={selectedPriority} deadline={deadlineLabel?.(selectedCard) || deadline(selectedCard)}
             busy={Boolean(busy)} available={priorityAvailable} failure={inspectorFailure} onUpdate={updatePriority} />}
           {children}

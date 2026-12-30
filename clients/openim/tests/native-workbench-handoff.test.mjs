@@ -321,6 +321,11 @@ test("no associated source carries task facts alone; revoked access and cancella
 
 async function launchFixture({ reader, serviceReader } = {}) {
   const source = await fs.readFile(new URL("../src/research/NativeWorkbenchTaskButton.tsx", import.meta.url), "utf8");
+  const route = await fs.readFile(new URL("../src/research/task-workbench-route.ts", import.meta.url), "utf8");
+  const routeModule = { exports: {} };
+  vm.runInNewContext(ts.transpileModule(route, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText, {
+    module: routeModule, exports: routeModule.exports, URLSearchParams,
+  });
   const module = { exports: {} }, navigations = [], states = [], store = storage();
   let current = { actor: { member: { id: "member_1", labId: "lab_1" } }, generation: 5 };
   const jsx = (type, props) => ({ type, props });
@@ -328,7 +333,11 @@ async function launchFixture({ reader, serviceReader } = {}) {
     "react/jsx-runtime": { jsx, jsxs: jsx },
     react: { useState: initial => [initial, value => states.push(value)], useRef: initial => ({ current: initial }), useEffect() {} },
     antd: { Button: "Button" },
-    "react-router-dom": { useNavigate: () => path => navigations.push(path) },
+    "react-router-dom": {
+      useNavigate: () => (path, options) => navigations.push({ path, options }),
+      useLocation: () => ({ pathname: "/workbench", search: "?view=tasks&task=task_1&taskKind=personal&chain=1" }),
+    },
+    "./task-workbench-route": routeModule.exports,
     "./api": { researchApi: reader || (async () => ({ data: task({}) })) },
     "./store": { useResearchStore: { getState: () => current } },
     "./native-workbench-handoff": { loadWorkbenchChatContext: load, storeNativeWorkbenchHandoff: (actor, target, chat) => write(actor, target, chat, store), readWorkbenchServiceOrigin: serviceReader || (async () => actor.serviceOrigin) },
@@ -344,7 +353,8 @@ test("rendered continue action navigates with a scoped handoff and never submits
   const fixture = await launchFixture({ reader: async name => { calls.push(name); return { data: task({}) }; } });
   await fixture.click();
   assert.equal(fixture.navigations.length, 1);
-  assert.match(fixture.navigations[0], /task=task_1&taskKind=personal&handoff=/);
+  assert.match(fixture.navigations[0].path, /task=task_1&taskKind=personal&handoff=/);
+  assert.equal(fixture.navigations[0].options.state.taskReturn, "/workbench?view=tasks&task=task_1&taskKind=personal&chain=1");
   assert.deepEqual(calls, ["personalWorkTask"]);
   const saved = JSON.parse([...fixture.store.values.values()][0]);
   assert.equal(saved.actor.serviceOrigin, actor.serviceOrigin);

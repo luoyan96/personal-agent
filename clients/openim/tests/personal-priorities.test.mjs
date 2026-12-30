@@ -105,8 +105,9 @@ test("a late classification result cannot establish the next account's status", 
 });
 
 const componentSources = new Map();
-for (const name of ["PersonalPriorityMatrix", "PersonalPriorityInspector", "PersonalTaskList"]) {
-  const source = await readFile(new URL(`../src/research/${name}.tsx`, import.meta.url), "utf8");
+for (const name of ["PersonalPriorityMatrix", "PersonalPriorityInspector", "PersonalTaskList", "PersonalTaskExpansion", "personal-task-home"]) {
+  const extension = name === "personal-task-home" ? "ts" : "tsx";
+  const source = await readFile(new URL(`../src/research/${name}.${extension}`, import.meta.url), "utf8");
   componentSources.set(name, ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
   }).outputText);
@@ -119,6 +120,7 @@ function priorityComponentFixture(name, dependencies = {}, viewport = {}) {
   const componentNames = new Proxy({}, { get: (_, key) => key });
   const imports = {
     react: {
+      useEffect() {},
       useRef(initial) { const index = cursor++; return states[index] ||= { current: initial }; },
       useLayoutEffect(callback, deps) {
         const index = cursor++;
@@ -131,7 +133,7 @@ function priorityComponentFixture(name, dependencies = {}, viewport = {}) {
       },
       useState(initial) {
         const index = cursor++;
-        if (!(index in states)) states[index] = initial;
+        if (!(index in states)) states[index] = typeof initial === "function" ? initial() : initial;
         return [states[index], next => { states[index] = typeof next === "function" ? next(states[index]) : next; }];
       },
     },
@@ -143,9 +145,9 @@ function priorityComponentFixture(name, dependencies = {}, viewport = {}) {
     ...dependencies,
   };
   const module = { exports: {} };
-  vm.runInThisContext(`(function(module,exports,require,document,HTMLElement,requestAnimationFrame,window){${componentSources.get(name)}\n})`)(
+  vm.runInThisContext(`(function(module,exports,require,document,HTMLElement,requestAnimationFrame,window,Element){${componentSources.get(name)}\n})`)(
     module, module.exports, key => key.endsWith(".png") ? key : imports[key] || {},
-    viewport.document || { activeElement: null }, viewport.HTMLElement || class {}, callback => callback(), viewport.window,
+    viewport.document || { activeElement: null }, viewport.HTMLElement || class {}, callback => callback(), viewport.window, viewport.Element,
   );
   const render = (props, component = name) => {
     cursor = 0;
@@ -167,6 +169,7 @@ const personalCard = { id: "paper", taskId: "paper", title: "合成研究待办"
 const teamCard = { ...personalCard, id: "team", taskId: "team", title: "合成团队事项", personalTodo: false };
 const aiPriority = { cardId: "paper", quadrant: "urgent_important", origin: "ai",
   estimatedMinutes: 45, estimatedMinutesOrigin: "ai", reason: "合成分类依据", progressPercent: null, version: 3 };
+const home = priorityComponentFixture("personal-task-home").exports;
 
 test("compact matrix rows preserve separate selection and completion actions and pending tasks remain reachable", () => {
   const ui = priorityComponentFixture("PersonalPriorityMatrix");
@@ -200,6 +203,163 @@ test("compact matrix rows preserve separate selection and completion actions and
   props.entries = undefined;
   view = render();
   assert.equal(view.filter(node => node.props.className === "priority-card").length, 2);
+});
+
+test("blank quadrant double-click creates once with a manual quadrant and row double-click cannot create", () => {
+  class Target { constructor(insideCard) { this.insideCard = insideCard; } closest() { return this.insideCard; } }
+  const ui = priorityComponentFixture("PersonalPriorityMatrix", {}, { Element: Target });
+  const writes = [];
+  const updates = [];
+  const props = {
+    cards: [personalCard], entries: new Map([[personalCard.id, aiPriority]]),
+    loaded: true, writable: true, available: true, completed: false, busy: "", failure: "",
+    deadline: () => undefined, matches: () => false, renderOrigin: () => null,
+    onCreate: (quadrant, title, done) => { writes.push({ quadrant, title }); done(); },
+    onUpdate: (priority, patch) => updates.push({ priority, patch }), scope: "member",
+  };
+  const draw = () => walkPriority(ui.render(props));
+  const quadrant = tone => draw().find(node => node.props["data-tone"] === tone);
+  assert.equal(draw().some(node => node.props.className === "priority-quick"), false);
+  quadrant("urgent").props.onDoubleClick({ target: new Target(true) });
+  assert.equal(draw().some(node => node.props.className === "priority-quick-form"), false);
+  quadrant("important").props.onDoubleClick({ target: new Target(false) });
+  draw().find(node => node.props["aria-label"] === "在重要但不紧急新建任务").props.onChange({ target: { value: "核对表格" } });
+  draw().find(node => node.props.className === "priority-quick-form").props.onSubmit({ preventDefault() {} });
+  assert.deepEqual(writes, [{ quadrant: "important_not_urgent", title: "核对表格" }]);
+  assert.equal(draw().some(node => node.props.className === "priority-quick-form"), false);
+  draw().find(node => node.props.className === "priority-card").props.onDragStart({ dataTransfer: { setData() {} } });
+  quadrant("urgent").props.onDrop({ preventDefault() {} });
+  assert.deepEqual(updates, [{ priority: aiPriority, patch: { quadrant: "urgent_important" } }]);
+});
+
+test("personal home groups current decisions once, keeps blockers out of the matrix and handles closed tasks", () => {
+  const todo = { ...personalCard, source: "personal_task", version: 1 };
+  const invite = { ...teamCard, source: "research_task", version: 2, status: "awaiting_acceptance", allowedActions: ["decide"] };
+  const older = { ...invite, version: 1, allowedActions: ["claim"] };
+  const blocked = { ...teamCard, id: "dependency", taskId: "dependency", source: "research_task", version: 3,
+    allowedActions: ["start"], status: "ready" };
+  const later = { ...todo, id: "later", taskId: "later" };
+  const ended = { ...todo, id: "done", taskId: "done", status: "completed" };
+  const researchRows = new Map([[blocked.taskId, { task: { blocker: { reason: "等待数据" }, dependencies: [] } }]]);
+  const cards = [older, todo, invite, blocked, later, ended];
+  const entries = home.taskHomeEntries(cards, researchRows, new Set([invite.taskId]));
+  assert.deepEqual(entries.filter(entry => entry.actionable).map(entry => entry.card.id), [todo.id, later.id]);
+  assert.deepEqual(entries.find(entry => entry.card.id === invite.id).decisions, ["确认是否承接", "处理变更申请"]);
+  assert.equal(entries.find(entry => entry.card.id === blocked.id).waiting, "等待数据");
+  const groups = home.taskHomeSections(entries, "2026-12-29", new Set([home.personalTaskKey(todo)]), card => card.dueDate);
+  assert.deepEqual(groups.map(group => [group.label, group.items.map(entry => entry.card.id)]), [
+    ["等我处理", [invite.id]], ["今天要做", [todo.id]], ["正在推进", [blocked.id]], ["其他待办", [later.id]],
+  ]);
+  assert.deepEqual(home.taskHomeSections(entries.filter(entry => entry.actionable), "2026-12-29", new Set(), () => undefined)
+    .map(group => group.label), ["其他待办"]);
+  assert.deepEqual(home.taskHomeEntries(cards, researchRows, undefined, true).map(entry => entry.card.id), [ended.id]);
+});
+
+test("default home and today plans are isolated by account and date", () => {
+  const values = new Map();
+  const storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) };
+  const item = { ...personalCard, dueDate: "2027-01-05" };
+  const id = home.personalTaskKey(item);
+  assert.equal(home.readDefaultTaskHome("first", storage), "list");
+  assert.equal(home.saveDefaultTaskHome("first", "matrix", storage), true);
+  assert.equal(home.readDefaultTaskHome("first", storage), "matrix");
+  assert.equal(home.readDefaultTaskHome("second", storage), "list");
+  assert.equal(home.readDefaultTaskHome(undefined, storage), "list");
+  assert.equal(home.saveTodayTaskPlans("first", "2026-12-29", [id], storage), true);
+  assert.deepEqual(home.readTodayTaskPlans("first", "2026-12-29", storage), [id]);
+  assert.deepEqual(home.readTodayTaskPlans("first", "2026-12-30", storage), []);
+  assert.deepEqual(home.readTodayTaskPlans("second", "2026-12-29", storage), []);
+  assert.equal(home.saveTodayTaskPlans("first", "2026-12-29", [], storage), true);
+  assert.deepEqual(home.readTodayTaskPlans("first", "2026-12-29", storage), []);
+  assert.equal(item.dueDate, "2027-01-05");
+});
+
+test("list sections collapse and personal planning sends a separate dated assignment", async () => {
+  const plans = [];
+  const ui = priorityComponentFixture("PersonalTaskList", {
+    "./personal-task-home": home,
+    "./usePersonalOperation": {usePersonalOperation: () => ({
+      scope: "member", actorId: "member", capture: () => ({isCurrent: () => true}),
+    })},
+  });
+  const card = {...personalCard, source: "personal_task", dueDate: "2027-01-05", version: 1, progress: {label: "待办"}};
+  const props = {
+    layout: "list", cards: [card], today: "2026-12-29", planned: new Set(), priorities: {},
+    deadline: card => card.dueDate, loaded: true, search: "", sort: "recent", matches: () => false,
+    memberName: () => "本人",
+    onPlan: async (id, planned) => {plans.push({id, planned});},
+  };
+  const view = () => walkPriority(ui.render(props));
+  let nodes = view();
+  const section = "personal-task-section-other";
+  const toggle = nodes.find(node => node.props["aria-controls"] === section);
+  assert.ok(toggle);
+  assert.equal(toggle.props["aria-expanded"], true);
+  toggle.props.onClick();
+  assert.equal(view().find(node => node.props.id === section).props.hidden, true);
+  view().find(node => node.props["aria-controls"] === section).props.onClick();
+  nodes = view();
+  assert.equal(nodes.find(node => node.props.id === section).props.hidden, false);
+  nodes.find(node => node.props["aria-label"] === `安排到今天：${card.title}`).props.onClick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(plans, [{id: "personal_task:paper", planned: true}]);
+  props.planned = new Set(plans.map(plan => plan.id));
+  const today = view().find(node => node.props.id === "personal-task-section-today");
+  assert.match(priorityText(today), /合成研究待办/);
+  assert.equal(card.dueDate, "2027-01-05");
+  view().find(node => node.props["aria-label"] === `移出今天安排：${card.title}`).props.onClick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(plans.at(-1), {id: "personal_task:paper", planned: false});
+});
+
+test("team expansion shows the authorized preview and submits only the selected shared fields", () => {
+  const sent = [];
+  const ui = priorityComponentFixture("PersonalTaskExpansion", {
+    antd: {Alert: "Alert", Input: {TextArea: "TextArea"}, Modal: "Modal", Select: "Select"},
+    "./personal-time": {currentTimeZone: () => "Asia/Shanghai"},
+  });
+  const task = {title: "核对图表", version: 7, goal: "PRIVATE_GOAL", notes: "PRIVATE_NOTES", allowedActions: ["edit"]};
+  const props = {task, options: {labId: "lab", members: [{value: "lead", label: "同事"}], dependencies: []},
+    onConfirm: input => sent.push(input), onClose() {}};
+  const modal = () => ui.render(props);
+  const input = () => walkPriority(modal()).find(node => node.type === "TextArea");
+  const purpose = () => walkPriority(modal()).find(node => node.type === "Select" && node.props.value === "personal");
+  purpose().props.onChange("team");
+  input().props.onChange({target: {value: "核对可公开的图 3"}});
+  modal().props.onOk();
+  assert.equal(sent.length, 0);
+  assert.match(priorityText(modal()), /核对可公开的图 3/);
+  assert.doesNotMatch(priorityText(modal()), /PRIVATE_/);
+  assert.equal(modal().props.okText, "确认扩展");
+  modal().props.onOk();
+  assert.deepEqual(sent, [{
+    kind: "team", goal: "核对可公开的图 3", labId: "lab", completionMode: "direct",
+    expectedVersion: 7, leadId: undefined, dependencies: [],
+  }]);
+});
+
+test("actual execution and tool approvals drive home handling without putting AI-owned work in a quadrant", () => {
+  const team = (id, receipt) => ({...teamCard, id, taskId: id, source: "research_task", allowedActions: ["submit"], ...receipt});
+  const running = team("running", {homeExecution: "running", homeExecutionMine: false});
+  const approval = team("approval", {homeExecution: "running", homeExecutionMine: true});
+  const waitingInput = team("input", {homeExecution: "waiting_input", homeExecutionMine: true});
+  const waitingOther = team("other-input", {homeExecution: "waiting_input", homeExecutionMine: false});
+  const unavailableUpstream = team("done-upstream", {homeBlockedByDependency: false});
+  const blocked = team("blocked", {homeBlockedByDependency: true});
+  const ended = team("cancelled", {status: "cancelled", allowedActions: ["review"]});
+  const rows = new Map([["done-upstream", {task: {dependencies: [{taskId: "outside-mine", kind: "accepted_deliverable"}]}}]]);
+  const cards = [running, approval, waitingInput, waitingOther, unavailableUpstream, blocked, ended];
+  const approvals = new Set([home.personalTaskKey(approval)]);
+  const entries = home.taskHomeEntries(cards, rows, new Set(["approval"]), false, "member", approvals);
+  assert.deepEqual(entries.filter(entry => entry.actionable).map(entry => entry.card.id), ["done-upstream"]);
+  assert.deepEqual(entries.find(entry => entry.card.id === "approval").decisions, ["处理变更申请", "核对工作台工具请求"]);
+  assert.deepEqual(entries.find(entry => entry.card.id === "input").decisions, ["补充 AI 执行所需信息"]);
+  assert.equal(entries.find(entry => entry.card.id === "running").waiting, "AI 正在执行");
+  assert.equal(entries.find(entry => entry.card.id === "other-input").waiting, "AI 等待执行人补充信息");
+  assert.equal(entries.find(entry => entry.card.id === "blocked").waiting, "等待前置成果验收");
+  const closed = home.taskHomeEntries(cards, rows, undefined, true);
+  assert.deepEqual(closed.map(entry => entry.card.id), ["cancelled"]);
+  assert.deepEqual(closed[0].decisions, []);
 });
 
 test("the selected-task inspector renders actual priority facts and commits private progress without task completion", () => {
@@ -270,13 +430,14 @@ test("selecting a matrix item with legacy details retains its inspector and narr
           toggleAttribute: (name, enabled) => { assert.equal(name, "inert"); inert = enabled; },
           removeAttribute: name => { assert.equal(name, "inert"); inert = false; },
         };
-        if (node.props.className === "priority-detail-tools") node.props.ref.current = { querySelector: () => close };
+        if (node.props.className === "personal-task-detail-tools") node.props.ref.current = { querySelector: () => close };
       }
     },
   };
   const fixture = priorityComponentFixture("PersonalTaskList", {
     "./PersonalPriorityMatrix": { PersonalPriorityMatrix: "Matrix" },
     "./PersonalPriorityInspector": { PersonalPriorityInspector: "Inspector" },
+    "./personal-task-home": home,
     "./usePersonalOperation": { usePersonalOperation: () => ({ scope: "member" }) },
     "./api": {},
   }, viewport);
@@ -284,6 +445,7 @@ test("selecting a matrix item with legacy details retains its inspector and narr
   const props = {
     layout: "matrix", priorityAvailable: true, cards: [personalCard, teamCard], groups: [],
     priorities: { data: { entries: new Map([[personalCard.id, aiPriority]]) } },
+    today: "2026-12-29", planned: new Set(),
     loaded: true, writable: true, completed: false, loading: false, search: "", sort: "recent",
     deadline: () => undefined, deadlineLabel: () => "今天",
     matches: card => card === selected, memberName: () => "合成成员",

@@ -41,9 +41,9 @@ export function researchWorkspace(c:Collaboration,request:RequestFor<'researchWo
     if(status==='cancelled')summary.cancelled++
     if(!['completed','cancelled'].includes(status)&&scheduleOverdue(JSON.parse(String(row.schedule)),at))summary.overdue++
     if(status==='in_review'&&full&&row.reviewer_id===c.actor.id)summary.pendingMyReview++
-    if(status==='awaiting_acceptance'&&row.invited===1)summary.pendingMyInvitation++
+    if(!['completed','cancelled'].includes(status)&&row.invited===1)summary.pendingMyInvitation++
   }
-  const rows=c.db.prepare(`SELECT t.id,t.created_at ${v.sql} AND (? IS NULL OR t.created_at<? OR (t.created_at=? AND t.id<?)) ORDER BY t.created_at DESC,t.id DESC LIMIT ?`).all(...v.values,cursor?.last??null,cursor?.created??'',cursor?.created??'',cursor?.last??'',base.limit+1)
+  const rows=c.db.prepare(`SELECT t.id,t.created_at,CASE WHEN acl.access='full' THEN json_extract(t.summary_document,'$.deliverable') END expected_deliverable ${v.sql} AND (? IS NULL OR t.created_at<? OR (t.created_at=? AND t.id<?)) ORDER BY t.created_at DESC,t.id DESC LIMIT ?`).all(...v.values,cursor?.last??null,cursor?.created??'',cursor?.created??'',cursor?.last??'',base.limit+1)
   const data=rows.slice(0,base.limit).map(row=>{
     const task=c.projection(String(row.id),false) as ResearchWorkspaceRow['task'],full=!('projection' in task)
     let planGoal:string|null=null,latestDeliverable:ResearchWorkspaceRow['latestDeliverable']=null,acceptedAssignment:ResearchWorkspaceRow['acceptedAssignment']=null,pendingInvitation:ResearchWorkspaceRow['pendingInvitation']=null
@@ -60,7 +60,8 @@ export function researchWorkspace(c:Collaboration,request:RequestFor<'researchWo
       if(pending)pendingInvitation=Assignment.parse(JSON.parse(String(pending.document)))
     }
     const status=full?task.status:task.visibleStatus
-    return ResearchWorkspaceRow.parse({task,planGoal,latestDeliverable,acceptedAssignment,pendingInvitation,nextActions:task.allowedActions,overdue:!['completed','cancelled'].includes(status??'')&&scheduleOverdue(task.schedule,at)})
+    const expectedDeliverable=typeof row.expected_deliverable==='string'&&status!=='cancelled' ? row.expected_deliverable : undefined
+    return ResearchWorkspaceRow.parse({task,planGoal,expectedDeliverable,latestDeliverable,acceptedAssignment,pendingInvitation,nextActions:task.allowedActions,overdue:!['completed','cancelled'].includes(status??'')&&scheduleOverdue(task.schedule,at)})
   })
   const last=rows[base.limit-1]
   return {data,summary,nextCursor:rows.length>base.limit?c.nextCursor(base,String(last!.id),String(last!.created_at)):null}

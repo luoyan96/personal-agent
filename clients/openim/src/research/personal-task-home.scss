@@ -1,0 +1,113 @@
+.personal-task-section-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+
+  &:focus-visible {
+    outline: 2px solid #0968b4;
+    outline-offset: 2px;
+  }
+
+  &[aria-expanded="false"] > .anticon {
+    transform: rotate(-90deg);
+  }
+}
+
+.personal-task-group .personal-task-section-toggle > .anticon {
+  min-width: 0;
+  padding: 0;
+  background: transparent;
+  font-size: 10px;
+}
+
+.personal-task-row .personal-task-next {
+  color: #315d7d;
+  white-space: normal;
+}
+
+.personal-task-row-main {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+
+.personal-task-row .personal-task-today-action {
+  flex: none;
+  color: #095f9f;
+}
+
+.priority-quadrant[tabindex="0"]:focus-visible {
+  outline: 2px solid var(--tone);
+  outline-offset: 2px;
+}
+
+.personal-task-detail-tools {
+  position: sticky;
+  z-index: 2;
+  top: 0;
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 6px 8px;
+  background: #fff;
+}
+
+.personal-record-inline {
+  display: grid;
+  gap: 12px;
+  padding: 0 16px 16px;
+}
+
+.personal-record-inline-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .personal-task-detail-pane {
+    animation: personal-task-detail-enter 150ms ease-out;
+  }
+}
+
+@keyframes personal-task-detail-enter {
+  from { transform: translateX(18px); }
+}
+
+@media (max-width: 880px) {
+  .personal-task-list:not(.matrix-layout) .personal-task-split.has-detail {
+    position: relative;
+    grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+
+    > .personal-task-detail-pane {
+      position: absolute;
+      inset: 0 0 0 auto;
+      width: min(100%, 520px);
+      border-top: 0;
+      border-left: 1px solid #dbe5ee;
+      box-shadow: -10px 0 25px rgb(20 44 66 / 15%);
+    }
+  }
+}
+
+@media (max-width: 680px) {
+  .personal-agent-desktop .workspace-workbench.blue-task-page > .workspace-heading {
+    flex-wrap: wrap;
+  }
+
+  .personal-agent-desktop .workspace-workbench.blue-task-page .workspace-heading-actions {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: 6px;
+  }
+}

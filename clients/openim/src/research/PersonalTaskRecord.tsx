@@ -2,6 +2,7 @@ import { CalendarOutlined, CheckOutlined, DeleteOutlined, EditOutlined, FileText
 import { Alert, Button, Collapse, Input, InputNumber, Modal, Popconfirm, Select, Spin } from "antd";
 import { useRef, useState } from "react";
 import type { PersonalPriority, PersonalTodoPlanItem, PersonalWorkTask, TaskProgressEntry } from "@research-agent-platform/contracts";
+import { Link } from "react-router-dom";
 import { researchApi } from "./api";
 import { quadrants, type PriorityPatch, type PriorityQuadrant } from "./PersonalPriorityMatrix";
 import { ProgressReferenceEditor, ProgressReferenceLink, TaskProgressTimeline, type ProgressDraft, type ProgressReference } from "./TaskProgressTimeline";
@@ -9,13 +10,18 @@ import { usePersonalOperation } from "./usePersonalOperation";
 import { useWorkspaceConversation } from "./workspace-api";
 import { useResearchRead } from "./useResearchRead";
 import { TaskExecutionRecords } from "./TaskExecutionRecords";
+import { TaskExecutionStatus } from "./TaskExecutionStatus";
+import { TaskWorkbenchExecution } from "./TaskWorkbenchExecution";
+import { NativeWorkbenchTaskButton } from "./NativeWorkbenchTaskButton";
+import { PersonalTaskExpansion, type TaskExpansionOptions } from "./PersonalTaskExpansion";
+import { workbenchTaskPath } from "./workbench-links";
 import "./personal-task-record.scss";
 
 type RecordDetails = {
   version: number; title: string; dueDate: string; notes: string; planItems: PersonalTodoPlanItem[]; references: ProgressReference[];
 };
 
-export function PersonalTaskRecord({ taskId, task, loading, error, progressAvailable, priority, priorityAvailable, onPriorityChanged, onRefresh, onClose }: {
+export function PersonalTaskRecord({ taskId, task, loading, error, progressAvailable, priority, priorityAvailable, expansionOptions, onPriorityChanged, onRefresh, onClose, inline = false }: {
   taskId: string;
   task?: PersonalWorkTask;
   loading: boolean;
@@ -23,9 +29,11 @@ export function PersonalTaskRecord({ taskId, task, loading, error, progressAvail
   progressAvailable: boolean;
   priority?: PersonalPriority;
   priorityAvailable: boolean;
+  expansionOptions?: TaskExpansionOptions;
   onPriorityChanged: () => Promise<void>;
   onRefresh: () => Promise<void>;
   onClose: () => void;
+  inline?: boolean;
 }) {
   const operation = usePersonalOperation(true, `personal-record:${taskId}`);
   const openConversation = useWorkspaceConversation();
@@ -33,6 +41,7 @@ export function PersonalTaskRecord({ taskId, task, loading, error, progressAvail
   const [planText, setPlanText] = useState("");
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState("");
+  const [expanding, setExpanding] = useState(false);
   const inFlight = useRef(false);
   const source = useResearchRead(
     (signal) => researchApi("chatMessageDetails", {
@@ -48,6 +57,7 @@ export function PersonalTaskRecord({ taskId, task, loading, error, progressAvail
   const canCancel = task?.allowedActions.includes("cancel");
   const note = task?.notes ?? (task?.goal !== task?.title ? task?.goal ?? "" : "");
   const quadrant = quadrants.find((item) => item.key === priority?.quadrant);
+  const target = {kind: "personal" as const, taskId};
   const write = async (action: () => Promise<unknown>, done?: () => void, refresh = onRefresh) => {
     const { isCurrent } = operation.capture();
     if (inFlight.current || !isCurrent()) throw new Error("请等待当前操作完成。");
@@ -176,14 +186,12 @@ export function PersonalTaskRecord({ taskId, task, loading, error, progressAvail
       <p><StarOutlined /> {priority.origin === "manual" ? "由你手动安排" : priority.reason || "助理尚未提供分类依据"}</p>
     </div>}
   </div>;
-  return <Modal open centered width={740} rootClassName="personal-task-record-overlay" className="personal-task-record-dialog" title={<span className="personal-record-privacy"><LockOutlined /> 仅自己可见</span>}
-    onCancel={onClose} closable={!busy} keyboard={!busy} maskClosable={!busy} footer={
-      <>
-        <Button disabled={busy} onClick={onClose}>关闭</Button>
-        {complete && <Button type="primary" icon={<CheckOutlined />} disabled={!!edit} loading={busy} onClick={() => changeStatus("completePersonalTodo")}>标记完成</Button>}
-        {reopen && <Button type="primary" icon={<RedoOutlined />} loading={busy} onClick={() => changeStatus("reopenPersonalTodo")}>重新打开</Button>}
-      </>
-    }>
+  const privacy = <span className="personal-record-privacy"><LockOutlined /> 仅自己可见</span>;
+  const actions = <>
+    {complete && <Button type="primary" icon={<CheckOutlined />} disabled={!!edit} loading={busy} onClick={() => changeStatus("completePersonalTodo")}>标记完成</Button>}
+    {reopen && <Button type="primary" icon={<RedoOutlined />} loading={busy} onClick={() => changeStatus("reopenPersonalTodo")}>重新打开</Button>}
+  </>;
+  const content = <>
     {error && <Alert type="error" message="暂时无法读取任务" description={error} action={<Button size="small" onClick={() => void onRefresh()}>重试</Button>} />}
     {failure && <Alert type="error" showIcon message={failure} />}
     {!task && !error && <Spin spinning={loading || !task} />}
@@ -197,9 +205,26 @@ export function PersonalTaskRecord({ taskId, task, loading, error, progressAvail
             value={priority?.quadrant ?? "auto"}
             options={[{ value: "auto", label: "由 AI 自动分类" }, ...quadrants.map(({ key, title }) => ({ value: key, label: title }))]}
             onChange={(value) => updatePriority({ quadrant: value === "auto" ? null : value })} />
-          <span className="personal-record-status" data-completed={task.status === "completed"}>{task.status === "completed" ? "已完成" : task.status === "cancelled" ? "已取消" : "进行中"}</span>
+          <span className="personal-record-status" data-completed={task.status === "completed"}>{task.expandedTeamTaskId ? "已扩展为团队任务" : task.status === "completed" ? "已完成" : task.status === "cancelled" ? "已取消" : "进行中"}</span>
         </div>
       </header>
+      {task.expandedTeamTaskId && <Link to={workbenchTaskPath(task.expandedTeamTaskId, "research")}>打开团队任务</Link>}
+      {task.personalWorkspace && <section className="personal-record-workspace">
+        <h4>工作目标</h4>
+        <p>{task.goal}</p>
+        {!task.expandedTeamTaskId && window.electronAPI?.localDsh && <div className="personal-record-detail-actions">
+          <NativeWorkbenchTaskButton target={target} label="进入工作台" />
+          {task.allowedActions.includes("run") && <TaskWorkbenchExecution target={target} title={task.title}
+            goal={task.goal ?? task.title} version={task.version} disabled={busy || !!edit} onDispatched={onRefresh} />}
+        </div>}
+        {!task.expandedTeamTaskId && <TaskExecutionStatus target={target} />}
+      </section>}
+      {expansionOptions && canEdit && (!task.personalWorkspace || expansionOptions.labId) &&
+        <Button onClick={() => {setFailure(""); setExpanding(true);}} disabled={busy || !!edit}>{task.personalWorkspace ? "扩展为团队任务" : "扩展任务"}</Button>}
+      {expansionOptions && expanding && <PersonalTaskExpansion task={task} options={expansionOptions} busy={busy} failure={failure}
+        onClose={() => setExpanding(false)} onConfirm={body => perform(
+          () => researchApi("expandPersonalTodo", {params: {id: taskId}, body}), () => setExpanding(false),
+        )} />}
       {progressAvailable ? <TaskProgressTimeline entries={task.progressEntries ?? []} busy={busy || !!edit}
         onCreate={canEdit ? recordProgress : undefined} onUpdate={canEdit ? editProgress : undefined} onDelete={canEdit ? deleteProgress : undefined} /> :
         <Alert type="info" message="服务更新后即可记录进展、计划及参考链接。" />}
@@ -212,5 +237,15 @@ export function PersonalTaskRecord({ taskId, task, loading, error, progressAvail
         <Button size="small" disabled={busy} onClick={() => perform(() => openConversation(task.sourceConversationId!, operation.capture().isCurrent, "personal"))}>返回个人助理</Button>
       </section>}
     </div>}
+  </>;
+  if (inline) return <section className="personal-record-inline">
+    {privacy}
+    {content}
+    {(complete || reopen) && <div className="personal-record-inline-actions">{actions}</div>}
+  </section>;
+  return <Modal open centered width={740} rootClassName="personal-task-record-overlay" className="personal-task-record-dialog" title={privacy}
+    onCancel={onClose} closable={!busy} keyboard={!busy} maskClosable={!busy}
+    footer={<><Button disabled={busy} onClick={onClose}>关闭</Button>{actions}</>}>
+    {content}
   </Modal>;
 }

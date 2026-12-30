@@ -34,6 +34,14 @@ export type TaskContext = TaskTarget & {
   agentId?: string;
   assistantDelegation?: AssistantDelegation;
 };
+export type TaskExecutionPreview = {
+  version: number;
+  goal: string;
+  device: string;
+  directory: string;
+  inputs: { title: string; version: string | number }[];
+  fingerprint: string;
+};
 export type TaskDiscussionRef = { conversationId: string; messageId: string };
 export type TaskChatContext = { messages: (TaskDiscussionRef & { turnId?: string; text: string })[] };
 export type TaskPaperOrigin = { repository: string; revision: string; path: string };
@@ -72,7 +80,7 @@ export type TaskBinding = TaskTarget & {
   archive?: ArchiveReceipt;
   note: string;
   updatedAt: string;
-  pending?: { requestId: string; text: string; userText?: string };
+  pending?: { requestId: string; text: string; userText?: string; approval?: { version: number; fingerprint: string } };
   lastRequestId?: string;
   delivery?: {
     id: string;
@@ -96,6 +104,7 @@ export type DshTaskState = {
   events: DshTaskEvent[];
   hasMore: boolean;
   needsApproval: boolean;
+  requestEvidence?: { received: boolean; end?: DshTaskEvent };
   files: { name: string; size: number }[];
 };
 export type TaskDocument = { text: string; digest: string; editable: boolean };
@@ -437,6 +446,29 @@ export class DshTaskWorkspace {
       return b;
     });
   }
+  plannedDirectory(context: TaskContext, selectedDirectory?: string) {
+    const delegation = context.kind === "personal" ? context.assistantDelegation : undefined;
+    return delegation
+      ? path.join(assistantDayDirectory(this.root, delegation.date), assistantTaskFolder(context.taskId))
+      : selectedDirectory || path.join(this.root, "files", defaultFolder(context));
+  }
+  async previewDirectory(context: TaskContext, binding?: Pick<TaskBinding, "directory">) {
+    if (binding) return realpath(binding.directory);
+    // The task directory may not exist yet. Preserve its planned suffix under
+    // the real parent so junctions and Windows short names resolve as at open.
+    const pending: string[] = [];
+    let directory = this.plannedDirectory(context);
+    for (;;) {
+      try {
+        return path.join(await realpath(directory), ...pending.reverse());
+      } catch (error) {
+        const parent = path.dirname(directory);
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT" || parent === directory) throw error;
+        pending.push(path.basename(directory));
+        directory = parent;
+      }
+    }
+  }
   private async reserveBinding(context: TaskContext, options: {
     selectedDirectory?: string;
     assistantManaged?: boolean | 'html';
@@ -444,9 +476,7 @@ export class DshTaskWorkspace {
   }) {
     const { selectedDirectory, assistantManaged, submissionOnly } = options;
     const delegation = context.kind === "personal" ? context.assistantDelegation : undefined;
-    const directory = delegation
-      ? path.join(assistantDayDirectory(this.root, delegation.date), assistantTaskFolder(context.taskId))
-      : selectedDirectory || path.join(this.root, "files", defaultFolder(context));
+    const directory = this.plannedDirectory(context, selectedDirectory);
     if (delegation) {
       await mkdir(assistantDayDirectory(this.root, delegation.date), { recursive: true });
       await this.assistantDayPath(delegation.date);
@@ -564,7 +594,7 @@ export class DshTaskWorkspace {
       b.handoffs=[...(b.handoffs||[]),h];await this.save(b);return h;
     });
   }
-  async status(target: TaskTarget): Promise<DshTaskState | undefined> {
+  async status(target: TaskTarget, proof?: { requestId: string; baseline: number }): Promise<DshTaskState | undefined> {
     const b = await this.load(target);
     if (!b) return;
     if (b.submissionOnly) return { binding: b, phase: "ready" as const, events: [], hasMore: false, needsApproval: false, files: await this.files(b) };
@@ -579,6 +609,11 @@ export class DshTaskWorkspace {
       maxMessages: 100,
     });
     const events: DshTaskEvent[] = page.records.map((r: any) => r.event);
+    // The execution journal may match user-rpc events without making their
+    // prompt text visible to the renderer.
+    const input = proof && events.find(event => event.seq > proof.baseline && event.type === "user/message" &&
+      ["user", "user-rpc"].includes(event.data.source?.kind) && event.data.source?.rpcId === proof.requestId);
+    const end = input && events.find(event => event.seq > input.seq && event.type === "turn/end");
     let running = false,
       found = false,
       cursor: string | undefined;
@@ -651,6 +686,7 @@ export class DshTaskWorkspace {
       events: visible,
       hasMore: page.hasMore,
       needsApproval: running && approvals.size > 0,
+      ...(proof && { requestEvidence: { received: Boolean(input), end } }),
       files: await this.files(b),
     };
   }
@@ -679,6 +715,14 @@ export class DshTaskWorkspace {
       if (typeof current !== "string" || path.relative(await this.verifyDailyTaskDirectory(binding), await realpath(current)))
         throw Error("助理会话的执行目录与本项委托不一致。");
     }
+  }
+  async verifyTaskExecutionPermissions(binding: TaskBinding) {
+    const projection = await this.rpc("session/projections", { sessionId: binding.sessionId });
+    if (projection?.kind !== "sequenced" || projection.values?.permissions?.currentValue !== "workspace-write")
+      throw Error("任务委托要求工作目录写入权限，请在工作台核对权限模式。");
+    const current = projection.values?.workingDirectory;
+    if (typeof current !== "string" || path.relative(await realpath(binding.directory), await realpath(current)))
+      throw Error("任务执行目录已变化，请在工作台核对。");
   }
   async recordAssistantOutput(target: TaskTarget, sessionId: string, requestId: string, name: string, bytes: Buffer,
     reauthorize: (binding: TaskBinding) => Promise<void>, separateDirectory = false) {
@@ -710,7 +754,8 @@ export class DshTaskWorkspace {
     });
   }
   async prompt(context: TaskContext, text: string, requestId: string, inputs?: WorkInputs,
-    beforeDispatch?: (binding: TaskBinding) => Promise<void>) {
+    beforeDispatch?: (binding: TaskBinding) => Promise<void>,
+    confirmation?: { fingerprint: string; verify: (binding: TaskBinding) => Promise<void> }) {
     if (
       typeof text !== "string" ||
       !text.trim() ||
@@ -724,6 +769,11 @@ export class DshTaskWorkspace {
       if (b.pending && b.pending.requestId !== requestId)
         throw Error("上一条请求结果尚待核对，请先重试原请求。");
       if (b.lastRequestId === requestId) return;
+      if (b.pending?.approval && b.pending.userText !== text)
+        throw Error("原请求内容已变化，请按原内容核对。");
+      if (b.pending?.approval && (context.version !== b.pending.approval.version ||
+          confirmation?.fingerprint !== b.pending.approval.fingerprint))
+        throw Error("原请求的授权版本已变化，请先核对原运行。");
       if (b.pending && inputs && b.contextFingerprint!==inputs.fingerprint)throw Error('原请求的规则或记忆已变化，请核对原会话结果并结束待确认请求后继续。');
       if(inputs && !b.pending){
         if(b.contextFingerprint && b.contextFingerprint!==inputs.fingerprint){
@@ -750,10 +800,12 @@ export class DshTaskWorkspace {
       if(packed&&!b.pending)b.contextReceipt=packed.receipt;
       if (!b.pending) {
         b.agentId = context.agentId;
-        b.pending = { requestId, text: message, userText:text };
+        b.pending = { requestId, text: message, userText:text,
+          ...(confirmation && { approval: { version: context.version, fingerprint: confirmation.fingerprint } }) };
         await this.save(b);
       }
       await this.valid();
+      if (confirmation) await confirmation.verify(b);
       if (beforeDispatch) await beforeDispatch(b);
       await this.rpc("session/prompt", {
         sessionId: b.sessionId,

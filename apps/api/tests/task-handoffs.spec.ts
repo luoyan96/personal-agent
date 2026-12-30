@@ -49,7 +49,7 @@ describe('reviewed handoff integration',{timeout:30000},()=>{
   s.db.exec(rewindAssistantProgressMigration + 'DROP TABLE task_progress_entries; DELETE FROM schema_migrations WHERE version>=59')
   migrate(s.db);migrate(s.db)
   expect(s.db.prepare('SELECT * FROM personal_work_tasks WHERE id=?').get(todo.id)).toEqual(before)
-  expect(s.db.prepare('SELECT max(version) n FROM schema_migrations').get()!.n).toBe(61)
+  expect(s.db.prepare('SELECT max(version) n FROM schema_migrations').get()!.n).toBe(62)
   expect(s.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
   const reference={label:'Synthetic source',url:'https://example.invalid/source'}
   const planItems=[{id:'milestone_1',text:'Review sample',completed:true,dueDate:null}]

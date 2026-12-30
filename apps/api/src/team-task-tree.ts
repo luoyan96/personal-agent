@@ -237,12 +237,12 @@ export class TeamTaskTree {
       const row = this.row(labId, nodeId)
       c.checkVersion(Number(row.version), body.expectedVersion)
       const draft = this.draft(row)
-      if (!draft?.deliverable || !draft.acceptanceCriteria) fail('INVALID_STATE')
+      if (!draft || (draft.completionMode !== 'direct' && (!draft.deliverable || !draft.acceptanceCriteria))) fail('INVALID_STATE')
       if (!draft.memberId && !body.claimable) fail('INVALID_STATE')
       if (draft.memberId && body.claimable) fail('VALIDATION_ERROR')
       if (draft.memberId && !hasLabMembership(this.db, draft.memberId, labId)) fail('NOT_FOUND')
       const allocation = !draft.memberId
-        ? { kind: 'claim' as const, audience: 'lab_members' as const, summary: draft.deliverable }
+        ? { kind: 'claim' as const, audience: 'lab_members' as const, summary: draft.deliverable ?? draft.goal ?? String(row.title) }
         : draft.memberId === this.actorId
           ? { kind: 'self' as const }
           : { kind: 'invitation' as const, memberId: draft.memberId }
@@ -252,7 +252,8 @@ export class TeamTaskTree {
         labId, goal, unresolvedQuestions: [],
         proposedItems: [{
           id: nodeId, title, goal, allocation, schedule: taskSchedule(draft.deadline),
-          deliverable: draft.deliverable, acceptanceCriteria: draft.acceptanceCriteria,
+          deliverable: draft.deliverable ?? goal, acceptanceCriteria: draft.acceptanceCriteria ?? goal,
+          completionMode: draft.completionMode,
           dependencies: [], inputArtifactIds: [], budget: null,
         }],
       })

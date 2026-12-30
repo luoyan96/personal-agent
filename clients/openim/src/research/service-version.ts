@@ -22,6 +22,11 @@ export function observeServiceVersion(value: unknown, scopedMemoryValue?: string
 }
 export const getServiceVersion = () => version;
 export const getScopedMemorySupport = () => scopedMemory;
+export function supportsTeamTaskAdjustments() {
+  if (!version) return false;
+  const [major, minor] = version.split(".").map(Number);
+  return major === 0 && minor >= 77;
+}
 export function supportsCompanionMemory() {
   if (!version) return false;
   const [major, minor] = version.split(".").map(Number);
