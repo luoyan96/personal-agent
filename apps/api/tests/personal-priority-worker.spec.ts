@@ -10,6 +10,30 @@ const synthetic = (input: ModelInput) => projectModelResult(JSON.stringify(JSON.
   index, quadrant: 'important_not_urgent', estimatedMinutes: 90, importance: 'goal', urgency: 'flexible',
 }))))
 
+it('shows suggestions separately from classification and keeps explicit manual placement in every mode',async()=>{
+  const f=await setupAssistantProject({'x-acceptcat-task-execution':'v1'})
+  const call=async(...args:Parameters<typeof f.call>)=>{
+    const result=await f.call(...args)
+    expect(result.status,JSON.stringify(result.value)).toBeLessThan(300)
+    return result.value.data
+  }
+  const task=await call('createPersonalTodo',{title:'Synthetic suggested priority'})
+  const setMode=(mode:string)=>call('updateTaskHomePreferences',{action:'classification',day:date(Date.now()),mode})
+  const read=async()=>(await call('personalPriorities')).find((entry:{taskId:string})=>entry.taskId===task.id)
+  const model=vi.fn(async (input:ModelInput)=>synthetic(input))
+  await setMode('suggest')
+  expect(await new PersonalPriorityWorker(f.db,f.config,Date.now,model).tick()).toBe(true)
+  const suggested=await read()
+  expect(suggested).toMatchObject({suggestedQuadrant:'important_not_urgent',quadrant:null,origin:'unclassified'})
+  await call('updatePersonalPriority',{cardId:suggested.cardId,expectedVersion:suggested.version,quadrant:'neither'})
+  await setMode('automatic')
+  expect(await read()).toMatchObject({quadrant:'neither',origin:'manual'})
+  await setMode('off')
+  expect(await read()).toMatchObject({quadrant:'neither',origin:'manual',stale:false})
+  expect((await read()).suggestedQuadrant).toBeUndefined()
+  expect(model).toHaveBeenCalledTimes(1)
+})
+
 it('reviews changed deadlines without opening the workbench, respects quiet time and fences delayed delivery', async () => {
   const f = await setupAssistantProject()
   let now = Date.now()

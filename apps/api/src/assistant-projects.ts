@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import {requiresAssistantExecutionApproval} from './assistant-workbench-authority.js'
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { z } from 'zod'
 import { PersonalAssistantProjectInput } from '@research-agent-platform/contracts'
@@ -332,6 +333,7 @@ export function createAssistantProject(s:ChatService,raw:unknown,source:{turnId:
  const work=createWork(s,{title:input.title,goal:input.goal,contactIds:[coordinator],agentContactId:coordinator},{turnId:source.turnId,conversationId:source.conversationId,messageId:source.messageId})
  const workRow=s.db.prepare('SELECT document FROM personal_work_tasks WHERE id=?').get(work.id)!
  const workDoc=decode<Record<string,unknown>>(workRow.document)
+ if(input.workbench&&requiresAssistantExecutionApproval(s,source.turnId))workDoc.assistantExecutionPending=true
  s.db.prepare("UPDATE personal_work_tasks SET status='active',conversation_id=?,document=?,version=version+1,updated_at=? WHERE id=?").run(group.id,JSON.stringify(workDoc),at,work.id)
  s.db.prepare("UPDATE personal_work_participants SET status='accepted' WHERE task_id=?").run(work.id)
  recordPersonalTaskActivation(s,work.id)

@@ -79,6 +79,7 @@ export type TurnInput = DialogueSelection & {
   pendingFileDelegation?: { sourceMessageId: string; selectedFile?: string; replyTo?: string; awaitingFilename?: true; awaitingConfirmation?: true; proposal?: z.infer<typeof FileDelegationProposal>; semanticIntent?: import('./owner-semantic-route.js').OwnerSemanticRoute; semanticAuthorityMessageIds?: string[] }
   personalFileDelegation?: true
   semanticFileDelegation?: true
+  taskExecutionV1?: true
   personalTodos?: PersonalTodoInventory
   personalTodoClarification?: PersonalTodoClarification
   delegationSelection?: { messageId: string; pageNumbers?: number[] }
@@ -325,6 +326,7 @@ export class ChatService {
       if(!schedule||schedule.member_id!==this.c.actor.id||schedule.status!=='active'||run?.turn_id!==turnId)fail('FORBIDDEN')
       const policy=decode(schedule.document)
       if(policy.execution?.contactId!==turn.agentContactId||!input.dailyChat||input.assistantMode||input.externalAgent||input.context.length)fail('FORBIDDEN')
+      if(policy.execution?.expiresAt&&Date.parse(policy.execution.expiresAt)<=this.clock())fail('FORBIDDEN')
       if(policy.task&&['completed','cancelled'].includes(this.c.task(policy.task.id).status))fail('FORBIDDEN')
     }
     if(input.purpose==='create_agent') {
@@ -929,6 +931,7 @@ export class ChatService {
       const nextInput:TurnInput={...(pageContext?{pageContext}:{}),...(skill?{skill}:{}),...workContext,budget:input.budget!,context:input.context,conversationVersion:group.version,inputSequence:message.sequence,dailyChat:!!consultation||name!=='sendChatMessage'||isSocialGroup(this,group.id)||addressedGroupChat(group,input),...(consultation?{consultationVersion:consultationPolicy(this,consultation.id).version}:{}),...(external?{externalConsent:true}:{}),...(purpose?{purpose}:{}),...(!todoDestination&&!pageContext&&name==='agentChatMessage'&&!skill&&!purpose&&!fileSource&&!artifactRequest&&group.kind==='personal'&&agent?.profile.role==='coordinator'&&personalWorkRequest(input.text)?{personalAssistant:true,assistantMode:'coordinate' as const}:{}),...(fileDocument?{fileDocument}:{}),...(fileSource?{fileSource,fileRead:fileReadMetadata(fileDocument??this.fileDocument(fileSource.messageId,group.id))}:{})}
       if(inlineAttachmentChat||semanticFileMode){nextInput.assistantMode=undefined;nextInput.personalAssistant=undefined}
       if(semanticFileMode)nextInput.semanticFileDelegation=true
+      if(this.c.taskExecutionV1)nextInput.taskExecutionV1=true
       if(inlineAttachmentChat && currentFile && fileSource?.messageId === currentFile.messageId)
         nextInput.workbenchReviewSource = currentFile.messageId
       if (fileDelegationCapable && !workspaceRequest && !purpose && !replyUnavailable && (name !== 'agentFileMessage' || (b as {text?:string}).text)) {

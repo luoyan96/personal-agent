@@ -32,16 +32,17 @@ const setup=await as('A',async()=>{
   const plan=await call('createPlan',input('Synthetic B2b coordination',[up,down,item('negotiation',{kind:'invitation',memberId:'member_B'}),item('transfer',{kind:'invitation',memberId:'member_B'})]),null,'b2b_seed_plan_01')
   const result=await call('confirmPlan',{expectedVersion:1},plan.id,'b2b_seed_confirm_01')
   const transfer=await call('task',undefined,result.taskIds[3])
-  return {...result,alreadyWithdrawn:transfer.assignments.some(a=>a.memberId==='member_B' && ['withdrawn','transferred','cancelled'].includes(a.status))}
+  return {...result,alreadyRequested:transfer.changes?.some(change=>change.proposedLeadId==='member_C')
+    ||transfer.assignments.some(a=>a.memberId==='member_B' && ['withdrawn','transferred','cancelled'].includes(a.status))}
 })
 await as('B',async()=>{
   for(const index of [1,2,3]) {
-    if(index===3 && setup.alreadyWithdrawn)continue
+    if(index===3 && setup.alreadyRequested)continue
     const taskId=setup.taskIds[index],value=await call('task',undefined,taskId)
     const invitation=value.pendingInvitation??value.assignments.find(a=>a.memberId==='member_B')
     await call('invitationDecision',{expectedVersion:1,expectedTaskVersion:1,decision:'accepted',comment:null},invitation.id,`b2b_seed_accept_0${index}`)
   }
-  if(!setup.alreadyWithdrawn) {
+  if(!setup.alreadyRequested) {
     const taskId=setup.taskIds[3]
     const file=await call('upload',{taskId,expectedVersion:2,filename:'synthetic-transfer.txt',mediaType:'text/plain',contentBase64:Buffer.from('Synthetic preserved transfer evidence').toString('base64')},null,'b2b_seed_upload_01')
     await call('start',{expectedVersion:3},taskId,'b2b_seed_start_01')
@@ -50,6 +51,9 @@ await as('B',async()=>{
   }
 })
 await as('A',async()=>{
+  const transfer=await call('task',undefined,setup.taskIds[3])
+  const request=transfer.changes?.find(change=>change.proposedLeadId==='member_C'&&change.status==='pending')
+  if(request)await call('decideChange',{expectedVersion:request.version,decision:'accepted'},request.id,'b2b_seed_transfer_confirm_01')
   await call('proposeChange',{expectedVersion:2,scope:'Expanded synthetic checklist',goal:'Negotiated synthetic goal',acceptanceCriteria:'List missing evidence',schedule,dependencies:[],proposedLeadId:'member_B',reason:'Synthetic scope negotiation'},setup.taskIds[2],'b2b_seed_change_01')
 })
 console.log('Synthetic B2b seed complete: pending change response, preserved attachment delivery and fresh C transfer invitation. Repeat preserves progress; no AI or external dispatch.')

@@ -64,13 +64,22 @@ export type LocalDshBridge = {
     text: string,
     requestId: string,
   ) => Promise<void>;
-  taskExecutionPreview?: (target: TaskTarget) => Promise<TaskExecutionPreview>;
+  taskExecutionPreview?: (target: TaskTarget, config?:import("@research-agent-platform/contracts").TaskExecutionConfig) => Promise<TaskExecutionPreview>;
+  taskConfirmLegacyAssistantJob?: (taskId:string,version:number,requestId:string) => Promise<void>;
   taskExecute?: (
     target: TaskTarget,
     text: string,
     requestId: string,
-    approval: Pick<TaskExecutionPreview, "version" | "fingerprint">,
+    approval: import("../../../../integrations/deepseek-harness/desktop/task-workspace").TaskExecutionApproval,
   ) => Promise<import("@research-agent-platform/contracts").WorkExecution>;
+  taskExecutionControl?: (
+    target: TaskTarget,
+    input: import("@research-agent-platform/contracts").RequestFor<"controlWorkExecution">["body"],
+  ) => Promise<import("@research-agent-platform/contracts").WorkExecution>;
+  taskSyncWorkingFiles?: (target:TaskTarget,selected?:string)=>Promise<import("../../../../integrations/deepseek-harness/desktop/task-file-sync").WorkingFileSyncResult>;
+  taskPickFreeFiles?: (pick?:boolean)=>Promise<import("../../../../integrations/deepseek-harness/desktop/task-workspace").FreeWorkspaceSelection|undefined>;
+  taskTransferFreeFiles?: (token:string,choice:({kind:"existing";target:TaskTarget;version:number}|
+    {kind:"personal";title:string;goal:string})&{sync?:boolean;text?:string})=>Promise<{target:TaskTarget;copies:{name:string;sourceName:string;sha256:string}[]}>;
   taskNote: (
     target: import("../../../../integrations/deepseek-harness/desktop/task-workspace").TaskTarget,
     note: string,
@@ -89,6 +98,7 @@ export type LocalDshBridge = {
     summary: string,
     names: string[],
     expectedDigest?: string,
+    replacement?: { id: string; version: number; taskVersion: number },
   ) => Promise<unknown>;
   taskImport: (
     target: import("../../../../integrations/deepseek-harness/desktop/task-workspace").TaskTarget,

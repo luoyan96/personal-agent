@@ -29,6 +29,7 @@ export function TaskDeliveryPanel({
   pending,
   retry,
   currentStatus = "",
+  supplementRevision,
   canSubmit = true,
   filesSupported = true,
   initialNames = [],
@@ -47,6 +48,7 @@ export function TaskDeliveryPanel({
   pending?: boolean;
   retry: () => Promise<void>;
   currentStatus?: string;
+  supplementRevision?: number;
   canSubmit?: boolean;
   filesSupported?: boolean;
   initialNames?: string[];
@@ -157,7 +159,8 @@ export function TaskDeliveryPanel({
     setQuestion(result.question);
   };
   return (
-    <section className="task-delivery" aria-label={taskDeliveryAction(target.kind)}>
+    <section className="task-delivery" aria-label={supplementRevision ? "审阅前补交" : taskDeliveryAction(target.kind)}>
+      {supplementRevision && <p>补交将生成新版本，交付 v{supplementRevision} 仍可在历史中查看。</p>}
       {pending && (
         <Alert
           type="warning"
@@ -407,7 +410,7 @@ export function TaskDeliveryPanel({
             setIncludeText(true);
             setResultText("");
           })}>
-          确认提交
+          {supplementRevision ? "补交新版本" : "确认提交"}
         </Button>
       )}
       {busy && <p role="status">{busyLabel || "正在核对提交回执…"}</p>}

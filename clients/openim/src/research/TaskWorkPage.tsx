@@ -25,13 +25,16 @@ import { taskWorkState } from "./task-work-state";
 import { Section, TaskBrief } from "./TaskWorkSections";
 import { TaskArchivePanel } from "./TaskArchivePanel";
 import { TaskExecutionStatus } from "./TaskExecutionStatus";
+import { TaskWorkingFilesSync } from "./TaskWorkingFilesSync";
 import { TaskKnowledgePanel } from "./TaskKnowledgePanel";
 import { usePersonalOperation } from "./usePersonalOperation";
 import { useResearchRead } from "./useResearchRead";
+import { useWorkspaceAvailability } from "./useWorkspaceAvailability";
 import { workbenchJobLabel } from "./workbench-job-status";
 import { nativeWorkbenchTaskPath } from "./workbench-links";
 import { NativeWorkbenchTaskButton } from "./NativeWorkbenchTaskButton";
 import { TaskWorkbenchExecution } from "./TaskWorkbenchExecution";
+import { SharedPersonalTaskPlan } from "./SharedPersonalTaskPlan";
 import { taskWorkbenchReturn } from "./task-workbench-route";
 import { taskFilePreviewLimit } from "./task-file-preview";
 import { taskStatusFailure, taskStatusRouteMatches } from "./task-status-read";
@@ -41,6 +44,7 @@ import { TaskProgressTimeline } from "./TaskProgressTimeline";
 import { TeamTaskVersionComparison, TeamTaskHandoffs } from "./TeamTaskVersionComparison";
 import { TeamTaskAdjustments } from "./TeamTaskAdjustments";
 import { TeamTaskDependencies } from "./TeamTaskDependencies";
+import { TeamTaskParent } from "./TeamTaskParent";
 import type { ProjectTaskRelations } from "./team-project";
 import { TaskArtifactDownload } from "./TaskArtifactDownload";
 import { planDate } from "./task-planning";
@@ -166,6 +170,10 @@ export function TaskWorkPage({
           teamTask: r.data.task,
           assignments: r.data.assignments,
           changes: r.data.changes,
+          reviewSession: r.data.reviewSession,
+          parentGoalReady: r.data.parentGoalReady,
+          canSetParent: r.data.canSetParent,
+          dependencyVersions: r.data.dependencyVersions,
           progressEntries: r.data.progressEntries,
           canRecordProgress: r.data.canRecordProgress,
         }
@@ -209,6 +217,8 @@ export function TaskWorkPage({
     Boolean(todoSourceConversation && todoSourceMessage && !todoTask?.summaryOnly),
   );
   const workbenchJob = task && "workbenchJob" in task ? task.workbenchJob : undefined;
+  const workbenchService=useWorkspaceAvailability(Boolean(workbenchJob||bridge?.taskSyncWorkingFiles));
+  const legacyWorkbenchConfirm=Boolean(bridge?.taskConfirmLegacyAssistantJob&&workbenchService.supports(60)&&!workbenchService.supports(78)&&workbenchJob?.status==='pending_device');
   const serviceStatus = task && "status" in task ? task.status : "";
   const personalResult =
     kind === "personal" && task && "result" in task ? task.result : undefined;
@@ -220,7 +230,7 @@ export function TaskWorkPage({
   } = taskWorkState(kind, serviceStatus, deliveries, personalResult, actions, teamTask?.completionMode);
   const canWork =
     kind === "research"
-      ? actions.includes("submit") || actions.includes("complete")
+      ? actions.includes("workbench") || actions.includes("submit") || actions.includes("complete")
       : actions.some((a) => ["run", "submit"].includes(a));
   const version = task && "version" in task ? task.version : undefined;
   const taskReturn = taskWorkbenchReturn(location.pathname + location.search, target);
@@ -478,6 +488,8 @@ export function TaskWorkPage({
       : directory
       ? "本机工作文件夹"
       : "本机文件夹与 DSH 会话";
+  const pendingReplacement = kind === "research" && serviceStatus === "in_review" && actions.includes("submit") && latestDelivery;
+  const replacement = pendingReplacement ? { id: pendingReplacement.id, version: pendingReplacement.version } : undefined;
   const submit = (names: string[], summaryText?: string) =>
     command(async () => {
       const { isCurrent } = operation.capture();
@@ -487,9 +499,9 @@ export function TaskWorkPage({
           ? `提交 ${names.length} 个文件：${names.map(deliveryFilename).join("、")}`
           : "提交本任务成果");
       if (kind === "research" && !names.length && (!bridge?.taskSubmit || !state)) {
-        await researchApi("submit", { params: { id: taskId }, body: { expectedVersion: currentVersion(), summary, artifactRefs: [], sources: [] } });
+        await researchApi("submit", { params: { id: taskId }, body: { expectedVersion: currentVersion(), summary, artifactRefs: [], sources: [], ...(replacement ? {replaces:replacement} : {}) } });
       } else if (bridge?.taskSubmit) {
-        await bridge.taskSubmit(target, summary, names);
+        await bridge.taskSubmit(target, summary, names, undefined, replacement ? {...replacement,taskVersion:currentVersion()} : undefined);
       } else {
         throw Error("当前客户端无法提交这项成果。");
       }
@@ -647,7 +659,7 @@ export function TaskWorkPage({
     ? memberNames?.get(returnedDelivery.review.reviewerId)
     : task && "owner" in task ? task.owner.displayName : undefined;
   const teamNextByStatus: Partial<Record<TaskStatus, string>> = {
-    in_review: actions.includes("review") ? `核对${latestDelivery ? ` v${latestDelivery.revision}` : "成果"}并作出验收决定` : `等待验收${latestDelivery ? ` v${latestDelivery.revision}` : ""}`,
+    in_review: actions.includes("review") ? `核对${latestDelivery ? ` v${latestDelivery.revision}` : "成果"}并作出验收决定` : `等待验收${latestDelivery ? ` v${latestDelivery.revision}` : ""}${replacement ? " · 审阅开始前可补交" : ""}`,
     changes_requested: teamTask?.completionMode === "direct" ? "按调整要求处理后办结"
       : returnedDelivery?.review ? `按 v${returnedDelivery.revision} 退回意见修改：${returnedDelivery.review.comment}` : "修改后重新提交验收",
     ready: "开始任务",
@@ -655,8 +667,15 @@ export function TaskWorkPage({
     unassigned: "安排负责人",
     in_progress: teamTask?.completionMode === "direct" ? "完成后记录结果" : "准备本轮交付成果",
   };
+  const unmetDependency = teamTask?.dependencies?.find(edge=>{
+    const required = edge.phase === "before_start" || (edge.phase === "before_submit" && ["in_progress","changes_requested"].includes(teamTask.status));
+    const availability = detail.data?.dependencyVersions?.find(item=>item.taskId===edge.taskId);
+    return required && availability && (availability.currentRevision === null ? availability.latestAcceptedRevision === null : !availability.currentUsable);
+  });
   const teamNextStep = teamTask && !completed && (teamTask.blocker
-    ? teamTask.blocker.requestedAction || "处理当前阻塞" : teamNextByStatus[teamTask.status]);
+    ? teamTask.blocker.requestedAction || "处理当前阻塞"
+    : unmetDependency?.phase === "before_submit" ? "可以准备，正式提交需等待上游成果通过验收"
+    : unmetDependency ? "等待上游成果通过验收后开始" : teamNextByStatus[teamTask.status]);
   const reviewRecentProgress = reviewDelivery && !showTaskDetails
     ? detail.data?.progressEntries?.reduce<TaskProgressEntry | undefined>((latest, entry) => !latest || Date.parse(entry.createdAt) > Date.parse(latest.createdAt) ? entry : latest, undefined) : undefined;
   const teamCurrent = kind === "research" && <section className="team-task-current" aria-label="责任分工">
@@ -681,7 +700,8 @@ export function TaskWorkPage({
       </details>}
     </div>}
   </section>;
-  const relatedTasks = teamTask && <TeamTaskDependencies key={taskId} id={taskId} relations={taskRelations} names={memberNames} onOpen={onOpenRelatedTask} />;
+  const relatedTasks = teamTask && <TeamTaskDependencies key={taskId} id={taskId} task={teamTask} relations={taskRelations} names={memberNames}
+    versions={detail.data?.dependencyVersions} actorId={operation.actorId} onOpen={onOpenRelatedTask} command={command} />;
   const refreshTeamTask = async () => {
     setNotice("");
     await detail.refresh();
@@ -692,6 +712,7 @@ export function TaskWorkPage({
     {reviewRecentProgress && <p className="team-task-current-next"><strong>最近进展</strong><span title={reviewRecentProgress.text}>{reviewRecentProgress.authorName} · {reviewRecentProgress.text}</span></p>}
     {teamTask.blocker && <p className="team-task-current-blocker"><strong>当前阻塞</strong> {teamTask.blocker.reason}</p>}
     {teamNextStep && <p className="team-task-current-next"><strong>下一步</strong><span title={teamNextStep}>{teamNextStep}</span></p>}
+    {detail.data?.parentGoalReady && <Alert type="info" message="子任务均已完成，请核对整体目标" />}
     <div className="task-work-handoff">
       {actions.includes("complete") && <Button type="primary" loading={busy} onClick={() => {
         const { isCurrent } = operation.capture();
@@ -702,8 +723,9 @@ export function TaskWorkPage({
         } });
       }}>完成任务</Button>}
       <TeamTaskAdjustments key={operation.scope} task={teamTask} changes={detail.data?.changes || []}
-        assignmentScope={detail.data?.assignments?.find(assignment => assignment.status === "accepted")?.commitment?.scope}
+        assignmentScope={detail.data?.assignments?.find(assignment => assignment.status === "accepted" && assignment.role !== "collaborator")?.commitment?.scope}
         actorId={operation.actorId} names={memberNames} busy={busy} command={command} />
+      {detail.data?.canSetParent && <TeamTaskParent key={taskId} task={teamTask} actorId={operation.actorId} command={command} />}
     </div>
     {children(refreshTeamTask)}
   </section>;
@@ -727,7 +749,7 @@ export function TaskWorkPage({
           <TeamTaskVersionComparison target={target} delivery={reviewDelivery} deliveries={deliveries} memberNames={memberNames} artifacts={detail.data?.artifacts} />
           <aside className="team-task-work-corner">
             <TaskResultReview key={`${taskId}:${teamTask.version}:${reviewDelivery.id}:${reviewDelivery.version}:${reviewDelivery.revision}`}
-              target={target} taskVersion={teamTask.version} delivery={reviewDelivery} criteria={teamTask.acceptanceCriteria}
+              target={target} taskVersion={teamTask.version} delivery={reviewDelivery} criteria={teamTask.acceptanceCriteria} reviewSessionId={detail.data?.reviewSession?.id}
               onChanged={async () => { detail.invalidate(true); await detail.refresh(); await onChanged(); }} />
             {teamActions}
             <TeamTaskHandoffs deliveries={deliveries} memberNames={memberNames} />
@@ -943,6 +965,7 @@ export function TaskWorkPage({
               title={task?.title || "当前任务"}
               outputs={outputs}
               currentStatus={serviceStatus}
+              supplementRevision={pendingReplacement ? pendingReplacement.revision : undefined}
               canSubmit={actions.includes("submit")}
               summary={noteText}
               onSummaryChange={setNoteText}
@@ -967,7 +990,7 @@ export function TaskWorkPage({
                 command(async () => {
                   const delivery = state?.binding.delivery;
                   if (delivery && bridge?.taskSubmit)
-                    await bridge.taskSubmit(target, delivery.summary, delivery.names);
+                    await bridge.taskSubmit(target, delivery.summary, delivery.names, undefined, delivery.replaces ? {...delivery.replaces,taskVersion:currentVersion()} : undefined);
                 }, true)
               }
               stage={async (paths) => {
@@ -1021,7 +1044,7 @@ export function TaskWorkPage({
                     const delivery = state.binding.delivery!;
                     await bridge!.taskRebase(target);
                     if (!isCurrent()) return;
-                    await bridge!.taskSubmit(target, delivery.summary, delivery.names);
+                    await bridge!.taskSubmit(target, delivery.summary, delivery.names, undefined, delivery.replaces ? {...delivery.replaces,taskVersion:currentVersion()} : undefined);
                     if (!isCurrent()) return;
                     detail.invalidate();
                     setSection((value) => ({
@@ -1055,7 +1078,7 @@ export function TaskWorkPage({
             <h2>{task?.title || "正在读取任务…"}</h2>
             {(workbenchJob || statusLabel) && (
               <span className="workspace-status" data-task-status={kind === "research" ? serviceStatus : undefined} role={workbenchJob ? "status" : undefined}>
-                {kind === "personal" && workbenchJob ? workbenchJobLabel(workbenchJob) : statusLabel || (workbenchJob && workbenchJobLabel(workbenchJob))}
+                {kind === "personal" && workbenchJob ? legacyWorkbenchConfirm ? "等你确认工作台授权" : workbenchJobLabel(workbenchJob) : statusLabel || (workbenchJob && workbenchJobLabel(workbenchJob))}
               </span>
             )}
             {teamTask?.completionMode === "direct" && <span className="workspace-status">直接办结</span>}
@@ -1082,7 +1105,25 @@ export function TaskWorkPage({
           }}>准备 v{(latestDelivery?.revision || 0) + 1} 交付</Button>
         )}
       </header>
-      {task && !("projection" in task) && !("summaryOnly" in task && task.summaryOnly) && canWork && bridge?.taskOpen && (
+      {workbenchJob && (workbenchJob.authorizationRequired || legacyWorkbenchConfirm) && version !== undefined && <div className="task-work-handoff">
+        <Button type="primary" disabled={busy} onClick={()=>modal.confirm({
+          title:"确认工作台委托",okText:"授权执行",cancelText:"返回任务",
+          content:<>
+            <p>{workbenchJob.instructions}</p>
+            <p>交付要求　{workbenchJob.acceptanceCriteria}</p>
+            <p>执行设备　已连接的个人桌面工作台</p>
+            {workbenchJob.chatSource && <p>聊天原件　{workbenchJob.chatSource.filename}</p>}
+            {workbenchJob.sourceFiles?.map(source=><p key={source.id}>资料版本　{source.id} · v{source.version}</p>)}
+          </>,
+          onOk:()=>command(async()=>{
+            if (legacyWorkbenchConfirm) await bridge!.taskConfirmLegacyAssistantJob!(taskId,version,workbenchJob.requestId);
+            else await researchApi("confirmAssistantWorkbenchJob",{params:{id:taskId},body:{expectedVersion:version, requestId:workbenchJob.requestId}});
+            await detail.refresh();
+            await onChanged();
+          },true),
+        })}>预览并确认执行</Button>
+      </div>}
+      {task && !("projection" in task) && !("summaryOnly" in task && task.summaryOnly) && !workbenchJob?.authorizationRequired && !legacyWorkbenchConfirm && canWork && bridge?.taskOpen && (
         <div className="task-work-handoff">
           <NativeWorkbenchTaskButton target={target} label="进入工作台" />
           {!managedExecution && version !== undefined && (
@@ -1149,6 +1190,7 @@ export function TaskWorkPage({
         />
       )}
       {kind === "personal" && executionRecords}
+      {kind === "research" && teamTask && <SharedPersonalTaskPlan taskId={taskId} />}
       <Section
         title="工作"
         {...focusProps("work")}
@@ -1287,7 +1329,7 @@ export function TaskWorkPage({
             )}
             {canWork && (
               <div className="task-work-handoff">
-                {state.phase === "running" && (
+                {state.phase === "running" && !state.binding.executionWorkspace && (
                   <Button
                     disabled={busy}
                     onClick={() => void command(() => bridge!.taskCancel(target))}
@@ -1332,6 +1374,10 @@ export function TaskWorkPage({
         onToggle={() => toggle("materials")}
         nodeRef={materialsRef}
       >
+        {bridge?.taskSyncWorkingFiles&&workbenchService.supports(78)&&task&&
+          !(("projection" in task)||("summaryOnly" in task&&task.summaryOnly))&&
+          <TaskWorkingFilesSync bridge={bridge} target={target} workspace={state} disabled={busy||state?.phase==="running"}
+            canShare={canWork||actions.includes("upload")} refresh={refresh} />}
         {kind === "research" && detail.data?.artifacts.map((artifact) => <TaskArtifactDownload key={artifact.id} artifact={artifact} />)}
         {(state?.binding.localMaterials ?? []).map(material => material.paper ? (
           <div className="task-work-file" key={material.localName}>

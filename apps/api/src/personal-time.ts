@@ -1,10 +1,51 @@
 import { followupWriteRefused } from './personal-command-intent.js'
+import { PersonalTaskTime } from '@research-agent-platform/contracts'
 
 type LocalTime={year:number;month:number;day:number;hour:number;minute:number}
 export function parts(at:number,timeZone:string):LocalTime{
  const p=new Intl.DateTimeFormat('en-CA',{timeZone,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).formatToParts(at)
  const get=(key:string)=>Number(p.find(v=>v.type===key)!.value)
  return {year:get('year'),month:get('month'),day:get('day'),hour:get('hour'),minute:get('minute')}
+}
+
+// Resolve only expressions with calendar boundaries. Preserve looser words and
+// ranges with an unspecified locale as the user's original text.
+const broadTime = /\d{4}-\d{2}-\d{2}\s*(?:至|到|~|–|—|to)\s*\d{4}-\d{2}-\d{2}|(?:下下周|下周|本周|这周|下个月|下月|这个月|本月)(?:之前|以后|上旬|中旬|下旬|初|末|底|前|后|内)?|(?:今天|明天|后天)(?:早上|上午|中午|下午|晚上)|月底前|近期|最近|尽快|抽空|有空(?:时)?|过几天|\b(?:(?:this|next) (?:week|month)|soon|sometime)\b/giu
+export function quotedTaskTime(text:string){
+ const value=text.trim()
+ for(const match of value.matchAll(broadTime)){
+  const rest=value.slice(match.index+match[0].length)
+  if(!/^(?:[一二三四五六日天\d]|末|初|底|中|之前|以后|前|后|\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b)/iu.test(rest))return match[0]
+ }
+ return undefined
+}
+
+export function personalTaskTime(text:string,timeZone:string,at:number):PersonalTaskTime{
+ const expression=text.trim().toLowerCase().replace(/内$/u,'')
+ const {year,month,day}=parts(at,timeZone)
+ const today=new Date(Date.UTC(year,month-1,day))
+ const shift=(days:number)=>new Date(Date.UTC(year,month-1,day+days))
+ const date=(value:Date)=>value.toISOString().slice(0,10)
+ let range:PersonalTaskTime['range']=null
+ const weekOffset = /^(?:本周|这周|this week)$/u.test(expression) ? 0 : /^(?:下周|next week)$/u.test(expression) ? 7 : expression==='下下周' ? 14 : null
+ const monthOffset = /^(?:这个月|本月|this month)$/u.test(expression) ? 0 : /^(?:下个月|下月|next month)$/u.test(expression) ? 1 : null
+ const period=/^(今天|明天|后天)(?:早上|上午|中午|下午|晚上)$/u.exec(expression)
+ if(weekOffset!==null){
+  const first=1-(today.getUTCDay()||7)+weekOffset
+  range={start:date(shift(first)),end:date(shift(first+6))}
+ }else if(monthOffset!==null){
+  range={start:date(new Date(Date.UTC(year,month-1+monthOffset,1))),end:date(new Date(Date.UTC(year,month+monthOffset,0)))}
+ }else if(period){
+  const day=date(shift(['今天','明天','后天'].indexOf(period[1]!)))
+  range={start:day,end:day}
+ }else{
+  const explicit=/^(\d{4}-\d{2}-\d{2})\s*(?:至|到|~|–|—|to)\s*(\d{4}-\d{2}-\d{2})$/u.exec(expression)
+  if(explicit){
+   const parsed=PersonalTaskTime.shape.range.safeParse({start:explicit[1],end:explicit[2]})
+   if(parsed.success)range=parsed.data
+  }
+ }
+ return PersonalTaskTime.parse({text,range})
 }
 function chineseNumber(v:string){if(/^\d+$/.test(v))return Number(v);const digits='零一二三四五六七八九';if(v==='两')return 2;if(v.includes('十')){const [a,b]=v.split('十');return (a?digits.indexOf(a):1)*10+(b?digits.indexOf(b):0)}return digits.indexOf(v)}
 // Check every plausible UTC offset around the local date. Zero matches is a DST

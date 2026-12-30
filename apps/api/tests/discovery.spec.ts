@@ -1,3 +1,4 @@
+import {legacyColumns} from './helpers/legacy-assignment-columns.js'
 import { createHash, createHmac, randomBytes } from 'node:crypto'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -322,14 +323,15 @@ describe('B2a A9a: real HTTP and persistent SQLite discovery', () => {
       // Commit fixture setup once; per-row FULL fsync exceeds CI timeouts on Windows.
       // The migration and before/after checks still run against committed B1 data.
       transaction(legacy, () => {
-        for (const table of tables) for (const row of db.prepare(`SELECT * FROM ${table}`).all()) {
+        for (const table of tables) for (const row of db.prepare(`SELECT ${legacyColumns(table)} FROM ${table}`).all()) {
           const columns = Object.keys(row); legacy.prepare(`INSERT OR REPLACE INTO ${table} (${columns.join(',')}) VALUES (${columns.map(() => '?').join(',')})`).run(...Object.values(row))
         }
       })
-      const before = tables.map(t => JSON.stringify(legacy.prepare(`SELECT * FROM ${t} ORDER BY rowid`).all()))
+      const before = tables.map(t => JSON.stringify(legacy.prepare(`SELECT ${legacyColumns(t)} FROM ${t} ORDER BY rowid`).all()))
       migrate(legacy); migrate(legacy)
-      expect(tables.map(t => JSON.stringify(legacy.prepare(`SELECT * FROM ${t} ORDER BY rowid`).all()))).toEqual(before)
-      expect(legacy.prepare('SELECT count(*) n FROM schema_migrations').get()!.n).toBe(62)
+      expect(tables.map(t => JSON.stringify(legacy.prepare(`SELECT ${legacyColumns(t)} FROM ${t} ORDER BY rowid`).all()))).toEqual(before)
+      expect(legacy.prepare("SELECT count(*) n FROM assignments WHERE role != 'lead'").get()!.n).toBe(0)
+      expect(legacy.prepare('SELECT count(*) n FROM schema_migrations').get()!.n).toBe(66)
       expect(legacy.prepare('SELECT count(*) n FROM member_availability').get()!.n).toBe(0)
       expect(legacy.prepare('SELECT applied_at FROM schema_migrations WHERE version=3').get()!.applied_at).toBe('2026-09-21T00:00:00Z')
     } finally { legacy.close() }

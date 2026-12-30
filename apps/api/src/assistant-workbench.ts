@@ -7,6 +7,7 @@ import { ApiError, fail } from './errors.js'
 import { ResearchLibraryService } from './research-library.js'
 import { sendProjectDecision } from './assistant-project-actions.js'
 import { workbenchRequestedMaterials } from './assistant-workbench-intent.js'
+import {assistantExecutionAwaitingApproval} from './assistant-workbench-authority.js'
 
 type Row = Record<string, SQLOutputValue>
 type WorkbenchRun = Pick<WorkbenchJob,'requestId'|'sourceFiles'|'failure'> & {authorityMessageIds:string[];resultMessageId?:string;requiredSourceUnresolved?:boolean;boundAgentId?:string}
@@ -96,7 +97,8 @@ export function assistantWorkbenchJob(s:ChatService,taskId:string):WorkbenchJob|
  // Revoked inputs must never cross the tenant or material boundary again.
  return failure==='authority_changed'
   ? {requestId:run.requestId,status,format:definition.format,instructions:'原始授权或资料已撤回。',acceptanceCriteria:'需重新授权。',failure}
-  : {...definition,requestId:run.requestId,status,...(run.sourceFiles?{sourceFiles:run.sourceFiles}:{}),...(failure?{failure}:{})}
+  : {...definition,requestId:run.requestId,status,...(run.sourceFiles?{sourceFiles:run.sourceFiles}:{}),...(failure?{failure}:{}),
+    ...(s.c.taskExecutionV1&&status==='pending_device'&&assistantExecutionAwaitingApproval(s,taskId)?{authorizationRequired:true as const}:{})}
 }
 
 export function assistantWorkbenchJobs(s:ChatService) {
@@ -105,12 +107,13 @@ export function assistantWorkbenchJobs(s:ChatService) {
   AND json_type(p.document,'$.workbenchRun')='object' ORDER BY p.updated_at,p.id LIMIT 50`).all(s.c.actor.id)
  return rows.flatMap(row=>{
   const taskId=String(row.work_task_id), job=assistantWorkbenchJob(s,taskId)
-  return job&&['pending_device','running'].includes(job.status)?[{taskId,requestId:job.requestId}]:[]
+  return job&&!assistantExecutionAwaitingApproval(s,taskId)&&['pending_device','running'].includes(job.status)?[{taskId,requestId:job.requestId}]:[]
  })
 }
 
 export function authorizeAssistantWorkbenchExecution(s:ChatService,taskId:string,requestId:string) {
  if(!storedWorkbench(s,taskId))return
+ if(assistantExecutionAwaitingApproval(s,taskId))fail('FORBIDDEN')
  const job=assistantWorkbenchJob(s,taskId)
  if(!job||job.requestId!==requestId)fail('FORBIDDEN')
  if(job.status!=='pending_device'&&job.status!=='running')fail('INVALID_STATE')

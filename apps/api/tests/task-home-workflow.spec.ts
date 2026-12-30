@@ -9,6 +9,7 @@ import {readConfig} from '../src/config.js'
 import {migrate, openDatabase, seed} from '../src/database.js'
 import {createServer} from '../src/server.js'
 import {taskHomeProjection} from '../src/task-workflow-compat.js'
+import {personalTaskTime,quotedTaskTime} from '../src/personal-time.js'
 
 const cleanup: (() => unknown | Promise<unknown>)[] = []
 afterEach(async () => {
@@ -23,6 +24,15 @@ it('projects legacy task DTOs without changing unrelated chat data or file bytes
   const task = {data: {task: {completionMode: 'direct', completionNote: '合成备注', allowedActions: ['start', 'complete']}}}
   expect(taskHomeProjection('task', task, true)).toBe(task)
   expect(taskHomeProjection('task', task, false)).toEqual({data: {task: {allowedActions: ['start']}}})
+})
+
+it('keeps the original vague expression and resolves only supported calendar intervals',()=>{
+  const now=Date.parse('2026-12-29T14:00:00Z')
+  expect(quotedTaskTime('下个月上旬梳理草稿')).toBe('下个月上旬')
+  expect(quotedTaskTime('下周五具体核对')).toBeUndefined()
+  expect(personalTaskTime('下周','Asia/Shanghai',now)).toEqual({text:'下周',range:{start:'2027-01-04',end:'2027-01-10'}})
+  expect(personalTaskTime('下个月上旬','Asia/Shanghai',now)).toEqual({text:'下个月上旬',range:null})
+  expect(personalTaskTime('明天下午','Asia/Shanghai',now)).toEqual({text:'明天下午',range:{start:'2026-12-30',end:'2026-12-30'}})
 })
 
 async function setup() {
@@ -47,17 +57,18 @@ async function setup() {
     return {cookie, 'x-csrf-token': session.json<ResponseFor<'session'>>().data.csrfToken}
   }))
   async function request<K extends RouteName>(name: K, options: {
-    body?: Record<string, unknown>; id?: string; query?: string; actor?: number; key?: string; legacy?: boolean
+    body?: Record<string, unknown>; id?: string; query?: string; actor?: number; key?: string; legacy?: boolean; execution?: boolean
   } = {}) {
     const route = routes[name]
     return app.inject({
-      method: route.method, url: route.path.replace('{id}', options.id ?? 'missing') + (options.query ?? ''),
+      method: route.method, url: route.path.replace('{id}', options.id ?? 'missing').replace('{kind}', 'personal') + (options.query ?? ''),
       headers: {
         ...credentials[options.actor ?? 0], origin: config.origin, 'idempotency-key': options.key ?? randomUUID(),
         'x-acceptcat-personal-todo': 'todo-v1', 'x-acceptcat-personal-todo-editing': 'todo-v2',
         'x-acceptcat-task-files': 'files-v1', 'x-acceptcat-task-progress': 'progress-v1',
         'x-acceptcat-task-workflow': 'handoff-v1',
         ...(!options.legacy ? {'x-acceptcat-task-home': 'v1'} : {}),
+        ...(options.execution ? {'x-acceptcat-task-execution': 'v1'} : {}),
       },
       ...(options.body ? {payload: options.body} : {}),
     })
@@ -69,6 +80,79 @@ async function setup() {
   }
   return {db, request, read}
 }
+
+it('creates exactly one task and binds the separately claimed first execution to the confirmed goal', async () => {
+  const s=await setup()
+  const execution=true, key=randomUUID(), requestId=randomUUID(), deviceId=randomUUID()
+  const body={title:'首轮任务',workspace:{goal:'整理合成说明书',firstRequestId:requestId}}
+  const {data:task}=await s.read('createPersonalTodo',{body,key,execution})
+  const id=task.id
+  expect(task).toMatchObject({firstExecution:{requestId,taskVersion:task.version},personalWorkspace:true})
+  expect((await s.read('createPersonalTodo',{body,key,execution})).data.id).toBe(id)
+  expect((await s.read('personalWorkTask',{id})).data).not.toHaveProperty('firstExecution')
+  expect((await s.read('workExecution',{id,execution})).data.execution).toBeNull()
+  expect(s.db.prepare('SELECT count(*) n FROM personal_work_tasks WHERE id=?').get(id)?.n).toBe(1)
+  await s.read('workDevice',{body:{deviceId},execution})
+  const scope={taskVersion:task.version,goal:body.workspace.goal,materials:[],writes:'task_workspace',tools:['工作目录读写'],fingerprint:'a'.repeat(64)}
+  const claim={deviceId,requestId,expectedVersion:task.version,scope}
+  expect((await s.request('claimWorkExecution',{execution,id,body:{...claim,scope:{...scope,goal:'不同的目标'}}})).statusCode).toBeGreaterThanOrEqual(400)
+  expect((await s.read('workExecution',{id,execution})).data.execution).toBeNull()
+  const {data:receipt}=await s.read('claimWorkExecution',{execution,id,body:claim,key:requestId})
+  expect((await s.read('claimWorkExecution',{execution,id,body:claim,key:requestId})).data.id).toBe(receipt.id)
+  expect(s.db.prepare('SELECT count(*) n FROM work_executions WHERE task_id=?').get(id)?.n).toBe(1)
+  const {data:createdOnly}=await s.read('createPersonalTodo',{execution,body:{title:'仅创建',workspace:{goal:'等待人工准备'}}})
+  expect(createdOnly).not.toHaveProperty('firstExecution')
+  expect((await s.read('workExecution',{id:createdOnly.id,execution})).data.execution).toBeNull()
+})
+
+it('round-trips a private calendar range without inferring a deadline or reminder and keeps classification settings account-scoped', async () => {
+  const s=await setup(),execution=true,day='2026-12-29'
+  expect((await s.read('taskHomePreferences',{execution,query:`?day=${day}`})).data.classificationMode).toBe('automatic')
+  const {data:todo}=await s.read('createPersonalTodo',{execution,body:{title:'测试范围',quadrant:'neither'}})
+  const {data:edited}=await s.read('updatePersonalTodo',{execution,id:todo.id,body:{expectedVersion:todo.version,
+    title:todo.title,dueDate:null,notes:'',timeExpression:'2027-01-11 至 2027-01-17'}})
+  expect(edited.timeWindow).toEqual({text:'2027-01-11 至 2027-01-17',range:{start:'2027-01-11',end:'2027-01-17'}})
+  expect(edited.dueDate).toBeNull()
+  expect((await s.read('personalWorkTask',{id:todo.id})).data).not.toHaveProperty('timeWindow')
+  expect(s.db.prepare('SELECT count(*) n FROM personal_followups').get()?.n).toBe(0)
+  for(const mode of ['suggest','off','automatic']){
+    const {data:settings}=await s.read('updateTaskHomePreferences',{execution,body:{day,action:'classification',mode}})
+    expect(settings.classificationMode).toBe(mode)
+    const card=(await s.read('personalPriorities',{execution})).data.find(priority=>priority.taskId===todo.id)
+    expect(card).toMatchObject({origin:'manual',quadrant:'neither'})
+    if(mode==='off'){
+      expect(card?.stale).toBe(false)
+      expect((await s.read('refreshPersonalPriorities',{execution,body:{}})).data).toEqual({status:'current',remaining:0})
+    }
+    expect((await s.read('taskHomePreferences',{execution,actor:1,query:`?day=${day}`})).data.classificationMode).toBe('automatic')
+  }
+})
+
+it('shares only selected conversion snapshots with the accepted lead and rechecks progress versions', async () => {
+  const s=await setup(),execution=true
+  const {data:todo}=await s.read('createPersonalTodo',{execution,body:{title:'实验日志'}})
+  const id=todo.id
+  const {data:edited}=await s.read('updatePersonalTodo',{execution,id,body:{expectedVersion:todo.version,title:todo.title,dueDate:null,notes:'PRIVATE_NOTE',
+    timeExpression:'有空时',planItems:[{id:'share_step',text:'共享步骤',completed:false,dueDate:null},{id:'private_step',text:'PRIVATE_STEP',completed:false,dueDate:null}],
+    references:[{label:'共享链接',url:'https://example.test/public'},{label:'PRIVATE_LINK',url:'https://example.test/private'}]}})
+  const {data:progress}=await s.read('createPersonalTodoProgress',{execution,id,body:{text:'共享进展'}})
+  await s.read('createPersonalTodoProgress',{execution,id,body:{text:'PRIVATE_PROGRESS'}})
+  const picked=progress.progressEntries?.[0]
+  if(!picked)throw Error('Expected saved personal progress')
+  const share={planIds:['share_step'],referenceIndices:[0],includeTimeWindow:true,progress:[{id:picked.id,version:picked.version}]}
+  const body={kind:'team',expectedVersion:edited.version,labId:'lab_synthetic',leadId:'member_B',completionMode:'direct',goal:'交接合成记录',share}
+  expect((await s.request('expandPersonalTodo',{execution,id,body:{...body,share:{...share,progress:[{...share.progress[0],version:picked.version+1}]}}})).statusCode).toBe(409)
+  await s.read('expandPersonalTodo',{execution,id,body})
+  expect((await s.request('personalCollaborationPlan',{execution,id,actor:1})).statusCode).toBe(403)
+  const {data:summary}=await s.read('task',{id,actor:1})
+  if(!('projection' in summary)||!summary.pendingInvitation)throw Error('Expected pending invitation')
+  await s.read('invitationDecision',{id:summary.pendingInvitation.id,actor:1,body:{expectedVersion:summary.pendingInvitation.version,
+    expectedTaskVersion:summary.version,decision:'accepted',comment:null}})
+  const {data:shared}=await s.read('personalCollaborationPlan',{execution,id,actor:1})
+  expect(shared).toMatchObject({steps:[{id:'share_step'}],references:[{label:'共享链接'}],progress:[{text:'共享进展'}],timeWindow:{text:'有空时',range:null}})
+  expect(JSON.stringify(shared)).not.toContain('PRIVATE_')
+  expect((await s.request('personalCollaborationPlan',{execution,id,actor:2})).statusCode).toBe(404)
+})
 
 it('stores date-specific plans and the default view for the current account without changing its task', {timeout: 20000}, async () => {
   const s = await setup()

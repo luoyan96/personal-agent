@@ -19,10 +19,14 @@ const decode = (v:unknown) => JSON.parse(String(v)), now = () => new Date().toIS
 const digest = (v:Buffer) => createHash('sha256').update(v).digest('hex')
 const personalTaskReader = `(pwt.owner_id=? OR EXISTS(SELECT 1 FROM personal_work_participants pwp JOIN chat_contacts pc ON pc.id=pwp.contact_id JOIN auth_accounts pa ON pa.member_id=pc.owner_id WHERE pwp.task_id=pwt.id AND pwp.status='accepted' AND pc.kind='human' AND pc.owner_id=? AND pa.disabled=0 AND EXISTS(SELECT 1 FROM chat_contact_requests pr JOIN chat_contacts pt ON pt.id=pr.target_contact_id WHERE pr.status='accepted' AND ((pr.requester_id=pwt.owner_id AND pr.target_contact_id=pc.id) OR (pt.kind='human' AND pr.decider_id=pwt.owner_id AND pr.requester_id=pc.owner_id))) AND (pwt.conversation_id IS NULL OR EXISTS(SELECT 1 FROM chat_members pm WHERE pm.conversation_id=pwt.conversation_id AND pm.contact_id=pc.id AND pm.status NOT IN ('revoked','declined')))))`
 const privateExpansionCollection = `EXISTS(SELECT 1 FROM json_each(pwt.document,'$.privateCollectionIds') old WHERE old.value=c.id)`
-const collectionAcl = `(c.owner_id=? OR c.scope='public' OR (c.scope='lab_shared' AND ${sharedCollectionAccess})
+const activeResearchTaskAccess = `a.access='full' AND t.status!='cancelled'
+  AND NOT EXISTS(SELECT 1 FROM reuse_denials rd WHERE rd.target_kind='task' AND rd.target_id=t.id AND rd.member_id=a.member_id)
+  AND NOT EXISTS(SELECT 1 FROM chat_invalid_plans invalid WHERE invalid.plan_id=t.plan_id)`
+const collectionAcl = `NOT EXISTS (SELECT 1 FROM task_working_collections w WHERE w.collection_id=c.id)
+ AND ((c.owner_id=? AND c.scope!='task_scoped') OR c.scope='public' OR (c.scope='lab_shared' AND ${sharedCollectionAccess})
  OR (c.scope='task_scoped' AND EXISTS(
    SELECT 1 FROM json_each(c.task_ids) ref JOIN tasks t ON t.id=ref.value JOIN task_access a ON a.task_id=t.id
-   WHERE a.member_id=? AND a.access='full' AND t.status!='cancelled'
+   WHERE a.member_id=? AND ${activeResearchTaskAccess}
      AND NOT EXISTS(SELECT 1 FROM personal_work_tasks pwt WHERE pwt.id=t.id AND ${privateExpansionCollection})
  ))
  OR (c.scope='task_scoped' AND EXISTS(
@@ -91,7 +95,7 @@ export class ResearchLibraryService {
   }
   private validateSettings(settings:z.infer<typeof ResearchCollectionSettings>,collectionId?:string){
     for(const taskId of settings.taskIds){
-      const research = this.db.prepare("SELECT t.id FROM tasks t JOIN task_access a ON a.task_id=t.id WHERE t.id=? AND t.lab_id=? AND a.member_id=? AND a.access='full' AND t.status!='cancelled'")
+      const research = this.db.prepare(`SELECT t.id FROM tasks t JOIN task_access a ON a.task_id=t.id WHERE t.id=? AND t.lab_id=? AND a.member_id=? AND ${activeResearchTaskAccess}`)
         .get(taskId,teamLabId(this.actor),this.actor.id)
       const personal = this.db.prepare(`SELECT 1 FROM personal_work_tasks pwt
         WHERE pwt.id=? AND pwt.status NOT IN ('proposed','cancelled') AND ${personalTaskReader}
@@ -105,6 +109,22 @@ export class ResearchLibraryService {
   }
   private share(collectionId:string){this.db.prepare('INSERT INTO research_collection_labs VALUES (?,?) ON CONFLICT(collection_id) DO UPDATE SET lab_id=excluded.lab_id').run(collectionId,teamLabId(this.actor))}
   private touch(collectionId:string){this.db.prepare('UPDATE research_collections SET version=version+1,updated_at=? WHERE id=?').run(now(),collectionId)}
+  private recordStoredVersion(fileId:string,collectionId:string,blobKey:string,model:z.infer<typeof ResearchFileVersion>){
+    if(model.version>1)this.db.prepare('UPDATE research_files SET version=? WHERE id=?').run(model.version,fileId)
+    else this.db.prepare("INSERT INTO research_files VALUES (?,?,?,'available')").run(fileId,collectionId,model.version)
+    this.db.prepare('INSERT INTO research_file_versions VALUES (?,?,?,?)').run(fileId,model.version,blobKey,JSON.stringify(model))
+  }
+  saveWorkingVersion(collectionId:string,fileId:string,version:number,filename:string,bytes:Buffer) {
+    if(!this.blobRoot)fail('SERVICE_UNAVAILABLE')
+    const model=ResearchFileVersion.parse({version,filename,mediaType:'application/octet-stream',
+      byteLength:bytes.length,sha256:digest(bytes),metadata:{},extraction:'original_only',extractionReason:null,
+      pageCount:0,characterCount:0,createdAt:now()})
+    const blobKey=`${randomUUID()}.blob`,path=join(this.blobRoot,blobKey)
+    try{writeFileSync(path,bytes,{flag:'wx',mode:0o600});this.createdBlobs.push(path)}catch{fail('SERVICE_UNAVAILABLE')}
+    this.recordStoredVersion(fileId,collectionId,blobKey,model)
+    this.touch(collectionId)
+    return model
+  }
   file(id:string,includeWithdrawn=false):Row {
     const r=this.db.prepare('SELECT * FROM research_files WHERE id=?').get(id);if(!r)fail('NOT_FOUND')
     const c=this.collection(String(r.collection_id),includeWithdrawn)
@@ -340,18 +360,14 @@ export class ResearchLibraryService {
       const fileId=input.fileId??randomUUID(),revision=(input.expectedVersion??0)+1,blobKey=`${randomUUID()}.blob`
       const model=ResearchFileVersion.parse({version:revision,filename:input.filename,mediaType:input.mediaType,byteLength:original.byteLength,sha256:original.sha256,metadata:input.metadata,extraction:'original_only',extractionReason:'Large original stored without automatic text extraction.',pageCount:0,characterCount:0,createdAt:now()})
       const path=join(this.blobRoot,blobKey);renameSync(original.path,path);this.createdBlobs.push(path)
-      if(input.fileId)this.db.prepare('UPDATE research_files SET version=? WHERE id=?').run(revision,fileId)
-      else this.db.prepare("INSERT INTO research_files VALUES (?,?,?,'available')").run(fileId,id!,revision)
-      this.db.prepare('INSERT INTO research_file_versions VALUES (?,?,?,?)').run(fileId,revision,blobKey,JSON.stringify(model))
+      this.recordStoredVersion(fileId,id!,blobKey,model)
       this.touch(id!);result={data:this.fileView(this.file(fileId))}
     }else if(name==='importResearchFile'){
       const input=ResearchFileImport.parse(body);this.authorizeImport(id!,input);if(!extraction||!this.blobRoot)fail('SERVICE_UNAVAILABLE')
       const bytes=Buffer.from(input.contentBase64,'base64'),fileId=input.fileId??randomUUID(),revision=(input.expectedVersion??0)+1,blobKey=`${randomUUID()}.blob`
       const model=ResearchFileVersion.parse({version:revision,filename:input.filename,mediaType:input.mediaType,byteLength:bytes.length,sha256:digest(bytes),metadata:input.metadata,extraction:extraction.extraction,extractionReason:extraction.reason,pageCount:extraction.pages.length,characterCount:extraction.pages.reduce((n,p)=>n+p.text.length,0),createdAt:now()})
       const path=join(this.blobRoot,blobKey);try{writeFileSync(path,bytes,{flag:'wx',mode:0o600});this.createdBlobs.push(path)}catch{fail('SERVICE_UNAVAILABLE')}
-      if(input.fileId)this.db.prepare('UPDATE research_files SET version=? WHERE id=?').run(revision,fileId)
-      else this.db.prepare("INSERT INTO research_files VALUES (?,?,?,'available')").run(fileId,id!,revision)
-      this.db.prepare('INSERT INTO research_file_versions VALUES (?,?,?,?)').run(fileId,revision,blobKey,JSON.stringify(model))
+      this.recordStoredVersion(fileId,id!,blobKey,model)
       for(const page of extraction.pages)this.db.prepare('INSERT INTO research_file_pages VALUES (?,?,?,?)').run(fileId,revision,page.pageNumber,page.text)
       this.touch(id!);result={data:this.fileView(this.file(fileId))}
     }else if(name==='researchFiles'){

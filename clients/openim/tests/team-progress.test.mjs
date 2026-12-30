@@ -68,6 +68,7 @@ test("team list rows and the weekly detail open the same full work page through 
     "./TaskWorkspace": { TaskWorkspace: "TaskWorkspace", TaskReadNotice: "TaskReadNotice", WorkspaceTaskDetail: "WorkspaceTaskDetail" },
     "./TaskWeekSchedule": { TaskWeekSchedule: "TaskWeekSchedule", taskDate: () => "2026-11-26", taskDeadline: () => undefined, taskSchedule: () => undefined },
     "./TeamTaskTree": { TeamTaskTree: "TeamTaskTree" },
+    "./service-version": { supportsTeamCoordination: () => true },
     "./team-task-tree": tree,
   };
   const module = { exports: {} };

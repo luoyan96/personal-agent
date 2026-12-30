@@ -12,6 +12,7 @@ export const WorkbenchJob=z.strictObject({
  requestId:Id,status:z.enum(['pending_device','running','awaiting_review','completed','cancelled','blocked']),
  format:WorkbenchArtifactFormat.or(z.literal('html')),instructions:Text,acceptanceCriteria:z.string().trim().min(1).max(1000),
  delegation:z.literal(true).optional(),
+ authorizationRequired:z.literal(true).optional(),
  outputFilename:z.string().min(1).max(180).refine(value=>!/[<>:"/\\|?*\x00-\x1f]/u.test(value)).optional(),
  chatSource:WorkspaceSetupChatOriginal.optional(),
  chatSourceExcerpts:z.array(z.strictObject({pageNumber:z.number().int().min(1).max(200),text:z.string().min(1).max(2000)})).max(3).optional(),
@@ -20,19 +21,26 @@ export const WorkbenchJob=z.strictObject({
 })
 export type WorkbenchJob=z.infer<typeof WorkbenchJob>
 export const WorkResult=z.strictObject({messageId:Id.nullable(),deliverableId:Id.nullable(),summary:Text,accepted:z.boolean(),changesRequested:z.boolean().default(false),sources:z.array(WorkResultSource).max(5).default([]),reviewComment:z.string().max(8000).nullable().default(null)})
+export const PersonalTaskTime = z.strictObject({
+ text: z.string().trim().min(1).max(120),
+ range: z.strictObject({start: z.iso.date(), end: z.iso.date()}).refine(value=>value.start<=value.end).nullable(),
+})
+export type PersonalTaskTime=z.infer<typeof PersonalTaskTime>
 const todoFields = {
   personalTodo: z.literal(true).optional(),
   todoSource: z.enum(['manual','assistant']).optional(),
   dueDate: z.iso.date().nullable().optional(),
   personalWorkspace: z.literal(true).optional(),
+  timeWindow: PersonalTaskTime.optional(),
 }
+export const FirstPersonalExecution=z.strictObject({requestId:Id,taskVersion:Version})
 const todoTitle = Title.trim().min(1)
 const todoNotes = z.string().max(8000)
 export const PersonalWorkStatus=z.enum(['proposed','ready','running','blocked','awaiting_review','completed','cancelled'])
 export type PersonalWorkStatus=z.infer<typeof PersonalWorkStatus>
-export const PersonalWorkTask=z.strictObject({id:Id,title:Title,goal:Text.nullable(),owner:WorkspacePerson,participants:z.array(WorkspacePerson).max(100),status:PersonalWorkStatus,summaryOnly:z.boolean(),...todoFields,expandedTeamTaskId:Id.optional(),notes:todoNotes.optional(),progressEntries:z.array(TaskProgressEntry).max(200).optional(),planItems:PersonalTodoPlan.optional(),references:z.array(TaskReference).max(20).optional(),fileDeliverySupported:z.boolean().default(false),workbenchJob:WorkbenchJob.optional(),conversationId:Id.nullable(),sourceConversationId:Id.nullable(),sourceMessageId:Id.nullable(),agentContactId:Id.nullable(),turnId:Id.nullable(),result:WorkResult.nullable(),version:Version,createdAt:Instant,updatedAt:Instant,allowedActions:z.array(z.enum(['activate','accept','decline','run','submit','review','cancel','invite','complete','edit','reopen'])).max(8)})
+export const PersonalWorkTask=z.strictObject({id:Id,title:Title,goal:Text.nullable(),owner:WorkspacePerson,participants:z.array(WorkspacePerson).max(100),status:PersonalWorkStatus,summaryOnly:z.boolean(),...todoFields,firstExecution:FirstPersonalExecution.optional(),expandedTeamTaskId:Id.optional(),notes:todoNotes.optional(),progressEntries:z.array(TaskProgressEntry).max(200).optional(),planItems:PersonalTodoPlan.optional(),references:z.array(TaskReference).max(20).optional(),fileDeliverySupported:z.boolean().default(false),workbenchJob:WorkbenchJob.optional(),conversationId:Id.nullable(),sourceConversationId:Id.nullable(),sourceMessageId:Id.nullable(),agentContactId:Id.nullable(),turnId:Id.nullable(),result:WorkResult.nullable(),version:Version,createdAt:Instant,updatedAt:Instant,allowedActions:z.array(z.enum(['activate','accept','decline','run','submit','review','cancel','invite','complete','edit','reopen'])).max(8)})
 export const WorkbenchCard=z.strictObject({id:Id,...todoFields,source:z.enum(['research_task','personal_task','followup']),taskId:Id.nullable(),title:Title,goal:Text.nullable(),category:z.enum(['ongoing','awaiting_me','completed','scheduled']),status:z.string().max(80),owner:WorkspacePerson,participants:z.array(WorkspacePerson).max(100),summaryOnly:z.boolean(),progress:z.strictObject({completed:z.number().int().nonnegative(),total:z.number().int().nonnegative(),label:z.string().max(200)}),result:WorkResult.nullable(),conversationId:Id.nullable(),version:Version,updatedAt:Instant,allowedActions:z.array(z.string().max(80)).max(20),
- homeExecution:z.enum(['queued','running','uncertain','waiting_input','failed','finished','stopped']).optional(),
+ homeExecution:z.enum(['queued','running','uncertain','waiting_input','failed','finished','stopped','paused','pause_requested','stop_requested','revoked']).optional(),
  homeExecutionMine:z.boolean().optional(),
  homeExecutionRequestId:Id.optional(),
  homeBlockedByDependency:z.boolean().optional(),
@@ -40,14 +48,29 @@ export const WorkbenchCard=z.strictObject({id:Id,...todoFields,source:z.enum(['r
  completionMode:TaskCompletionMode.optional(),
 })
 export const TaskHomeLayout=z.enum(['list','matrix'])
+export const TaskClassificationMode=z.enum(['automatic','suggest','off'])
+export type TaskClassificationMode=z.infer<typeof TaskClassificationMode>
 const TaskHomePlanKey=z.string().regex(/^(personal_task|research_task):[A-Za-z0-9_-]{1,96}$/)
 const TaskHomeDay=z.iso.date()
-export const TaskHomePreferences=z.strictObject({defaultLayout:TaskHomeLayout.nullable(),day:TaskHomeDay,plans:z.array(TaskHomePlanKey).max(1000)})
+export const TaskHomePreferences=z.strictObject({defaultLayout:TaskHomeLayout.nullable(),day:TaskHomeDay,plans:z.array(TaskHomePlanKey).max(1000),classificationMode:TaskClassificationMode.optional()})
 export type TaskHomePreferences=z.infer<typeof TaskHomePreferences>
 const expandWork=z.string().trim().min(1).max(8000)
+const CollaborationSelection=z.strictObject({
+ planIds:z.array(Id).max(100),
+ referenceIndices:z.array(z.number().int().min(0).max(19)).max(20),
+ progress:z.array(z.strictObject({id:Id,version:Version})).max(20),
+ includeTimeWindow:z.boolean(),
+})
+export const PersonalCollaborationPlan=z.strictObject({
+ steps:PersonalTodoPlan,
+ references:z.array(TaskReference).max(20),
+ progress:z.array(z.strictObject({text:TaskProgressInput.shape.text,updatedAt:Instant})).max(20),
+ timeWindow:PersonalTaskTime.optional(),
+})
+export type PersonalCollaborationPlan=z.infer<typeof PersonalCollaborationPlan>
 export const ExpandPersonalTodo=z.discriminatedUnion('kind',[
  z.strictObject({kind:z.literal('personal'),expectedVersion:Version,goal:expandWork}),
- z.strictObject({kind:z.literal('team'),expectedVersion:Version,labId:Id,goal:expandWork,leadId:Id.optional(),reviewerId:Id.optional(),deadline:DateValue.optional(),completionMode:TaskCompletionMode,deliverable:expandWork.optional(),acceptanceCriteria:expandWork.optional(),dependencies:z.array(Dependency).max(20).optional()})
+ z.strictObject({kind:z.literal('team'),expectedVersion:Version,labId:Id,goal:expandWork,leadId:Id.optional(),reviewerId:Id.optional(),deadline:DateValue.optional(),completionMode:TaskCompletionMode,deliverable:expandWork.optional(),acceptanceCriteria:expandWork.optional(),dependencies:z.array(Dependency).max(20).optional(),share:CollaborationSelection.optional()})
   .refine(input=>input.completionMode==='direct' ? !input.deliverable&&!input.acceptanceCriteria&&!input.reviewerId : !!input.deliverable&&!!input.acceptanceCriteria,'Provide delivery and review criteria only for formal review'),
 ])
 export const PriorityQuadrant=z.enum(['urgent_important','important_not_urgent','urgent_not_important','neither'])
@@ -58,6 +81,7 @@ export const PersonalPriority=z.strictObject({
  cardId:Id,taskId:Id.nullable(),source:WorkbenchCard.shape.source,quadrant:PriorityQuadrant.nullable(),
  estimatedMinutes:PriorityEstimate.nullable(),progressPercent:z.number().int().min(0).max(100).nullable(),
  origin:priorityOrigin,estimatedMinutesOrigin:priorityOrigin,reason:z.string().min(1).max(200).nullable(),stale:z.boolean(),version:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+ suggestedQuadrant:PriorityQuadrant.optional(),
 })
 export type PersonalPriority=z.infer<typeof PersonalPriority>
 export const PriorityRefresh=z.strictObject({status:z.enum(['updated','current','unavailable','busy']),remaining:z.number().int().nonnegative()})
@@ -75,6 +99,7 @@ export const workspaceRoutes={
  taskHomePreferences:route('GET','/me/task-home',empty,z.strictObject({day:TaskHomeDay}),z.null(),data(TaskHomePreferences),200,'Read current account task landing view and personal plans for one calendar date.'),
  updateTaskHomePreferences:route('POST','/me/task-home',empty,empty,z.discriminatedUnion('action',[
   z.strictObject({action:z.literal('default'),day:TaskHomeDay,layout:TaskHomeLayout}),
+  z.strictObject({action:z.literal('classification'),day:TaskHomeDay,mode:TaskClassificationMode}),
   z.strictObject({action:z.literal('plan'),day:TaskHomeDay,task:TaskHomePlanKey,planned:z.boolean()}),
  ]),data(TaskHomePreferences),200,'Update one current-account preference or personal plan without changing task status or deadlines.'),
  personalPriorities:route('GET','/me/priorities',empty,pagination.extend({limit:z.number().int().min(1).max(100).default(100)}),z.null(),page(PersonalPriority),200,'Current account personal priority overlay for its authorized workbench tasks and schedules. Includes unclassified cards and rechecks access on every page.'),
@@ -89,9 +114,11 @@ export const workspaceRoutes={
  assistantWorkbenchChatSource:route('GET','/work/tasks/{id}/workbench-setup/chat-original/{messageId}',z.strictObject({id:Id,messageId:Id}),workbenchSetupProtocol,z.null(),data(WorkspaceSetupChatOriginal),200,'Recheck the current task authorization of an identified owner chat original without returning file contents. HTML sources require originals=chat-v2.'),
  assistantWorkbenchChatSourceContent:route('POST','/work/tasks/{id}/workbench-setup/chat-original',id,empty,z.strictObject({requestId:Id,deviceId:Id,claimToken:Id}),z.instanceof(Uint8Array),200,'Return the original bytes for one authorized owner chat upload after checking the active task and setup lease.',false),
  personalWorkTask:route('GET','/work/tasks/{id}',id,empty,z.null(),data(PersonalWorkTask),200,'Owner or invited participant only; invitation exposes title and participation summary, not goal/results until accepted.'),
- createPersonalTodo:route('POST','/work/todos',empty,empty,z.strictObject({title:todoTitle,quadrant:PriorityQuadrant.optional()}),data(PersonalWorkTask),201,'Create a private manual to-do without a workbench, invitations or a model call. An optional initial quadrant is stored in the personal priority overlay in the same transaction.'),
+ confirmAssistantWorkbenchJob:route('POST','/work/tasks/{id}/workbench-authorization',id,empty,z.strictObject({expectedVersion:Version,requestId:Id}),data(PersonalWorkTask),200,'Confirm the exact owner-only assistant workbench goal and input selection before this request can be claimed by the desktop.'),
+ createPersonalTodo:route('POST','/work/todos',empty,empty,z.strictObject({title:todoTitle,quadrant:PriorityQuadrant.optional(),workspace:z.strictObject({goal:expandWork,firstRequestId:Id.optional()}).optional()}),data(PersonalWorkTask),201,'Create a private to-do. An optional workspace goal and confirmed first request are saved with creation. The desktop device claims the confirmed request separately.'),
  expandPersonalTodo:route('POST','/work/tasks/{id}/expand',id,empty,ExpandPersonalTodo,data(PersonalWorkTask),200,'Owner expands a private active task in place. Team expansion uses the same task ID, sharing only title and supplied fields and preserving private history under its original ACL.'),
- updatePersonalTodo:route('POST','/work/tasks/{id}/todo',id,empty,z.strictObject({expectedVersion:Version,title:todoTitle,dueDate:z.iso.date().nullable(),notes:todoNotes,planItems:PersonalTodoPlan.optional(),references:z.array(TaskReference).max(20).optional()}),data(PersonalWorkTask),200,'Owner edits a versioned active to-do. Dates are calendar days, not reminders. Omitted plans and references are preserved.'),
+ personalCollaborationPlan:route('GET','/work/team-tasks/{id}/shared-plan',id,empty,z.null(),data(PersonalCollaborationPlan.nullable()),200,'Read selected snapshots from personal task conversion after a full team-task access check. Private notes, original file rights and chat history are excluded.'),
+ updatePersonalTodo:route('POST','/work/tasks/{id}/todo',id,empty,z.strictObject({expectedVersion:Version,title:todoTitle,dueDate:z.iso.date().nullable(),notes:todoNotes,planItems:PersonalTodoPlan.optional(),references:z.array(TaskReference).max(20).optional(),timeExpression:PersonalTaskTime.shape.text.nullable().optional()}),data(PersonalWorkTask),200,'Owner edits a versioned active to-do. Calendar ranges preserve the supplied words and do not schedule reminders. Omitted fields are preserved.'),
  createPersonalTodoProgress:route('POST','/work/tasks/{id}/todo/progress',id,empty,TaskProgressInput,data(PersonalWorkTask),201,'Owner records independent progress on an active private to-do.'),
  updatePersonalTodoProgress:route('POST','/work/tasks/{id}/todo/progress/{entryId}',id.extend({entryId:Id}),empty,TaskProgressInput.extend({expectedVersion:Version}),data(PersonalWorkTask),200,'Owner edits their own active private to-do progress entry at the exact entry version.'),
  deletePersonalTodoProgress:route('POST','/work/tasks/{id}/todo/progress/{entryId}/delete',id.extend({entryId:Id}),empty,z.strictObject({expectedVersion:Version}),data(PersonalWorkTask),200,'Owner removes their own private to-do progress entry at the exact entry version.'),

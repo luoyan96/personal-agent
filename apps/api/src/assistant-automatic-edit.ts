@@ -6,6 +6,7 @@ import { automaticEditTask, recordAssistantWorkspaceResult } from './assistant-w
 import { readAssistantChatOriginal } from './assistant-chat-originals.js'
 import { ApiError, fail } from './errors.js'
 import { ResearchLibraryService } from './research-library.js'
+import {assistantExecutionAwaitingApproval} from './assistant-workbench-authority.js'
 
 type Failure = NonNullable<WorkbenchJob['failure']>
 type BlockReason = Extract<Failure, 'unsupported_input' | 'missing_output' | 'invalid_output'>
@@ -45,6 +46,7 @@ export function automaticEditJob(s: ChatService, taskId: string): WorkbenchJob |
     const excerpts = selectedPages?.length && selectedPages.length <= 3 && (!selection?.length || selectedPages.length === selection.length) &&
       selectedPages.every(page => page.text.trim() && page.text.length <= 2000) ? selectedPages : undefined
     return { ...base, instructions: doc.goal,
+      ...(s.c.taskExecutionV1&&assistantExecutionAwaitingApproval(s,taskId)?{authorizationRequired:true as const}:{}),
       ...(chat ? { chatSource: chat.metadata } : {}), ...(excerpts?.length ? { chatSourceExcerpts: excerpts } : {}),
       ...(library ? { sourceFiles: [{ id: library.id, version: library.version, sha256: library.sha256 }] } : {}),
       status: ['claimed', 'running', 'uncertain'].includes(String(run)) ? 'running' : 'pending_device' }
@@ -63,7 +65,7 @@ export function automaticEditJobs(s: ChatService, limit: number, allowDelegation
     AND json_extract(document,'$.workspaceSetup.automaticEdit.failure') IS NULL ORDER BY updated_at,id`).iterate(s.c.actor.id, Number(allowDelegations))
   for (const row of rows) {
     const taskId = String(row.id), job = automaticEditJob(s, taskId)
-    if (job?.status === 'pending_device' || job?.status === 'running') jobs.push({ taskId, requestId: job.requestId })
+    if (job && !assistantExecutionAwaitingApproval(s,taskId) && (job.status === 'pending_device' || job.status === 'running')) jobs.push({ taskId, requestId: job.requestId })
     if (jobs.length >= limit) break
   }
   return jobs
@@ -72,6 +74,7 @@ export function automaticEditJobs(s: ChatService, limit: number, allowDelegation
 export function authorizeAutomaticEditExecution(s: ChatService, taskId: string, requestId: string, deviceId: string) {
   const job = automaticEditJob(s, taskId)
   if (!job) return
+  if (assistantExecutionAwaitingApproval(s,taskId)) fail('FORBIDDEN')
   if (job.requestId !== requestId || !['running', 'pending_device'].includes(job.status)) fail('FORBIDDEN')
   const { setup, chat, library, edit } = automaticEditTask(s, taskId)
   if (setup.lease?.deviceId !== deviceId || (chat || library) && !setup.sourceImported || edit.delegation && !setup.workspaceReady ||

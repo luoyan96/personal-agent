@@ -1,5 +1,26 @@
 /** Use only when simulating a historical schema from a fully migrated fixture. */
-export const rewindTaskHomeMigration = `
+export const rewindTaskExecutionMigrations = `
+  DROP TABLE task_working_file_names;
+  DROP TABLE task_working_collections;
+  DROP INDEX assistant_progress_evidence_delivery;
+  ALTER TABLE assistant_progress_deliveries DROP COLUMN text_digest;
+  ALTER TABLE assistant_progress_deliveries DROP COLUMN evidence_fingerprint;
+  DROP TABLE personal_task_collaboration_plans;
+  DROP TABLE personal_task_classification;
+  DROP TABLE deliverable_dependency_versions;
+  DROP INDEX work_execution_active;
+  CREATE UNIQUE INDEX work_execution_active ON work_executions(kind,task_id) WHERE phase IN ('claimed','running','uncertain');
+  DROP INDEX team_task_children;
+  DROP TABLE team_review_sessions;
+  DROP INDEX one_open_collaboration;
+  DROP INDEX one_pending_invitation;
+  DROP INDEX one_lead_commitment;
+  ALTER TABLE assignments DROP COLUMN role;
+  CREATE UNIQUE INDEX one_lead_commitment ON assignments(task_id) WHERE status='accepted';
+  CREATE UNIQUE INDEX one_pending_invitation ON assignments(task_id) WHERE status='pending';
+  DELETE FROM schema_migrations WHERE version BETWEEN 63 AND 66;
+`
+export const rewindTaskHomeMigration = rewindTaskExecutionMigrations + `
   DROP TABLE personal_task_home_plans;
   DROP TABLE personal_task_home_defaults;
   DELETE FROM schema_migrations WHERE version=62;

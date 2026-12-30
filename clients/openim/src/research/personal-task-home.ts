@@ -94,6 +94,13 @@ export function taskHomeEntries(
       if (localApprovals?.has(personalTaskKey(card))) decisions.push("核对工作台工具请求");
       if (card.homeExecution === "running") waiting ??= "AI 正在执行";
       if (card.homeExecution === "queued") waiting ??= "等待执行设备";
+      if (card.homeExecution === "pause_requested") waiting ??= "等待设备确认暂停";
+      if (card.homeExecution === "stop_requested") waiting ??= "等待设备确认停止";
+      if (card.homeExecution === "revoked") waiting ??= "运行授权已撤销";
+      if (card.homeExecution === "paused") {
+        if (card.homeExecutionMine) decisions.push("恢复已暂停的执行");
+        else waiting ??= "AI 执行已暂停";
+      }
       if (card.homeExecution === "waiting_input") {
         if (card.homeExecutionMine) decisions.push("补充 AI 执行所需信息");
         else waiting ??= "AI 等待执行人补充信息";

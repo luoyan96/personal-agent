@@ -15,7 +15,7 @@ import {
 } from "@ant-design/icons";
 import { Alert, Button, Dropdown, Input, type InputRef } from "antd";
 import { useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import type { PersonalPriority, ResearchWorkspaceRow, WorkbenchCard } from "@research-agent-platform/contracts";
+import type { PersonalPriority, ResearchWorkspaceRow, TaskClassificationMode, WorkbenchCard } from "@research-agent-platform/contracts";
 import { researchApi } from "./api";
 import { workbenchNextAction } from "./task-inbox";
 import { personalTaskKey, taskHasEnded, taskHomeEntries, taskHomeSections, type PersonalTaskHome } from "./personal-task-home";
@@ -67,6 +67,8 @@ export function PersonalTaskList({
   defaultLayout,
   accountPreferences,
   onDefaultLayout,
+  classificationMode,
+  onClassificationMode,
   deadline,
   deadlineLabel,
   truncated,
@@ -107,6 +109,8 @@ export function PersonalTaskList({
   defaultLayout?: PersonalTaskHome;
   accountPreferences: boolean;
   onDefaultLayout?: (layout: PersonalTaskHome) => Promise<void>;
+  classificationMode?: TaskClassificationMode;
+  onClassificationMode?: (mode: TaskClassificationMode) => Promise<void>;
   deadline: (card: WorkbenchCard) => string | undefined;
   deadlineLabel?: (card: WorkbenchCard) => string | undefined;
   truncated: boolean;
@@ -297,6 +301,11 @@ export function PersonalTaskList({
       ...Object.entries(taskSortLabels).map(([key, label]) => ({ key, label })),
       { type: "divider" as const },
       { key: "refresh", label: "刷新" },
+      ...(!completed && classificationMode && onClassificationMode ? [{ key: "classification", label: "AI 分类", children: [
+        {key: "automatic", label: "自动分类", disabled: planning || classificationMode === "automatic"},
+        {key: "suggest", label: "仅提供建议", disabled: planning || classificationMode === "suggest"},
+        {key: "off", label: "关闭 AI 分类", disabled: planning || classificationMode === "off"},
+      ] }] : []),
       ...(!completed && onDefaultLayout && operation.actorId ? [
         { type: "divider" as const },
         { key: "default-list", label: accountPreferences ? "默认打开我的任务" : "在此设备默认打开我的任务", disabled: planning || defaultLayout === "list" },
@@ -307,6 +316,8 @@ export function PersonalTaskList({
       if (key === "refresh") {
         void onRefresh();
         if (matrix && priorityAvailable) void priorities.reload();
+      } else if (key === "automatic" || key === "suggest" || key === "off") {
+        if (onClassificationMode) void savePreference(() => onClassificationMode(key));
       } else if (key === "default-list" || key === "default-matrix") {
         if (onDefaultLayout) void savePreference(() => onDefaultLayout(key === "default-list" ? "list" : "matrix"));
       }
@@ -316,7 +327,7 @@ export function PersonalTaskList({
   const searchInput = <Input aria-label="查找我的任务" placeholder="搜索任务" prefix={<SearchOutlined aria-hidden />}
     allowClear value={search} onChange={(event) => onSearch(event.target.value)} />;
   const quickInput = <form className="personal-task-quick" onSubmit={create}>
-    <Input ref={titleInput} aria-label="新建个人待办" placeholder={matrix && priorityAvailable ? "添加待办，交给助理分类" : "输入待办标题"} maxLength={200}
+    <Input ref={titleInput} aria-label="新建个人待办" placeholder={matrix && priorityAvailable && (!classificationMode || classificationMode === "automatic") ? "添加待办，交给助理分类" : "输入待办标题"} maxLength={200}
       prefix={<PlusOutlined aria-hidden />} value={title} readOnly={busy === "create"}
       onChange={(event) => setTitle(event.target.value)}
       suffix={<Button htmlType="submit" type="text" size="small" loading={busy === "create"}

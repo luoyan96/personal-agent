@@ -50,6 +50,7 @@ async function fixture(t) {
       sessions.set(args.sessionId, args);
       return { sessionId: args.sessionId };
     }
+    if (method === "session/selectModel") return { selected: { provider: args.provider, model: args.model } };
     if (method === "session/prompt" && lose) {
       lose = false;
       throw Error("response lost");
@@ -74,6 +75,17 @@ async function fixture(t) {
     deny: () => (deny = true),
   };
 }
+test("a confirmed model and native agent team are applied before the scoped prompt", async (t) => {
+  const {store,calls}=await fixture(t);
+  const configured={...context,modelSelection:{provider:"acceptcat",model:"synthetic-model"},executionMode:"multi_agent"};
+  const binding=await store.open(configured);
+  await store.prompt(configured,"Check the instruments", "synthetic-request", {fingerprint:"same",entries:[],omitted:[]}, undefined,
+    {fingerprint:"a".repeat(64),scoped:true,verify:async()=>{}});
+  assert.deepEqual(calls.slice(-3).map(({method})=>method),["session/selectModel","agentTeams/setEnabled","session/prompt"]);
+  assert.equal(calls.at(-3).args.model,"synthetic-model");
+  assert.equal(calls.at(-2).args.agentId,binding.sessionId);
+  assert.match(calls.at(-1).args.content[0].text,/工作台团队工具/);
+});
 test("concurrent open and restart recover the exact task session; another task has a separate directory", async (t) => {
   const f = await fixture(t);
   const [a, b] = await Promise.all([f.store.open(context), f.store.open(context)]);
@@ -670,6 +682,34 @@ test("picked Office outputs stage without DSH, archive task-readable versions, a
   assert.equal((await f.store.load(context)).submissionOnly, undefined);
 });
 
+test("a file supplement retries the same immutable pending revision and cannot retarget a newer one", async t => {
+  const f = await fixture(t);
+  const file = path.join(f.root,"supplement.txt");
+  await fs.writeFile(file,"selected supplemental bytes");
+  const names = await f.store.stageDelivery(context,[file]);
+  const requests=[];
+  let lost=true;
+  const post=async(url,body,key)=>{
+    requests.push({url,body,key});
+    if(url==="/api/v1/artifacts")return {id:"selected_file"};
+    if(lost){lost=false;throw Error("response lost");}
+    return {id:"revised_delivery"};
+  };
+  const replaces={id:"prior_delivery",version:2};
+  const submit=(store,ref)=>store.deliver(context,"Supplemental findings",names,post,true,undefined,undefined,undefined,ref);
+  await assert.rejects(submit(f.store,replaces),/response lost/);
+  await assert.rejects(submit(f.restart(),{id:"a_different_pending_revision",version:1}),/尚未确认/);
+  const receipt=await submit(f.restart(),replaces);
+  assert.equal(receipt.id,"revised_delivery");
+  assert.equal(requests.filter(request=>request.url==="/api/v1/artifacts").length,1);
+  const writes=requests.filter(request=>request.url.endsWith("/deliverables"));
+  assert.equal(writes[0].key,writes[1].key);
+  assert.equal(JSON.stringify(writes[0].body),JSON.stringify(writes[1].body));
+  const body=routes.submit.request.shape.body.parse(writes[1].body);
+  assert.deepEqual(body.replaces,replaces);
+  assert.deepEqual(body.artifactRefs,["selected_file"]);
+});
+
 test("personal text delivery prepares a local receipt without starting a session", async t => {
   const f = await fixture(t), personal = { ...context, kind: "personal", taskId: "personal_synthetic" };
   await f.store.prepareDelivery(personal);
@@ -700,4 +740,80 @@ test("personal picked files reuse verified originals and the exact persisted sub
   assert.equal(calls[0].key, calls[1].key);
   assert.deepEqual(calls[0].body, calls[1].body);
   assert.deepEqual(JSON.parse(JSON.stringify(calls[0].body.sources)), [{ kind: "note", locator: `research-library:file_personal:v1:${hash}`, label: "report.pptx" }]);
+});
+test("free work copies only confirmed bytes and text with separate task provenance",async t=>{
+ const f=await fixture(t);
+ const b=await f.store.open(context),other={...context,taskId:"other_synthetic"};
+ const second=await f.store.open(other);
+ const chosen=path.join(f.root,"picked.md"),privateFile=path.join(f.root,"private.md");
+ await fs.writeFile(chosen,"selected v1");
+ await fs.writeFile(privateFile,"private material");
+ const checksum=value=>createHash("sha256").update(value).digest("hex");
+ const files=[{path:chosen,filename:"picked.md",sha256:checksum("selected v1")},
+  {text:"selected text only",filename:"工作摘录.txt",sha256:checksum("selected text only")}];
+ const receipt=await f.store.copyFromFreeWorkspace(context,files,"transfer_1",async()=>{});
+ const another=await f.store.copyFromFreeWorkspace(other,files,"transfer_1",async()=>{});
+ assert.equal(receipt.length,2);
+ assert.equal(receipt[0].sha256,checksum("selected v1"));
+ assert.equal(await fs.readFile(path.join(b.directory,receipt[1].name),"utf8"),"selected text only");
+ await fs.writeFile(chosen,"free v2");
+ await fs.writeFile(path.join(b.directory,receipt[0].name),"task v2");
+ assert.equal(await fs.readFile(path.join(second.directory,another[0].name),"utf8"),"selected v1");
+ assert.equal(await fs.readFile(chosen,"utf8"),"free v2");
+ assert.equal(await fs.readFile(privateFile,"utf8"),"private material");
+ assert.equal((await f.store.status(context)).files.length,2);
+ assert.equal((await f.store.load(context)).delivery,undefined);
+ await assert.rejects(f.store.copyFromFreeWorkspace(context,files,"transfer_2",async()=>{}),/预览后已变化/);
+ assert.equal((await f.store.status(context)).files.length,2);
+});
+test("offline edits use the saved baseline and keep both versions, while a downloaded same-name file stays local until enabled",async t=>{
+ const f=await fixture(t),b=await f.store.open(context);
+ const checksum=value=>createHash("sha256").update(value).digest("hex");
+ const make=(id,name,version,text,conflictOf=null)=>({id,name,version,sha256:checksum(text),
+  byteLength:Buffer.byteLength(text),updatedAt:"2026-01-01T00:00:00.000Z",conflictOf});
+ let head=make("draft","Report.md",1,"shared v1"),conflict,online=true;
+ const source=new Map([[head.sha256,"shared v1"]]),requests=[];
+ const transport={
+  list:async()=>{if(!online)throw Error("offline");return {files:[head,...(conflict?[conflict]:[])],canWrite:true};},
+  fetch:async file=>({file,contentBase64:Buffer.from(source.get(file.sha256)).toString("base64")}),
+  push:async (name,base,body,key)=>{
+   requests.push({name,base,key});
+   const text=Buffer.from(body,"base64").toString();
+   if(base?.version===head.version){
+    head=make(head.id,name,head.version+1,text);source.set(head.sha256,text);
+    return {file:head,head};
+   }
+   conflict=make("conflict","Report（冲突）.md",1,text,head.id);
+   source.set(conflict.sha256,text);
+   return {file:conflict,head};
+  },
+ };
+ const pathFor=name=>path.join(b.directory,name);
+ await fs.writeFile(pathFor("Report.md"),"shared v1");
+ const read=await f.store.syncWorkingFiles(context,transport,async()=>{});
+ assert.equal(read.files[0].uploadEnabled,undefined);
+ await fs.writeFile(pathFor("Report.md"),"private unselected edit");
+ await f.store.syncWorkingFiles(context,transport,async()=>{});
+ assert.equal(requests.length,0);
+ await f.store.syncWorkingFiles(context,transport,async()=>{},"Report.md");
+ assert.equal(requests[0].base.version,1);
+ assert.equal((await f.store.load(context)).synchronizedFiles[0].uploadEnabled,true);
+ online=false;
+ await fs.writeFile(pathFor("Report.md"),"offline local edit");
+ await assert.rejects(f.store.syncWorkingFiles(context,transport,async()=>{}),/offline/);
+ assert.equal(await fs.readFile(pathFor("Report.md"),"utf8"),"offline local edit");
+ head=make(head.id,head.name,3,"remote edit");source.set(head.sha256,"remote edit");
+ online=true;
+ const result=await f.store.syncWorkingFiles(context,transport,async()=>{});
+ assert.equal(requests[1].base.version,2);
+ assert.equal(result.conflicts,1);
+ assert.equal(await fs.readFile(pathFor("Report.md"),"utf8"),"remote edit");
+ assert.equal(await fs.readFile(pathFor("Report（冲突）.md"),"utf8"),"offline local edit");
+ const localInput=path.join(f.root,"input.txt");
+ await fs.writeFile(localInput,"original data");
+ await f.store.importLocal(context,[localInput]);
+ const [input]=(await f.store.load(context)).localMaterials;
+ await assert.rejects(f.store.syncWorkingFiles(context,transport,async()=>{},input.localName.toUpperCase()),/固定来源/);
+ await assert.rejects(f.store.syncWorkingFiles(context,transport,async()=>{},"execution-synthetic/result.md"),/授权执行/);
+ assert.equal(requests.length,2);
 });

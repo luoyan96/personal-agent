@@ -9,7 +9,7 @@ import { parseImportedSkill } from '@research-agent-platform/research-skills/imp
 import type { WorkInputs, HandoffInput } from '../../../../integrations/deepseek-harness/desktop/work-memory';
 import { app, BrowserWindow, dialog, ipcMain, net, shell } from "electron";
 import type { ArchiveSelection } from '../../../../integrations/deepseek-harness/desktop/material-archive';
-import type { PersonalWorkTask, WorkbenchJob, WorkbenchResultReceipt } from '@research-agent-platform/contracts';
+import type { ExecutionScope, PersonalWorkTask, RequestFor, WorkbenchJob, WorkbenchResultReceipt, WorkExecution } from '@research-agent-platform/contracts';
 import type { AssistantDocumentComposer } from "../../../../integrations/deepseek-harness/desktop/assistant-document-composer";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -17,9 +17,14 @@ import { authority, parseIsolatedLocalDocument } from "./localFolderManage";
 import { localLibraryPaths, personalLibraryPaths } from "../utils/localLibrary";
 import type { dshAccount } from "./localDshAccount";
 import { applyAssistantHtmlEdits, isAssistantWorkbenchFormat, literalAssistantWordDocument, readAssistantHtml, renderAssistantWorkbenchOutput, verifyAssistantWorkbenchOutput, type AssistantWorkbenchFormat } from "./assistantWorkbenchOutput";
+const { taskFileContents, taskFilePreviewLimit } = require("./localDshRuntime") as typeof import("../../../../integrations/deepseek-harness/desktop/local-runtime");
+import { taskExecutionConfiguration } from './taskExecutionConfiguration';
+import type { Contact, TaskExecutionConfig } from '@research-agent-platform/contracts';
 import type {
   TaskContext,
   TaskExecutionPreview,
+  TaskExecutionApproval,
+  FreeWorkspaceSelection,
   TaskTarget,
   TaskBinding,
   TaskSource,
@@ -27,7 +32,7 @@ import type {
   AssistantComposerDraft,
   DshTaskState,
 } from "../../../../integrations/deepseek-harness/desktop/task-workspace";
-const { DshTaskWorkspace, TeamExecution, taskKey, localDeviceId, hashLocalFile, originalLimit, digestContext, greetingOnly, WorkContext, ScopedMemorySnapshot, verifiedTaskDiscussion, effectivePersonalPreferences, nativePreferenceInput, WorkbenchSetupGrant, WorkspaceSetupChatOriginal, workbenchHtmlEditMaxBytes, assistantDocumentSource, assistantDocumentComposer, assistantDayKey, localDelegationDate, formatAssistantHtmlPrompt, taskFileContents, taskFilePreviewLimit } =
+const { DshTaskWorkspace, TeamExecution, taskKey, localDeviceId, hashLocalFile, originalLimit, digestContext, greetingOnly, WorkContext, ScopedMemorySnapshot, verifiedTaskDiscussion, effectivePersonalPreferences, nativePreferenceInput, WorkbenchSetupGrant, WorkspaceSetupChatOriginal, workbenchHtmlEditMaxBytes, assistantDocumentSource, assistantDocumentComposer, assistantDayKey, localDelegationDate, formatAssistantHtmlPrompt, TaskExecutionConfig:TaskExecutionConfigSchema } =
   require("./localDshRuntime") as typeof import("../../../../integrations/deepseek-harness/desktop/local-runtime");
 type Connection = {
   account: Awaited<ReturnType<typeof dshAccount>>;
@@ -37,6 +42,7 @@ type Connection = {
 };
 type ChatOriginalsProtocol = "chat-v2" | "chat-v1";
 type FileDelegationProtocol = "files-v1" | "html-v1";
+const { executionRequestForPath } = require("./localDshRuntime") as typeof import("../../../../integrations/deepseek-harness/desktop/local-runtime");
 const workId = /^[A-Za-z0-9_-]{1,128}$/;
 const executionInProgress = (phase?: string) => phase === 'claimed' || phase === 'running' || phase === 'uncertain';
 const htmlFile = /\.html?$/i;
@@ -98,7 +104,7 @@ export function registerTaskDshBridge(
       req.setHeader('X-AcceptCat-Work-Rules','layers-v1');
       req.setHeader('X-AcceptCat-Task-Files','files-v1');
       req.setHeader('X-AcceptCat-Task-Home','v1');
-      req.setHeader('X-AcceptCat-Task-Home','v1');
+      req.setHeader('X-AcceptCat-Task-Execution','v1');
       req.setHeader('X-AcceptCat-Workbench-Jobs','jobs-v1');
       req.setHeader('X-AcceptCat-Workbench-Edit','html-v1');
       req.setHeader('X-AcceptCat-File-Delegation','files-v1');
@@ -221,7 +227,7 @@ export function registerTaskDshBridge(
     if (
       write &&
       !(target.kind === "research"
-        ? allowed.some((action) => action === "submit" || action === "complete")
+        ? allowed.some((action) => action === "workbench" || action === "submit" || action === "complete")
         : allowed.some((a) => ["run", "submit"].includes(a)))
     )
       throw Error("当前任务不能执行，请先承接并开始任务，或确认任务状态。");
@@ -303,7 +309,8 @@ export function registerTaskDshBridge(
                 method,
                 payload: {
                   args: {
-                    [method === "session/list" ? "_request" : "request"]: request,
+                    ...(["models/catalog","pluginInventory/list"].includes(method)?{}:method==="agentTeams/setEnabled"?request:
+                      {[method === "session/list" ? "_request" : "request"]: request}),
                   },
                 },
               }),
@@ -389,14 +396,14 @@ export function registerTaskDshBridge(
       return {name:e.name,description:String(meta.description),content:meta.instructions,version:digestContext(text)};
     }));
   }
-  async function workInputs(a:Awaited<ReturnType<typeof authorized>>,text='',prepare=false,native=false,assistant=false) {
+  async function workInputs(a:Awaited<ReturnType<typeof authorized>>,text='',prepare=false,native=false,assistant=false,controlled=false) {
     let policy;
     const protocol: { scopedMemory?: boolean } = {};
     try{policy=WorkContext.parse(await business(a.c,`/api/v1/work-context/${a.context.kind}/${a.context.taskId}`,undefined,undefined,false,protocol));}
     catch{throw Error('无法读取任务规则与记忆。请检查权限、网络及第二步配套后台；未使用旧缓存继续执行。');}
     const b=await a.store.load(a.context), prefs=assistant ? undefined : b?.preferences;
     let memories:any[]=[];
-    const includePersonal=(prefs?.personalMemory ?? native) && policy.privateMemoryAllowed;
+    const includePersonal=!controlled && (prefs?.personalMemory ?? native) && policy.privateMemoryAllowed;
     if(includePersonal){
       const response=await business(a.c,'/api/v1/me/memories?status=all&limit=100');
       // business() unwraps data; the paginated data is the record array.
@@ -406,7 +413,7 @@ export function registerTaskDshBridge(
       memories=effectivePersonalPreferences(memories,values);
     }
     const scopedSources: Array<{scope:'课题组'|'项目'|'个人';url:string}> = [];
-    if(!assistant && protocol.scopedMemory){
+    if(!assistant && !controlled && protocol.scopedMemory){
       if(includePersonal)scopedSources.push({scope:'个人',url:'/api/v1/me/scoped-memory'});
       if(a.context.kind==='research'){
         const lab=policy.scopes.find(scope=>scope.scope==='lab');
@@ -418,8 +425,8 @@ export function registerTaskDshBridge(
       const snapshot=ScopedMemorySnapshot.parse(await business(a.c,url));
       return snapshot.entries.filter(entry=>entry.kind!=='preference').map(entry=>({...entry,scope}));
     }))).flat();
-    const skills=assistant ? [] : await builtinSkills(), chosen=skills.filter(s=>prefs?.skills.includes(s.name));
-    if((prefs?.skills.length||0)!==chosen.length)throw Error('选定的 Skill 已不可用，请重新选择。');
+    const skills=assistant || controlled ? [] : await builtinSkills(), chosen=skills.filter(s=>prefs?.skills.includes(s.name));
+    if(!controlled&&(prefs?.skills.length||0)!==chosen.length)throw Error('选定的 Skill 已不可用，请重新选择。');
     const methodFiles=new Map<string,{path:string;text:string}[]>();
     for(const skill of chosen){
       const root=path.join(path.dirname(createRequire(path.join(app.getAppPath(),'package.json')).resolve('@research-agent-platform/research-skills/import')),'skills',skill.name);
@@ -623,6 +630,7 @@ export function registerTaskDshBridge(
     }
     await authorized(event, target, true);
     const binding=await a.store.open(a.context, directory, Boolean(a.task.workbenchJob));
+    if(binding.synchronizedFiles?.length)await synchronizeTaskFiles(event,a).catch(()=>{});
     await selectSession(binding.sessionId);
     return a.store.status(target);
   });
@@ -722,16 +730,17 @@ export function registerTaskDshBridge(
   });
 
   type Authorized = Awaited<ReturnType<typeof authorized>>;
-  type RunnerScope = { event: Electron.IpcMainInvokeEvent; target: TaskTarget; identity: string; lease: string; requestId: string };
+  type RunnerScope = { event: Electron.IpcMainInvokeEvent; target: TaskTarget; identity: string; lease: string; requestId: string; expectedVersion?: number };
   function assistantDirectory(a: Authorized) {
     return path.join(a.store.root, 'assistant-jobs', a.context.taskId);
   }
   async function readAssistantGrant(scope: RunnerScope) {
     const a = await authorized(scope.event, scope.target, false, true);
     if (a.c.account.identity !== scope.identity || a.c.account.lease !== scope.lease) throw Error('工作台账号已变化。');
+    if (scope.expectedVersion!==undefined&&scope.expectedVersion!==a.context.version) throw Error('任务版本已变化，请重新预览。');
     const job = a.task.workbenchJob;
     if (a.task.id !== scope.target.taskId || !a.task.fileDeliverySupported ||
-      job?.requestId !== scope.requestId || !['pending_device', 'running'].includes(job.status) ||
+      job?.requestId !== scope.requestId || job.authorizationRequired || !['pending_device', 'running'].includes(job.status) ||
       !isAssistantWorkbenchFormat(job.format) || typeof job.instructions !== 'string' || !job.instructions.trim() ||
       typeof job.acceptanceCriteria !== 'string') throw Error('当前任务没有有效的助理工作授权。');
     const sources: { id: string; version: number; sha256: string }[] = job.sourceFiles ?? [];
@@ -912,7 +921,7 @@ export function registerTaskDshBridge(
           if (!protocol || (error as { status?: number }).status !== 400) throw error;
         }
       }
-      if (!Array.isArray(jobs)) return;
+      if (!Array.isArray(jobs)||!jobs.length) return;
       for (const job of jobs.slice(0, 20)) {
         if (!job || typeof job.taskId !== 'string' || !workId.test(job.taskId) ||
           typeof job.requestId !== 'string' || !workId.test(job.requestId)) continue;
@@ -1076,10 +1085,15 @@ export function registerTaskDshBridge(
         if (Array.isArray(jobs)) break;
       }
       if (!Array.isArray(jobs)) return;
+      const serverAuthorizesNewJobs=await scopedExecutionSupported(c);
       for (const job of jobs.slice(0, 20)) {
         if (!job || typeof job.taskId !== 'string' || !workId.test(job.taskId) ||
           typeof job.requestId !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(job.requestId)) continue;
         const target = { kind: 'personal' as const, taskId: job.taskId };
+        if(!serverAuthorizesNewJobs){
+          const status=await business(c,`/api/v1/work-execution/personal/${job.taskId}`);
+          if(status?.execution?.requestId!==job.requestId)continue;
+        }
         const scope = { event, target, identity: c.account.identity, lease: c.account.lease, requestId: job.requestId };
         try { if (await runAssistantWorkbenchJob(scope)) return; }
         catch (error) {
@@ -1091,6 +1105,22 @@ export function registerTaskDshBridge(
       if ((error as { status?: number }).status !== 404) throw error;
       // Older business servers have no jobs endpoint.
     } finally { jobFlights.delete(key); }
+  });
+  ipcMain.handle('task-dsh-legacy-assistant-confirm',async(event,taskId:string,expectedVersion:number,requestId:string)=>{
+    const target={kind:'personal' as const,taskId};
+    if(!workId.test(taskId)||!workId.test(requestId)||!Number.isSafeInteger(expectedVersion)||
+      !taskPageMatches(event,target,['/workbench','/dsh']))throw Error('请从对应任务预览并确认委托。');
+    const c=await connect(event);
+    if(await scopedExecutionSupported(c))throw Error('请刷新任务，使用服务端授权。');
+    await c.account.valid();
+    if(!taskPageMatches(event,target,['/workbench','/dsh']))throw Error('当前任务已变化，请重新预览。');
+    const key=`${c.account.identity}:${c.account.lease}`;
+    if(jobFlights.has(key))throw Error('工作台正在核对原请求，请稍后重试。');
+    jobFlights.add(key);
+    try{
+      if(!await runAssistantWorkbenchJob({event,target,identity:c.account.identity,lease:c.account.lease,requestId,expectedVersion}))
+        throw Error('工作台尚未接收这次委托，请先核对设备连接和任务进度。');
+    }finally{jobFlights.delete(key);}
   });
   ipcMain.handle("task-dsh-import-team-papers", async (
     event, target: TaskTarget, selections: (TeamLibraryPathSelection & { repository: string })[], memberId: string,
@@ -1251,6 +1281,7 @@ export function registerTaskDshBridge(
     if ((await a.store.status(target))?.phase === 'running') throw Error('请等本轮结束后核对成果再归档。');
     const checkCollection = async () => {
       const current = await authorized(event, target);
+      await verifyExecutionFiles(current,await current.store.load(target),selection.names);
       if (target.kind === "personal" && current.task.expandedTeamTaskId)
         throw Error("原个人工作区只读，请从当前团队任务选择已获准共享的资料。");
       const list = await business(a.c, '/api/v1/research-library/collections?scope=mine&limit=100');
@@ -1268,15 +1299,68 @@ export function registerTaskDshBridge(
       ? (a.data.artifacts || []).filter((item: any) => item.accessStatus !== "revoked").slice(0, 20)
         .map((item: any) => ({ kind: "artifact", id: item.id, version: item.version, filename: item.filename || item.name || item.id }))
       : [];
-  async function executionPreview(a: Authorized): Promise<TaskExecutionPreview> {
+  function executionMaterialCandidates(a:Authorized,b?:TaskBinding):NonNullable<TaskExecutionPreview["materials"]> {
+    const result:NonNullable<TaskExecutionPreview["materials"]>=[];
+    const remote=[...executionArtifacts(a),...(b?.sources??[])];
+    for(const item of remote){
+      if((item.kind==="artifact"||item.kind==="library")&&item.id.length<=96&&
+          !result.some(ref=>ref.kind===item.kind&&ref.id===item.id&&ref.version===item.version))
+        result.push({kind:item.kind,id:item.id,version:item.version,title:item.filename});
+    }
+    for(const item of b?.localMaterials??[]){
+      if(!result.some(ref=>ref.kind==="local"&&ref.id===item.sha256))
+        result.push({kind:"local",id:item.sha256,version:item.sha256,title:item.filename});
+    }
+    return result.slice(0,100);
+  }
+  async function scopedInputs(a:Authorized, config?: TaskExecutionConfig){
+    const work=await workInputs({...a,context:{...a.context}},a.context.goal,false,false,false,true);
+    const entries=work.inputs.entries.filter(e=>e.kind==="platform"||e.kind==="rule"&&e.layer!=="personal");
+    const latest=a.context.kind==="research"?(a.data.deliverables||[]).reduce((current:any,item:any)=>
+      !current||item.revision>current.revision?item:current,undefined):a.task.result;
+    const review=a.context.kind==="research"
+      ? a.task.status==="changes_requested"&&latest?.review?.decision==="changes_requested"&&latest.review.comment
+      : latest?.changesRequested&&latest.reviewComment;
+    if(review)entries.push({id:"task-review",version:a.context.version,kind:"source",title:"当前退回修改意见",content:String(review)});
+    const account=a.c.account.metadata;
+    const contacts=await business(a.c,'/api/v1/chat/contacts?view=mine&limit=100') as Contact[];
+    const agents=contacts.filter(agent=>agent.identity.kind==='personal_agent'&&agent.identity.ownerMemberId===account.memberId&&
+      agent.profile.role==='specialist'&&!agent.agentRuntime);
+    const team=work.execution.team;
+    if(team){
+      const invited=await business(a.c,`/api/v1/chat/contacts/${team.agentContactId}`) as Contact;
+      if(!agents.some(agent=>agent.id===invited.id))agents.push(invited);
+    }
+    const catalog=await a.store.executionCatalog();
+    const resolved=taskExecutionConfiguration(TaskExecutionConfigSchema.parse(config??{}),a.context.goal,account,agents,await builtinSkills(),catalog,team?.agentContactId);
+    entries.push(...resolved.entries);
+    return {...resolved,entries,omitted:[],fingerprint:digestContext({entries,config:resolved.config})} satisfies WorkInputs & typeof resolved;
+  }
+  function executionTools(config:TaskExecutionConfig){
+    return ["工作目录读写",...(config.mode==="multi_agent"?["工作台智能体团队"]:[]),...(config.pluginIds??[])];
+  }
+  async function executionPreview(a: Authorized, scoped: boolean, config?:TaskExecutionConfig): Promise<TaskExecutionPreview> {
     if (a.task.workbenchJob) throw Error("请从任务页查看这份已有的助理委托。");
     const binding = await a.store.load(a.context);
+    const directory = await a.store.previewDirectory(a.context, binding);
+    if(scoped){
+      const current:WorkExecution|null=binding?.pending?(await business(a.c,
+        `/api/v1/work-execution/${a.context.kind}/${a.context.taskId}`)).execution:null;
+      const original=current?.scope&&current.requestId===binding?.pending?.requestId
+        ? {requestId:current.requestId,materials:current.scope.materials,expiresAt:current.expiresAt,config:current.scope.config}:undefined;
+      const policy=await scopedInputs(a,original?.config??config), materials=executionMaterialCandidates(a,binding);
+      await a.c.account.valid();
+      return {version:a.context.version,goal:a.context.goal,device:hostname(),directory,inputs:policy.entries,
+        materials,tools:executionTools(policy.config),original,
+        config:policy.config,configurationOptions:policy.configurationOptions,fingerprint:digestContext({
+          version:a.context.version,goal:a.context.goal,directory,policy:policy.fingerprint,materials,
+        })};
+    }
     const artifacts = executionArtifacts(a);
     const work = await nativeInputs({ ...a, context: { ...a.context } });
     const sources = (binding?.sources || []).filter(s =>
       !artifacts.some(item => s.kind === "artifact" && item.id === s.id && item.version === s.version));
     const deviceId = await localDeviceId(a.store.root);
-    const directory = await a.store.previewDirectory(a.context, binding);
     const inputs = [
       ...work.inputs.entries.map(({ title, version }) => ({ title, version })),
       ...[...artifacts, ...sources].map(({ filename, version }) => ({ title: filename, version })),
@@ -1290,22 +1374,79 @@ export function registerTaskDshBridge(
     await a.c.account.valid();
     return { version: a.context.version, goal: a.context.goal, device: hostname(), directory, inputs, fingerprint };
   }
-  ipcMain.handle("task-dsh-execution-preview", async (event, target: TaskTarget) => {
-    const preview = await executionPreview(await authorized(event, target, true));
+  async function scopedExecutionSupported(c:Connection) {
+    const ready=await business(c,"/api/v1/health/ready").catch(()=>undefined);
+    return /^0\.(\d+)\.\d+$/.test(ready?.contractVersion??"")&&Number(ready.contractVersion.split(".")[1])>=78;
+  }
+  ipcMain.handle("task-dsh-execution-preview", async (event, target: TaskTarget, config?:TaskExecutionConfig) => {
+    const a=await authorized(event,target,true);
+    const preview = await executionPreview(a,await scopedExecutionSupported(a.c),config);
     if (!taskPageMatches(event, target, ["/workbench", "/dsh"])) throw Error("请从对应任务重新预览授权。");
     return preview;
   });
+  function scopedGrant(a:Authorized,text:string,materials:ExecutionScope["materials"],inputs:Awaited<ReturnType<typeof scopedInputs>>):ExecutionScope {
+    const scope={taskVersion:a.context.version,goal:text,materials,writes:"task_workspace" as const,
+      tools:executionTools(inputs.config),config:inputs.config};
+    return {...scope,fingerprint:digestContext({scope,inputs:inputs.fingerprint,taskGoal:a.context.goal})};
+  }
+  async function preparedScopedExecution(event:Electron.IpcMainInvokeEvent,a:Authorized,scope:ExecutionScope,requestId:string){
+    const target=a.context;
+    const initial=await a.store.open(target);
+    await a.store.verifyTaskExecutionPermissions(initial);
+    for(const material of scope.materials){
+      if(material.kind==="local")continue;
+      if(typeof material.version!=="number")throw Error("材料版本无效。");
+      const selected={kind:material.kind,id:material.id,version:material.version};
+      if(initial?.sources.some(s=>s.kind===selected.kind&&s.id===selected.id&&s.version===selected.version))continue;
+      await importTaskSource(a,selected,()=>authorized(event,target,true));
+    }
+    const verify=async (binding:TaskBinding)=>{
+      const latest=await authorized(event,target,true);
+      const inputs=await scopedInputs(latest,scope.config);
+      if(scopedGrant(latest,scope.goal,scope.materials,inputs).fingerprint!==scope.fingerprint)
+        throw Object.assign(Error("任务、规则或授权材料范围已变化，请重新授权。"),{status:409});
+      for(const material of scope.materials){
+        if(material.kind==="local")continue;
+        if (typeof material.version!=="number") throw Error("材料版本无效。");
+        await source(latest.c,{kind:material.kind,id:material.id,version:material.version},target);
+      }
+      await latest.store.verifyTaskExecutionPermissions(binding);
+    };
+    return {fingerprint:scope.fingerprint,scope,verify,prepare:()=>a.store.prepareExecutionWorkspace(target,requestId,scope.materials)};
+  }
   ipcMain.handle("task-dsh-execute", async (
     event, target: TaskTarget, text: string, requestId: string,
-    approval: Pick<TaskExecutionPreview, "version" | "fingerprint">,
+    approval: TaskExecutionApproval,
   ) => {
     if (typeof text !== "string" || !text.trim() || text.length > 16000 ||
         typeof requestId !== "string" || !workId.test(requestId) ||
         !Number.isSafeInteger(approval?.version) || !/^[a-f0-9]{64}$/.test(approval?.fingerprint))
       throw Error("执行要求或授权无效，请从任务重新预览。");
+    if(approval.materials!==undefined){
+      if(!Array.isArray(approval.materials)||approval.materials.length>100||text.trim().length>8000||
+          approval.expiresAt!==undefined&&!Number.isFinite(Date.parse(approval.expiresAt)))
+        throw Error("执行要求、材料范围或授权期限无效。");
+      const a=await authorized(event,target,true);
+      const previous:WorkExecution|null=(await business(a.c,`/api/v1/work-execution/${target.kind}/${target.taskId}`)).execution;
+      const original=previous?.requestId===requestId?previous.scope:undefined;
+      const inputs=await scopedInputs(a,approval.config),preview=await executionPreview(a,true,approval.config),materials=approval.materials;
+      if(!inputs.modelSelection)throw Error("当前 DeepChat 模型不可用，请检查账号模型设置。");
+      const key=(m:ExecutionScope["materials"][number])=>m&&JSON.stringify([m.kind,m.id,m.version]);
+      if(preview.version!==approval.version||!original&&preview.fingerprint!==approval.fingerprint||
+          new Set(materials.map(key)).size!==materials.length||
+          materials.some(m=>!preview.materials?.some(p=>key(p)===key(m))))
+        throw Error("任务或所选资料已变化，请重新预览授权。");
+      const scope=scopedGrant(a,text.trim(),materials.map(({kind,id,version})=>({kind,id,version})),inputs);
+      if(original&&original.fingerprint!==scope.fingerprint)throw Error("原执行授权已变化。");
+      Object.assign(a.context,{modelSelection:inputs.modelSelection,agentId:inputs.agentId,executionMode:inputs.config.mode});
+      const prepared=await preparedScopedExecution(event,a,scope,requestId);
+      return a.coordinator.prompt(a.context,text.trim(),requestId,inputs,undefined,{
+        ...prepared,expiresAt:approval.expiresAt,
+      });
+    }
     const check = async () => {
       const grant = await authorized(event, target, true);
-      const preview = await executionPreview(grant);
+      const preview = await executionPreview(grant,false);
       if (!taskPageMatches(event, target, ["/workbench", "/dsh"]) ||
           preview.version !== approval.version || preview.fingerprint !== approval.fingerprint)
         throw Error("任务、资料或工作区已变化，请重新预览授权。");
@@ -1337,6 +1478,37 @@ export function registerTaskDshBridge(
         await verified.store.verifyTaskExecutionPermissions(current);
       },
     });
+  });
+  ipcMain.handle("task-dsh-execution-control",async(event,target:TaskTarget,input:RequestFor<"controlWorkExecution">["body"])=>{
+    const starts=["resume","answer","retry"].includes(input?.action);
+    const a=await authorized(event,target,starts);
+    if(!input||!workId.test(input.executionId)||!Number.isSafeInteger(input.revision))
+      throw Error("请先刷新本轮执行。");
+    const url=`/api/v1/work-execution/${target.kind}/${target.taskId}`;
+    const deviceId=starts?await localDeviceId(a.store.root):undefined;
+    const current:WorkExecution|null=(await business(a.c,url)).execution;
+    if(current?.id!==input.executionId||!current.scope)throw Error("此轮执行已变化。");
+    const recoverInitial=input.action==="resume"&&current.deviceId===deviceId&&
+      ["claimed","uncertain"].includes(current.phase)&&current.turnId===current.requestId;
+    const retryDispatch=starts&&current.deviceId===deviceId&&["claimed","uncertain"].includes(current.phase)&&
+      current.continuation?.action===input.action&&current.continuation?.answer===input.answer;
+    const inputs=starts?await scopedInputs(a,current.scope.config):undefined;
+    let prepared:Awaited<ReturnType<typeof preparedScopedExecution>>|undefined;
+    if(inputs){
+      if(!inputs.modelSelection)throw Error("当前 DeepChat 模型不可用，请检查账号模型设置。");
+      if(scopedGrant(a,current.scope.goal,current.scope.materials,inputs).fingerprint!==current.scope.fingerprint)
+        throw Error("任务或执行范围已变化，请重新授权。");
+      prepared=await preparedScopedExecution(event,a,current.scope,current.requestId);
+      Object.assign(a.context,{modelSelection:inputs.modelSelection,agentId:inputs.agentId,executionMode:inputs.config.mode,
+        executionContinuation:!recoverInitial});
+    }
+    if(recoverInitial&&prepared&&inputs)return a.coordinator.prompt(a.context,current.scope.goal,current.requestId,inputs,undefined,{
+      ...prepared,expiresAt:current.expiresAt,
+    });
+    const execution:WorkExecution=retryDispatch?current:await business(a.c,url+"/control",{...input,deviceId},randomUUID());
+    if(prepared&&inputs)return a.coordinator.continue(a.context,execution,inputs,prepared);
+    await a.coordinator.tick();
+    return execution;
   });
   ipcMain.handle(
     "task-dsh-prompt",
@@ -1388,7 +1560,15 @@ export function registerTaskDshBridge(
     const a = await authorizeDocument(event, target, name, true);
     await a.coordinator.idle(target);
     await authorized(event, target, true);
-    return a.store.saveDocument(target, name, text, digest);
+    const saved=await a.store.saveDocument(target, name, text, digest);
+    if(a.binding.synchronizedFiles?.some(file=>file.localName===name&&file.uploadEnabled)){
+      try{
+        const result=await synchronizeTaskFiles(event,a,name);
+        if(result.conflicts)return {...await a.store.readDocument(target,name),syncConflict:true};
+      }
+      catch{return {...saved,syncPending:true};}
+    }
+    return saved;
   });
   ipcMain.handle("task-dsh-open-document", async (event, target: TaskTarget, name: string) => {
     if (typeof name !== "string" || !/\.(md|markdown|txt|csv|tsv|json|docx|xlsx|pptx|pdf|png|jpe?g|webp|gif)$/i.test(name))
@@ -1455,25 +1635,175 @@ export function registerTaskDshBridge(
       : { filename: path.basename(name), contentBase64: bytes.toString("base64"), mediaType: contents.mediaType, preview: "" };
   });
   const deliveryFlights = new Set<string>();
+  async function synchronizeTaskFiles(event:Electron.IpcMainInvokeEvent,a:Authorized,selected?:string,free=false){
+    const target=a.context, url=`/api/v1/work/tasks/${target.kind}/${target.taskId}/files`;
+    const verify=async()=>{
+      if(free)checkFreeWorkspace(event);
+      const current=await authorized(event,target,false,free);
+      if(current.c.account.identity!==a.c.account.identity||current.c.account.lease!==a.c.account.lease||
+          current.c.origin!==a.c.origin)throw Error("任务工作区账号已变化。");
+    };
+    await a.coordinator.idle(target);
+    const checked=async()=>{await verify();return business(a.c,url);};
+    return a.store.syncWorkingFiles(target,{
+      list:checked,
+      fetch:async file=>{
+        await verify();
+        return business(a.c,`${url}/${file.id}?version=${file.version}`);
+      },
+      push:async (name,base,contentBase64,key)=>{
+        await verify();
+        await verifyExecutionFiles(a,await a.store.load(target),[name]);
+        return business(a.c,url,{name,base,contentBase64},key);
+      },
+    },async()=>{await checked();},selected);
+  }
+  ipcMain.handle("task-dsh-sync-working-files",async(event,target:TaskTarget,selected?:string)=>{
+    if(selected!==undefined&&typeof selected!=="string")throw Error("工作文件无效。");
+    const a=await authorized(event,target);
+    if(!(await a.store.load(target)))await a.store.open(a.context);
+    return synchronizeTaskFiles(event,a,selected);
+  });
+  function checkFreeWorkspace(event:Electron.IpcMainInvokeEvent) {
+    const hash=new URL(authority(event).contents.getURL()).hash;
+    const [page,query=""]=hash.split("?");
+    if(page!=="#/dsh"||new URLSearchParams(query).has("task"))throw Error("请在自由工作区确认所选文件。");
+  }
+  type FreeTransferChoice=({kind:"existing";target:TaskTarget;version:number}|
+    {kind:"personal";title:string;goal:string})&{sync?:boolean;text?:string};
+  const freeTransfers=new Map<string,{
+    identity:string;lease:string;origin:string;files:{path:string;filename:string;sha256:string;size:number}[];
+    expires:number;choice?:string;busy?:boolean;target?:TaskTarget;
+  }>();
+  ipcMain.handle("task-dsh-pick-free-files",async(event,pick=true):Promise<FreeWorkspaceSelection|undefined>=>{
+    checkFreeWorkspace(event);
+    const c=await connect(event);
+    if(!await scopedExecutionSupported(c))throw Error("此服务版本尚未支持自由工作转入任务。");
+    const selection=pick?await dialog.showOpenDialog(BrowserWindow.fromWebContents(event.sender)!,{
+      title:"选择要复制到任务的工作文件",properties:["openFile","multiSelections"],
+    }):{canceled:false,filePaths:[]};
+    checkFreeWorkspace(event);
+    await c.account.valid();
+    if(selection.canceled||pick&&!selection.filePaths.length)return;
+    if(selection.filePaths.length>8)throw Error("每次最多选择 8 个工作文件。");
+    const files=[];
+    for(const picked of selection.filePaths){
+      const info=await lstat(picked),canonical=await realpath(picked),filename=path.basename(canonical);
+      if(!info.isFile()||info.isSymbolicLink()||!info.size||info.size>512*1048576||
+          filename.startsWith(".")||canonical.split(/[\\/]/).some(part=>/^execution-[a-f0-9-]{36}$|^delivery-[a-f0-9]{64}$/i.test(part)))
+        throw Error("请选择自由工作区的普通文件。单份最大 512 MiB。");
+      files.push({path:canonical,filename,...await hashLocalFile(canonical)});
+    }
+    const token=randomUUID();
+    for(const [id,item] of freeTransfers)if(item.expires<=Date.now())freeTransfers.delete(id);
+    freeTransfers.set(token,{identity:c.account.identity,lease:c.account.lease,origin:c.origin,files,expires:Date.now()+15*60000});
+    return {token,files:files.map(({filename,sha256,size})=>({filename,version:sha256,size}))};
+  });
+  ipcMain.handle("task-dsh-transfer-free-files",async(event,token:string,choice:FreeTransferChoice)=>{
+    checkFreeWorkspace(event);
+    const c=await connect(event),selection=freeTransfers.get(token);
+    if(!selection||selection.expires<=Date.now()||selection.identity!==c.account.identity||selection.lease!==c.account.lease||
+        selection.origin!==c.origin||selection.busy)throw Error("选择已失效，请重新核对工作文件。");
+    if(!choice||!['existing','personal'].includes(choice.kind))throw Error("请选择目标任务。");
+    if(choice.text!==undefined&&(typeof choice.text!=="string"||choice.text.length>8000))
+      throw Error("工作摘录最多 8000 字。");
+    const excerpt=choice.text?.trim();
+    if(!selection.files.length&&!excerpt)throw Error("请选择文件或填写要复制的文字。");
+    const identity=JSON.stringify(choice);
+    if(selection.choice&&selection.choice!==identity)throw Error("请核对前一次确认的文件范围和目标任务。");
+    selection.choice=identity;
+    selection.busy=true;
+    try{
+      if(!selection.target){
+        for(const item of selection.files){
+          const info=await lstat(item.path);
+          if(!info.isFile()||info.isSymbolicLink()||(await hashLocalFile(item.path)).sha256!==item.sha256)
+            throw Error("选中文件已变化，请重新选择并核对版本。");
+        }
+        if(choice.kind==="personal"){
+          const work=await business(c,"/api/v1/work/todos",{title:choice.title,workspace:{goal:choice.goal}},token);
+          selection.target={kind:"personal",taskId:work.id};
+        }else{
+          taskKey(choice.target);
+          selection.target=choice.target;
+        }
+      }
+      const target=selection.target;
+      const verify=async()=>{
+        checkFreeWorkspace(event);
+        await c.account.valid();
+        const current=await authorized(event,target,false,true);
+        if(current.c.account.identity!==selection.identity||current.c.account.lease!==selection.lease||current.c.origin!==selection.origin||
+            choice.kind==="existing"&&current.context.version!==choice.version)
+          throw Error("目标任务或账号已变化，请重新核对。");
+        const access=await business(current.c,`/api/v1/work/tasks/${target.kind}/${target.taskId}/files`);
+        if(!access.canWrite)throw Error("当前身份不能添加该任务的工作文件。");
+        return current;
+      };
+      const a=await verify();
+      await a.coordinator.idle(target);
+      await a.store.open(a.context);
+      const files=[...selection.files,...(excerpt?[{text:excerpt,filename:"工作摘录.txt",
+        sha256:createHash("sha256").update(excerpt).digest("hex")}]:[])];
+      const copies=await a.store.copyFromFreeWorkspace(target,files,token,async()=>{await verify();});
+      if(choice.sync)for(const copy of copies)await synchronizeTaskFiles(event,a,copy.name,true);
+      return {target,copies};
+    }finally{selection.busy=false;}
+  });
+  async function verifyExecutionFiles(a:Authorized,b:TaskBinding|undefined,names:string[]) {
+    if(!b)return;
+    const requests=new Set<string>();
+    for(const name of names){
+      if(typeof name!=="string")continue;
+      const relative=path.isAbsolute(name)?path.relative(b.directory,await realpath(name)):name;
+      const requestId=executionRequestForPath(relative)??b.executionDeliverySources?.[relative];
+      if(!requestId)continue;
+      if(/^execution-[^\\/]+[\\/]input-\d+-/.test(relative))throw Error("所选文件是本轮输入副本。");
+      requests.add(requestId);
+    }
+    for(const requestId of requests)await business(a.c,
+      `/api/v1/work-execution/${a.context.kind}/${a.context.taskId}/output-access`,
+      {requestId,deviceId:await localDeviceId(a.store.root)});
+  }
   async function submitSelected(event: Electron.IpcMainInvokeEvent, target: TaskTarget, summary: string, names: string[],
-    expectedDigest?: string, assistantScope?: RunnerScope, sessionReply?: string, htmlReply?: string) {
+    expectedDigest?: string, assistantScope?: RunnerScope, sessionReply?: string, htmlReply?: string,
+    replacement?: { id: string; version: number; taskVersion: number }) {
     if (expectedDigest !== undefined && (typeof expectedDigest !== "string" ||
         !/^[a-f0-9]{64}$/.test(expectedDigest) || !Array.isArray(names) || names.length !== 1))
       throw Error("待交文稿版本无效，请刷新后重新提交。");
     const authorizeSubmission = () => assistantScope ? readAssistantGrant(assistantScope) : authorized(event, target);
     const a = await authorizeSubmission();
+    if (replacement && (target.kind !== "research" || !/^[A-Za-z0-9_-]{1,96}$/.test(replacement.id) ||
+      !Number.isSafeInteger(replacement.version) || replacement.version < 1 ||
+      !Number.isSafeInteger(replacement.taskVersion) || replacement.taskVersion < 1))
+      throw Error("待更新的交付版本无效。");
+    const replaces = replacement ? { id: replacement.id, version: replacement.version } : undefined;
+    const verifyReplacement = (current: Authorized) => {
+      if (!replacement) {
+        if (target.kind === "research" && current.task.status === "in_review") throw Error("请在任务页核对待审版本后补交。");
+        return;
+      }
+      const pending = current.data.deliverables?.at(-1);
+      if (current.context.version !== replacement.taskVersion || current.task.status !== "in_review" ||
+        pending?.id !== replacement.id || pending?.version !== replacement.version ||
+        !current.task.allowedActions.includes("submit"))
+        throw Error("待审版本已更新或开始审阅，请刷新任务后重新确认。");
+    };
     const maySubmit = (a: Authorized) => Boolean(assistantScope) || a.task.allowedActions.includes("submit");
     const b = target.kind === "personal" && maySubmit(a)
       ? await a.store.prepareDelivery(a.context) : await a.store.load(target);
     const replay = b?.delivery && b.delivery.summary === summary && JSON.stringify(b.delivery.names) === JSON.stringify(names)
+      && b.delivery.replaces?.id === replaces?.id && b.delivery.replaces?.version === replaces?.version
       && (b.delivery.status === "pending" || !maySubmit(a));
     if (!maySubmit(a) && !replay) throw Error("当前任务不能提交成果。");
+    if (!replay) verifyReplacement(a);
     if (target.kind === "personal" && names.length && !a.task.fileDeliverySupported) throw Error("当前后台尚未支持个人任务文件交付，请升级配套后台；仍可提交文字成果。");
     const flightKey = a.store.root + ":" + taskKey(target);
     if (deliveryFlights.has(flightKey)) throw Error("这项任务正在提交，请等回执后再操作。");
     deliveryFlights.add(flightKey);
     try {
     await a.coordinator.idle(target);
+    if(!replay)await verifyExecutionFiles(a,b,names);
     for (const item of b?.sources || []) await source(a.c, item, target);
     if (!replay && names.length) {
       if (!b || names.length > 5) throw Error("每次最多提交 5 个文件。");
@@ -1508,7 +1838,9 @@ export function registerTaskDshBridge(
         scope: "task_scoped", expectedCollectionVersion: collection.version, names,
       };
       const checkCollection = async () => {
-        await authorizeSubmission();
+        const current = await authorizeSubmission();
+        if (!replay) verifyReplacement(current);
+        await verifyExecutionFiles(current,b,names);
         const latest = await readCollection();
         if (!latest.owned || latest.scope !== "task_scoped" || (latest.taskIds.length !== 1 || latest.taskIds[0] !== target.taskId)) throw Error("交付文件的任务访问范围已变化，请核对后重试。");
       };
@@ -1516,8 +1848,10 @@ export function registerTaskDshBridge(
         async (url, body, key) => { if (url.endsWith("/uploads")) await requireLargeOriginals(a.c); return business(a.c, url, body, key); }, Boolean(same && current?.versionConflict), selectedHashes);
     }
     const latest = await authorizeSubmission();
+    if(!replay)await verifyExecutionFiles(latest,b,names);
+    if (!replay) verifyReplacement(latest);
     return await latest.store.deliver(latest.context, summary, names,
-      (url, body, key) => business(latest.c, url, body, key), maySubmit(latest), assistantScope?.requestId, sessionReply, htmlReply);
+      (url, body, key) => business(latest.c, url, body, key), maySubmit(latest), assistantScope?.requestId, sessionReply, htmlReply, replaces);
     } finally { deliveryFlights.delete(flightKey); }
   }
   ipcMain.handle("task-dsh-stage-delivery", async (event, target: TaskTarget, paths?: string[]) => {
@@ -1533,11 +1867,12 @@ export function registerTaskDshBridge(
       selected = result.filePaths;
     }
     await a.coordinator.idle(target);
-    await authorized(event, target, true);
+    const latest=await authorized(event,target,true);
+    await verifyExecutionFiles(latest,await latest.store.load(target),selected);
     return a.store.stageDelivery(a.context, selected);
   });
-  ipcMain.handle("task-dsh-submit", (event, target, summary, names, expectedDigest) =>
-    submitSelected(event, target, summary, names, expectedDigest));
+  ipcMain.handle("task-dsh-submit", (event, target, summary, names, expectedDigest, replacement) =>
+    submitSelected(event, target, summary, names, expectedDigest, undefined, undefined, undefined, replacement));
   ipcMain.handle("task-dsh-stage-output", async (event, target: TaskTarget, name: string) => {
     const a = await authorizeDocument(event, target, name, true);
     if (!a.task.allowedActions.includes("submit") || a.selected ||
@@ -1548,6 +1883,7 @@ export function registerTaskDshBridge(
     const latest = await authorized(event, target, true);
     if (latest.store !== a.store || latest.context.version !== a.context.version || !latest.task.allowedActions.includes("submit"))
       throw Error("任务已变化，请重新选择交付文件。");
+    await verifyExecutionFiles(latest,a.binding,[name]);
     return a.store.stageDelivery(a.context, [file]);
   });
   ipcMain.handle("task-dsh-download-delivery", async (event, target: TaskTarget, locator: string) => {

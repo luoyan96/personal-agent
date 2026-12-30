@@ -26,9 +26,14 @@ async function setup(){
   expect(login.statusCode,login.body).toBe(200);const cookie=String(login.headers['set-cookie']).split(';')[0]!
   const session=await app.inject({url:'/api/v1/auth/session',headers:{cookie}});people.push({cookie,csrf:session.json().data.csrfToken})
  }
- const call=(path:string,body?:unknown,actor=0,key=randomUUID(),modern=true)=>app.inject({method:body===undefined?'GET':'POST',url:'/api/v1/'+path,headers:{origin:config.origin,cookie:people[actor]!.cookie,'x-csrf-token':people[actor]!.csrf,'idempotency-key':key,...(modern?{'x-acceptcat-task-workflow':'handoff-v1','x-acceptcat-task-progress':'progress-v1','x-acceptcat-personal-todo':'todo-v1','x-acceptcat-personal-todo-editing':'todo-v2'}:{})},...(body===undefined?{}:{payload:body as any})})
+ const call=(path:string,body?:unknown,actor=0,key=randomUUID(),modern=true,executionV1=false)=>app.inject({method:body===undefined?'GET':'POST',url:'/api/v1/'+path,headers:{origin:config.origin,cookie:people[actor]!.cookie,'x-csrf-token':people[actor]!.csrf,'idempotency-key':key,...(executionV1?{'x-acceptcat-task-execution':'v1'}:{}),...(modern?{'x-acceptcat-task-workflow':'handoff-v1','x-acceptcat-task-progress':'progress-v1','x-acceptcat-personal-todo':'todo-v1','x-acceptcat-personal-todo-editing':'todo-v2','x-acceptcat-task-home':'v1'}:{})},...(body===undefined?{}:{payload:body as any})})
  const ok=async(path:string,body?:unknown,actor=0,key=randomUUID())=>{const response=await call(path,body,actor,key);expect(response.statusCode,response.body).toBeLessThan(300);return response.json().data}
  const task=async(id:string,actor=0)=>(await ok('tasks/'+id,undefined,actor)).task
+ const execution=async(path:string,body?:unknown,actor=0,key=randomUUID())=>{
+  const response=await call(path,body,actor,key,true,true)
+  expect(response.statusCode,response.body).toBeLessThan(300)
+  return response.json().data
+ }
  const create=async(invited=false)=>{
   const plan=await ok('plans',{labId:'lab_synthetic',goal:'Synthetic project',proposedItems:[{id:'one',title:'Synthetic comparison',goal:'Compare synthetic materials',deliverable:'Original scope',acceptanceCriteria:'Keep sources',allocation:invited?{kind:'invitation',memberId:'member_B'}:{kind:'self'},dependencies:[],schedule,inputArtifactIds:[],budget:null}],unresolvedQuestions:[]})
   return (await ok('plans/'+plan.id+'/confirm',{expectedVersion:1})).taskIds[0] as string
@@ -37,11 +42,119 @@ async function setup(){
   const offer=db.prepare("SELECT document FROM assignments WHERE task_id=? AND status='pending'").get(id)!,assignment=JSON.parse(String(offer.document))
   return ok('invitations/'+assignment.id+'/decision',{expectedVersion:assignment.version,expectedTaskVersion:Number(db.prepare('SELECT version FROM tasks WHERE id=?').get(id)!.version),decision,comment:null},actor)
  }
- const transfer=async(id:string,actor:number,to:string)=>ok('tasks/'+id+'/withdraw',{expectedVersion:(await task(id,actor)).version,transferToMemberId:to,remainingScope:'Remaining synthetic scope',reason:'Synthetic handoff'},actor)
- return {db,config,call,ok,task,create,decide,transfer}
+ const transfer=async(id:string,actor:number,to:string)=>{
+  const prior=await task(id,actor)
+  const result=await ok('tasks/'+id+'/withdraw',{expectedVersion:prior.version,transferToMemberId:to,remainingScope:'Remaining synthetic scope',reason:'Synthetic handoff'},actor)
+  expect(result.status).toBe('transfer_requested')
+  expect(await task(id,actor)).toMatchObject({leadId:prior.leadId,status:prior.status})
+  if(actor!==0){
+   const proposal=(await ok('tasks/'+id)).changes.find((value:any)=>value.status==='pending')
+   if(to==='member_C') expect((await call('tasks/'+id,undefined,2)).statusCode).toBe(404)
+   await ok('change-proposals/'+proposal.id+'/decision',{expectedVersion:proposal.version,decision:'accepted'})
+  }
+ }
+ return {db,config,call,ok,task,create,decide,transfer,execution}
 }
 
 describe('reviewed handoff integration',{timeout:30000},()=>{
+ it('dispatches independent collaborators, limits their actions and rolls back a failed chain write',async()=>{
+  const s=await setup(),id=await s.create(),path='tasks/'+id,other=await s.create()
+  const offer=(memberId:string)=>({memberId,role:'collaborator',scope:`Check ${memberId} figures`,schedule})
+  const batch={tasks:[{taskId:id,expectedVersion:1,invitations:[offer('member_B'),offer('member_C')]},{taskId:other,expectedVersion:1,invitations:[offer('member_C')]}]}
+  const endpoint='labs/lab_synthetic/team-assignments/dispatch',key=randomUUID()
+  s.db.exec("CREATE TRIGGER fail_chain BEFORE INSERT ON task_chain_points WHEN NEW.action='invited' BEGIN SELECT RAISE(ABORT,'deliberate chain failure'); END")
+  expect((await s.call(endpoint,batch,0,key,true,true)).statusCode).toBe(500)
+  expect(await s.task(id)).toMatchObject({version:1,leadId:'member_A',participantIds:[]})
+  expect(s.db.prepare("SELECT count(*) n FROM assignments WHERE role='collaborator'").get()!.n).toBe(0)
+  expect(s.db.prepare("SELECT count(*) n FROM outbox WHERE kind='invitation_created'").get()!.n).toBe(0)
+  s.db.exec('DROP TRIGGER fail_chain')
+  const receipt=await s.execution(endpoint,batch,0,key)
+  expect(receipt.assignments).toHaveLength(3)
+  expect(await s.execution(endpoint,batch,0,key)).toEqual(receipt)
+  const notice=new TaskInvitationWorker(s.db,s.config)
+  while(await notice.tick()) {}
+  expect(s.db.prepare("SELECT count(*) n FROM chat_messages WHERE json_extract(document,'$.text') LIKE '%邀请你协作处理任务%'").get()!.n).toBe(3)
+  const offered=await s.execution(path,undefined,1)
+  expect(offered.pendingInvitation).toMatchObject({role:'collaborator',scope:'Check member_B figures'})
+  expect(offered).not.toHaveProperty('task')
+  const decide=(memberId:string,actor:number,expectedTaskVersion:number,decision:string)=>
+   s.execution('invitations/'+receipt.assignments.find((offer:any)=>offer.taskId===id&&offer.memberId===memberId).id+'/decision',{expectedVersion:1,expectedTaskVersion,decision,comment:null},actor)
+  await decide('member_B',1,2,'accepted')
+  await decide('member_C',2,3,'declined')
+  expect(await s.task(id)).toMatchObject({leadId:'member_A',participantIds:['member_B'],status:'ready'})
+  expect((await s.call(path+'/start',{expectedVersion:4},1)).statusCode).toBe(403)
+  await s.ok(path+'/start',{expectedVersion:4})
+  expect((await s.call(path+'/deliverables',{expectedVersion:5,summary:'Unapproved whole delivery',artifactRefs:[],sources:[]},1)).statusCode).toBe(403)
+  const legacy=await s.ok(path)
+  expect(legacy.assignments.every((assignment:any)=>assignment.role===undefined)).toBe(true)
+ })
+
+ it('binds only on a deliberate review action and serializes it with file supplementation',async()=>{
+  const s=await setup(),id=await s.create(),path='tasks/'+id
+  await s.ok(path+'/start',{expectedVersion:1})
+  const file=await s.ok('artifacts',{taskId:id,expectedVersion:2,filename:'selected.txt',mediaType:'text/plain',contentBase64:Buffer.from('sample output').toString('base64')})
+  const submission={summary:'First revision',artifactRefs:[file.id],sources:[]}
+  const first=await s.ok(path+'/deliverables',{expectedVersion:3,...submission})
+  const reviewPath=`deliverables/${first.id}/review`
+  const original={expectedVersion:1,expectedTaskVersion:4,revision:1}
+  expect((await s.execution(path)).reviewSession).toBeUndefined()
+  expect((await s.call(reviewPath,{...original,decision:'accepted',comment:''},0,randomUUID(),true,true)).statusCode).toBe(409)
+  const supplemented=await s.execution(path+'/deliverables',{...submission,summary:'Updated file delivery',expectedVersion:4,replaces:{id:first.id,version:1}})
+  expect((await s.call(reviewPath+'/start',original,0,randomUUID(),true,true)).statusCode).toBe(409)
+  expect((await s.call(reviewPath,{...original,decision:'accepted',comment:'Stale legacy review'})).statusCode).toBe(409)
+  const queue=await s.ok('labs/lab_synthetic/action-items?kind=deliverable_review')
+  expect(queue.filter((item:any)=>item.task.id===id)).toMatchObject([{revision:2,deliverableId:supplemented.id}])
+  const current=`deliverables/${supplemented.id}/review`,version={expectedVersion:1,expectedTaskVersion:5,revision:2}
+  const results=await Promise.all([
+   s.call(current+'/start',version,0,randomUUID(),true,true),
+   s.call(path+'/deliverables',{...submission,expectedVersion:5,replaces:{id:supplemented.id,version:1}},0,randomUUID(),true,true),
+  ])
+  expect(results.map(result=>result.statusCode).filter(code=>code===409)).toHaveLength(1)
+  const detail=await s.execution(path)
+  expect(detail.deliverables[0]).toMatchObject({id:first.id,artifactRefs:[file.id],summary:'First revision',review:null})
+  const latest=detail.deliverables.at(-1)
+  const session=detail.reviewSession??await s.execution(`deliverables/${latest.id}/review/start`,{expectedVersion:latest.version,expectedTaskVersion:detail.task.version,revision:latest.revision})
+  const review=await s.execution(`deliverables/${latest.id}/review`,{expectedVersion:latest.version,expectedTaskVersion:detail.task.version,revision:latest.revision,reviewSessionId:session.id,decision:'accepted',comment:''})
+  expect(review.review).toMatchObject({revision:latest.revision,comment:''})
+ })
+
+ it('enforces explicit dependency phases and preserves accepted source versions and open parent work',async()=>{
+  const s=await setup(),up=await s.create(),down=await s.create(),parent=await s.create()
+  const upstream='tasks/'+up,downstream='tasks/'+down
+  const terms=async(id:string,dependencies:unknown[])=>{
+   const task=await s.task(id)
+   return s.call('tasks/'+id+'/change-proposals',{expectedVersion:task.version,scope:'Synthetic scope',goal:task.goal,acceptanceCriteria:task.acceptanceCriteria,schedule,dependencies,proposedLeadId:task.leadId,reason:'Synthetic dependency check'},0,randomUUID(),true,true)
+  }
+  const edge=(phase:string)=>({taskId:up,kind:'accepted_deliverable',requiredRevision:null,phase})
+  expect((await terms(down,[edge('before_start')])).statusCode).toBe(201)
+  expect((await s.call(downstream+'/start',{expectedVersion:(await s.task(down)).version})).statusCode).toBe(409)
+  expect((await terms(up,[{...edge('reference'),taskId:down}])).statusCode).toBe(400)
+  expect((await terms(down,[edge('before_submit')])).statusCode).toBe(201)
+  await s.execution(downstream+'/parent',{expectedVersion:(await s.task(down)).version,parentTaskId:parent})
+  await s.ok(downstream+'/start',{expectedVersion:(await s.task(down)).version})
+  const submit=(path:string,version:number)=>s.ok(path+'/deliverables',{expectedVersion:version,summary:'Synthetic delivery',artifactRefs:[],sources:[]})
+  expect((await s.call(downstream+'/deliverables',{expectedVersion:(await s.task(down)).version,summary:'Early draft',artifactRefs:[],sources:[]})).statusCode).toBe(409)
+  const approve=(delivery:any,version:number)=>s.ok('deliverables/'+delivery.id+'/review',{expectedVersion:delivery.version,expectedTaskVersion:version,revision:delivery.revision,decision:'accepted',comment:'Confirmed'})
+  await s.ok(upstream+'/start',{expectedVersion:(await s.task(up)).version})
+  const first=await submit(upstream,(await s.task(up)).version)
+  await approve(first,(await s.task(up)).version)
+  const dependent=await submit(downstream,(await s.task(down)).version)
+  await approve(dependent,(await s.task(down)).version)
+  expect(await s.execution('tasks/'+parent)).toMatchObject({task:{status:'ready'},parentGoalReady:true})
+  expect((await terms(up,[])).statusCode).toBe(201)
+  const second=await submit(upstream,(await s.task(up)).version)
+  const pinned=await s.execution(downstream)
+  expect(pinned.dependencyVersions).toMatchObject([{taskId:up,currentRevision:1,latestRevision:2,latestAcceptedRevision:1,currentUsable:true,usedByRevisions:[{revision:1,upstreamRevision:1}]}])
+  const adopt=(expectedVersion:number)=>s.call(downstream+'/dependencies/version',{expectedVersion,upstreamTaskId:up,revision:2,reason:'Use accepted replacement'},0,randomUUID(),true,true)
+  expect((await adopt(pinned.task.version)).statusCode).toBe(409)
+  await approve(second,(await s.task(up)).version)
+  expect((await adopt((await s.task(down)).version)).statusCode).toBe(200)
+  expect((await s.execution(downstream)).dependencyVersions).toMatchObject([{currentRevision:2,usedByRevisions:[{revision:1,upstreamRevision:1}]}])
+  const reference=await s.create(),unready=await s.create()
+  expect((await terms(reference,[{...edge('reference'),taskId:unready}])).statusCode).toBe(201)
+  await s.ok('tasks/'+reference+'/start',{expectedVersion:(await s.task(reference)).version})
+  await submit('tasks/'+reference,(await s.task(reference)).version)
+ })
  it('persists private to-do notes independently of task status and supports upgraded historical rows',async()=>{
   const s=await setup(),todo=await s.ok('work/todos',{title:'Synthetic personal plan'}),path='work/tasks/'+todo.id
   // Simulate a populated 058 database before task progress and prove task facts survive upgrade.
@@ -49,7 +162,7 @@ describe('reviewed handoff integration',{timeout:30000},()=>{
   s.db.exec(rewindAssistantProgressMigration + 'DROP TABLE task_progress_entries; DELETE FROM schema_migrations WHERE version>=59')
   migrate(s.db);migrate(s.db)
   expect(s.db.prepare('SELECT * FROM personal_work_tasks WHERE id=?').get(todo.id)).toEqual(before)
-  expect(s.db.prepare('SELECT max(version) n FROM schema_migrations').get()!.n).toBe(62)
+  expect(s.db.prepare('SELECT max(version) n FROM schema_migrations').get()!.n).toBe(66)
   expect(s.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
   const reference={label:'Synthetic source',url:'https://example.invalid/source'}
   const planItems=[{id:'milestone_1',text:'Review sample',completed:true,dueDate:null}]
@@ -174,7 +287,7 @@ describe('reviewed handoff integration',{timeout:30000},()=>{
   const s=await setup(),id=await s.create(true);await s.decide(id,1)
   await s.ok('tasks/'+id+'/start',{expectedVersion:(await s.task(id,1)).version},1)
   await s.transfer(id,1,'member_C');const pending=await s.task(id,1)
-  expect(pending.allowedActions).toContain('cancel_invitation');expect(pending.allowedActions).not.toContain('submit')
+  expect(pending.allowedActions).toContain('cancel_invitation');expect(pending.allowedActions).toContain('submit')
   const key=randomUUID(),body={expectedVersion:pending.version},cancelled=await s.ok('tasks/'+id+'/invitations/cancel',body,1,key)
   expect(cancelled).toMatchObject({leadId:'member_B',status:'in_progress',schedule})
   expect(await s.ok('tasks/'+id+'/invitations/cancel',body,1,key)).toEqual(cancelled)
@@ -185,8 +298,8 @@ describe('reviewed handoff integration',{timeout:30000},()=>{
  })
  it('an old declined handoff cannot restore the wrong person during a later handoff',async()=>{
   const s=await setup(),id=await s.create();await s.transfer(id,0,'member_C');await s.decide(id,2,'declined')
-  await s.ok('tasks/'+id+'/invitations',{expectedVersion:(await s.task(id)).version,memberId:'member_B',scope:'B scope',schedule})
-  await s.decide(id,1);await s.transfer(id,1,'member_C')
+  expect((await s.task(id)).leadId).toBe('member_A')
+  await s.transfer(id,0,'member_B');await s.decide(id,1);await s.transfer(id,1,'member_C')
   const result=await s.ok('tasks/'+id+'/invitations/cancel',{expectedVersion:(await s.task(id,1)).version},1)
   expect(result.leadId).toBe('member_B');expect(result.status).toBe('ready')
   expect(s.db.prepare("SELECT from_member_id FROM task_handoffs WHERE task_id=? AND status='cancelled'").get(id)!.from_member_id).toBe('member_B')
@@ -195,7 +308,7 @@ describe('reviewed handoff integration',{timeout:30000},()=>{
   const s=await setup(),id=await s.create(true);await s.decide(id,1);await s.transfer(id,1,'member_C');await s.decide(id,2)
   expect((await s.call('tasks/'+id,undefined,1)).statusCode).toBe(404);expect((await s.task(id,2)).leadId).toBe('member_C')
   const declined=await s.create(true);await s.decide(declined,1);await s.transfer(declined,1,'member_C');await s.decide(declined,2,'declined')
-  expect((await s.call('tasks/'+declined,undefined,1)).statusCode).toBe(404)
+  expect((await s.task(declined,1)).leadId).toBe('member_B')
   const other=await s.create(true);await s.decide(other,1);await s.transfer(other,1,'member_C')
   s.db.prepare("UPDATE task_access SET access='revoked' WHERE task_id=? AND member_id='member_B'").run(other)
   const version=Number(s.db.prepare('SELECT version FROM tasks WHERE id=?').get(other)!.version)
@@ -207,9 +320,9 @@ describe('reviewed handoff integration',{timeout:30000},()=>{
   const s=await setup(),id=await s.create();await s.transfer(id,0,'member_C')
   await s.ok('tasks/'+id+'/revoke-access',{expectedVersion:(await s.task(id)).version,memberId:'member_C',reason:'Synthetic revocation'})
   expect(s.db.prepare("SELECT count(*) n FROM task_handoffs WHERE task_id=? AND status='pending'").get(id)!.n).toBe(0)
-  await s.ok('tasks/'+id+'/invitations',{expectedVersion:(await s.task(id)).version,memberId:'member_B',scope:'B scope',schedule})
+  await s.transfer(id,0,'member_B')
   await s.decide(id,1);await s.transfer(id,1,'member_A')
-  expect((await s.task(id)).status).toBe('awaiting_acceptance')
+  expect(await s.task(id)).toMatchObject({status:'ready',leadId:'member_B'})
  })
  it('older strict readers get legacy summary fields and no unknown handoff action',async()=>{
   const s=await setup(),id=await s.create(true)

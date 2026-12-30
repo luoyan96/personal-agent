@@ -149,3 +149,46 @@ it('backs off failed model attempts and stops retrying the unchanged evidence', 
   expect(invalid).toHaveBeenCalledTimes(5)
   expect(f.deliveries()).toEqual([])
 })
+
+it('retries a model failure and suppresses rephrasing of delivered unchanged task evidence', async () => {
+  const f=await fixture()
+  let now=start
+  const model=vi.fn<ModelCall>(async input=>proposal(input)).mockRejectedValueOnce(new DOMException('Synthetic timeout','TimeoutError'))
+  const worker=new AssistantProgressWorker(f.db,f.config,()=>now,model)
+  await worker.tick()
+  expect(f.deliveries()).toEqual([])
+  now+=hour
+  await worker.tick()
+  const [delivery]=f.deliveries()
+  expect(delivery).toBeDefined()
+  expect(f.db.prepare('SELECT status FROM im_message_outbox WHERE message_id=?').get(delivery!.message_id!)?.status).toBe('pending')
+  f.db.prepare("UPDATE im_message_outbox SET status='sent' WHERE message_id=?").run(delivery!.message_id!)
+  now+=24*hour
+  f.db.prepare('UPDATE personal_work_tasks SET updated_at=? WHERE id=?').run(stamp(now),f.todo.id)
+  model.mockImplementationOnce(async input=>projectModelResult(JSON.stringify({kind:'message',
+    text:'For the Synthetic calibration table, record available instrument settings alongside each measurement.',
+    evidenceRef:evidence(input).ref,anchor:title,nextCheckAt:null})))
+  await worker.tick()
+  expect(model).toHaveBeenCalledTimes(3)
+  expect(f.schedule()).toMatchObject({last_result:'duplicate'})
+  expect(f.deliveries()).toHaveLength(1)
+})
+
+it('preserves the denied receipt and can reconsider the same proposed text after a fresh authorized review',async()=>{
+  const f=await fixture()
+  let now=start
+  const model=vi.fn<ModelCall>(async input=>proposal(input))
+  const worker=new AssistantProgressWorker(f.db,f.config,()=>now,model)
+  await worker.tick()
+  const [denied]=f.deliveries()
+  f.db.prepare("UPDATE im_message_outbox SET status='denied' WHERE message_id=?").run(denied!.message_id!)
+  now+=24*hour
+  f.db.prepare('UPDATE personal_work_tasks SET updated_at=? WHERE id=?').run(stamp(now),f.todo.id)
+  await worker.tick()
+  expect(model).toHaveBeenCalledTimes(2)
+  const [,pending]=f.deliveries()
+  expect(pending?.text_digest).toBe(denied?.text_digest)
+  expect(pending?.message_id).not.toBe(denied?.message_id)
+  expect(f.db.prepare('SELECT status FROM im_message_outbox WHERE message_id=?').get(denied!.message_id!)?.status).toBe('denied')
+  expect(f.db.prepare('SELECT status FROM im_message_outbox WHERE message_id=?').get(pending!.message_id!)?.status).toBe('pending')
+})

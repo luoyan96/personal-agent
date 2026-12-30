@@ -5,7 +5,7 @@ import type {
 import { Alert, Button, Drawer, Input, Modal, Select } from "antd";
 import { useRef, useState } from "react";
 import { researchApi } from "./api";
-import { supportsTeamTaskAdjustments } from "./service-version";
+import { supportsTeamCoordination, supportsTeamTaskAdjustments } from "./service-version";
 import { currentTimeZone } from "./personal-time";
 import { taskDate, taskDateTime } from "./TaskWeekSchedule";
 import { teamNodeLabel, teamParentOptions } from "./team-task-tree";
@@ -195,6 +195,7 @@ function nodeFields(node: TeamTaskNodeModel) {
     acceptanceCriteria: draft?.acceptanceCriteria || "",
     completionMode: draft?.completionMode || "formal",
     memberId: draft?.memberId || "",
+    reviewerId: draft?.reviewerId || "",
     date: draft?.deadline
       ? draft.deadline.kind === "date"
         ? draft.deadline.date
@@ -266,6 +267,7 @@ export function TeamTaskNodeEditor({
                   completionMode: direct ? "direct" as const : "formal" as const,
                 }),
                 memberId: fields.memberId || null,
+                ...(fields.reviewerId !== originalFields.reviewerId ? { reviewerId: fields.reviewerId || null } : {}),
                 ...(fields.date !== originalFields.date && {
                   deadline: fields.date
                     ? { kind: "date", date: fields.date, timezone: timeZone }
@@ -418,6 +420,12 @@ export function TeamTaskNodeEditor({
                 optionFilterProp="label"
               />
             </label>
+            {!direct && supportsTeamCoordination() && <label>
+              审阅人
+              <Select aria-label="审阅人" value={fields.reviewerId} disabled={!editable || change.busy}
+                options={[{ value:"",label:"由发起人审阅" },...memberOptions.filter(item=>item.value)]}
+                showSearch optionFilterProp="label" onChange={(value)=>update("reviewerId",value)} />
+            </label>}
             <label>
               截止日期
               <Input

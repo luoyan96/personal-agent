@@ -24,6 +24,8 @@ import { TaskWeekSchedule, taskDate, taskDeadline, taskSchedule } from "./TaskWe
 import { TeamTaskTree } from "./TeamTaskTree";
 import { collectTeamTaskTree, teamParentOptions } from "./team-task-tree";
 import { projectDependencies, projectTaskMember } from "./team-project";
+import { TeamAssignmentBatch } from "./TeamAssignmentBatch";
+import { supportsTeamCoordination } from "./service-version";
 
 type Filter = "all" | "review" | "deadline";
 
@@ -60,6 +62,7 @@ export function ResearchTeamWorkbench({
   const [projectMember, setProjectMember] = useState<string>();
   const [page, setPage] = useState(1);
   const [membersOpen, setMembersOpen] = useState(false);
+  const [batchOpen, setBatchOpen] = useState(false);
   const [closed, setClosed] = useState<Set<string>>(() => new Set());
   const [filtersOpen, setFiltersOpen] = useState(false);
   const read = useResearchRead(
@@ -119,6 +122,7 @@ export function ResearchTeamWorkbench({
     setProjectMember(undefined);
     setPage(1);
     setMembersOpen(false);
+    setBatchOpen(false);
     setClosed(new Set());
     setFiltersOpen(false);
   }, [generation]);
@@ -263,6 +267,7 @@ export function ResearchTeamWorkbench({
         onClick={() => setFiltersOpen(!filtersOpen)}>筛选{scope === "mine" || stage !== "all" || filter !== "all" || query || projectMember ? "（已启用）" : ""}</Button>
       <Button type="text" icon={<ReloadOutlined />} loading={read.loading} onClick={() => void read.refresh()}>刷新</Button>
       {read.data && <Button type="text" icon={<TeamOutlined />} onClick={() => setMembersOpen(true)}>成员分工</Button>}
+      {read.data && supportsTeamCoordination() && <Button type="text" disabled={previewing} onClick={() => setBatchOpen(true)}>批量分派</Button>}
       {quickCreate}
       <time dateTime={today}>{today}</time>
     </div>
@@ -462,6 +467,8 @@ export function ResearchTeamWorkbench({
         ))}
         {!assignments.size && <p>当前没有已承接、待审阅或待接受的分工。</p>}
       </Drawer>
+      {batchOpen && <TeamAssignmentBatch labId={actor.member.labId} actorId={actor.member.id} tasks={rows} members={people}
+        onClose={()=>setBatchOpen(false)} onDispatched={refreshTree} />}
     </>
   );
 }

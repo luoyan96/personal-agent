@@ -41,7 +41,14 @@ export class CoordinationContext {
   h.action('coord-rebase',()=>{this.reset(id);h.discard();void h.reload();});
   h.form('change',async d=>h.mutate(new Intent('proposeChange',{...version(),reason:String(d.get('change-reason')),scope:String(d.get('change-scope')),goal:String(d.get('change-goal')),acceptanceCriteria:String(d.get('change-criteria')),schedule:readSchedule(d,'change',base.schedule),dependencies:parseDependencies(String(d.get('change-dependencies'))),proposedLeadId:base.leadId},{id}),done('change-')));
   for(const p of value.changes??[])h.form('change-decision-'+p.id,async(_,submitter)=>h.mutate(new Intent('decideChange',{expectedVersion:p.version,decision:(submitter as HTMLButtonElement).value as 'accepted'|'declined'},{id:p.id}),done('change-')));
-  h.form('withdraw',async d=>h.mutate(new Intent('withdraw',{...version(),reason:String(d.get('withdraw-reason')),remainingScope:String(d.get('withdraw-remaining')),transferToMemberId:String(d.get('withdraw-member'))||null},{id}),async()=>{this.reset(id);h.clear();h.withdrawn();}));
+  h.form('withdraw',async d=>{
+    const successor=String(d.get('withdraw-member'))||null;
+    return h.mutate(new Intent('withdraw',{...version(),reason:String(d.get('withdraw-reason')),remainingScope:String(d.get('withdraw-remaining')),transferToMemberId:successor},{id}),async()=>{
+      this.reset(id);h.clear();
+      if(successor) await h.reload();
+      else h.withdrawn();
+    });
+  });
   h.form('cancel',async d=>h.mutate(new Intent('cancelTask',{...version(),reason:String(d.get('cancel-reason'))},{id}),done('cancel-')));
   h.form('revoke-access',async d=>h.mutate(new Intent('revokeAccess',{...version(),reason:String(d.get('revoke-reason')),memberId:String(d.get('revoke-member'))},{id}),done('revoke-')));
   for(const a of value.artifacts??[]) {

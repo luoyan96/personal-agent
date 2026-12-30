@@ -111,7 +111,7 @@ export class AiService {
   }
   validateNewRun(id:string,b:RequestFor<'run'>['body']){
     const task=this.c.task(id)
-    if(task.leadId!==this.c.actor.id)fail('FORBIDDEN')
+    if(!this.c.teamCoordination.isLead(task))fail('FORBIDDEN')
     if(task.completionMode==='direct')fail('INVALID_STATE')
     this.c.checkVersion(task.version,b.expectedVersion);this.available(b.capability)
     if(!['ready','in_progress','changes_requested'].includes(task.status))fail('INVALID_STATE')
@@ -120,7 +120,7 @@ export class AiService {
     const inputs=this.inputRefs(b.inputArtifactIds,id)
     new ReuseService(this.c).selected(b.conclusionRefs??[],{kind:'task',id})
     // Proposals perform the same read-only gate; execution alone binds dependency revisions.
-    if(inputs.length||(b.conclusionRefs??[]).length)this.c.coordination.runnable(task)
+    this.c.coordination.runnable(task)
     return {task,inputs}
   }
   run(name:AiCommand,req:RequestFor<AiCommand>):unknown{
@@ -128,7 +128,7 @@ export class AiService {
     // Authorization is performed before looking up any successful response.
     if(['getPlanRequest','cancelPlanning'].includes(name))this.planningAccess(this.row(resource))
     if(['getRun','cancelRun','retryRun','submitCandidate'].includes(name))this.runAccess(resource,name!=='getRun')
-    if(name==='run'){const t=this.c.task(resource);if(t.leadId!==this.c.actor.id)fail('FORBIDDEN');this.inputRefs((req.body as RequestFor<'run'>['body']).inputArtifactIds,t.id);this.c.coordination.active(t)}
+    if(name==='run'){const t=this.c.task(resource);if(!this.c.teamCoordination.isLead(t))fail('FORBIDDEN');this.inputRefs((req.body as RequestFor<'run'>['body']).inputArtifactIds,t.id);this.c.coordination.active(t)}
     if(name==='planRequest'){const b=req.body as RequestFor<'planRequest'>['body'];this.c.sameLab(b.labId);if(b.plan)this.c.plan(b.plan.id);for(const id of b.taskIds??[])this.c.taskRow(id);this.inputRefs(b.inputArtifactIds)}
     const route=routes[name],key=(req.headers as {'Idempotency-Key'?:string})['Idempotency-Key'],fingerprint=hash(canonical(req))
     const cached=route.idempotent?this.db.prepare('SELECT request_hash,response_json FROM idempotency_results WHERE actor_id=? AND command=? AND resource_id=? AND key=?').get(this.c.actor.id,name,resource,key!):null

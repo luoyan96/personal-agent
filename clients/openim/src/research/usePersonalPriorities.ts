@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { PersonalPriority } from "@research-agent-platform/contracts";
+import type { PersonalPriority, TaskClassificationMode } from "@research-agent-platform/contracts";
 import { researchApi } from "./api";
 import { usePersonalOperation } from "./usePersonalOperation";
 import { useResearchRead } from "./useResearchRead";
@@ -7,7 +7,7 @@ import { transientReadFailure } from "./read-errors";
 
 const AUTO_RETRY_MS = 60_000;
 
-export function usePersonalPriorities(enabled: boolean, cardRevision: string) {
+export function usePersonalPriorities(enabled: boolean, cardRevision: string, mode: TaskClassificationMode = "automatic") {
   const operation = usePersonalOperation(enabled, "personal-priorities");
   const read = useResearchRead(async (signal) => {
     const entries = new Map<string, PersonalPriority>();
@@ -30,7 +30,7 @@ export function usePersonalPriorities(enabled: boolean, cardRevision: string) {
   const lastRevision = useRef(cardRevision);
   const staleKey = read.data ? [...read.data.entries.values()].filter((entry) => entry.stale)
     .map((entry) => `${entry.cardId}:${entry.version}`).sort().join("|") : "";
-  const needsRefresh = Boolean(staleKey);
+  const needsRefresh = mode !== "off" && Boolean(staleKey);
 
   const reload = async () => {
     read.invalidate();
@@ -99,13 +99,13 @@ export function usePersonalPriorities(enabled: boolean, cardRevision: string) {
     tryRefresh();
     const timer = setInterval(tryRefresh, 5000);
     return () => clearInterval(timer);
-  }, [enabled, staleKey, read.error, operation.scope]);
+  }, [enabled, needsRefresh, staleKey, read.error, operation.scope]);
 
   return {
     ...read,
     reload,
     classify,
     needsRefresh,
-    status: status?.generation === operation.generation && (!status.running || status.scope === operation.scope) ? status : undefined,
+    status: mode !== "off" && status?.generation === operation.generation && (!status.running || status.scope === operation.scope) ? status : undefined,
   };
 }

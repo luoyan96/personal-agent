@@ -321,6 +321,35 @@ describe('research library actual HTTP, SQLite and original storage',{timeout:30
     expect((await s.call('validateResearchCitations',ownContext.snapshot,{id:owner})).status).toBe(409)
     expect((await s.call('researchFileContent',null,{id:f.id},0,'?version=1')).status).toBe(404)
   })
+  it('revokes task-scoped archives from the collection owner and preserves independent private originals',async()=>{
+    const s=await setup(),schedule={suggested:null,hardDeadline:null,committed:null,estimatedHumanHours:null,checkpoint:null}
+    const p=await s.ok('createPlan',{labId:'lab_synthetic',goal:'Synthetic task',proposedItems:[{id:'one',title:'Scoped archive',goal:'Synthetic goal',deliverable:'Result',acceptanceCriteria:'Evidence',allocation:{kind:'invitation',memberId:'member_B'},dependencies:[],schedule,inputArtifactIds:[],budget:null}],unresolvedQuestions:[]})
+    const task=(await s.ok('confirmPlan',{expectedVersion:1},{id:p.id})).taskIds[0]
+    const invitation=(await s.ok('task',null,{id:task},1)).pendingInvitation
+    await s.ok('invitationDecision',{expectedVersion:invitation.version,expectedTaskVersion:1,decision:'accepted',comment:null},{id:invitation.id},1)
+    const archive=await s.create('Task result archive','task_scoped',[task],1)
+    const privateOriginal=await s.create('Independent originals','owner_private',[],1)
+    const archived=await s.upload(archive.id,'SYNTHETIC_TASK_ARCHIVE text','task-result.txt','text/plain',1)
+    const original=await s.upload(privateOriginal.id,'SYNTHETIC_PRIVATE_ORIGINAL text','private-original.txt','text/plain',1)
+    const personalAgent=await s.own(1)
+    await s.ok('bindAgentResearchCollections',{expectedVersion:1,collectionIds:[archive.id,privateOriginal.id]},{id:personalAgent},1)
+    const contextKey=randomUUID(),query={query:'SYNTHETIC_TASK_ARCHIVE'}
+    const material=await s.ok('agentResearchContext',query,{id:personalAgent},1,'',contextKey)
+    expect(material.excerpts).toHaveLength(1)
+    expect((await s.call('researchFileContent',null,{id:archived.id},1)).bytes.toString()).toBe('SYNTHETIC_TASK_ARCHIVE text')
+    expect((await s.call('researchFileContent',null,{id:archived.id})).status).toBe(200)
+    const current=(await s.ok('task',null,{id:task})).task
+    await s.ok('revokeAccess',{expectedVersion:current.version,memberId:'member_B',reason:'Revoke task access'},{id:task})
+    expect((await s.call('task',null,{id:task},1)).status).toBe(404)
+    expect((await s.call('researchFileContent',null,{id:archived.id},1)).status).toBe(404)
+    expect((await s.call('validateResearchCitations',material.snapshot,{id:personalAgent},1)).status).toBe(404)
+    expect((await s.call('agentResearchContext',query,{id:personalAgent},1,'',contextKey)).status).toBe(404)
+    expect(await s.ok('researchLibrarySearch',null,{},1,'?q=SYNTHETIC_TASK_ARCHIVE')).toEqual([])
+    expect((await s.ok('agentResearchContext',query,{id:personalAgent},1)).excerpts).toEqual([])
+    expect((await s.call('researchFileContent',null,{id:archived.id})).status).toBe(200)
+    expect((await s.call('researchFileContent',null,{id:original.id},1)).bytes.toString()).toBe('SYNTHETIC_PRIVATE_ORIGINAL text')
+    expect((await s.ok('agentResearchContext',{query:'SYNTHETIC_PRIVATE_ORIGINAL'},{id:personalAgent},1)).excerpts).toHaveLength(1)
+  })
   it('makes lab/public sharing explicit, does not grant other actors write rights and fences scope changes',async()=>{
     const s=await setup(),c=await s.create('Lab shared','lab_shared'),f=await s.upload(c.id),agent=await s.own(1)
     const username=`outside_library_${randomUUID().slice(0,8)}`,password=randomBytes(24).toString('hex')

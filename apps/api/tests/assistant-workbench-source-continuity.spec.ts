@@ -82,13 +82,15 @@ async function fixture() {
   const jobs = () => ok('assistantWorkbenchJobs', null, {}, 200, '?edit=files-v1')
   const setupQuery = '?originals=chat-v2&edit=files-v1'
   const claim = (id: string, requestId: string, deviceId: string) => call('updateAssistantWorkbenchSetup', { action: 'claim', requestId, deviceId }, { id }, setupQuery)
-  const submitFile = async (id: string, work: any) => {
+  const prepareDelivery = async (id: string, work: any) => {
     const collection = await ok('createResearchCollection', { name: '合成交付版本', scope: 'task_scoped', taskIds: [id] }, {}, 201)
     const file = await ok('importResearchFile', { filename: 'report.tex', mediaType: 'text/plain', expectedCollectionVersion: collection.version,
       contentBase64: Buffer.from('\\documentclass{article}\n\\begin{document}\nSynthetic record '+ id +'.\n\\end{document}').toString('base64') }, { id: collection.id }, 201)
-    return call('submitPersonalWorkResult', { expectedVersion: work.version, text: '合成工作台交付。', workbenchRequestId: work.workbenchJob.requestId,
+    return (managed = true) => call('submitPersonalWorkResult', { expectedVersion: work.version, text: '合成工作台交付。',
+      ...(managed ? { workbenchRequestId: work.workbenchJob.requestId } : {}),
       sources: [{ kind: 'note', locator: `research-library:${file.id}:v1:${file.sha256}`, label: file.filename }] }, { id })
   }
+  const submitFile = async (id: string, work: any) => (await prepareDelivery(id, work))()
   const execute = async (id: string, work: any) => {
     const deviceId = randomUUID(), requestId = work.workbenchJob.requestId
     const grant = await claim(id, requestId, deviceId)
@@ -99,7 +101,7 @@ async function fixture() {
     const execution = await ok('claimWorkExecution', { requestId, deviceId }, { kind: 'personal', id })
     return { deviceId, requestId, executionId: execution.id }
   }
-  return { db, ok, call, own, oldReply, topic, chat, withdraw, delegate, task, jobs, claim, execute, submitFile }
+  return { db, ok, call, own, oldReply, topic, chat, withdraw, delegate, task, jobs, claim, execute, prepareDelivery, submitFile }
 }
 
 it.each([true, false])('refuses a withdrawn topic source in an explicit/recent reply (explicit=%s)', async explicit => {
@@ -139,14 +141,23 @@ it('stops pending device execution after the source of a selected reply is withd
   expect(blocked.result).toBeNull()
 })
 
-it('rejects a late delivery even from its recorded device when the reply source was withdrawn', async () => {
+it.each(['running', 'finished'] as const)('rejects a late delivery after withdrawal of the selected reply source (previous phase=%s)', async phase => {
   const s = await fixture(), sent = await s.delegate()
   const id = sent.turn.assistantReceipt.taskId, work = await s.task(id), execution = await s.execute(id, work)
+  const target = { kind: 'personal', id }, submit = await s.prepareDelivery(id, work)
+  const report = (status: string) => s.call('reportWorkExecution', { ...execution, phase: status }, target)
+  expect((await report(phase)).status).toBe(200)
   await s.withdraw()
-  expect((await s.call('reportWorkExecution', { ...execution, phase: 'running' }, { kind: 'personal', id })).status).toBe(403)
-  // The known device can still report the process ending, but cannot submit it.
-  await s.ok('reportWorkExecution', { ...execution, phase: 'finished' }, { kind: 'personal', id })
-  expect((await s.submitFile(id, work)).status).toBe(403)
+  const storedExecution = () => s.db.prepare('SELECT document FROM work_executions WHERE id=?').get(execution.executionId)
+  const before = storedExecution()
+  expect((await report('running')).status).toBe(403)
+  // An existing terminal receipt can be replayed. A running device whose
+  // sources were withdrawn can only acknowledge stopping, not report success.
+  expect((await report('finished')).status).toBe(phase === 'finished' ? 200 : 403)
+  expect(storedExecution()).toEqual(before)
+  expect((await submit()).status).toBe(403)
+  expect((await submit(false)).status).toBe(403)
+  if (phase === 'running') expect((await report('stopped')).value.data.phase).toBe('stopped')
   expect((await s.task(id)).result).toBeNull()
   expect(s.db.prepare("SELECT 1 FROM idempotency_results WHERE command='submitPersonalWorkResult' AND resource_id=?").get(id)).toBeUndefined()
 })

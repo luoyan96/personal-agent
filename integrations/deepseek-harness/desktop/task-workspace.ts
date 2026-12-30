@@ -15,6 +15,8 @@ import path from "node:path";
 import { archiveTaskFiles, type ArchiveReceipt, type ArchiveSelection } from './material-archive';
 import { hashLocalFile, copyLocalMaterial } from './local-material-files';
 import { WorkspaceSetupChatOriginal } from '../../../packages/contracts/src/workbench-setup';
+import type { ExecutionScope, TaskExecutionConfig } from "../../../packages/contracts/src/team-work";
+import { synchronizeWorkingFiles,type WorkingFileAnchor,type WorkingFileTransport } from "./task-file-sync";
 import {
   assistantDailyMarkdown,
   assistantDailyRecordName,
@@ -32,6 +34,9 @@ export type TaskContext = TaskTarget & {
   goal: string;
   version: number;
   agentId?: string;
+  modelSelection?: {provider: string; model: string};
+  executionMode?: TaskExecutionConfig["mode"];
+  executionContinuation?: boolean;
   assistantDelegation?: AssistantDelegation;
 };
 export type TaskExecutionPreview = {
@@ -41,6 +46,22 @@ export type TaskExecutionPreview = {
   directory: string;
   inputs: { title: string; version: string | number }[];
   fingerprint: string;
+  materials?: Array<ExecutionScope["materials"][number] & { title: string }>;
+  tools?: string[];
+  original?: { requestId: string; materials: ExecutionScope["materials"]; expiresAt?: string; config?: TaskExecutionConfig };
+  config?: TaskExecutionConfig;
+  configurationOptions?: {
+    models: {value:string;label:string}[];
+    agents: {value:string;label:string}[];
+    plugins: {value:string;label:string}[];
+    multiAgentAvailable:boolean;
+    unavailable?: string;
+  };
+};
+export type TaskExecutionApproval = Pick<TaskExecutionPreview,"version"|"fingerprint"> & {
+  materials?: ExecutionScope["materials"];
+  expiresAt?: string;
+  config?: TaskExecutionConfig;
 };
 export type TaskDiscussionRef = { conversationId: string; messageId: string };
 export type TaskChatContext = { messages: (TaskDiscussionRef & { turnId?: string; text: string })[] };
@@ -74,6 +95,10 @@ export type TaskBinding = TaskTarget & {
   preferences?: {personalMemory:boolean;skills:string[]};
   deviceId: string;
   directory: string;
+  executionWorkspace?: { requestId: string; directory: string; inputs: string[] };
+  executionDeliverySources?: Record<string,string>;
+  synchronizedFiles?: WorkingFileAnchor[];
+  freeWorkspaceCopies?: {name:string;sourceName:string;sha256:string;copiedAt:string}[];
   agentId?: string;
   sources: TaskSource[];
   localMaterials?: { filename: string; localName: string; sha256: string; size: number; paper?: TaskPaperOrigin }[];
@@ -88,6 +113,7 @@ export type TaskBinding = TaskTarget & {
     names: string[];
     status: "pending" | "submitted";
     versionConflict?: boolean;
+    replaces?: { id: string; version: number };
   };
 };
 export type DshTaskEvent = {
@@ -104,10 +130,11 @@ export type DshTaskState = {
   events: DshTaskEvent[];
   hasMore: boolean;
   needsApproval: boolean;
-  requestEvidence?: { received: boolean; end?: DshTaskEvent };
+  requestEvidence?: { received: boolean; inputSeq?:number; end?: DshTaskEvent };
   files: { name: string; size: number }[];
 };
-export type TaskDocument = { text: string; digest: string; editable: boolean };
+export type TaskDocument = { text: string; digest: string; editable: boolean; syncPending?: boolean; syncConflict?:boolean };
+export type FreeWorkspaceSelection = { token:string; files:{filename:string;version:string;size:number}[] };
 const documentLimit = 512 * 1024;
 const textDocument = /\.(md|markdown|txt|csv|tsv|json|html?)$/i;
 const stagedDocument = /^delivery-[a-f0-9]{64}[\\/]/;
@@ -117,6 +144,9 @@ export type TaskRpc = (
 ) => Promise<any>;
 
 const safeId = /^[A-Za-z0-9_-]{1,128}$/;
+export function executionRequestForPath(name:string) {
+  return /^execution-([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})[\\/]/i.exec(name)?.[1];
+}
 export function taskKey(target: TaskTarget) {
   if (
     !target ||
@@ -143,6 +173,11 @@ export class DshTaskWorkspace {
     private rpc: TaskRpc,
     private valid: () => Promise<void>
   ) {}
+  async executionCatalog() {
+    const [models,plugins]=await Promise.allSettled([this.rpc("models/catalog",{}),this.rpc("pluginInventory/list",{})]);
+    await this.valid();
+    return {models:models.status==='fulfilled'?models.value:undefined,plugins:plugins.status==='fulfilled'?plugins.value:undefined};
+  }
   private async save(binding: TaskBinding, beforeCommit?: () => Promise<void>) {
     await this.valid();
     const file = path.join(this.root, taskKey(binding) + ".json");
@@ -225,6 +260,8 @@ export class DshTaskWorkspace {
       !safeId.test(b.sessionId) ||
       !path.isAbsolute(b.directory) ||
       !Array.isArray(b.sources) ||
+      (b.executionWorkspace && (!safeId.test(b.executionWorkspace.requestId) ||
+        path.relative(path.join(b.directory,"execution-"+b.executionWorkspace.requestId),b.executionWorkspace.directory))) ||
       (b.assistantDelegation && (b.kind !== "personal" || !assistantDayKey.test(b.assistantDelegation.date) ||
         typeof b.assistantDelegation.title !== "string"))
     )
@@ -512,7 +549,7 @@ export class DshTaskWorkspace {
         if (b.assistantDelegation)
           await this.rpc("workspace/create", { path: await this.assistantDayPath(b.assistantDelegation.date) });
         const workspace = await this.rpc("workspace/create", {
-          path: b.directory,
+          path: b.executionWorkspace?.directory ?? b.directory,
         });
         if (b.assistantDelegation && workspace.workspace.title === path.basename(b.directory)) {
           const title = b.assistantDelegation.title.slice(0, 120);
@@ -686,7 +723,7 @@ export class DshTaskWorkspace {
       events: visible,
       hasMore: page.hasMore,
       needsApproval: running && approvals.size > 0,
-      ...(proof && { requestEvidence: { received: Boolean(input), end } }),
+      ...(proof && { requestEvidence: { received: Boolean(input), ...(input?{inputSeq:input.seq}:{}), end } }),
       files: await this.files(b),
     };
   }
@@ -721,8 +758,71 @@ export class DshTaskWorkspace {
     if (projection?.kind !== "sequenced" || projection.values?.permissions?.currentValue !== "workspace-write")
       throw Error("任务委托要求工作目录写入权限，请在工作台核对权限模式。");
     const current = projection.values?.workingDirectory;
-    if (typeof current !== "string" || path.relative(await realpath(binding.directory), await realpath(current)))
+    const expected = binding.executionWorkspace?.directory ?? binding.directory;
+    if (typeof current !== "string" || path.relative(await realpath(expected), await realpath(current)))
       throw Error("任务执行目录已变化，请在工作台核对。");
+  }
+  async prepareExecutionWorkspace(context:TaskContext, requestId:string, materials:ExecutionScope["materials"]) {
+    return this.exclusive(context,async()=>{
+      const b=await this.load(context);
+      if(!b||!safeId.test(requestId))throw Error("请先打开任务工作区。");
+      const relative="execution-"+requestId, directory=await this.filePath(b,relative,true);
+      if(b.executionWorkspace?.requestId===requestId){
+        if(b.executionWorkspace.directory!==directory)throw Error("原执行目录已变化。");
+        if(b.executionWorkspace.inputs.length!==materials.length)throw Error("原执行材料范围已变化。");
+        for(const [index,material] of materials.entries()){
+          const expected=material.kind==="local"?material.version:b.sources.find(
+            value=>value.kind===material.kind&&value.id===material.id&&value.version===material.version)?.sha256;
+          const selected=await this.filePath(b,path.join(relative,b.executionWorkspace.inputs[index]));
+          if(!expected||!(await lstat(selected)).isFile()||(await hashLocalFile(selected)).sha256!==expected)
+            throw Error("本轮执行材料已变化，请核对原版本。");
+        }
+        await this.ensureSession(b,context);
+        return b;
+      }
+      const state=await this.status(context);
+      if (b.pending || state?.phase==="running") throw Error("请先核对原工作区运行。");
+      if ((b.sessionHistory?.length??0)>=50) throw Error("本任务的历史会话已达到本机上限。");
+      await mkdir(directory).catch((error:NodeJS.ErrnoException)=>{if(error.code!=="EEXIST")throw error;});
+      const paths:string[]=[];
+      for(const [index,material] of materials.entries()){
+        const item=material.kind==="local"
+          ? b.localMaterials?.find(value=>value.sha256===material.version && value.sha256===material.id)
+          : b.sources.find(value=>value.kind===material.kind&&value.id===material.id&&value.version===material.version);
+        if(!item)throw Error("选择的材料尚未保存到此设备。");
+        const from=await this.filePath(b,item.localName);
+        if(!(await lstat(from)).isFile()||(await hashLocalFile(from)).sha256!==item.sha256)
+          throw Error("选择的材料本机副本已变化。");
+        const name="input-"+(index+1)+"-"+path.basename(item.filename);
+        const destination=await this.filePath(b,path.join(relative,name),true);
+        let copied: {sha256:string};
+        try{copied=await copyLocalMaterial(from,destination);}
+        catch(error){
+          if((error as NodeJS.ErrnoException).code!=="EEXIST")throw error;
+          copied=await hashLocalFile(destination);
+        }
+        if(copied.sha256!==item.sha256)throw Error("执行目录的输入版本已变化。");
+        paths.push(name);
+      }
+      const all=await readdir(directory);
+      if(all.some(name=>!paths.includes(name)))throw Error("执行目录已有未授权的文件。");
+      b.sessionHistory=[...(b.sessionHistory??[]),{sessionId:b.sessionId,title:b.sessionTitle??context.title,at:new Date().toISOString()}];
+      b.sessionId="acceptcat-run-"+randomUUID();
+      b.sessionTitle=context.title.slice(0,120)+" · AI 执行";
+      b.executionWorkspace={requestId,directory,inputs:paths};
+      delete b.lastRequestId;
+      delete b.contextFingerprint;
+      await this.save(b);
+      await this.ensureSession(b,context);
+      return b;
+    });
+  }
+  async portableExecutionCheckpoint(binding:TaskBinding) {
+    const workspace=binding.executionWorkspace;
+    if(!workspace)return false;
+    const expected=await this.filePath(binding,"execution-"+workspace.requestId);
+    if(path.relative(expected,await realpath(workspace.directory)))return false;
+    return (await readdir(expected)).every(name=>workspace.inputs.includes(name));
   }
   async recordAssistantOutput(target: TaskTarget, sessionId: string, requestId: string, name: string, bytes: Buffer,
     reauthorize: (binding: TaskBinding) => Promise<void>, separateDirectory = false) {
@@ -755,7 +855,7 @@ export class DshTaskWorkspace {
   }
   async prompt(context: TaskContext, text: string, requestId: string, inputs?: WorkInputs,
     beforeDispatch?: (binding: TaskBinding) => Promise<void>,
-    confirmation?: { fingerprint: string; verify: (binding: TaskBinding) => Promise<void> }) {
+    confirmation?: { fingerprint: string; verify: (binding: TaskBinding) => Promise<void>; scoped?: boolean }) {
     if (
       typeof text !== "string" ||
       !text.trim() ||
@@ -766,6 +866,7 @@ export class DshTaskWorkspace {
     return this.exclusive(context, async () => {
       const b = await this.load(context);
       if (!b) throw Error("请先打开任务工作区。");
+      if(b.executionWorkspace&&!confirmation?.scoped)throw Error("请在任务中确认新的执行授权。");
       if (b.pending && b.pending.requestId !== requestId)
         throw Error("上一条请求结果尚待核对，请先重试原请求。");
       if (b.lastRequestId === requestId) return;
@@ -784,11 +885,20 @@ export class DshTaskWorkspace {
       }
       await this.ensureSession(b,context);
       const materialGuide = '本机工作文件夹是主要材料来源。先列出目录并按需读取用户指定文件；资料清单和记忆不是文件正文。共享资料是选定版本的本地副本，保留出处；生成成果留在本机，由用户选择提交或归档，不自行上传或声明已验收。';
-      const workspaceSources = beforeDispatch ? [] : [
+      const workspaceSources = beforeDispatch || confirmation?.scoped ? [] : [
         ...b.sources.map(s=>({id:s.id,version:s.version,kind:'source' as const,title:s.filename,content:JSON.stringify(s)})),
         ...(b.localMaterials||[]).map(s=>({id:s.sha256,version:1,kind:'source' as const,title:s.filename,content:JSON.stringify({...s,origin:'local',note:'仅本机素材，sha256为选入时校验；读取当前内容后再作结论。'})})),
       ];
-      const packed=inputs&&(beforeDispatch ? packAssistantWorkbenchContext(text,inputs)
+      const scopedGuide=confirmation?.scoped
+        ? ["本轮目标和验收要求：",context.goal,"授权输入："+JSON.stringify(b.executionWorkspace?.inputs??[]),
+          "只读取本轮执行工作目录和上面列出的输入，只在本轮执行目录保存工作稿。成果由责任人确认提交。",
+          "按目标自主拆解、核对输入和验证成果。用本机执行步骤记录进展；涉及真人承接、共享材料或调整权限时请求负责人决定。",
+          ...(context.executionMode==='assisted'&&!context.executionContinuation?["先拟定可核对的步骤，按下方协议请负责人确认后再执行。"]:[]),
+          ...(context.executionMode==='multi_agent'?["使用已启用的工作台团队工具，把独立步骤分配给本轮子智能体并核对回执，汇总结果时保留每步依据。"]:[]),
+          "遇到影响下一步且必须由人决定的问题时，先保存已完成步骤和现有文件。用一条最终回复结束当前步骤，回复必须为 <acceptcat-question>{\"question\":\"请用户回答的问题\",\"progress\":\"已完成的步骤、已有文件和待续步骤\"}</acceptcat-question>。收到回答后从该进度继续，不重复已经完成的步骤。",
+          "本轮操作："+text].join("\n")
+        : text;
+      const packed=inputs&&(beforeDispatch || confirmation?.scoped ? packAssistantWorkbenchContext(scopedGuide,inputs)
         : packWorkContext(text,inputs,{id:context.taskId,version:context.version,kind:'task',title:context.title,content:context.goal+'\n'+materialGuide},
           b.handoffs?.at(-1), workspaceSources));
       const legacyMessage = `任务：${context.title}\n任务 ID：${
@@ -805,8 +915,17 @@ export class DshTaskWorkspace {
         await this.save(b);
       }
       await this.valid();
-      if (confirmation) await confirmation.verify(b);
+      if (confirmation&&!confirmation.scoped) await confirmation.verify(b);
       if (beforeDispatch) await beforeDispatch(b);
+      if (context.modelSelection) {
+        const {selected}=await this.rpc("session/selectModel",{sessionId:b.sessionId,...context.modelSelection});
+        if(selected?.provider!==context.modelSelection.provider||selected?.model!==context.modelSelection.model)
+          throw Error("工作台未应用确认的模型，请检查可用配置。");
+      }
+      if (context.executionMode==='multi_agent'&&!context.executionContinuation) {
+        await this.rpc("agentTeams/setEnabled",{agentId:b.sessionId,enabled:true});
+      }
+      if (confirmation?.scoped) await confirmation.verify(b);
       await this.rpc("session/prompt", {
         sessionId: b.sessionId,
         requestId,
@@ -1011,8 +1130,15 @@ export class DshTaskWorkspace {
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "EEXIST" || (await hashLocalFile(destination)).sha256 !== item.sha256) throw error;
         }
+        const relative=path.relative(await realpath(b.directory),await realpath(item.file));
+        const source=executionRequestForPath(relative);
+        if(source){
+          b.executionDeliverySources??={};
+          b.executionDeliverySources[name]=source;
+        }
         names.push(name);
       }
+      if(b.executionDeliverySources)await this.save(b);
       return [...new Set(names)];
     });
   }
@@ -1217,6 +1343,65 @@ export class DshTaskWorkspace {
       return name;
     });
   }
+  async copyFromFreeWorkspace(target:TaskTarget,files:({filename:string;sha256:string}&({path:string}|{text:string}))[],transferId:string,verify:()=>Promise<void>){
+    return this.exclusive(target,async()=>{
+      const state=await this.status(target);
+      if(!state||state.phase==="running"||state.binding.pending)throw Error("请在本轮执行结束后复制工作文件。");
+      const b=state.binding;
+      const copies=b.freeWorkspaceCopies??=[];
+      for(const [index,item] of files.entries()){
+        const relative="work-"+transferId+"-"+(index+1);
+        const name=path.join(relative,item.filename);
+        if(copies.some(copy=>copy.name===name&&copy.sha256===item.sha256))continue;
+        await verify();
+        await mkdir(await this.filePath(b,relative,true)).catch((error:NodeJS.ErrnoException)=>{if(error.code!=="EEXIST")throw error;});
+        const destination=await this.filePath(b,name,true);
+        let copied,created=false;
+        try{
+          if("path" in item)copied=await copyLocalMaterial(item.path,destination,512*1048576);
+          else{
+            await writeFile(destination,item.text,{flag:"wx",mode:0o600});
+            copied={sha256:createHash("sha256").update(item.text).digest("hex")};
+          }
+          created=true;
+        }
+        catch(error){
+          if((error as NodeJS.ErrnoException).code!=="EEXIST")throw error;
+          copied=await hashLocalFile(destination);
+        }
+        if(copied.sha256!==item.sha256){
+          if(created)await unlink(destination).catch(()=>{});
+          throw Error("原文件在预览后已变化，请重新选择。");
+        }
+        copies.push({name,sourceName:item.filename,sha256:item.sha256,copiedAt:new Date().toISOString()});
+        await this.save(b,verify);
+      }
+      return copies.filter(copy=>copy.name.split(path.sep,1)[0].startsWith("work-"+transferId+"-"));
+    });
+  }
+  async syncWorkingFiles(target:TaskTarget,transport:WorkingFileTransport,verify:()=>Promise<void>,selected?:string){
+    return this.exclusive(target,async()=>{
+      const b=await this.load(target);
+      if(!b)throw Error("请先打开任务工作区。");
+      if(b.pending||b.delivery?.status==="pending"||(!b.submissionOnly&&(await this.status(target))?.phase==="running"))
+        throw Error("请在本轮执行和提交结束后同步工作文件。");
+      const normalize=(name:string)=>name.replace(/\\/g,"/").normalize("NFC").toLowerCase();
+      const inputs=new Set([...b.sources,...(b.localMaterials??[])].map(source=>normalize(source.localName)));
+      if(selected&&inputs.has(normalize(selected)))throw Error("固定来源版本不能作为协作工作稿同步。");
+      const visible={
+        ...transport,
+        list:async()=>{const value=await transport.list();return {...value,files:value.files.filter(file=>!inputs.has(normalize(file.name)))};},
+      };
+      const anchors=(b.synchronizedFiles??[]).filter(file=>!inputs.has(normalize(file.localName))&&!inputs.has(normalize(file.name)));
+      const result=await synchronizeWorkingFiles(visible,{
+        resolve:(name,create)=>this.filePath(b,name,create),
+        authorize:verify,
+      },anchors,selected);
+      b.synchronizedFiles=result.files;
+      await this.save(b,verify);
+      return result;
+    });
+  }
   /** Persist exact write intents before dispatch. Lost responses reuse the same server dedup keys and bytes. */
   async deliver(
     context: TaskContext,
@@ -1227,6 +1412,7 @@ export class DshTaskWorkspace {
     workbenchRequestId?: string,
     sessionReply?: string,
     htmlReply?: string,
+    replaces?: { id: string; version: number },
   ) {
     if (
       typeof summary !== "string" ||
@@ -1246,6 +1432,8 @@ export class DshTaskWorkspace {
         b.delivery &&
         b.delivery.summary === summary &&
         JSON.stringify(b.delivery.names) === JSON.stringify(names) &&
+        b.delivery.replaces?.id === replaces?.id &&
+        b.delivery.replaces?.version === replaces?.version &&
         (b.delivery.status === "pending" || !maySubmit)
       ) {
         receipt = path.join(
@@ -1298,6 +1486,7 @@ export class DshTaskWorkspace {
           files,
           uploaded: [],
           version: context.version,
+          ...(replaces ? { replaces } : {}),
           personalSources: archived.filter(file => names.includes(file.name)).map(file => ({ kind: "note", locator: `research-library:${file.id}:v${file.version}:${file.sha256}`, label: path.basename(file.name).slice(0, 200) })),
           sources: [...b.sources.filter(s => s.kind !== 'chat').map((s) => ({
             kind: s.kind === "artifact" ? "artifact" : "note",
@@ -1316,7 +1505,7 @@ export class DshTaskWorkspace {
           taskKey(context) + ".delivery." + delivery.id + ".json"
         );
         await writeFile(receipt, JSON.stringify(delivery), { mode: 0o600 });
-        b.delivery = { id: delivery.id, summary, names, status: "pending" };
+        b.delivery = { id: delivery.id, summary, names, status: "pending", ...(replaces ? { replaces } : {}) };
         await this.save(b);
       }
       const persist = async () => {
@@ -1362,6 +1551,7 @@ export class DshTaskWorkspace {
                     ]),
                   ],
                   sources: delivery.sources,
+                  ...(delivery.replaces ? { replaces: delivery.replaces } : {}),
                 },
                 delivery.id
               );
@@ -1369,7 +1559,7 @@ export class DshTaskWorkspace {
         delivery.result = result;
         delivery.submittedAt = new Date().toISOString();
         await persist();
-        b.delivery = { id: delivery.id, summary, names, status: "submitted" };
+        b.delivery = { id: delivery.id, summary, names, status: "submitted", ...(replaces ? { replaces } : {}) };
         await this.save(b);
         await this.updateAssistantDailyRecord(b);
         return result;

@@ -1,6 +1,6 @@
 import {personalWorkProjection} from "./personal-work-compat.js"
 import {runTeamWork, notifyTeamDecision} from './team-work.js'
-import { taskHomeProjection, taskWorkflowProjection } from './task-workflow-compat.js'
+import { taskHomeProjection, taskWorkflowProjection, teamCoordinationProjection } from './task-workflow-compat.js'
 import { taskProgressProjection } from './task-progress-compat.js'
 import { teamProgressCommands } from './task-progress.js'
 import {runWorkContext} from './work-context.js'
@@ -154,7 +154,7 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
   })
   for (const [name, route] of Object.entries(routes)) {
     if (route.stage === 'B0') continue
-    app.route({ method: route.method, url: route.path.replace(/\{(\w+)\}/g, ':$1'), ...((name==='upload'||name==='agentFileMessage'||name==='importResearchFile')?{bodyLimit:14000000}:name==='putResearchUploadPart'?{bodyLimit:1500000}:name==='register'?{bodyLimit:8192}:{}), handler: async (request, reply) => {
+    app.route({ method: route.method, url: route.path.replace(/\{(\w+)\}/g, ':$1'), ...((name==='upload'||name==='agentFileMessage'||name==='importResearchFile'||name==='saveTaskWorkingFile')?{bodyLimit:14000000}:name==='putResearchUploadPart'?{bodyLimit:1500000}:name==='register'?{bodyLimit:8192}:{}), handler: async (request, reply) => {
       if (!route.implemented && name !== 'planRequest') fail('NOT_IMPLEMENTED')
       if (route.method !== 'GET' && request.headers.origin !== config.origin) fail('FORBIDDEN')
       const token = cookieToken(request.headers.cookie)
@@ -484,7 +484,7 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         if (name === 'labAiSettings') return routes.labAiSettings.response.parse(labAiSettings(connection,actor,parsed.data as RequestFor<'labAiSettings'>,config))
         if (name === 'updateLabAiSettings') return routes.updateLabAiSettings.response.parse(updateLabAiSettings(connection,actor,parsed.data as RequestFor<'updateLabAiSettings'>,config))
         const labAi = labAiRuntime(connection,teamLabId(actor),config)
-        collaboration = new Collaboration(connection,actor,config.blobRoot,labAi)
+        collaboration = new Collaboration(connection,actor,config.blobRoot,labAi,request.headers['x-acceptcat-task-execution']==='v1')
         reconcile(connection,config)
         reconcileChat(connection,config)
         if(route.stage==='TEAM1')return route.response.parse(runTeamWork(new ChatService(collaboration,config),name as keyof typeof import('@research-agent-platform/contracts').teamWorkRoutes,parsed.data as RequestFor<keyof typeof import('@research-agent-platform/contracts').teamWorkRoutes>))
@@ -524,7 +524,7 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         reconcileChat(connection,config)
         if(name==='content') {const file=collaboration.coordination.artifact((parsed.data.params as {id:string}).id).model;reply.header('Content-Type',file.mediaType);reply.header('Content-Disposition',`attachment; filename="download"; filename*=UTF-8''${encodeURIComponent(file.filename)}`);return Buffer.from(result as Uint8Array)}
         const taskAware = taskHomeProjection(name,result,request.headers['x-acceptcat-task-home']==='v1'||name==='completeTeamTask')
-        return taskWorkflowProjection(name,taskProgressProjection(name,taskAware,request.headers['x-acceptcat-task-progress']==='progress-v1'),request.headers['x-acceptcat-task-workflow']==='handoff-v1')
+        return teamCoordinationProjection(taskWorkflowProjection(name,taskProgressProjection(name,taskAware,request.headers['x-acceptcat-task-progress']==='progress-v1'),request.headers['x-acceptcat-task-workflow']==='handoff-v1'),collaboration.taskExecutionV1)
       }
       try {
         return transaction(connection, execute)

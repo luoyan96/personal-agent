@@ -35,10 +35,11 @@ import { workbenchTaskPath, workbenchTaskTarget } from "./workbench-links";
 import { workbenchView, personalTaskTitle, type WorkbenchTab, type WorkbenchLayout } from "./workbench-view";
 import { PersonalTaskList, type TaskSort } from "./PersonalTaskList";
 import { PersonalTaskRecord } from "./PersonalTaskRecord";
+import { CreatePersonalWorkspace } from "./CreatePersonalWorkspace";
 import { TaskChainBrowser } from "./TaskChainPanel";
 import { usePersonalPriorities } from "./usePersonalPriorities";
 import { TaskPriorityDialog } from "./PersonalPriorityInspector";
-import { currentTimeZone } from "./personal-time";
+import { currentTimeZone, followupAuthorizationNotice } from "./personal-time";
 
 const emptyTaskForm = {
   goal: "",
@@ -169,9 +170,11 @@ export function DesktopWorkbench() {
     { keepDataOnError: transientReadFailure },
   );
   const defaultTaskHome = preferences.data?.data.defaultLayout ?? readDefaultTaskHome(actor?.member.id);
+  const classificationMode = preferences.data?.data.classificationMode;
   const { tab, layout, planId, requestId, filter } = workbenchView(params, defaultTaskHome);
   const openPersonalAssistant = useOwnAssistantConversation();
   const [creating, setCreating] = useState<"personal" | "research">();
+  const [creatingPersonalWorkspace, setCreatingPersonalWorkspace] = useState(false);
   const [workbenchRevision, setWorkbenchRevision] = useState(0);
   const [teamRootCreation, setTeamRootCreation] = useState<TeamTaskNodeModel["kind"]>();
   const {
@@ -335,7 +338,9 @@ export function DesktopWorkbench() {
     (personalRecord?.personalTodo || !personalRecord && requestedCard?.personalTodo));
   const pendingPersonalRecord = requestedValid && requestedKind === "personal" && !personalRecord && !requestedCard;
   const priorities = usePersonalPriorities(tab === "tasks" && availability.supports(71) &&
-    (layout === "matrix" || openPersonalRecord || selectedTeamTask), allCards.map((card) => `${card.id}:${card.version}:${card.updatedAt}`).sort().join("|"));
+    (layout === "matrix" || openPersonalRecord || selectedTeamTask || availability.supports(78)),
+    `${classificationMode ?? ""}|${allCards.map((card) => `${card.id}:${card.version}:${card.updatedAt}`).sort().join("|")}`,
+    availability.supports(78) ? classificationMode ?? "off" : "automatic");
   useLayoutEffect(() => {
     if (teamTaskOpen) returnToList.current?.focus();
   }, [teamTaskOpen, requestedTask]);
@@ -600,10 +605,12 @@ export function DesktopWorkbench() {
         { key: "direction", label: "新建方向" },
         { key: "project", label: "新建项目" },
       ] : []),
+      ...(tab === "tasks" && availability.supports(78) ? [{key:"personal-workspace",label:"新建个人工作",disabled:!actor}] : []),
       { key: "task-chains", label: tab === "team" ? "团队任务链" : "个人任务链", disabled: !actor || !availability.supports(70) },
     ],
     onClick: ({ key }: { key: string }) => {
       if (key === "personal" || key === "research") startTask(key);
+      else if (key === "personal-workspace") setCreatingPersonalWorkspace(true);
       else if (key === "direction" || key === "project") startTeamNode(key);
       else if (key === "task-chains") setChainBrowser(chainBrowserKey);
     },
@@ -640,21 +647,25 @@ export function DesktopWorkbench() {
           selectedReminder.lastRun?.scheduledAt || selectedReminder.dueAt,
       )}</p>
       <SafeMessageMarkdown text={selectedReminder.body} />
+      {selectedReminder.execution?.expiresAt&&<p className="workspace-muted">
+        {followupAuthorizationNotice(selectedReminder.execution.expiresAt,selectedReminder.timeZone)}
+      </p>}
       <Button onClick={() => setRemindersOpen(true)}>管理任务与提醒</Button>
     </section>
   ) : null;
   const personalRecordDetail = tab === "tasks" && openPersonalRecord && requestedTask && <PersonalTaskRecord
     key={`${generation}:${requestedTask}`} taskId={requestedTask} task={personalRecord?.personalTodo ? personalRecord : undefined}
-    progressAvailable={availability.supports(72)} priorityAvailable={availability.supports(71)}
+    progressAvailable={availability.supports(72)} priorityAvailable={availability.supports(71)} classificationMode={classificationMode} planningAvailable={availability.supports(78)}
     priority={requestedCard && priorities.data?.entries.get(requestedCard.id)}
     expansionOptions={accountPreferences ? {
+      sharedPlanAvailable: availability.supports(78),
       labId: teamCreationAvailable ? actor?.member.labId : undefined,
       members: (members.data?.data ?? []).filter(member => member.id !== actor?.member.id)
         .map(member => ({value: member.id, label: member.displayName})),
       dependencies: [...read.data?.researchRows.values() ?? []].flatMap(({task}) =>
         "projection" in task || task.completionMode === "direct" || task.status === "cancelled" ? [] : [{value: task.id, label: task.title}]),
     } : undefined}
-    onPriorityChanged={priorities.reload} loading={personalRead.loading} error={personalRead.error}
+    onPriorityChanged={priorities.reload} loading={personalRead.loading} error={personalRead.error} startingFirstExecution={creatingPersonalWorkspace}
     onRefresh={async () => {
       personalRead.invalidate();
       await Promise.all([personalRead.refresh(), refreshCards()]);
@@ -666,6 +677,13 @@ export function DesktopWorkbench() {
     { key: "assistant-settings", label: <Link to="/me?view=assistant-settings"><SettingOutlined aria-hidden /> 个人助理设置</Link> }] };
   return (
     <div className={`social-workspace workspace-workbench blue-task-page${matrixHeader ? " personal-matrix-page" : ""}`}>
+      {creatingPersonalWorkspace && actor && <CreatePersonalWorkspace key={generation} selectedTask={requestedTask??undefined}
+        onCreated={task=>{
+          const next=new URLSearchParams(workbenchTaskPath(task.id).split("?")[1]);
+          next.set("layout",layout);
+          setParams(next);
+          void refreshCards();
+        }} onClose={()=>setCreatingPersonalWorkspace(false)} onStarted={refreshCards} />}
       <header className="workspace-heading">
         <h1>任务</h1>
         <div className="workspace-heading-actions">
@@ -800,6 +818,13 @@ export function DesktopWorkbench() {
             planned={new Set(accountPreferences ? preferences.data?.data.plans : readTodayTaskPlans(actor?.member.id, day))}
             defaultLayout={defaultTaskHome}
             accountPreferences={accountPreferences}
+            classificationMode={classificationMode}
+            onClassificationMode={async (mode) => {
+              await researchApi("updateTaskHomePreferences", {body: {action: "classification", day, mode}});
+              if (useResearchStore.getState().generation !== generation) return;
+              preferences.invalidate();
+              await preferences.refreshChecked();
+            }}
             onDefaultLayout={(layout) => updateHomePreference({layout})}
             onPlan={(task, planned) => updateHomePreference({task, planned})}
             deadline={deadline}
