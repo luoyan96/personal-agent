@@ -180,6 +180,40 @@ function wordFigures(value: unknown, sectionCount: number): Figure[] {
   });
 }
 
+function explicitFigureNumber(caption: string) {
+  const text = caption.normalize('NFKC').replace(/^[\[(【]\s*/u, '');
+  const decimal = /^(?:(?:附?图|插图)\s*|fig(?:ure)?(?:\.\s*|\s+))(\d+(?:[.\-‐‑–]\d+)*(?:[a-z](?![a-z]))?)/iu.exec(text)?.[1];
+  if (decimal) return decimal.toLowerCase().replace(/[‐‑–]/gu, '-').replace(/(^|[.\-])0+(?=\d)/gu, '$1');
+  const chinese = /^(?:附?图|插图)\s*([零〇一二两三四五六七八九]?十[一二三四五六七八九]?|[零〇一二两三四五六七八九])(?=$|[\s:、.,，)\]】])/u.exec(text)?.[1];
+  if (!chinese) return;
+  const digit = (value: string) => '零一二三四五六七八九'.indexOf(value === '〇' ? '零' : value === '两' ? '二' : value);
+  const [tens, ones] = chinese.split('十');
+  return String(ones === undefined ? digit(tens) : (tens ? digit(tens) : 1) * 10 + (ones ? digit(ones) : 0));
+}
+
+function wordFigureCaptions(figures: Figure[]) {
+  const numbers = figures.map(figure => explicitFigureNumber(figure.caption));
+  const variants = new Map<string, Map<string, number>>();
+  for (const [index, figure] of figures.entries()) {
+    const number = numbers[index];
+    if (number === undefined) continue;
+    const nodes = JSON.stringify(figure.nodes);
+    const diagrams = variants.get(number) ?? new Map<string, number>();
+    if (!diagrams.has(nodes)) diagrams.set(nodes, diagrams.size + 1);
+    variants.set(number, diagrams);
+  }
+  let next = 1;
+  return figures.map(({ caption, nodes }, index) => {
+    const number = numbers[index];
+    if (number === undefined) {
+      while (variants.has(String(next))) next++;
+      return `图${next++}　${caption}`;
+    }
+    const diagrams = variants.get(number)!;
+    return diagrams.size === 1 ? caption : `${caption}（同号不同示意，第${diagrams.get(JSON.stringify(nodes))}幅）`;
+  });
+}
+
 const wordFigureWidth = 880;
 const wordFigureHeight = (count: number) => 20 + 62 * count + 22 * (count - 1);
 // The renderer reads escaped JSON from an inert DOM element. This fixed code
@@ -363,6 +397,7 @@ async function wordDocument(document: Document, exporters: OfficeExporters) {
   }
   const diagrams = new Map<number, string>();
   if (figures.length) {
+    const captions = wordFigureCaptions(figures);
     const relPart = 'word/_rels/document.xml.rels';
     const typesPart = '[Content_Types].xml';
     const relationships: string = zip.readAsText(relPart), types: string = zip.readAsText(typesPart);
@@ -373,7 +408,7 @@ async function wordDocument(document: Document, exporters: OfficeExporters) {
       const number = index + 1, id = `rIdAssistantFigure${number}`, file = `assistant-figure-${number}.png`;
       zip.addFile(`word/media/${file}`, png);
       imageLinks += `<Relationship Id="${id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/${file}"/>`;
-      const caption = markup(`图${number}　${figure.caption}（工作台生成的结构示意）`);
+      const caption = markup(`${captions[index]}（工作台生成的结构示意）`);
       diagrams.set(figure.sectionIndex, (diagrams.get(figure.sectionIndex) ?? '') + inlineFigure(file, id, number, caption, ratio));
     });
     zip.updateFile(relPart, Buffer.from(relationships.replace('</Relationships>', imageLinks + '</Relationships>')));

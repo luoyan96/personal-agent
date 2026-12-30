@@ -114,6 +114,37 @@ app.whenReady().then(async () => {
   await assert.rejects(renderAssistantWorkbenchOutput('docx', {
     ...maximum, figures: maximum.figures.slice().reverse(),
   }, __dirname), /按正文顺序/);
+  const numbered = await renderAssistantWorkbenchOutput('docx', {
+    title: '原图号核对', sections: maximum.sections,
+    figures: [
+      { caption: '未编号的入口示意', nodes: ['读取', '整理'], sectionIndex: 1 },
+      { caption: '图 １　原始流程', nodes: ['建立记录', '保存'], sectionIndex: 1 },
+      { caption: 'Fig.1 — Same workflow', nodes: ['建立记录', '保存'], sectionIndex: 2 },
+      { caption: '附图1　另一流程', nodes: ['核验数据', '对照'], sectionIndex: 2 },
+      { caption: '图二：义项复核', nodes: ['读取', '核对'], sectionIndex: 3 },
+      { caption: '图2　重复引用', nodes: ['读取', '核对'], sectionIndex: 3 },
+      { caption: '未编号的尾部示意', nodes: ['汇总', '确认'], sectionIndex: 3 },
+    ],
+  }, __dirname);
+  const numberedZip = new AdmZip(numbered);
+  const numberedXML = numberedZip.readAsText('word/document.xml');
+  const numberedCaptions = [
+    '图3　未编号的入口示意',
+    '图 １　原始流程（同号不同示意，第1幅）',
+    'Fig.1 — Same workflow（同号不同示意，第1幅）',
+    '附图1　另一流程（同号不同示意，第2幅）',
+    '图二：义项复核',
+    '图2　重复引用',
+    '图4　未编号的尾部示意',
+  ];
+  let priorCaption = -1;
+  for (const [index, caption] of numberedCaptions.entries()) {
+    const drawing = numberedXML.indexOf('r:embed="rIdAssistantFigure' + (index + 1) + '"');
+    const position = numberedXML.indexOf(caption + '（工作台生成的结构示意）', drawing);
+    assert.ok(drawing > priorCaption && position > drawing, caption);
+    priorCaption = position;
+  }
+  assert.doesNotMatch(numberedXML, /图[1-7]　(?:图|附图|Fig)/);
   for (const figure of [
     { caption: 'file:///outside', nodes: ['a', 'b'] },
     { caption: '图示', nodes: ['a', 'b'], sectionIndex: 3 },
