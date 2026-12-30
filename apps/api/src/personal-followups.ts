@@ -61,6 +61,10 @@ function scheduleConversation(s:ChatService,value:FollowupInput,conversationId?:
 }
 function validateTime(value:FollowupInput,now:number){
  if(Date.parse(value.dueAt)<=now||Date.parse(value.dueAt)>now+3*366*86400000)fail('VALIDATION_ERROR')
+ if(value.execution?.expiresAt){
+  if(Date.parse(value.execution.expiresAt)<=Date.parse(value.dueAt))fail('VALIDATION_ERROR')
+  value.execution.expiresAt=new Date(value.execution.expiresAt).toISOString()
+ }
  if(value.recurrence?.frequency==='weekly'){
   const day=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].indexOf(new Intl.DateTimeFormat('en',{timeZone:value.timeZone,weekday:'short'}).format(Date.parse(value.dueAt)))||7
   if(!value.recurrence.weekdays.includes(day))fail('VALIDATION_ERROR')
@@ -82,30 +86,47 @@ function fenceExecutions(s:ChatService,id:string){
  }
 }
 export function handleFollowup(s:ChatService,name:string,req:ChatRequest):unknown{
- if(name==='personalFollowups'){const ids=s.db.prepare("SELECT id FROM personal_followups WHERE member_id=? AND (?='all' OR status=?) ORDER BY next_at,id").all(s.c.actor.id,req.query.status??'all',req.query.status??'all').map(row=>String(row.id));return s.page(name,req.query,ids,id=>{const value=followup(s,id);if(req.query.status!=='all'&&value.status!==req.query.status)fail('NOT_FOUND');return value})}
+ const expose=(value:PersonalFollowup)=>{
+  if(s.c.taskExecutionV1||!value.execution?.expiresAt)return value
+  const {expiresAt:_,...execution}=value.execution
+  return {...value,execution}
+ }
+ if(name==='personalFollowups'){const ids=s.db.prepare("SELECT id FROM personal_followups WHERE member_id=? AND (?='all' OR status=?) ORDER BY next_at,id").all(s.c.actor.id,req.query.status??'all',req.query.status??'all').map(row=>String(row.id));return s.page(name,req.query,ids,id=>{const value=followup(s,id);if(req.query.status!=='all'&&value.status!==req.query.status)fail('NOT_FOUND');return expose(value)})}
  if(name==='personalFollowupRuns'){
   followup(s,req.params.id!);const ids=s.db.prepare('SELECT id FROM personal_followup_runs WHERE followup_id=? ORDER BY scheduled_at DESC,id DESC').all(req.params.id!).map(row=>String(row.id))
   return s.page(name,{...req.query,search:req.params.id},ids,id=>projectRun(s,s.db.prepare('SELECT * FROM personal_followup_runs WHERE id=? AND followup_id=?').get(id,req.params.id!)!))
  }
- if(name==='personalFollowup')return {data:followup(s,req.params.id!)}
- if(name==='createPersonalFollowup')return {data:createFollowup(s,req.body)}
+ if(name==='personalFollowup')return {data:expose(followup(s,req.params.id!))}
+ if(name==='createPersonalFollowup')return {data:expose(createFollowup(s,req.body))}
  if(name==='updatePersonalFollowup'){
   const old=followup(s,req.params.id!),b=req.body as {expectedVersion:number};s.c.checkVersion(old.version,b.expectedVersion);if(!old.allowedActions.includes('edit'))fail('INVALID_STATE')
-  const {expectedVersion:_,...raw}=req.body as Record<string,unknown>,body=PersonalFollowupInput.parse(raw);validateTime(body,Date.now());checkTask(s,body)
+  const {expectedVersion:_,...raw}=req.body as Record<string,unknown>,body=PersonalFollowupInput.parse(raw)
+  if(!s.c.taskExecutionV1&&old.execution?.expiresAt&&body.execution)body.execution.expiresAt=old.execution.expiresAt
+  validateTime(body,Date.now());checkTask(s,body)
   body.dueAt=new Date(body.dueAt).toISOString()
   const group=scheduleConversation(s,body),next=outsideQuiet(Date.parse(body.dueAt),body.timeZone,body.quietHours),at=new Date().toISOString(),value={...old,...body,version:old.version+1,updatedAt:at,nextDeliveryAt:next,allowedActions:[]}
   fenceExecutions(s,old.id)
-  s.db.prepare('UPDATE personal_followups SET conversation_id=?,due_at=?,next_at=?,fired_message_id=NULL,version=version+1,document=?,updated_at=? WHERE id=?').run(group.id,body.dueAt,next,JSON.stringify(value),at,old.id);return {data:followup(s,old.id)}
+  s.db.prepare('UPDATE personal_followups SET conversation_id=?,due_at=?,next_at=?,fired_message_id=NULL,version=version+1,document=?,updated_at=? WHERE id=?').run(group.id,body.dueAt,next,JSON.stringify(value),at,old.id);return {data:expose(followup(s,old.id))}
  }
  if(name==='changePersonalFollowup'){
-  const old=followup(s,req.params.id!),b=req.body as {expectedVersion:number;action:'pause'|'resume'|'complete'|'cancel'};s.c.checkVersion(old.version,b.expectedVersion);if(!old.allowedActions.includes(b.action))fail('INVALID_STATE')
+  const old=followup(s,req.params.id!),b=req.body as import('@research-agent-platform/contracts').RequestFor<'changePersonalFollowup'>['body']
+  s.c.checkVersion(old.version,b.expectedVersion)
+  if(b.action==='renew'){
+   if(!s.c.taskExecutionV1||!old.execution?.expiresAt||!['active','paused'].includes(old.status))fail('INVALID_STATE')
+   const deadline=Date.parse(b.expiresAt)
+   if(deadline<=Math.max(s.clock(),Date.parse(old.execution.expiresAt),Date.parse(old.dueAt)))fail('VALIDATION_ERROR')
+   s.db.prepare("UPDATE personal_followups SET document=json_set(document,'$.execution.expiresAt',?),version=version+1,updated_at=? WHERE id=?")
+    .run(new Date(deadline).toISOString(),new Date(s.clock()).toISOString(),old.id)
+   return {data:followup(s,old.id)}
+  }
+  if(!old.allowedActions.includes(b.action))fail('INVALID_STATE')
   const status={pause:'paused',resume:'active',complete:'completed',cancel:'cancelled'}[b.action]
   const due=b.action==='resume'&&old.recurrence?new Date(nextRecurring(Date.parse(old.dueAt),old.timeZone,old.recurrence,Date.now())).toISOString():old.dueAt
   const next=b.action==='resume'?outsideQuiet(Math.max(Date.now(),Date.parse(due)),old.timeZone,old.quietHours):old.nextDeliveryAt
   if(b.action!=='resume')fenceExecutions(s,old.id)
   s.db.prepare('UPDATE personal_followups SET status=?,due_at=?,next_at=?,version=version+1,updated_at=? WHERE id=?').run(status,due,next,new Date().toISOString(),old.id)
   if(old.messageId&&['complete','cancel'].includes(b.action))s.db.prepare("UPDATE im_message_outbox SET status='denied' WHERE message_id=? AND status='pending'").run(old.messageId)
-  return {data:followup(s,old.id)}
+  return {data:expose(followup(s,old.id))}
  }
  return undefined
 }
@@ -141,12 +162,16 @@ export class PersonalFollowupWorker {
    // Writes stay outside the authority catch, so a failed canonical write rolls
    // back settlement and can be retried without repeating the model call.
    if(authorized){const {s,turn,value}=authorized
-    if(turn.status!=='succeeded'&&turn.status!=='cancelled')notification=s.message(turn.conversationId,{senderContactId:turn.agentContactId,origin:'service',text:`定时任务“${value.title}”${turn.status==='waiting_input'?'需要补充信息':'未完成'}：${turn.failure??'请查看本次回复'}。可在定时任务中查看记录。`,mentions:[],resources:[],actionIds:[],turnId:null}).id
+    const expired=Boolean(value.execution?.expiresAt&&Date.parse(value.execution.expiresAt)<=now)
+    if(!expired&&turn.status!=='succeeded'&&turn.status!=='cancelled')notification=s.message(turn.conversationId,{senderContactId:turn.agentContactId,origin:'service',text:`定时任务“${value.title}”${turn.status==='waiting_input'?'需要补充信息':'未完成'}：${turn.failure??'请查看本次回复'}。可在定时任务中查看记录。`,mentions:[],resources:[],actionIds:[],turnId:null}).id
     if(!value.recurrence)this.db.prepare("UPDATE personal_followups SET status='completed',version=version+1,updated_at=? WHERE id=? AND status='active'").run(at,settled.followup_id!)
    }
    this.db.prepare('UPDATE personal_followup_runs SET finished_at=?,notification_id=? WHERE id=?').run(at,notification,settled.id!);return true
   }
-  const row=this.db.prepare("SELECT * FROM personal_followups WHERE status='active' AND fired_message_id IS NULL AND next_at<=? ORDER BY next_at,id LIMIT 1").get(at);if(!row)return false
+  const row=this.db.prepare(`SELECT * FROM personal_followups
+   WHERE status='active' AND fired_message_id IS NULL AND next_at<=?
+     AND (json_extract(document,'$.execution.expiresAt') IS NULL OR json_extract(document,'$.execution.expiresAt')>?)
+   ORDER BY next_at,id LIMIT 1`).get(at,at);if(!row)return false
   let s:ChatService
   try{s=new ChatService(serviceFor(this.db,String(row.member_id),this.config).c,this.config)}catch{this.db.prepare("UPDATE personal_followups SET status='cancelled',version=version+1,updated_at=? WHERE id=?").run(at,row.id!);return true}
   const raw=PersonalFollowup.parse(JSON.parse(String(row.document))),value=followup(s,String(row.id),now)

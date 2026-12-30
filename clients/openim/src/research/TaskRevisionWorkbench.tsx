@@ -29,6 +29,7 @@ import { deliveryFilename } from "./task-delivery-command";
 import { workbenchOutputs } from "./local-dsh-context";
 import { taskStatusFailure } from "./task-status-read";
 import SafeMessageMarkdown from "./SafeMessageMarkdown";
+import { TaskWorkingFilesSync } from "./TaskWorkingFilesSync";
 import "./task-revision-workbench.scss";
 
 export type WorkbenchRevision = {
@@ -285,6 +286,11 @@ export function TaskRevisionWorkbench({
     if (alive.current) {
       setLoaded({ ...result, name: active });
       setDraft(result.text);
+      if(result.syncPending)setMessage("已保存在本机，重新连接后可同步这个工作版本。");
+      if(result.syncConflict){
+        setMessage("检测到并发修改，本次编辑已保留为冲突副本。请核对工作文件列表。");
+        await refresh();
+      }
     }
     return result;
   };
@@ -332,7 +338,7 @@ export function TaskRevisionWorkbench({
   const submit = (retry = false) =>
     void run(async () => {
       if (retry ? !pending : !canSend) return;
-      await save();
+      if((await save())?.syncConflict)return;
       leavingForDelivery.current = true;
       try {
         await onDelivery(retry ? undefined : active);
@@ -454,6 +460,8 @@ export function TaskRevisionWorkbench({
         </div>
       </aside>
       <div className="task-revision-main">
+        {bridge.taskSyncWorkingFiles&&<TaskWorkingFilesSync bridge={bridge} target={target} workspace={workspace}
+          canShare={canEdit} disabled={dirty||busy} refresh={async()=>{await refresh();setReload(value=>value+1);}} />}
         <header className="task-revision-top">
           <nav aria-label="已打开文件" className="task-revision-tabs">
             {tabs.map((name) => (

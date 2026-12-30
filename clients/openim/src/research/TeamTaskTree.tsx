@@ -459,7 +459,10 @@ export function TeamTaskTree({
     const task = node.kind === "task";
     const Icon = kindIcons[node.kind];
     const open = !closed.has(node.id);
-    const meta = task ? taskDetails(node.taskId ? byTaskId.get(node.taskId) : undefined, node.draft) : undefined;
+    const row=node.taskId?byTaskId.get(node.taskId):undefined;
+    const meta = task ? taskDetails(row, node.draft) : undefined;
+    const parentTask = row && isFullTask(row.task) && row.task.parentTaskId
+      ? byTaskId.get(row.task.parentTaskId)?.task : undefined;
     const links = node.taskId ? dependencies.byTask.get(node.taskId) : undefined;
     return (
       <Fragment key={node.id}>
@@ -474,23 +477,25 @@ export function TeamTaskTree({
               )}
               <Icon aria-hidden />
               <button type="button" className="team-project-title" onClick={() => openNode(node)}>{node.title}</button>
+              {parentTask && <Button type="link" onClick={()=>openTask(parentTask.id)}>父任务 · {parentTask.title}</Button>}
               {!task && <span className="team-project-kind">{teamNodeLabel[node.kind]}</span>}
             </div>
           </th>
           <td>{meta?.owner}{Boolean(meta?.collaborators?.length) && <div className="team-project-waiting">协作 {meta?.collaborators?.join("、")}</div>}</td>
           <td>{meta?.deadline}</td>
           <td>{meta?.deliverable}</td>
-          <td>{meta?.status}{meta?.waiting && <div className="team-project-waiting">{meta.waiting}</div>}</td>
+          <td>{meta?.status}{row?.parentGoalReady ? <div className="team-project-waiting">待核对整体目标</div> :
+            meta?.waiting && <div className="team-project-waiting">{meta.waiting}</div>}</td>
           <td>{links && (
             <details className="team-project-relations">
               <summary>上游 {links.upstream.length} · 下游 {links.downstream.length}</summary>
               {links.upstream.map(({ from, condition }) => (
                 <div key={`up:${from.id}:${condition.kind}`}>上游 <button type="button" className="team-project-title"
-                  onClick={() => openTask(from.id)}>{from.title}</button>{projectDeliverable(byTaskId.get(from.id)) && ` · ${projectDeliverable(byTaskId.get(from.id))}`}</div>
+                  onClick={() => openTask(from.id)}>{from.title}</button>{projectDeliverable(byTaskId.get(from.id)) && ` · ${projectDeliverable(byTaskId.get(from.id))}`} · {projectDependencyLabel(condition)}</div>
               ))}
               {links.downstream.map(({ to, condition }) => (
                 <div key={`down:${to.id}:${condition.kind}`}>下游 <button type="button" className="team-project-title"
-                  onClick={() => openTask(to.id)}>{to.title}</button>{projectDeliverable(byTaskId.get(to.id)) && ` · ${projectDeliverable(byTaskId.get(to.id))}`}</div>
+                  onClick={() => openTask(to.id)}>{to.title}</button>{projectDeliverable(byTaskId.get(to.id)) && ` · ${projectDeliverable(byTaskId.get(to.id))}`} · {projectDependencyLabel(condition)}</div>
               ))}
             </details>
           )}</td>

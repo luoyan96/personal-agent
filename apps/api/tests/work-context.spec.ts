@@ -1,3 +1,4 @@
+import { legacyColumns } from './helpers/legacy-assignment-columns.js'
 import { rewindCompanionMigrations } from './helpers/legacy-companion-migrations.js'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
@@ -81,10 +82,12 @@ it('upgrades populated schema028 twice while preserving all pre-existing task ro
  const s=await setup();
  s.db.exec(rewindCompanionMigrations+'DROP TABLE IF EXISTS agent_consultations; DELETE FROM schema_migrations WHERE version=43; DROP TABLE IF EXISTS assistant_greetings; DELETE FROM schema_migrations WHERE version=42; DROP TABLE IF EXISTS assistant_topic_curator_jobs; DROP TABLE IF EXISTS assistant_topic_revisions; DROP TABLE IF EXISTS assistant_topics; DELETE FROM schema_migrations WHERE version=41; DROP TABLE IF EXISTS assistant_project_events; DROP TABLE IF EXISTS assistant_project_commitments; DROP TABLE IF EXISTS assistant_projects; DELETE FROM schema_migrations WHERE version=40; DROP VIEW IF EXISTS assistant_memory_index; DROP TABLE IF EXISTS assistant_memory_compression_jobs; DROP TABLE IF EXISTS assistant_memory_revisions; DROP TABLE IF EXISTS assistant_memories; DELETE FROM schema_migrations WHERE version>=37; DROP TABLE IF EXISTS assistant_feedback; DROP TABLE IF EXISTS group_dialogue_preferences; DELETE FROM schema_migrations WHERE version=36; DROP TABLE IF EXISTS group_notices; DROP TABLE IF EXISTS group_governance_events; DROP TABLE IF EXISTS group_retired_agents; DELETE FROM schema_migrations WHERE version=35; DROP TABLE IF EXISTS personal_work_rule_revisions; DROP TABLE IF EXISTS personal_work_rules; DELETE FROM schema_migrations WHERE version=34; DROP TABLE IF EXISTS team_library_repositories; DELETE FROM schema_migrations WHERE version=33; DROP TABLE IF EXISTS library_index_entries; DELETE FROM schema_migrations WHERE version=32; DROP TABLE task_handoffs; DELETE FROM schema_migrations WHERE version=31; DROP TABLE team_work; DROP TABLE work_executions; DROP TABLE work_devices; DELETE FROM schema_migrations WHERE version=30; DROP TABLE work_context_revisions; DROP TABLE work_context_records; DELETE FROM schema_migrations WHERE version=29');
  const tables=s.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name!='schema_migrations' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(r=>String(r.name));
- const snapshot=()=>Object.fromEntries(tables.map(name=>[name,s.db.prepare(`SELECT * FROM ${name} ORDER BY rowid`).all()]));
+ const snapshot=()=>Object.fromEntries(tables.map(name=>[name,s.db.prepare(`SELECT ${legacyColumns(name)} FROM ${name} ORDER BY rowid`).all()]));
  const before=snapshot(),history=s.db.prepare('SELECT * FROM schema_migrations ORDER BY version').all();
  migrate(s.db);migrate(s.db);
- expect(snapshot()).toEqual(before);expect(s.db.prepare('SELECT * FROM schema_migrations WHERE version<=28 ORDER BY version').all()).toEqual(history);
+ expect(snapshot()).toEqual(before);
+ expect(s.db.prepare("SELECT count(*) n FROM assignments WHERE role IS NOT 'lead'").get()!.n).toBe(0);
+ expect(s.db.prepare('SELECT * FROM schema_migrations WHERE version<=28 ORDER BY version').all()).toEqual(history);
  expect(s.db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);expect(s.db.prepare('SELECT count(*) n FROM work_context_records').get()!.n).toBe(0);
 });
 

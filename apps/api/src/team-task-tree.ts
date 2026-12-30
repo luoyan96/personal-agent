@@ -218,6 +218,7 @@ export class TeamTaskTree {
       const draft = this.draft(row)
       if (body.draft && !draft) fail('VALIDATION_ERROR')
       if (body.draft?.memberId && !hasLabMembership(this.db, body.draft.memberId, labId)) fail('NOT_FOUND')
+      if (body.draft?.reviewerId && !hasLabMembership(this.db, body.draft.reviewerId, labId)) fail('NOT_FOUND')
       if (body.parentId && this.db.prepare(`
         WITH RECURSIVE ancestors(id, parent_id) AS (
           SELECT id, parent_id FROM team_task_nodes WHERE lab_id=? AND id=?
@@ -254,6 +255,7 @@ export class TeamTaskTree {
           id: nodeId, title, goal, allocation, schedule: taskSchedule(draft.deadline),
           deliverable: draft.deliverable ?? goal, acceptanceCriteria: draft.acceptanceCriteria ?? goal,
           completionMode: draft.completionMode,
+          ...(draft.completionMode !== 'direct' && draft.reviewerId ? {reviewerId:draft.reviewerId} : {}),
           dependencies: [], inputArtifactIds: [], budget: null,
         }],
       })

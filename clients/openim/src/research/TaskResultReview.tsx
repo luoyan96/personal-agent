@@ -1,7 +1,8 @@
-import { Button, Checkbox, Input, Modal } from "antd";
+import { Alert, Button, Input, Modal } from "antd";
 import { useRef, useState } from "react";
 import { researchApi } from "./api";
 import { usePersonalOperation } from "./usePersonalOperation";
+import { supportsTeamCoordination } from "./service-version";
 import type { TaskTarget } from "../../../../integrations/deepseek-harness/desktop/task-workspace";
 
 /** Keep the exact result and task versions beside the result being reviewed. */
@@ -13,6 +14,7 @@ export function TaskResultReview({
   onChanged,
   supportsComment = true,
   criteria,
+  reviewSessionId,
 }: {
   target: TaskTarget;
   taskVersion: number;
@@ -21,10 +23,10 @@ export function TaskResultReview({
   onChanged: () => Promise<void>;
   supportsComment?: boolean;
   criteria?: string;
+  reviewSessionId?: string;
 }) {
   const [decision, setDecision] = useState<"accept" | "request_changes">();
   const [comment, setComment] = useState("");
-  const [checkedCriteria, setCheckedCriteria] = useState<string[]>([]);
   const [busy, setBusy] = useState(false),
     [error, setError] = useState("");
   const flight = useRef(false);
@@ -34,9 +36,9 @@ export function TaskResultReview({
       messageId || delivery?.id
     }:${taskVersion}`,
   );
-  const requiresComment = target.kind === "research";
-  const criterionItems = criteria?.split(/\r?\n|(?<=[。；;])/).map(item => item.trim()).filter(Boolean) || [];
-  const criteriaComplete = criterionItems.every((item) => checkedCriteria.includes(item));
+  const teamReview = target.kind === "research" && delivery;
+  const stagedReview = Boolean(teamReview && supportsTeamCoordination());
+  const requiresComment = Boolean(teamReview && !stagedReview);
   const accept = decision === "accept";
   const actionLabel = accept ? "确认验收" : "退回修改";
   const openReview = (next: NonNullable<typeof decision>) => {
@@ -45,7 +47,7 @@ export function TaskResultReview({
   };
   const review = async () => {
     if (!decision || flight.current || (requiresComment && !comment.trim()) ||
-      (decision === "accept" && criteria !== undefined && !criteriaComplete)) return;
+      (stagedReview && !reviewSessionId)) return;
     const { isCurrent } = operation.capture();
     if (!isCurrent()) return;
     flight.current = true;
@@ -69,6 +71,7 @@ export function TaskResultReview({
             expectedVersion: delivery.version,
             expectedTaskVersion: taskVersion,
             revision: delivery.revision,
+            ...(reviewSessionId ? { reviewSessionId } : {}),
             decision: accept ? "accepted" : "changes_requested",
             comment: comment.trim(),
           },
@@ -86,28 +89,52 @@ export function TaskResultReview({
       if (isCurrent()) setBusy(false);
     }
   };
-  if (criteria !== undefined && delivery) return (
+  const begin = async () => {
+    if (!teamReview || flight.current) return;
+    const { isCurrent } = operation.capture();
+    flight.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      await researchApi("beginTeamReview", {
+        params: { id: teamReview.id },
+        body: { expectedVersion: teamReview.version, expectedTaskVersion: taskVersion, revision: teamReview.revision },
+      });
+      if (isCurrent()) await onChanged();
+    } catch (failure) {
+      if (isCurrent()) setError(failure instanceof Error ? failure.message : "无法开始审阅，请刷新后核对当前版本。");
+    } finally {
+      flight.current = false;
+      if (isCurrent()) setBusy(false);
+    }
+  };
+  if (teamReview) return (
     <section className="team-task-review-decision" aria-label="验收决定">
       <h3 className="team-task-module-title">验收决定</h3>
-      <div className="team-task-criteria" aria-label="逐项核对验收标准">
+      {criteria && <div className="team-task-criteria" aria-label="验收标准">
         <strong>验收标准</strong>
-        {criterionItems.length ? criterionItems.map((item, index) => <Checkbox key={`${index}:${item}`} disabled={busy}
-            checked={checkedCriteria.includes(item)} onChange={(event) => setCheckedCriteria(previous => event.target.checked ? [...previous, item] : previous.filter(value => value !== item))}>{item}</Checkbox>) : <p>未记录具体标准。</p>}
-      </div>
-      <label className="task-review-comment">审阅意见（必填）
+        <p className="whitespace-pre-wrap">{criteria}</p>
+      </div>}
+      {stagedReview && !reviewSessionId ? <>
+        <Button type="primary" loading={busy} onClick={() => void begin()}>开始审阅 v{teamReview.revision}</Button>
+        {error && <Alert type="error" message={error} action={<Button onClick={() => void onChanged()}>读取当前版本</Button>} />}
+      </> : <>
+      {stagedReview && <p>正在审阅 v{teamReview.revision}</p>}
+      <label className="task-review-comment">审阅意见{requiresComment ? "（必填）" : "（选填）"}
         <Input.TextArea value={comment} rows={3} maxLength={8000} disabled={busy} onChange={(event) => setComment(event.target.value)} placeholder="请记录核对结果或需要修改的内容" />
       </label>
       <div className="team-task-review-actions">
-        <Button disabled={busy || !comment.trim()} onClick={() => openReview("request_changes")}>退回修改</Button>
-        <Button type="primary" disabled={busy || !comment.trim() || !criteriaComplete} onClick={() => openReview("accept")}>通过 v{delivery.revision}</Button>
+        <Button disabled={busy || (requiresComment && !comment.trim())} onClick={() => openReview("request_changes")}>退回修改</Button>
+        <Button type="primary" disabled={busy || (requiresComment && !comment.trim())} onClick={() => openReview("accept")}>通过 v{teamReview.revision}</Button>
       </div>
-      <Modal title={accept ? `验收 v${delivery.revision}` : `退回 v${delivery.revision}`}
+      <Modal title={accept ? `验收 v${teamReview.revision}` : `退回 v${teamReview.revision}`}
         open={Boolean(decision)} okText={actionLabel} cancelText="取消" onOk={review}
         onCancel={() => { if (!flight.current) setDecision(undefined); }} confirmLoading={busy} closable={!busy}
-        keyboard={!busy} maskClosable={false} okButtonProps={{ disabled: !comment.trim() || (accept && !criteriaComplete) }} cancelButtonProps={{ disabled: busy }}>
-        <p>{comment}</p>
+        keyboard={!busy} maskClosable={false} okButtonProps={{ disabled: requiresComment && !comment.trim() }} cancelButtonProps={{ disabled: busy }}>
+        {comment && <p>{comment}</p>}
         {error && <p className="task-review-error" role="alert">{error}</p>}
       </Modal>
+      </>}
     </section>
   );
   return (

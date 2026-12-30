@@ -71,6 +71,7 @@ test("rules are summarised instead of asking for more input", async () => {
 
 async function loadTaskWorkDependencies(ts, vm, dependencies) {
   dependencies["./SafeMessageMarkdown"] = { default: "Markdown" };
+  dependencies["./useWorkspaceAvailability"] = { useWorkspaceAvailability: () => ({supports: () => true}) };
   dependencies["./TaskDeliveryDownload"] = { TaskDeliveryDownload: "TaskDeliveryDownload" };
   dependencies["@ant-design/icons"] = new Proxy({}, { get: (_, key) => String(key) });
   dependencies["./workbench-links"] = { nativeWorkbenchTaskPath: (id, kind) => `/dsh?task=${id}&taskKind=${kind}` };

@@ -17,6 +17,26 @@ export function taskWorkflowProjection(name: string, value: unknown, modern: boo
   return result;
 }
 
+export function teamCoordinationProjection(value: unknown, modern: boolean): unknown {
+  if (modern) return value
+  const result: unknown=JSON.parse(JSON.stringify(value))
+  const legacyEvents: Record<string,string>={review_started:'execution_updated',dependency_version_selected:'impacts_acknowledged',parent_changed:'execution_updated'}
+  const visit=(item: unknown) => {
+    if (!item || typeof item!=='object') return
+    const record=item as Record<string,unknown>
+    if (typeof record.taskId==='string' && 'requiredRevision' in record) delete record.phase
+    if (typeof record.taskId==='string' && 'commitment' in record) delete record.role
+    if ('allocation' in record || ('memberId' in record && 'deadline' in record && 'deliverable' in record)) delete record.reviewerId
+    if (typeof record.taskId==='string' && typeof record.resourceVersion==='number' && typeof record.kind==='string')
+      record.kind=legacyEvents[record.kind]??record.kind
+    if (record.comment==='' && (record.decision==='accepted'||record.decision==='changes_requested') && 'reviewerId' in record)
+      record.comment=' '
+    for (const value of Object.values(record)) visit(value)
+  }
+  visit(result)
+  return result
+}
+
 const taskHomeRoutes = new Set([
   'workbench', 'personalWorkTask', 'createPersonalWorkTask', 'activatePersonalWorkTask', 'decidePersonalWorkTask',
   'invitePersonalWorkContact', 'runPersonalWorkTask', 'submitPersonalWorkResult', 'reviewPersonalWorkResult',

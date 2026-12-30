@@ -1,5 +1,6 @@
 import { PERSONAL_ASSISTANT_PROMPTS } from './generated/personal-assistant-prompts.js'
 import { randomUUID } from 'node:crypto'
+import {assistantExecutionAwaitingApproval} from './assistant-workbench-authority.js'
 import type { AgentTurn, ChatMessage, WorkbenchJob } from '@research-agent-platform/contracts'
 import { z } from 'zod'
 import { workbenchHtmlEditMaxBytes } from '@research-agent-platform/contracts'
@@ -255,7 +256,7 @@ export function assistantFileDelegationChat(s: ChatService, message: ChatMessage
     { turnId: intake.id, conversationId: message.conversationId, messageId: requestMessage.id }, setup)
   const label = outputFilename ? `「${outputFilename}」` : format === 'docx' ? 'Word 文件' : format === 'pptx' ? 'PPT 文件'
     : format === 'xlsx' ? 'Excel 文件' : `${format.toUpperCase()} 文件`
-  const response = planningModelRuntime(s.db, s.c.actor, s.config).enabled
+  const response = assistantExecutionAwaitingApproval(s,task.id) ? `这份${label}的委托已保存。请在对应任务预览并确认执行。` : planningModelRuntime(s.db, s.c.actor, s.config).enabled
     ? `这份${label}已排队，做好后发在这里。`
     : `这份${label}的要求已记下。请先在「我的 → 模型设置」启用默认模型。`
   return { taskId: task.id, turn: intake, response }

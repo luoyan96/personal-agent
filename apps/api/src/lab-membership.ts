@@ -50,8 +50,10 @@ function remove(db:DatabaseSync,actor:Actor,memberId:string,labId:string){
  const collaboration=new Collaboration(db,{...actor,teamLabId:labId})
  for(const row of db.prepare("SELECT document FROM tasks WHERE lab_id=? AND status NOT IN ('completed','cancelled') AND (lead_id=? OR EXISTS(SELECT 1 FROM assignments a WHERE a.task_id=tasks.id AND a.member_id=? AND a.status IN ('pending','accepted')))").all(labId,memberId,memberId)){
   const task=Task.parse(JSON.parse(String(row.document)))
+  const before=task.status
   collaboration.coordination.endMember(task,memberId,'cancelled')
-  collaboration.coordination.touch(task,'access_revoked','Member left the research group; assignment ended.')
+  const event=collaboration.coordination.touch(task,'access_revoked','Member left the research group; assignment ended.')
+  collaboration.recordTaskChain(task,{action:'access_revoked',fromStatus:before,sourceKind:'task_event',sourceId:event,sourceVersion:task.version,detail:'课题组成员退出，任务授权已结束'})
   collaboration.coordination.impact(task,'access_revoked')
  }
  db.prepare("INSERT INTO lab_memberships VALUES (?,?,'removed',?,2) ON CONFLICT(lab_id,member_id) DO UPDATE SET status='removed',version=version+1").run(labId,memberId,now())

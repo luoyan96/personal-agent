@@ -1591,7 +1591,7 @@ it('migration017→020 changes no old table row and is repeatable',async()=>{
  s.db.exec(rewindCompanionMigrations+'DROP TABLE IF EXISTS agent_consultations; DELETE FROM schema_migrations WHERE version=43; DROP TABLE IF EXISTS assistant_greetings; DELETE FROM schema_migrations WHERE version=42; DROP TABLE IF EXISTS assistant_topic_curator_jobs; DROP TABLE IF EXISTS assistant_topic_revisions; DROP TABLE IF EXISTS assistant_topics; DELETE FROM schema_migrations WHERE version=41; DROP TABLE IF EXISTS assistant_project_events; DROP TABLE IF EXISTS assistant_project_commitments; DROP TABLE IF EXISTS assistant_projects; DROP VIEW IF EXISTS assistant_memory_index; DROP TABLE IF EXISTS assistant_memory_compression_jobs; DROP TABLE IF EXISTS assistant_memory_revisions; DROP TABLE IF EXISTS assistant_memories; DELETE FROM schema_migrations WHERE version>=37; DROP TABLE IF EXISTS assistant_feedback; DROP TABLE IF EXISTS group_dialogue_preferences; DELETE FROM schema_migrations WHERE version=36; DROP TABLE IF EXISTS group_notices; DROP TABLE IF EXISTS group_governance_events; DROP TABLE IF EXISTS group_retired_agents; DELETE FROM schema_migrations WHERE version=35; DROP TABLE IF EXISTS personal_work_rule_revisions; DROP TABLE IF EXISTS personal_work_rules; DELETE FROM schema_migrations WHERE version=34; DROP TABLE IF EXISTS team_library_repositories; DELETE FROM schema_migrations WHERE version=33; DROP TABLE IF EXISTS library_index_entries; DELETE FROM schema_migrations WHERE version=32; DROP TABLE task_handoffs; DELETE FROM schema_migrations WHERE version=31; DROP TABLE team_work; DROP TABLE work_executions; DROP TABLE work_devices; DELETE FROM schema_migrations WHERE version=30; DROP TABLE work_context_revisions; DROP TABLE work_context_records; DELETE FROM schema_migrations WHERE version=29; DROP TABLE chat_message_retractions; DROP TABLE chat_message_relations; DELETE FROM schema_migrations WHERE version=28; DROP TABLE deleted_personal_agents; DROP TABLE peer_library_signals; DROP TABLE peer_library_requests; DROP TABLE peer_library_devices; DROP TABLE chat_turn_lab_contexts; DROP TABLE research_collection_labs; DROP TABLE lab_member_invitations; DROP TABLE member_lab_contexts; DROP VIEW effective_lab_memberships; DROP TABLE lab_memberships; DROP TABLE feishu_library_sources; DROP TABLE feishu_previews; DROP TABLE feishu_connections; DROP TABLE feishu_oauth_states; DROP TABLE research_agent_bindings; DROP TABLE research_file_pages; DROP TABLE research_file_versions; DROP TABLE research_files; DROP TABLE research_collections; DROP TABLE installed_skill_uses; DROP TABLE installed_skill_versions; DROP TABLE installed_skills; DROP TABLE social_groups; DROP TABLE personal_work_participants; DROP TABLE personal_work_tasks; DROP TABLE capability_publications; DROP TABLE personal_followup_runs; DROP TABLE personal_followups; DROP TABLE personal_memory_revisions; DROP TABLE personal_memories; DROP TABLE personal_memory_settings; DELETE FROM schema_migrations WHERE version>=18')
  const tables=s.db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(r=>String(r.name))
  const digest=()=>Object.fromEntries(tables.filter(t=>t!=='schema_migrations').map(t=>[t,createHash('sha256').update(JSON.stringify(s.db.prepare(`SELECT * FROM ${t} ORDER BY rowid`).all())).digest('hex')]))
- const before=digest();migrate(s.db);migrate(s.db);expect(digest()).toEqual(before);expect(s.db.prepare('SELECT max(version) v FROM schema_migrations').get()!.v).toBe(62);expect(s.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+ const before=digest();migrate(s.db);migrate(s.db);expect(digest()).toEqual(before);expect(s.db.prepare('SELECT max(version) v FROM schema_migrations').get()!.v).toBe(66);expect(s.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
 })
 
 describe('recurring reminders and persistent local Agent jobs; synthetic model callbacks',{timeout:30000},()=>{
@@ -1667,6 +1667,35 @@ describe('recurring reminders and persistent local Agent jobs; synthetic model c
   expect(record).toMatchObject({status:'completed',lastRun:{status:'succeeded',outputMessageId:expect.any(String)}})
   expect(s.db.prepare('SELECT status FROM im_message_outbox WHERE message_id=?').get(record.lastRun.outputMessageId)?.status).toBe('pending')
   expect((await s.call('chatMessages',null,{id:own.conversation.id})).value.data.at(-1).text).toBe('合成模型生成的三条待办')
+ })
+ it('holds expired scheduled authorization, renews it with the current version and blocks an expired queued call',async()=>{
+  const s=await setup(),own=await s.own(),due=Date.now()+60000,expiry=due+60000
+  const capable={'x-acceptcat-task-execution':'v1'}
+  const cmd=(name:RouteName,body:unknown,params:Record<string,string>={})=>s.call(name,body,params,0,'',randomUUID(),capable)
+  const created=await cmd('createPersonalFollowup',{...fields(due),recurrence:{frequency:'daily'},
+   execution:{kind:'agent',contactId:own.agent.id,expiresAt:new Date(expiry).toISOString()}})
+  expect(created.status,created.text).toBe(201)
+  const {id,version}=created.value.data
+  expect(created.value.data.execution.expiresAt).toBe(new Date(expiry).toISOString())
+  expect((await s.call('personalFollowup',null,{id})).value.data.execution).not.toHaveProperty('expiresAt')
+  const worker=new PersonalFollowupWorker(s.db,s.config,()=>expiry+1)
+  expect(await worker.tick()).toBe(false)
+  expect(s.count('chat_turns')).toBe(0)
+  const nextExpiry=new Date(due+2*86400000).toISOString()
+  expect((await cmd('changePersonalFollowup',{expectedVersion:version+1,action:'renew',expiresAt:nextExpiry},{id})).status).toBe(409)
+  const renewed=await cmd('changePersonalFollowup',{expectedVersion:version,action:'renew',expiresAt:nextExpiry},{id})
+  expect(renewed.status,renewed.text).toBe(200)
+  expect(renewed.value.data.execution.expiresAt).toBe(nextExpiry)
+  expect(await worker.tick()).toBe(true)
+  const queued=(await cmd('personalFollowup',null,{id})).value.data.lastRun
+  expect(queued.status).toBe('queued')
+  s.db.prepare("UPDATE personal_followups SET document=json_set(document,'$.execution.expiresAt',?) WHERE id=?")
+   .run('2001-01-01T00:00:00.000Z',id)
+  const model=vi.fn(async()=>result('不应执行的到期请求'))
+  await s.tick(model)
+  expect(model).not.toHaveBeenCalled()
+  expect((await s.turn(queued.turnId)).status).toBe('cancelled')
+  expect(s.count('chat_messages')).toBe(1)
  })
  it('shows failures once, never automatically reissues a failed or uncertain call, and keeps the next recurring date',async()=>{
   const s=await setup(),own=await s.own(),due=Date.now()+60000,created=(await s.call('createPersonalFollowup',{...fields(due),recurrence:{frequency:'daily'},execution:{kind:'agent',contactId:own.agent.id}})).value.data
@@ -2929,6 +2958,30 @@ describe('personal file delegation from private chat', () => {
   expect((await s.call('assistantWorkbenchJobs',null,{},0,'?edit=files-v1')).value.data).toEqual([{taskId,requestId:(await getTask(s,taskId)).value.data.workbenchJob.requestId}])
   expect((await s.call('assistantWorkbenchJobs',null,{},0,'?edit=html-v1')).value.data).toEqual([])
   expect((await s.call('personalWorkTask',null,{id:taskId},0,'',randomUUID(),{'x-acceptcat-workbench-jobs':'jobs-v1','x-acceptcat-workbench-edit':'html-v1'})).value.data).not.toHaveProperty('workbenchJob')
+ })
+
+ it('holds a supported private file commission until the owner confirms its exact workbench request',async()=>{
+  const s=await setup(),{conversation:{id}}=await s.own()
+  const executionHeaders={...headers,'x-acceptcat-task-execution':'v1'}
+  const sent=await s.call('agentChatMessage',{text:docRequest,continuous:true},{id},0,'',randomUUID(),executionHeaders)
+  const {turn}=sent.value.data
+  const taskId=turn.assistantReceipt.taskId,params={id:taskId}
+  expect(await answer(s,id,turn.outputMessageId)).toContain('确认执行')
+  const {data:task}=(await s.call('personalWorkTask',null,params,0,'',randomUUID(),executionHeaders)).value
+  expect(task.workbenchJob).toMatchObject({authorizationRequired:true,instructions:docRequest})
+  const {requestId}=task.workbenchJob
+  const queued=async()=>(await s.call('assistantWorkbenchJobs',null,{},0,'?edit=files-v1')).value.data
+  expect(await queued()).toEqual([])
+  expect((await s.call('updateAssistantWorkbenchSetup',{action:'claim',deviceId:randomUUID(),requestId},params,0,'?edit=files-v1')).status).toBe(403)
+  const confirm=(version:number,key=randomUUID())=>s.call('confirmAssistantWorkbenchJob',{expectedVersion:version,requestId},params,0,'',key,executionHeaders)
+  expect((await confirm(task.version+1)).status).toBe(409)
+  const key=randomUUID()
+  const confirmed=await confirm(task.version,key)
+  expect(confirmed.status,confirmed.text).toBe(200)
+  expect((await confirm(task.version,key)).status).toBe(200)
+  expect(await queued()).toEqual([{taskId,requestId}])
+  expect(s.count('personal_work_tasks')).toBe(1)
+  expect(s.count('work_executions')).toBe(0)
  })
 
  it.each(['missing','corrupted'] as const)('asks for an available original without dispatch when the source is %s',async boundary=>{

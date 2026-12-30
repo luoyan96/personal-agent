@@ -54,14 +54,16 @@ export function researchWorkspace(c:Collaboration,request:RequestFor<'researchWo
       if(planOwner?.owner_id===c.actor.id){try{planGoal=c.plan(task.planId).goal}catch(error){missing(error)}}
       const latest=c.db.prepare('SELECT document FROM deliverables WHERE task_id=? ORDER BY revision DESC LIMIT 1').get(task.id)
       if(latest)latestDeliverable=Deliverable.parse(JSON.parse(String(latest.document)))
-      const accepted=c.db.prepare("SELECT document FROM assignments WHERE task_id=? AND status='accepted' LIMIT 1").get(task.id)
+      const accepted=c.db.prepare("SELECT document FROM assignments WHERE task_id=? AND role='lead' AND status='accepted'").get(task.id)
       if(accepted)acceptedAssignment=Assignment.parse(JSON.parse(String(accepted.document)))
-      const pending=c.db.prepare("SELECT document FROM assignments WHERE task_id=? AND status='pending' LIMIT 1").get(task.id)
+      const pending=c.db.prepare("SELECT document FROM assignments WHERE task_id=? AND status='pending' AND (role='lead' OR member_id=?) ORDER BY member_id=? DESC LIMIT 1").get(task.id,c.actor.id,c.actor.id)
       if(pending)pendingInvitation=Assignment.parse(JSON.parse(String(pending.document)))
     }
     const status=full?task.status:task.visibleStatus
     const expectedDeliverable=typeof row.expected_deliverable==='string'&&status!=='cancelled' ? row.expected_deliverable : undefined
-    return ResearchWorkspaceRow.parse({task,planGoal,expectedDeliverable,latestDeliverable,acceptedAssignment,pendingInvitation,nextActions:task.allowedActions,overdue:!['completed','cancelled'].includes(status??'')&&scheduleOverdue(task.schedule,at)})
+    return ResearchWorkspaceRow.parse({task,planGoal,expectedDeliverable,latestDeliverable,acceptedAssignment,pendingInvitation,
+      ...(full&&c.taskExecutionV1&&c.teamCoordination.parentGoalReady(task)?{parentGoalReady:true}:{}),
+      nextActions:task.allowedActions,overdue:!['completed','cancelled'].includes(status??'')&&scheduleOverdue(task.schedule,at)})
   })
   const last=rows[base.limit-1]
   return {data,summary,nextCursor:rows.length>base.limit?c.nextCursor(base,String(last!.id),String(last!.created_at)):null}

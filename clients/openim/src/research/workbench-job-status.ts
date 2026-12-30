@@ -1,6 +1,7 @@
 import type { WorkbenchJob } from "@research-agent-platform/contracts";
 
 export function workbenchJobLabel(job: WorkbenchJob): string {
+  if (job.authorizationRequired) return "等你确认工作台授权";
   if (job.status === "blocked") {
     switch (job.failure) {
       case "missing_input":

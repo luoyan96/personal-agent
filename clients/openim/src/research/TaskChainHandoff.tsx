@@ -42,6 +42,8 @@ export function TaskChainHandoff({ preview, handoff, onClose, onSaved }: {
     `邀请 ${names.get(value.slice("member:".length))}`;
   const complete = fields.every(step => step.allocation && step.deliverable.trim() && step.acceptanceCriteria.trim());
   const hasInvitations = fields.some(step => step.allocation.startsWith("member:"));
+  const invitationPreviews = members.map(member=>({member,steps:steps.flatMap((step,index)=>
+    fields[index].allocation===`member:${member.id}`?[{title:step.title,fields:fields[index]}]:[])})).filter(group=>group.steps.length>0);
   const update = (index: number, values: Partial<StepFields>) => setFields(current =>
     current.map((step, position) => position === index ? { ...step, ...values } : step));
   const submit = async () => {
@@ -95,6 +97,11 @@ export function TaskChainHandoff({ preview, handoff, onClose, onSaved }: {
           handoff.suggestedDependencies?.some(deps => deps.length) ?
             "请核对助理建议的前置步骤，可修改或清空。再选择承接方式并填写交付要求。" :
             "为各步骤选择承接方式并填写交付要求。可关联前置步骤作为执行提示。"}</p>
+        {review && invitationPreviews.map(group=><section key={group.member.id}>
+          <h3>{group.member.displayName} · 待发送邀请</h3>
+          <ul>{group.steps.map((step,index)=><li key={index}><strong>{step.title}</strong>
+            <div>{step.fields.deliverable.trim()}</div><div>{step.fields.acceptanceCriteria.trim()}</div></li>)}</ul>
+        </section>)}
         {steps.map((step, index) => {
           const entry = fields[index];
           const suggestions = handoff.suggestions[index] ?? [];
@@ -119,6 +126,8 @@ export function TaskChainHandoff({ preview, handoff, onClose, onSaved }: {
               </label>
               {suggestions.length > 0 && <p className="task-chain-muted">公开能力资料关键词匹配 · {suggestions.map(suggestion =>
                 `${names.get(suggestion.memberId)}（${suggestion.matchingTerms.join("、")}）`).join("，")}</p>}
+              {suggestions.find(suggestion=>names.has(suggestion.memberId)) && <Button
+                onClick={()=>update(index,{allocation:`member:${suggestions.find(suggestion=>names.has(suggestion.memberId))!.memberId}`})}>采用成员建议</Button>}
               <label>交付物
                 <Input.TextArea aria-label={`${step.title}交付物`} value={entry.deliverable} maxLength={8000}
                   autoSize={{ minRows: 2, maxRows: 5 }} onChange={event => update(index, { deliverable: event.target.value })} />

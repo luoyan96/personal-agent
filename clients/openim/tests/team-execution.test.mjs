@@ -14,14 +14,16 @@ const target={kind:'research',taskId:'synthetic_task',title:'Literature',goal:'C
 const inputs={fingerprint:'original',entries:[],omitted:[]};
 async function fixture(t){
  const root=await fs.mkdtemp(path.join(os.tmpdir(),'acceptcat-team-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
- const sessions=new Set(),events=[],requests=new Set();let running=false,execution=null,deny=false,lose=false,loseClaim=false,cancels=0,prompts=0;
+ const sessions=new Map(),workspaces=new Map(),events=[],requests=new Set(),promptArgs=[];
+ let running=false,execution=null,deny=false,lose=false,loseClaim=false,cancels=0,prompts=0;
  const rpc=async(method,args)=>{
-  if(method==='workspace/create')return {workspace:{workspaceId:'workspace'}};
-  if(method==='session/create'){sessions.add(args.sessionId);return {sessionId:args.sessionId};}
-  if(method==='session/projections')return sessions.has(args.sessionId)?{kind:'sequenced',asOfSeq:events.at(-1)?.seq||0}:null;
+  if(method==='workspace/create'){const id='workspace_'+workspaces.size;workspaces.set(id,args.path);return {workspace:{workspaceId:id}};}
+  if(method==='session/create'){sessions.set(args.sessionId,workspaces.get(args.workspaceId));return {sessionId:args.sessionId};}
+  if(method==='session/projections')return sessions.has(args.sessionId)?{kind:'sequenced',asOfSeq:events.at(-1)?.seq||0,
+   values:{permissions:{currentValue:'workspace-write'},workingDirectory:sessions.get(args.sessionId)}}:null;
   if(method==='session/page')return {records:events.map(event=>({event})),hasMore:false};
-  if(method==='session/list')return {items:[...sessions].map(sessionId=>({sessionId,running}))};
-  if(method==='session/prompt'){if(!requests.has(args.requestId)){requests.add(args.requestId);prompts++;}if(lose){lose=false;throw Error('lost acknowledgement');}return {};}
+  if(method==='session/list')return {items:[...sessions.keys()].map(sessionId=>({sessionId,running}))};
+  if(method==='session/prompt'){if(!requests.has(args.requestId)){requests.add(args.requestId);prompts++;promptArgs.push(args);}if(lose){lose=false;throw Error('lost acknowledgement');}return {};}
   if(method==='session/cancel'){cancels++;return {};}
   return {};
  };
@@ -32,16 +34,20 @@ async function fixture(t){
    if(execution?.requestId===body.requestId)return execution;
    if(execution&&['claimed','running','uncertain'].includes(execution.phase))throw Error('occupied');
    execution={id:'execution_'+body.requestId,deviceId:body.deviceId,requestId:body.requestId,phase:'claimed',deadlineAt:new Date(Date.now()+180000).toISOString()};
+   if(body.scope)Object.assign(execution,{scope:body.scope,turnId:body.requestId,expiresAt:body.expiresAt});
    if(loseClaim){loseClaim=false;throw Error('lost claim acknowledgement');}
    return execution;
   }
   if(deny&&body.phase==='running')throw Error('permission revoked');
-  execution={...execution,phase:body.phase};return execution;
+  if(execution?.scope&&body.turnId!==execution.turnId)throw Object.assign(Error('stale turn'),{status:409});
+  if(execution?.scope&&body.phase==='claimed')return execution;
+  execution={...execution,phase:body.phase,...(body.checkpoint?{checkpoint:body.checkpoint}:{}),...(body.retryable?{retryable:body.retryable}:{})};return execution;
  };
  const store=new DshTaskWorkspace(root,rpc,async()=>{});await store.open(target);
  const make=()=>{const c=new TeamExecution(store,business,async()=>{});t.after(()=>c.dispose());return c;};
  const coordinator=make();await coordinator.start();coordinator.dispose();
- return {root,store,coordinator,make,events,execution:()=>execution,prompts:()=>prompts,cancels:()=>cancels,
+ return {root,store,coordinator,make,events,promptArgs,execution:()=>execution,prompts:()=>prompts,cancels:()=>cancels,
+  advance: changes=>{execution={...execution,...changes};return execution;},
   deny:()=>deny=true,lose:()=>lose=true,loseClaim:()=>loseClaim=true,running:v=>running=v,expire:()=>execution.deadlineAt='2020-01-01T00:00:00.000Z'};
 }
 test('queue acknowledgement and an older completion never release the execution lock',async t=>{
@@ -87,4 +93,67 @@ test('a lost claim acknowledgement is recovered by exact request and device befo
  await f.coordinator.tick();assert.equal(f.execution().phase,'finished');
  await f.coordinator.prompt(target,'Compare sources','request_confirmed',inputs,undefined,confirmation);
  assert.equal(f.prompts(),1);
+});
+test('scoped execution stages only selected files and continues a question in the same session',async t=>{
+ const f=await fixture(t),requestId='9f784cd5-5e79-4cab-a761-d840fdd9b82f';
+ const original=await f.store.load(target);
+ await fs.writeFile(path.join(original.directory,'private.txt'),'private notes');
+ const approved=path.join(f.root,'selected.txt');
+ await fs.writeFile(approved,'approved source');
+ await f.store.importLocal(target,[approved]);
+ const [{sha256}]=(await f.store.load(target)).localMaterials;
+ const materials=[{kind:'local',id:sha256,version:sha256}];
+ const scope={fingerprint:'a'.repeat(64),goal:'Compare sources',taskVersion:target.version,materials,writes:'task_workspace',tools:['workspace']};
+ const confirmation={scope,fingerprint:scope.fingerprint,
+  prepare:()=>f.store.prepareExecutionWorkspace(target,requestId,materials),
+  verify:b=>f.store.verifyTaskExecutionPermissions(b)};
+ const first=await f.coordinator.prompt(target,scope.goal,requestId,inputs,undefined,confirmation);
+ const binding=await f.store.load(target);
+ assert.notEqual(binding.sessionId,original.sessionId);
+ assert.deepEqual(await fs.readdir(binding.executionWorkspace.directory),['input-1-selected.txt']);
+ assert.equal(await fs.readFile(path.join(binding.executionWorkspace.directory,'input-1-selected.txt'),'utf8'),'approved source');
+ assert.match(f.promptArgs[0].content[0].text,/input-1-selected\.txt/);
+ assert.doesNotMatch(f.promptArgs[0].content[0].text,/private\.txt|private notes/);
+ f.events.push({seq:1,type:'user/message',data:{source:{kind:'user-rpc',rpcId:requestId}}},
+  {seq:2,type:'assistant/message',data:{message:{content:[{type:'text',text:'<acceptcat-question>{"question":"Which unit?","progress":"Prepared the table."}</acceptcat-question>'}]}}},
+  {seq:3,type:'turn/end',data:{reason:{kind:'completed'}}});
+ await f.coordinator.tick();
+ assert.equal(f.execution().phase,'waiting_input');
+ assert.equal(f.execution().checkpoint.question,'Which unit?');
+ assert.equal(f.execution().checkpoint.portable,false);
+ const resumed=f.advance({phase:'claimed',turnId:'continue_one',continuation:{action:'answer',answer:'Use grams'}});
+ assert.equal((await f.coordinator.continue(target,resumed,inputs,confirmation)).id,first.id);
+ assert.equal(f.promptArgs[1].sessionId,binding.sessionId);
+ assert.match(f.promptArgs[1].content[0].text,/Prepared the table.*Use grams/s);
+ await f.coordinator.tick();
+ assert.equal(f.execution().phase,'running');
+ f.events.push({seq:4,type:'user/message',data:{source:{kind:'user-rpc',rpcId:'continue_one'}}},
+  {seq:5,type:'turn/end',data:{reason:{kind:'completed'}}});
+ await f.coordinator.tick();
+ assert.equal(f.execution().phase,'finished');
+ assert.equal(f.prompts(),2);
+});
+test('pause keeps the run before a terminal device event and resumes the same local workspace',async t=>{
+ const f=await fixture(t),requestId='447f9440-3c17-471b-96db-a02587ff6c1b';
+ const scope={fingerprint:'b'.repeat(64),goal:'Check files',taskVersion:target.version,materials:[],writes:'task_workspace',tools:[]};
+ const confirmation={scope,fingerprint:scope.fingerprint,
+  prepare:()=>f.store.prepareExecutionWorkspace(target,requestId,[]),
+  verify:b=>f.store.verifyTaskExecutionPermissions(b)};
+ await f.coordinator.prompt(target,scope.goal,requestId,inputs,undefined,confirmation);
+ f.running(true);
+ f.advance({phase:'pause_requested'});
+ await f.coordinator.tick();
+ assert.equal(f.execution().phase,'pause_requested');
+ assert.equal(f.cancels(),1);
+ f.running(false);
+ f.events.push({seq:1,type:'user/message',data:{source:{kind:'user-rpc',rpcId:requestId}}},
+  {seq:2,type:'assistant/message',data:{message:{content:[{type:'text',text:'Identified the two textual notes.'}]}}},
+  {seq:3,type:'turn/end',data:{reason:{kind:'aborted'}}});
+ await f.coordinator.tick();
+ assert.equal(f.execution().phase,'paused');
+ assert.equal(f.execution().checkpoint.portable,true);
+ assert.equal(f.execution().checkpoint.progress,'Identified the two textual notes.');
+ await f.coordinator.continue(target,f.advance({phase:'claimed',turnId:'resume_one',continuation:{action:'resume'}}),inputs,confirmation);
+ assert.equal(f.prompts(),2);
+ assert.equal(f.promptArgs[0].sessionId,f.promptArgs[1].sessionId);
 });

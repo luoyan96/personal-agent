@@ -124,6 +124,8 @@ it('uses eligible private chat, prior outreach and replies, and discards withdra
   s.db.prepare(`INSERT INTO assistant_progress_deliveries(message_id,member_id,conversation_id,assistant_id,evidence_refs,
     context_fingerprint,authority_fingerprint,text_fingerprint,reviewed_at,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`)
     .run(recent.id, 'owner', s.conversation.id, s.agent.id, JSON.stringify([selected]), 'context', 'authority', 'text', s.now, s.at)
+  expect(s.read().evidence.some(item=>item.ref===assistantProgressEvidenceRef('owner','outreach',recent.id))).toBe(false)
+  s.db.prepare("UPDATE im_message_outbox SET status='sent' WHERE message_id=?").run(recent.id)
   expect(s.read(s.now, recent.id).fingerprint).toBe(beforeSend.fingerprint)
   const reply = s.send('No need to follow up on the poster now.')
   linkMessageReply(s.chat, reply.id, recent.id)

@@ -98,7 +98,7 @@ function personalEvidence(chat: ChatService, conversationId: string): Versioned[
       json_extract(p.document,'$.dueDate') AS project_date,json_extract(p.document,'$.dueAt') AS project_instant,
       json_extract(p.document,'$.timeZone') AS project_zone
     FROM personal_work_tasks w LEFT JOIN assistant_projects p ON p.work_task_id=w.id AND p.owner_id=w.owner_id
-    WHERE w.owner_id=? AND w.status='active'
+    WHERE w.owner_id=? AND w.status='active' AND json_extract(w.document,'$.expandedTeamTaskId') IS NULL
     AND (p.id IS NULL OR p.status IN ('active','awaiting_review','blocked')
       AND NOT EXISTS (SELECT 1 FROM assistant_project_events e WHERE e.project_id=p.id AND e.event_key='tracking-stopped'))
     ORDER BY max(w.updated_at,COALESCE(p.updated_at,'')) DESC,w.id LIMIT 12`).all(chat.c.actor.id)
@@ -200,7 +200,7 @@ function teamEvidence(chat: ChatService, c: Collaboration, labId: string): Versi
     const task = readable(() => c.task(id))
     const title = excerpt(task?.title, 95)
     if (!task || !title || !currentTeamParticipant(task, c.actor.id)) continue
-    const pending = chat.db.prepare("SELECT version FROM assignments WHERE task_id=? AND status='pending'").get(id)
+    const pending = chat.db.prepare("SELECT version FROM assignments WHERE task_id=? AND status='pending' AND role='lead'").get(id)
     const { progress, progressVersions } = taskProgress(chat, 'team', id)
     taskItems.push({
       item: {
@@ -233,7 +233,7 @@ function closedWorkSource(chat: ChatService, messageId: string) {
         OR EXISTS (SELECT 1 FROM json_each(t.request_json,'$.continuous.messageIds') WHERE value=?)
       )
     ))
-    AND (w.status IN ('cancelled','completed') OR EXISTS (
+    AND (w.status IN ('cancelled','completed') OR json_extract(w.document,'$.expandedTeamTaskId') IS NOT NULL OR EXISTS (
       SELECT 1 FROM assistant_projects p WHERE p.work_task_id=w.id AND (
         p.status IN ('cancelled','completed') OR EXISTS (
           SELECT 1 FROM assistant_project_events e WHERE e.project_id=p.id AND e.event_key='tracking-stopped'
@@ -347,6 +347,7 @@ function outreachHistory(chat: ChatService, conversationId: string, assistantId:
   excludeMessageId: string | undefined, evidence: Versioned[]): Versioned[] {
   const rows = chat.db.prepare(`SELECT d.message_id,d.created_at,d.evidence_refs,NULL AS source_message_id,NULL AS context_key
     FROM assistant_progress_deliveries d
+    JOIN im_message_outbox delivery ON delivery.message_id=d.message_id AND delivery.status IN ('sent','mirrored')
     WHERE d.member_id=? AND d.conversation_id=? AND d.created_at>=? AND d.message_id IS NOT ?
     UNION ALL
     SELECT d.message_id,d.recorded_at,NULL,d.source_message_id,d.context_key FROM assistant_proactive_deliveries d

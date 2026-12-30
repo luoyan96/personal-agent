@@ -1,3 +1,4 @@
+import {legacyColumns} from './helpers/legacy-assignment-columns.js'
 import { createServer as createHttpServer } from 'node:http'
 import { ExecutionWorker, reconcile } from '../src/execution-worker.js'
 import { executionHarnessVersion } from '../src/ai.js'
@@ -287,13 +288,14 @@ describe('B3 durable service with explicit deterministic model doubles (not G3 l
         }
       })
       const tables=legacy.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('schema_migrations','sqlite_sequence') ORDER BY rowid").all().map(r=>String(r.name))
-      transaction(legacy,()=>{for(const table of tables)for(const row of db.prepare(`SELECT * FROM ${table}`).all()){
+      transaction(legacy,()=>{for(const table of tables)for(const row of db.prepare(`SELECT ${legacyColumns(table)} FROM ${table}`).all()){
         const cols=Object.keys(row);legacy.prepare(`INSERT OR REPLACE INTO ${table} (${cols.join(',')}) VALUES (${cols.map(()=>'?').join(',')})`).run(...Object.values(row))
       }})
-      const before=tables.map(t=>JSON.stringify(legacy.prepare(`SELECT * FROM ${t} ORDER BY rowid`).all()))
+      const before=tables.map(t=>JSON.stringify(legacy.prepare(`SELECT ${legacyColumns(t)} FROM ${t} ORDER BY rowid`).all()))
       migrate(legacy);migrate(legacy)
-      expect(tables.map(t=>JSON.stringify(legacy.prepare(`SELECT * FROM ${t} ORDER BY rowid`).all()))).toEqual(before)
-      expect(legacy.prepare('SELECT count(*) n FROM schema_migrations').get()!.n).toBe(62)
+      expect(tables.map(t=>JSON.stringify(legacy.prepare(`SELECT ${legacyColumns(t)} FROM ${t} ORDER BY rowid`).all()))).toEqual(before)
+      expect(legacy.prepare("SELECT count(*) n FROM assignments WHERE role != 'lead'").get()!.n).toBe(0)
+      expect(legacy.prepare('SELECT count(*) n FROM schema_migrations').get()!.n).toBe(66)
       const original=databasePath;databasePath=legacyPath;let upgraded:Awaited<ReturnType<typeof startServer>>
       try{upgraded=await startServer()}finally{databasePath=original}
       const read=await request('task',{client:clients.A,params:{id},target:upgraded.url});expect(read.status).toBe(200);expect(read.value.data).toEqual(expected)

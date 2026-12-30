@@ -1,3 +1,4 @@
+import {legacyColumns} from './helpers/legacy-assignment-columns.js'
 import { createServer as createHttpServer } from 'node:http'
 import { ExecutionWorker, reconcile } from '../src/execution-worker.js'
 import type { ModelCall, ModelResult } from '../src/execution-worker.js'
@@ -309,17 +310,18 @@ describe('B4a A14a–f: actual HTTP processes, durable DB and explicit determini
     for(const [index,name] of names.entries()){const sql=readFileSync(new URL(`../migrations/${name}`,import.meta.url),'utf8');legacy.exec(sql);legacy.prepare('INSERT INTO schema_migrations VALUES(?,?,?)').run(index+1,createHash('sha256').update(sql).digest('hex'),'2026-09-30T00:00:00Z')}
    })
    const tables=legacy.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('schema_migrations','sqlite_sequence') ORDER BY rowid").all().map(r=>String(r.name))
-   transaction(legacy,()=>{for(const table of tables)for(const row of db.prepare(`SELECT * FROM ${table}`).all()){const columns=Object.keys(row);legacy.prepare(`INSERT OR REPLACE INTO ${table} (${columns.join(',')}) VALUES (${columns.map(()=>'?').join(',')})`).run(...Object.values(row))}})
+   transaction(legacy,()=>{for(const table of tables)for(const row of db.prepare(`SELECT ${legacyColumns(table)} FROM ${table}`).all()){const columns=Object.keys(row);legacy.prepare(`INSERT OR REPLACE INTO ${table} (${columns.join(',')}) VALUES (${columns.map(()=>'?').join(',')})`).run(...Object.values(row))}})
    legacy.prepare("UPDATE execution_jobs SET document=json_remove(document,'$.methodVersion','$.configurationGeneration','$.methodTrial','$.conclusionRefs') WHERE kind='capability'").run()
    const before=String(legacy.prepare("SELECT version FROM public_capabilities WHERE lab_id='lab_synthetic'").get()!.version),jobs=legacy.prepare('SELECT id,kind,status,version,request_json FROM execution_jobs ORDER BY id').all()
-   const unchanged=tables.filter(t=>!['execution_jobs','runtime_meta'].includes(t)).map(table=>({table,rows:legacy.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()}))
+   const unchanged=tables.filter(t=>!['execution_jobs','runtime_meta'].includes(t)).map(table=>({table,rows:legacy.prepare(`SELECT ${legacyColumns(table)} FROM ${table} ORDER BY rowid`).all()}))
    const documents=legacy.prepare('SELECT id,document FROM execution_jobs ORDER BY id').all()
    migrate(legacy);migrate(legacy)
-   for(const saved of unchanged)expect(legacy.prepare(`SELECT * FROM ${saved.table} ORDER BY rowid`).all()).toEqual(saved.rows)
+   for(const saved of unchanged)expect(legacy.prepare(`SELECT ${legacyColumns(saved.table)} FROM ${saved.table} ORDER BY rowid`).all()).toEqual(saved.rows)
    for(const saved of documents){const prior=JSON.parse(String(saved.document)),after=JSON.parse(String(legacy.prepare('SELECT document FROM execution_jobs WHERE id=?').get(saved.id!)!.document));for(const field of ['methodVersion','configurationGeneration','methodTrial','conclusionRefs'])delete after[field];expect(after).toEqual(prior)}
    expect(String(legacy.prepare("SELECT version FROM public_capabilities WHERE lab_id='lab_synthetic'").get()!.version)).toBe(before)
    expect(legacy.prepare('SELECT id,kind,status,version,request_json FROM execution_jobs ORDER BY id').all()).toEqual(jobs)
-      expect(legacy.prepare('SELECT count(*) n FROM schema_migrations').get()!.n).toBe(62)
+      expect(legacy.prepare("SELECT count(*) n FROM assignments WHERE role != 'lead'").get()!.n).toBe(0)
+      expect(legacy.prepare('SELECT count(*) n FROM schema_migrations').get()!.n).toBe(66)
    expect(legacy.prepare('SELECT action,generation FROM method_events').all()).toEqual([{action:'legacy_import',generation:Number(before)}])
    const origin=JSON.parse(String(legacy.prepare('SELECT document FROM public_methods WHERE version=1').get()!.document));expect(origin.origin).toBe('legacy_b3');expect(origin.createdBy).toBeNull()
    expect(legacy.prepare("SELECT count(*) n FROM execution_jobs WHERE kind='capability' AND json_extract(document,'$.methodVersion')=1").get()!.n).toBeGreaterThan(0)

@@ -10,6 +10,7 @@ import { useResearchStore } from "./store";
 import { planDate } from "./task-planning";
 import { taskStateLabels } from "./workspace-labels";
 import { TaskDeliveryDownload } from "./TaskDeliveryDownload";
+import { TaskResultReview } from "./TaskResultReview";
 import { TaskArtifactDownload } from "./TaskArtifactDownload";
 import { usePersonalOperation } from "./usePersonalOperation";
 import { useResearchRead } from "./useResearchRead";
@@ -37,8 +38,7 @@ export function ResearchTaskPanel({
   );
   const [failure, setFailure] = useState(""),
     [busy, setBusy] = useState(false),
-    [summary, setSummary] = useState(""),
-    [comment, setComment] = useState("");
+    [summary, setSummary] = useState("");
   const [inviteId, setInviteId] = useState(""),
     [inviteScope, setInviteScope] = useState("");
   const [dependencyTitles, setDependencyTitles] = useState<{ identity: string; titles: Map<string, string> }>();
@@ -92,7 +92,6 @@ export function ResearchTaskPanel({
     setBusy(false);
     setFailure("");
     setSummary("");
-    setComment("");
     setInviteId("");
     setInviteScope("");
     return () => {
@@ -304,7 +303,7 @@ export function ResearchTaskPanel({
         .filter((a) => a.status === "pending")
         .map((a) => (
           <div key={a.id}>
-            已邀请 {name(a.memberId)}，待本人确认承接
+            已邀请 {name(a.memberId)}，待本人确认{a.role === "collaborator" ? "协作" : "承接"}
             {a.memberId === actor?.member.id && (["accepted", "declined"] as const).map(decision => (
               <Button key={decision} disabled={busy} onClick={() => confirm({
                 title: decision === "accepted" ? "确认承接这项任务？" : "拒绝这次邀请？",
@@ -313,7 +312,7 @@ export function ResearchTaskPanel({
                 } })),
               })}>{decision === "accepted" ? "接受任务" : "拒绝邀请"}</Button>
             ))}
-            {allowed("cancel_invitation") && (
+            {(a.role === "collaborator" ? task.initiatorId === actor?.member.id : allowed("cancel_invitation")) && (
               <Button
                 size="small"
                 disabled={busy}
@@ -327,7 +326,7 @@ export function ResearchTaskPanel({
                       command(() =>
                         researchApi("cancelInvitation", {
                           params: { id: task.id },
-                          body: { expectedVersion: task.version },
+                          body: { expectedVersion: task.version, ...(a.role === "collaborator" ? { assignmentId: a.id } : {}) },
                         }),
                       ),
                   })
@@ -497,8 +496,8 @@ export function ResearchTaskPanel({
             disabled={!summary.trim()}
             onClick={() =>
               confirm({
-                title: "提交这一版交付？",
-                okText: "提交交付",
+                title: task.status === "in_review" ? "补交新版本？" : "提交这一版交付？",
+                okText: task.status === "in_review" ? "确认补交" : "提交交付",
                 content: summary,
                 onOk: () =>
                   command(async () => {
@@ -509,13 +508,14 @@ export function ResearchTaskPanel({
                         summary,
                         artifactRefs: [],
                         sources: [],
+                        ...(task.status === "in_review" && latest ? { replaces: { id: latest.id, version: latest.version } } : {}),
                       },
                     });
                   }),
               })
             }
           >
-            提交交付
+            {task.status === "in_review" ? "补交新版本" : "提交交付"}
           </Button>
         </div>
       )}
@@ -541,49 +541,9 @@ export function ResearchTaskPanel({
           ))}
         </article>
       ))}
-      {!embedded && latest && allowed("review") && (
-        <div>
-          <Input.TextArea
-            aria-label="验收意见"
-            placeholder="哪些已达到要求？若需修改，指出最关键的问题和建议。"
-            value={comment}
-            onChange={(e) => setComment(e.target.value)}
-            rows={3}
-          />
-          <Space>
-            {(["accepted", "changes_requested"] as const).map((decision) => (
-              <Button
-                key={decision}
-                loading={busy}
-                disabled={!comment.trim()}
-                onClick={() =>
-                  confirm({
-                    title:
-                      decision === "accepted" ? "验收此交付？" : "要求修改此交付？",
-                    okText: decision === "accepted" ? "确认验收" : "要求修改",
-                    content: `第 ${latest.revision} 版：${comment}`,
-                    onOk: () =>
-                      command(() =>
-                        researchApi("review", {
-                          params: { id: latest.id },
-                          body: {
-                            expectedVersion: latest.version,
-                            expectedTaskVersion: task.version,
-                            revision: latest.revision,
-                            decision,
-                            comment,
-                          },
-                        }),
-                      ),
-                  })
-                }
-              >
-                {decision === "accepted" ? "确认验收" : "要求修改"}
-              </Button>
-            ))}
-          </Space>
-        </div>
-      )}
+      {!embedded && latest && allowed("review") && <TaskResultReview key={`${latest.id}:${task.version}`}
+        target={{kind:"research",taskId}} taskVersion={task.version} delivery={latest}
+        criteria={task.acceptanceCriteria} reviewSessionId={value.reviewSession?.id} onChanged={async()=>{await refresh();await onChanged?.();}} />}
     </div>
   );
 }

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import {assistantExecutionAwaitingApproval} from './assistant-workbench-authority.js'
 import type { SQLOutputValue } from 'node:sqlite'
 import { workbenchHtmlEditMaxBytes, type AgentTurn, type ChatMessage, type WorkbenchJob } from '@research-agent-platform/contracts'
 import { automaticEditJob } from './assistant-automatic-edit.js'
@@ -213,7 +214,7 @@ export function resumeAssistantFileWork(s: ChatService, message: ChatMessage, ag
   const title = (outputFilename ?? `修订 ${original.filename}`).slice(0, 72)
   const task = createActiveAssistantWork(s, { title, goal, contactIds: [agentId], agentContactId: agentId },
     { turnId: turn.id, conversationId: message.conversationId, messageId: message.id }, setup)
-  const response = planningModelRuntime(s.db, s.c.actor, s.config).enabled
+  const response = assistantExecutionAwaitingApproval(s,task.id) ? '已保存这次修改要求和原件版本。请在对应任务确认执行。' : planningModelRuntime(s.db, s.c.actor, s.config).enabled
     ? `我会用已交回的「${original.filename.slice(0, 125)}」继续改，做好后把新一版发在这里。`
     : `已记下对「${original.filename.slice(0, 125)}」的修改要求。请先在「我的 → 模型设置」启用默认模型。`
   return { turn, taskId: task.id, response }

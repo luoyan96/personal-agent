@@ -4,6 +4,7 @@ import type { ChatMessage } from '@research-agent-platform/contracts'
 import { explicitReminderNearby, hasMatchingReminder, policyFor, privateConversation,
   recordAssistantProactiveDelivery, waitUntilIdle } from './assistant-greetings.js'
 import { loadAssistantProgressContext } from './assistant-progress-context.js'
+import type { AssistantProgressEvidence } from './assistant-progress-context.js'
 import { decideAssistantProgress, type AssistantProgressDecision } from './assistant-progress-decision.js'
 import { hash } from './auth.js'
 import { ChatService } from './chat.js'
@@ -25,6 +26,11 @@ const maxFailures = 5
 const defaultQuiet = { start: '22:00', end: '08:00' }
 const iso = (at: number) => new Date(at).toISOString()
 const normalizedText = (text: string) => text.normalize('NFKC').toLowerCase().replace(/[\p{P}\p{S}\s]/gu, '')
+
+function stableEvidence(evidence:AssistantProgressEvidence){
+  const {updatedAt: _updatedAt, progress, ...facts}=evidence
+  return hash(JSON.stringify({...facts,progress:progress?.map(entry=>entry.text)}))
+}
 
 type Review = {
   member_id: string; next_check_at: number | null; reviewed_fingerprint: string | null;
@@ -71,7 +77,8 @@ function checkOpportunity(chat: ChatService, target: Scope, at: number, excluded
   const date = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(at)
   const recent = chat.db.prepare(`SELECT 1 FROM assistant_proactive_deliveries d
     LEFT JOIN assistant_progress_deliveries p ON p.message_id=d.message_id
-    WHERE d.member_id=? AND d.message_id<>? AND (
+    LEFT JOIN im_message_outbox outbound ON outbound.message_id=d.message_id
+    WHERE d.member_id=? AND d.message_id<>? AND COALESCE(outbound.status,'pending')<>'denied' AND (
       d.recorded_at>? OR ((p.message_id IS NOT NULL OR d.context_key IS NOT NULL) AND (d.local_date=? OR d.recorded_at>?))
     )
     UNION ALL SELECT 1 FROM assistant_greetings g JOIN chat_messages m ON m.id=g.welcome_message_id
@@ -89,7 +96,7 @@ export function authorizeAssistantProgressDelivery(chat: ChatService, message: C
   if (!stored) return false
   if (stored.member_id !== chat.c.actor.id || stored.conversation_id !== message.conversationId ||
     stored.assistant_id !== message.senderContactId || at >= Number(stored.reviewed_at) + deliveryLifetime ||
-    !message.text || hash(normalizedText(message.text)) !== stored.text_fingerprint) fail('FORBIDDEN')
+    !message.text || hash(normalizedText(message.text)) !== (stored.text_digest??stored.text_fingerprint)) fail('FORBIDDEN')
   const target = scope(chat)
   if (!target || target.authority !== stored.authority_fingerprint || checkOpportunity(chat, target, at, message.id)) fail('FORBIDDEN')
   const current = loadAssistantProgressContext(chat, target.conversation.id, target.assistant.id, at, { excludeMessageId: message.id })
@@ -199,17 +206,22 @@ export class AssistantProgressWorker {
     const memberId = chat.c.actor.id
     if (evidence.title && hasMatchingReminder(this.db, memberId, evidence.title)) return 'matching_reminder'
     const textFingerprint = hash(normalizedText(decision.text))
-    if (this.db.prepare('SELECT 1 FROM assistant_progress_deliveries WHERE member_id=? AND text_fingerprint=?')
-      .get(memberId, textFingerprint)) return 'duplicate'
+    const evidenceFingerprint = stableEvidence(evidence)
+    if (this.db.prepare(`SELECT 1 FROM assistant_progress_deliveries d
+      LEFT JOIN im_message_outbox outbound ON outbound.message_id=d.message_id
+      WHERE d.member_id=? AND COALESCE(outbound.status,'pending')<>'denied'
+        AND (COALESCE(d.text_digest,d.text_fingerprint)=? OR d.evidence_fingerprint=?)`)
+      .get(memberId, textFingerprint, evidenceFingerprint)) return 'duplicate'
     const message = chat.message(target.conversation.id, {
       senderContactId: target.assistant.id, origin: 'service', text: decision.text, mentions: [], resources: [], actionIds: [], turnId: null,
     })
     const date = new Intl.DateTimeFormat('en-CA', { timeZone: target.timing.timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(at)
     recordAssistantProactiveDelivery(this.db, this.config, memberId, date, at, message.id)
     this.db.prepare(`INSERT INTO assistant_progress_deliveries
-      (message_id,member_id,conversation_id,assistant_id,evidence_refs,context_fingerprint,authority_fingerprint,text_fingerprint,reviewed_at,created_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?)`).run(message.id, memberId, message.conversationId, target.assistant.id,
-      JSON.stringify([evidence.ref]), context.fingerprint, target.authority, textFingerprint, reviewedAt, iso(at))
+      (message_id,member_id,conversation_id,assistant_id,evidence_refs,context_fingerprint,authority_fingerprint,text_fingerprint,reviewed_at,created_at,evidence_fingerprint,text_digest)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(message.id, memberId, message.conversationId, target.assistant.id,
+      JSON.stringify([evidence.ref]), context.fingerprint, target.authority, hash(JSON.stringify([message.id,textFingerprint])),
+      reviewedAt, iso(at), evidenceFingerprint, textFingerprint)
     return 'queued'
   }
 }

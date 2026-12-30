@@ -19,12 +19,13 @@ export class TaskInvitationWorker {
     const payload=JSON.parse(String(row.payload_json)) as {taskId:string;requestedBy?:string;offerId?:string}
     const saved=this.db.prepare('SELECT document FROM tasks WHERE id=?').get(payload.taskId)
     const task=saved?Task.parse(JSON.parse(String(saved.document))):null
-    const assignment=this.db.prepare("SELECT id,member_id FROM assignments WHERE task_id=? AND status='pending' ORDER BY rowid DESC LIMIT 1").get(payload.taskId)
+    const assignment=this.db.prepare("SELECT id,member_id,role FROM assignments WHERE task_id=? AND status='pending' AND (id=? OR (? IS NULL AND role='lead'))").get(payload.taskId,payload.offerId??null,payload.offerId??null)
     const target=assignment?String(assignment.member_id):null
     const active=(id:string)=>this.db.prepare('SELECT 1 FROM auth_accounts WHERE member_id=? AND disabled=0').get(id)
     const retained=task&&row.kind==='transfer_invitation_created'&&pendingHandoff(this.db,task.id)?.retains_lead
-    const permitted=task&&target&&((task.status==='awaiting_acceptance'&&task.version===row.aggregate_version) ||
-      (retained&&assignment?.id===payload.offerId&&task.status!=='completed'&&task.status!=='cancelled'))
+    const permitted=task&&target&&task.status!=='completed'&&task.status!=='cancelled'&&(
+      (payload.offerId ? assignment?.id===payload.offerId && (assignment.role==='collaborator'||task.status==='awaiting_acceptance'||retained)
+        : task.status==='awaiting_acceptance'&&task.version===row.aggregate_version))
       &&active(target)
       &&hasLabMembership(this.db,target,task.labId)
       &&!this.db.prepare("SELECT 1 FROM task_access WHERE task_id=? AND member_id=? AND access='revoked'").get(task.id,target)
@@ -37,7 +38,8 @@ export class TaskInvitationWorker {
     // Carry the task reference so the invitee's client can offer one clickable
     // card instead of a bare sentence. The invitee still decides separately;
     // the reference only links to the inbox entry they are allowed to open.
-    chat.message(data.conversation.id,{senderContactId:data.agent.id,origin:'service',text:`${inviter?.display_name ?? '有人'}邀请你承接任务「${task.title}」。请在任务待办中查看详情并决定是否接受。`,mentions:[],resources:[{kind:'task',ref:{id:task.id,version:task.version}}],actionIds:[],turnId:null})
+    const role = assignment?.role === 'collaborator' ? '协作处理' : '承接'
+    chat.message(data.conversation.id,{senderContactId:data.agent.id,origin:'service',text:`${inviter?.display_name ?? '有人'}邀请你${role}任务「${task.title}」。请在任务待办中查看详情并决定是否接受。`,mentions:[],resources:[{kind:'task',ref:{id:task.id,version:task.version}}],actionIds:[],turnId:null})
     this.db.prepare("UPDATE outbox SET status='delivered',attempts=attempts+1 WHERE id=?").run(row.id!)
     return true
   }) }

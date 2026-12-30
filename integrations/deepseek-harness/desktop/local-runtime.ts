@@ -3,13 +3,14 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 export { dshBrowserCompatibility } from "./browser-compat";
 export { prepareAccountProfile } from "./account-profile";
-export { DshTaskWorkspace, taskKey } from './task-workspace';
+export { DshTaskWorkspace, taskKey, executionRequestForPath } from './task-workspace';
 export { assistantDaysDirectory, assistantDayKey, assistantDailyRecordName, localDelegationDate } from './assistant-day-workspace';
 export { localDeviceId } from './device-identity';
 export { hashLocalFile, originalLimit } from './local-material-files';
 export { taskFileContents, taskFilePreviewLimit } from './task-file-preview';
 // Bundle the shared wire schemas into this CJS entry: Electron 22 cannot require the ESM contracts package.
 export { LocalDshConfiguration, localDshPaths } from "../../../packages/contracts/src/local-dsh";
+export { TaskExecutionConfig } from "../../../packages/contracts/src/team-work";
 export { TeamRepositoryBinding, TeamLibraryManifest, TeamLibraryEntry, TeamLibraryPath } from "../../../packages/contracts/src/team-library";
 export { ResearchCollection, ResearchFile } from "../../../packages/contracts/src/research-library";
 export { assistantLiteratureRoutes, LiteratureRecommendationFeed, WorkbenchLiteratureRecommendationFeed } from "../../../packages/contracts/src/assistant-literature";

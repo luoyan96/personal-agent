@@ -27,9 +27,9 @@ async function setup(){
  }
  const call=(path:string,body?:unknown,actor=0,key=randomUUID())=>app.inject({method:body===undefined?'GET':'POST',url:'/api/v1/'+path,headers:{origin:config.origin,cookie:people[actor]!.cookie,'x-csrf-token':people[actor]!.csrf,'idempotency-key':key},...(body===undefined?{}:{payload:body as any})})
 
- async function route(name:RouteName,body:unknown=null,params:Record<string,string>={},actor=0,key=randomUUID()){
-  const r=routes[name],url=r.path.replace(/\{(\w+)\}/g,(_,k:string)=>params[k]!);
-  return app.inject({method:r.method,url,headers:{origin:config.origin,cookie:people[actor]!.cookie,'x-csrf-token':people[actor]!.csrf,'idempotency-key':key},...(r.method==='GET'?{}:{payload:body as any})});
+ async function route(name:RouteName,body:unknown=null,params:Record<string,string>={},actor=0,key=randomUUID(), modern=false,query=''){
+  const r=routes[name],url=r.path.replace(/\{(\w+)\}/g,(_,k:string)=>params[k]!)+query;
+  return app.inject({method:r.method,url,headers:{origin:config.origin,cookie:people[actor]!.cookie,'x-csrf-token':people[actor]!.csrf,'idempotency-key':key,...(modern?{'x-acceptcat-task-execution':'v1'}:{})},...(r.method==='GET'?{}:{payload:body as any})});
  }
  const contacts=(await route('chatContacts')).json().data as Contact[];
  const human=(owner:string)=>contacts.find(c=>c.identity.kind==='human'&&c.identity.memberId===owner)!;
@@ -110,6 +110,132 @@ it('revokes execution on group membership change while allowing the original dev
  expect((await s.route('reportWorkExecution',{...report,phase:'stopped'},params,1)).statusCode).toBe(200);
  expect((await s.route('teamWork',null,{id:s.groupId})).json().data.find((i:any)=>i.taskId===id).status).toBe('unavailable');
 });
+it('fences scoped execution turns, retains a question through device transfer, and stops before confirming stop',{timeout:20000},async()=>{
+ const s=await setup(),{items}=await assigned(s),id=items[1].taskId,params={kind:'research',id};
+ await begin(s,id,1)
+ const modern=(name:RouteName,body?:unknown,actor=1)=>s.route(name,body??null,params,actor,randomUUID(),true)
+ const otherDevice=randomUUID(),deviceId=randomUUID(),requestId=randomUUID()
+ const {version}= (await modern('task')).json().data.task
+ const scope={fingerprint:'a'.repeat(64),goal:'Check synthetic source values',taskVersion:version,materials:[],writes:'task_workspace',tools:['工作目录读写']}
+ const claim=(more={})=>modern('claimWorkExecution',{requestId,deviceId,expectedVersion:version,scope,...more})
+ expect((await claim({expiresAt:'2001-01-01T00:00:00.000Z'})).statusCode).toBe(400)
+ const started=await claim({expiresAt:new Date(Date.now()+120000).toISOString()})
+ expect(started.statusCode,started.body).toBe(200)
+ let execution=started.json().data
+ const checked=()=>modern('workExecution').then(response=>response.json().data.execution)
+ const report=(phase:string,more={})=>modern('reportWorkExecution',{
+  executionId:execution.id,requestId,deviceId:execution.deviceId,turnId:execution.turnId,phase,...more,
+ })
+ const control=(action:string,more={},actor=1)=>modern('controlWorkExecution',{
+  executionId:execution.id,revision:execution.revision,action,...more,
+ },actor)
+ for(const phase of ['claimed','running'])expect((await report(phase)).statusCode).toBe(200)
+ execution=await checked()
+ expect((await control('pause',{},0)).statusCode).toBe(404)
+ expect((await control('pause')).json().data.phase).toBe('pause_requested')
+ expect((await report('finished')).statusCode).toBe(409)
+ expect((await report('paused',{checkpoint:{progress:'The text-only notes are ready.',portable:true}})).json().data.phase).toBe('paused')
+ execution=await checked()
+ await s.route('workDevice',{deviceId:otherDevice},{},1)
+ const resume=await control('resume',{deviceId:otherDevice})
+ expect(resume.statusCode,resume.body).toBe(200)
+ const initialTurn=execution.turnId
+ expect((await report('running')).statusCode).toBe(404)
+ execution=resume.json().data
+ expect(execution.turnId).not.toBe(initialTurn)
+ expect((await report('finished',{turnId:initialTurn})).statusCode).toBe(409)
+ expect((await report('running')).statusCode).toBe(200)
+ const checkpoint={question:'Should the values be in grams?',progress:'The table layout is complete.',portable:true}
+ const waiting=await report('waiting_input',{checkpoint})
+ expect(waiting.json().data.checkpoint).toEqual(checkpoint)
+ expect((await report('waiting_input',{checkpoint})).json().data.revision).toBe(waiting.json().data.revision)
+ const card=(await s.call('me/workbench?taskHome=v1',undefined,1)).json().data.find((work:any)=>work.taskId===id)
+ expect(card).toMatchObject({homeExecution:'waiting_input',homeExecutionMine:true})
+ expect((await modern('workExecution',undefined,0)).json().data.execution.checkpoint).toBeUndefined()
+ expect((await s.route('workExecution',null,params,1)).json().data.execution).toMatchObject({phase:'uncertain'})
+ execution=waiting.json().data
+ expect((await control('answer',{deviceId,answer:'Use grams.'})).statusCode).toBe(403)
+ await s.route('workDevice',{deviceId},{},1)
+ const moved=await control('answer',{deviceId,answer:'Use grams.'})
+ expect(moved.statusCode,moved.body).toBe(200)
+ expect((await report('running')).statusCode).toBe(404)
+ execution=moved.json().data
+ expect(execution).toMatchObject({id:started.json().data.id,requestId,deviceId,continuation:{action:'answer',answer:'Use grams.'}})
+ expect((await report('running')).statusCode).toBe(200)
+ execution=await checked()
+ expect((await control('stop')).json().data.phase).toBe('stop_requested')
+ expect((await report('finished')).statusCode).toBe(403)
+ expect((await report('stopped')).json().data.phase).toBe('stopped')
+ expect((await modern('task')).json().data.task.status).toBe('in_progress')
+});
+it('bounds transient retries, revalidates the task version and denies revoked drafts and late completions',{timeout:20000},async()=>{
+ const s=await setup(),{items}=await assigned(s),id=items[0].taskId,params={kind:'research',id};
+ await begin(s,id)
+ const modern=(name:RouteName,body?:unknown)=>s.route(name,body??null,params,0,randomUUID(),true)
+ const {version}=(await modern('task')).json().data.task
+ const deviceId=randomUUID(),requestId=randomUUID()
+ const scope={fingerprint:'b'.repeat(64),goal:'Inspect the synthetic samples',taskVersion:version,materials:[],writes:'task_workspace',tools:[]}
+ const claim=await modern('claimWorkExecution',{deviceId,requestId,expectedVersion:version,scope})
+ expect(claim.statusCode,claim.body).toBe(200)
+ let e=claim.json().data
+ const report=(phase:string,retryable?:boolean)=>modern('reportWorkExecution',
+  {executionId:e.id,deviceId,requestId,turnId:e.turnId,phase,retryable})
+ const control=(action:string,more={})=>modern('controlWorkExecution',{executionId:e.id,revision:e.revision,action,deviceId,...more})
+ for(let retry=0;retry<3;retry++){
+  e=(await report('failed',true)).json().data
+  const result=await control('retry')
+  if(retry===2)expect(result.statusCode).toBe(409)
+  else {expect(result.statusCode,result.body).toBe(200);e=result.json().data}
+ }
+ expect((await modern('verifyExecutionOutput',{requestId,deviceId})).statusCode).toBe(200)
+ expect((await control('revoke')).json().data.revokedAt).toBeTruthy()
+ expect((await report('finished')).statusCode).toBe(403)
+ expect((await modern('verifyExecutionOutput',{requestId,deviceId})).statusCode).toBe(403)
+ expect((await modern('claimWorkExecution',{deviceId,requestId,expectedVersion:version,scope})).statusCode).toBe(403)
+ const nextId=randomUUID(),next=await modern('claimWorkExecution',{deviceId,requestId:nextId,expectedVersion:version,scope})
+ expect(next.statusCode,next.body).toBe(200)
+ s.db.prepare("UPDATE tasks SET version=version+1,document=json_set(document,'$.version',version+1) WHERE id=?").run(id)
+ expect((await modern('reportWorkExecution',{executionId:next.json().data.id,deviceId,requestId:nextId,turnId:nextId,phase:'finished'})).statusCode).toBe(409)
+});
+it('shares only authorized working versions, preserves conflicts and keeps raw versions out of the library',{timeout:20000},async()=>{
+ const s=await setup(),{items}=await assigned(s),id=items[1].taskId,params={kind:'research',id};
+ await begin(s,id,1)
+ const modern=(name:RouteName,body:unknown=null,actor=0,key=randomUUID(),extra={},query='')=>
+  s.route(name,body,{...params,...extra},actor,key,true,query)
+ const draft='notes/results.md'
+ const data=(text:string,name=draft,base:{id:string;version:number}|null=null)=>({name,base,contentBase64:Buffer.from(text).toString('base64')})
+ for(const invalid of ['../private.md','execution-x/result.md','shared-version-x/result.md','a'.repeat(201)])
+  expect((await modern('saveTaskWorkingFile',data('draft',invalid),1)).statusCode).toBe(400)
+ const saved=await modern('saveTaskWorkingFile',data('first'),1)
+ expect(saved.statusCode,saved.body).toBe(200)
+ const v1=saved.json().data.file
+ const other=(await modern('taskWorkingFiles')).json().data
+ expect(other).toMatchObject({canWrite:true,files:[{id:v1.id,version:1,name:draft}]})
+ const base={id:v1.id,version:1}
+ const updated=await modern('saveTaskWorkingFile',data('server edit','NOTES/Results.md',base))
+ expect(updated.statusCode,updated.body).toBe(200)
+ const v2=updated.json().data.file
+ expect(v2).toMatchObject({id:v1.id,version:2,name:draft})
+ const receipt=randomUUID(),offline=data('offline edit',draft,base)
+ const conflict=await modern('saveTaskWorkingFile',offline,1,receipt)
+ expect(conflict.statusCode,conflict.body).toBe(200)
+ expect(conflict.json().data).toMatchObject({file:{conflictOf:v1.id,version:1},head:{id:v1.id,version:2}})
+ expect((await modern('saveTaskWorkingFile',offline,1,receipt)).json()).toEqual(conflict.json())
+ expect((await modern('taskWorkingFiles')).json().data.files).toHaveLength(2)
+ expect((await modern('taskWorkingFiles',null,2)).statusCode).toBe(404)
+ for(const [version,text] of [[1,'first'],[2,'server edit']]){
+  const read=await modern('taskWorkingFileContent',null,1,randomUUID(),{fileId:v1.id},`?version=${version}`)
+  expect(read.statusCode,read.body).toBe(200)
+  expect(Buffer.from(read.json().data.contentBase64,'base64').toString()).toBe(text)
+ }
+ const collection=String(s.db.prepare('SELECT collection_id FROM task_working_collections WHERE task_id=?').get(id)!.collection_id)
+ expect((await modern('researchFile',null,1,randomUUID(),{id:v1.id})).statusCode).toBe(404)
+ expect((await modern('researchFiles',null,1,randomUUID(),{id:collection})).statusCode).toBe(404)
+ const task=(await modern('task')).json().data.task
+ expect((await modern('cancelTask',{expectedVersion:task.version,reason:'Stop this synthetic task'})).statusCode).toBe(200)
+ expect((await modern('taskWorkingFileContent',null,1,randomUUID(),{fileId:v1.id},'?version=2')).statusCode).toBe(404)
+ expect((await modern('saveTaskWorkingFile',offline,1,receipt)).statusCode).toBe(404)
+})
 it('upgrades populated schema029 twice without changing old rows',{timeout:20000},async()=>{
  const s=await setup();s.db.exec(rewindCompanionMigrations+'DROP TABLE IF EXISTS agent_consultations; DELETE FROM schema_migrations WHERE version=43; DROP TABLE IF EXISTS assistant_greetings; DELETE FROM schema_migrations WHERE version=42; DROP TABLE IF EXISTS assistant_topic_curator_jobs; DROP TABLE IF EXISTS assistant_topic_revisions; DROP TABLE IF EXISTS assistant_topics; DELETE FROM schema_migrations WHERE version=41; DROP TABLE IF EXISTS assistant_project_events; DROP TABLE IF EXISTS assistant_project_commitments; DROP TABLE IF EXISTS assistant_projects; DELETE FROM schema_migrations WHERE version=40; DROP VIEW IF EXISTS assistant_memory_index; DROP TABLE IF EXISTS assistant_memory_compression_jobs; DROP TABLE IF EXISTS assistant_memory_revisions; DROP TABLE IF EXISTS assistant_memories; DELETE FROM schema_migrations WHERE version>=37; DROP TABLE IF EXISTS assistant_feedback; DROP TABLE IF EXISTS group_dialogue_preferences; DELETE FROM schema_migrations WHERE version=36; DROP TABLE IF EXISTS group_notices; DROP TABLE IF EXISTS group_governance_events; DROP TABLE IF EXISTS group_retired_agents; DELETE FROM schema_migrations WHERE version=35; DROP TABLE IF EXISTS personal_work_rule_revisions; DROP TABLE IF EXISTS personal_work_rules; DELETE FROM schema_migrations WHERE version=34; DROP TABLE IF EXISTS team_library_repositories; DELETE FROM schema_migrations WHERE version=33; DROP TABLE IF EXISTS library_index_entries; DELETE FROM schema_migrations WHERE version=32; DROP TABLE task_handoffs; DELETE FROM schema_migrations WHERE version=31; DROP TABLE team_work; DROP TABLE work_executions; DROP TABLE work_devices; DELETE FROM schema_migrations WHERE version=30');
  s.db.exec("DELETE FROM chat_members WHERE contact_id IN (SELECT id FROM chat_contacts WHERE principal GLOB 'group:*'); DELETE FROM chat_contacts WHERE principal GLOB 'group:*'");

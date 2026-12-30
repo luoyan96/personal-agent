@@ -13,6 +13,7 @@ export const TeamTaskDraft = z.strictObject({
   deliverable: DraftText,
   acceptanceCriteria: DraftText,
   memberId: Id.nullable(),
+  reviewerId: Id.nullable().optional(),
   deadline: DateValue.nullable(),
   completionMode: TaskCompletionMode.optional(),
 })

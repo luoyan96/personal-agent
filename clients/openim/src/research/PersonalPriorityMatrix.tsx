@@ -116,6 +116,8 @@ export function PersonalPriorityMatrix({
             <span className="priority-card-copy"><strong>{card.title}</strong>{renderOrigin(card)}</span>
             {due && <time dateTime={due} title={due} data-overdue={!done && due < today}>{deadlineLabel?.(card) || due}</time>}
           </button>
+          {priority?.suggestedQuadrant && !completed && <Button type="link" size="small" disabled={Boolean(busy)}
+            onClick={() => onUpdate(priority, {quadrant: priority.suggestedQuadrant})}>采用建议 · {quadrants.find(({key}) => key === priority.suggestedQuadrant)?.title}</Button>}
           {priority && canEdit(card) && <Tooltip title="调整优先级、用时与进度"><Button className="priority-card-edit" type="text" size="small" disabled={Boolean(busy)}
             aria-label={`安排任务：${card.title}`} icon={<SettingOutlined />} onClick={() => openEditor(card, priority)} /></Tooltip>}
         </div>

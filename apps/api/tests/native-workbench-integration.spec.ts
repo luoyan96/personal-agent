@@ -14,14 +14,14 @@ import { readConfig } from '../src/config.js'
 import { migrate, openDatabase, seed } from '../src/database.js'
 import { provisionTestAccounts } from '../src/auth.js'
 import { createServer } from '../src/server.js'
-import { ScopedMemorySnapshot, WorkContext, WorkbenchSetupGrant, WorkspaceSetupChatOriginal, agentWordMediaType, workbenchHtmlEditMaxBytes } from '@research-agent-platform/contracts'
+import { ScopedMemorySnapshot, TaskExecutionConfig, WorkContext, WorkbenchSetupGrant, WorkspaceSetupChatOriginal, agentWordMediaType, workbenchHtmlEditMaxBytes } from '@research-agent-platform/contracts'
 
 const cleanup: Array<() => unknown | Promise<unknown>> = []
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn() })
 const repo = fileURLToPath(new URL('../../../', import.meta.url))
 const client = path.join(repo, 'clients/openim')
 const loadDesktop = (name: string) => import(pathToFileURL(path.join(repo, 'integrations/deepseek-harness/desktop', name)).href)
-const nativeRuntime: any = { WorkContext, ScopedMemorySnapshot, WorkbenchSetupGrant, WorkspaceSetupChatOriginal, workbenchHtmlEditMaxBytes,
+const nativeRuntime: any = { WorkContext, ScopedMemorySnapshot, TaskExecutionConfig, WorkbenchSetupGrant, WorkspaceSetupChatOriginal, workbenchHtmlEditMaxBytes,
   ...await loadDesktop('task-workspace.ts'), ...await loadDesktop('work-memory.ts'), ...await loadDesktop('assistant-day-workspace.ts'),
   ...await loadDesktop('team-execution.ts'), ...await loadDesktop('native-task-context.ts'), ...await loadDesktop('local-material-files.ts'),
   ...await loadDesktop('task-file-preview.ts'),
@@ -58,7 +58,7 @@ function nativeModule(file: string, dependencies: Record<string, unknown>, timer
   return module.exports
 }
 
-async function fixture(advertiseScopedMemory = true, renderWord?: (title: string, body: string) => Buffer, bundledOffice = false, workspaceAlias = false) {
+async function fixture(advertiseScopedMemory = true, renderWord?: (title: string, body: string) => Buffer, bundledOffice = false, contractVersion?:string, workspaceAlias = false) {
   const root = mkdtempSync(path.join(tmpdir(), 'native-workbench-integration-'))
   cleanup.push(() => rmSync(root, { recursive: true, force: true }))
   let userData = root
@@ -132,11 +132,17 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
     return req
   }
   const account = {
-    metadata: { memberId: 'member_A', protocol: 'openai-completions' }, identity: 'synthetic-authenticated-account', lease: 'synthetic-lease', csrf: clients[0]!.csrf,
+    metadata: { memberId: 'member_A', protocol: 'openai-completions', enabled: true, provider: 'deepseek',
+      fingerprint: 'synthetic-model-configuration', model: 'deepseek-v4-flash' },
+    identity: 'synthetic-authenticated-account', lease: 'synthetic-lease', csrf: clients[0]!.csrf,
     valid: async () => { if (!valid) throw Error('account expired') },
     request: (url: string, method = 'GET') => request(async (body, headers) => {
       const response = await app.inject({ method: method as any, url, headers: { ...headers, cookie: clients[currentActor]!.cookie, origin: config.origin }, ...(body ? { payload: JSON.parse(body) } : {}) })
       businessCalls.push({ url, method, headers, body: body ? JSON.parse(body) : undefined, status: response.statusCode })
+      if(contractVersion&&url==='/api/v1/health/ready'){
+        const body=response.json()
+        return {status:response.statusCode,body:JSON.stringify({data:{...body.data,contractVersion}}),headers:response.headers}
+      }
       const responseHeaders = { ...response.headers }
       if (!advertiseScopedMemory) delete responseHeaders['x-acceptcat-scoped-memory']
       return { status: response.statusCode, body: response.rawPayload, headers: responseHeaders }
@@ -148,6 +154,12 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
     net: { request: () => request(body => {
       const { method, payload } = JSON.parse(body!), args = payload.args.request ?? payload.args._request; rpcCalls.push(method)
       let value: any = {}
+      if (method === 'models/catalog') value = {
+        default: { provider: 'deepseek-official', model: account.metadata.model },
+        routableProviders: ['deepseek-official'],
+        groups: [{ id: 'deepseek-official', models: [{ id: account.metadata.model, name: 'Synthetic test model' }] }],
+      }
+      if (method === 'session/selectModel') value = { selected: { provider: args.provider, model: args.model } }
       if (method === 'workspace/create') value = { workspace: { workspaceId: args.path, title: path.basename(args.path) } }
       if (method === 'session/create') { sessions.set(args.sessionId, args.workspaceId); value = { sessionId: args.sessionId } }
       if (method === 'session/projections') value = sessions.has(args.sessionId) ? { kind: 'sequenced', asOfSeq: Math.max(0, ...events.map(event => event.seq)), values: { permissions: { currentValue: permissionMode }, workingDirectory: sessions.get(args.sessionId) } } : null
@@ -174,6 +186,7 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
   })
   const bridge = nativeModule('taskDshManage.ts', {
     electron, './localDshRuntime': nativeRuntime,
+    './taskExecutionConfiguration': nativeModule('taskExecutionConfiguration.ts', {}),
     './localFolderManage': { authority: (event: any) => ({ contents: event.sender }),
       ...(localParser ? { parseIsolatedLocalDocument: localParser.parseLocalDocument } : {}) },
     './assistantWorkbenchOutput': { ...output, ...(renderWord ? {
@@ -196,6 +209,7 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
   const htmlSource = (sessionId: string, seq: number, preview: boolean) =>
     hooks.conversationFile(event, connection(), 'source', sessionId, seq, preview ? 'preview' : 'describe', account.valid)
   const poll = () => handlers.get('local-dsh-run-pending-assistant-workbench-jobs')!(event, 'member_A')
+  const confirmLegacy=(taskId:string,version:number,requestId:string)=>handlers.get('task-dsh-legacy-assistant-confirm')!(event,taskId,version,requestId)
   const relayModule = nativeModule('localDshAccount.ts', {
     electron, './localDshRuntime': nativeRuntime, './localFolderManage': {}, './windowManage': {}, './desktopAccount': {}, '../utils/desktopServer': {},
   })
@@ -222,16 +236,39 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
     events.push(event); listeners['session/event']!({ id: sessionId }, event)
     return preStep(sessionId)
   }
-  return { root, db, call, target, account, ipc, htmlSource, hooks, relay, poll, events, prompts, tools, toolGuard: (input: unknown) => toolGuard(input), rpcCalls, businessCalls, selected, preStep, assembleTools, feedback, registrations, warnings, conversation, message, work, material, sessions,
+  return { root, db, call, target, account, ipc, htmlSource, hooks, relay, poll, confirmLegacy, events, prompts, tools, toolGuard: (input: unknown) => toolGuard(input), rpcCalls, businessCalls, selected, preStep, assembleTools, feedback, registrations, warnings, conversation, message, work, material, sessions,
     set: (value: { route?: string; running?: boolean; valid?: boolean; actor?: number; picker?: string[]; workbenchEnabled?: boolean; permissionMode?: string }) => { if (value.route !== undefined) route = value.route; if (value.running !== undefined) running = value.running; if (value.valid !== undefined) valid = value.valid; if (value.actor !== undefined) currentActor = value.actor; if (value.picker) picker = value.picker; if (value.workbenchEnabled !== undefined) workbenchEnabled = value.workbenchEnabled; if (value.permissionMode !== undefined) permissionMode = value.permissionMode },
   }
 }
 
 const editHeaders = { 'x-acceptcat-workbench-edit': 'html-v1', 'x-acceptcat-workbench-jobs': 'jobs-v1', 'x-acceptcat-task-files': 'files-v1' }
+
+it('requires task-page confirmation for a pending assistant job on a 0.77 service and resumes the same request',async()=>{
+  const f=await fixture(true,undefined,false,'0.77.0')
+  const sent=await f.call(`chat/conversations/${f.conversation.id}/agent-files`,{
+    filename:'legacy.html',mediaType:'text/html',contentBase64:Buffer.from('<h1>合成原稿</h1>').toString('base64'),
+    text:'把这个网页的标题改成“阶段成果”，其他地方别动。',
+  },0,editHeaders)
+  expect(sent.statusCode,sent.body).toBe(201)
+  const [{taskId,requestId}]=(await f.call('me/workbench-jobs?edit=html-v1')).json().data
+  const {data:task}=(await f.call(`work/tasks/${taskId}`,undefined,0,editHeaders)).json()
+  await expect.poll(()=>f.relay.workbenchReady()).toBe(true)
+  f.set({route:'#/chat'})
+  await f.poll()
+  expect(f.prompts).toHaveLength(0)
+  await expect(f.confirmLegacy(taskId,task.version,requestId)).rejects.toThrow('对应任务')
+  f.set({route:`#/workbench?task=${taskId}`})
+  await expect(f.confirmLegacy(taskId,task.version+1,requestId)).rejects.toThrow('任务版本')
+  await f.confirmLegacy(taskId,task.version,requestId)
+  expect(f.prompts).toHaveLength(1)
+  await f.poll()
+  expect(f.prompts).toHaveLength(1)
+  expect(f.prompts[0].requestId).toBe(requestId)
+})
 const delegationHeaders = { ...editHeaders, 'x-acceptcat-file-delegation': 'files-v1' }
 
 it.each([false, true])('previews the exact native authorization, starts on the task route and reopens the same session (workspace alias: %s)', async workspaceAlias => {
-  const f = await fixture(true, undefined, false, workspaceAlias)
+  const f = await fixture(true, undefined, false, undefined, workspaceAlias)
   const taskId = f.target.taskId
   f.set({ route: '#/workbench?task=' + taskId + '&taskKind=personal' })
   const preview = await f.ipc('task-dsh-execution-preview')
@@ -259,10 +296,13 @@ it.each([false, true])('previews the exact native authorization, starts on the t
   const reopened = await f.ipc('task-dsh-open', false)
   expect(reopened.binding.sessionId).toBe(state.binding.sessionId)
   expect(reopened.binding.directory).toBe(preview.directory)
-  expect(f.sessions.size).toBe(1)
+  expect(reopened.binding.executionWorkspace.requestId).toBe(requestId)
+  expect(reopened.binding.sessionHistory).toHaveLength(1)
+  expect(f.sessions.size).toBe(2)
   expect(f.prompts).toHaveLength(1)
-  writeFileSync(path.join(reopened.binding.directory, 'literal.md'), '<script>throw new Error()</script>')
-  expect(await f.ipc('task-dsh-output', 'literal.md')).toMatchObject({
+  const previewPath = path.relative(reopened.binding.directory, path.join(reopened.binding.executionWorkspace.directory, 'literal.md'))
+  writeFileSync(path.join(reopened.binding.directory, previewPath), '<script>throw new Error()</script>')
+  expect(await f.ipc('task-dsh-output', previewPath)).toMatchObject({
     mediaType: 'text/plain', preview: '<script>throw new Error()</script>',
   })
 })
@@ -313,27 +353,45 @@ it('returns a team result to the same workspace with the exact original review a
     expectedVersion: first.version, expectedTaskVersion: submitted.task.version, revision: 1,
     decision: 'changes_requested', comment: 'Cite the discarded method.',
   })
+  const [,firstFileId,firstFileVersion] = /^research-library:([^:]+):v(\d+):[a-f0-9]{64}$/.exec(first.sources[0].locator)!
+  await f.ipc('task-dsh-import', {kind:'library',id:firstFileId,version:Number(firstFileVersion)})
   const preview = await f.ipc('task-dsh-execution-preview')
   expect(preview.inputs).toContainEqual(expect.objectContaining({ title: '当前退回修改意见' }))
+  const originalMaterial=preview.materials.find((item:{kind:string;id:string;version:number})=>
+    item.kind==='library'&&item.id===firstFileId&&item.version===Number(firstFileVersion))
+  expect(originalMaterial).toBeDefined()
   const requestId = randomUUID()
-  const run = await f.ipc('task-dsh-execute', 'Revise the same file', requestId, preview)
-  expect((await f.ipc('task-dsh-status')).binding.sessionId).toBe(original.binding.sessionId)
+  const run = await f.ipc('task-dsh-execute', 'Revise the same file', requestId, {...preview,materials:[originalMaterial]})
+  const {binding: revised}=await f.ipc('task-dsh-status')
+  expect(revised.directory).toBe(original.binding.directory)
+  expect(revised.sessionHistory).toContainEqual(expect.objectContaining({sessionId:original.binding.sessionId}))
+  expect(revised.executionWorkspace.requestId).toBe(requestId)
   expect(f.prompts[0].content[0].text).toContain('Cite the discarded method.')
-  expect(f.prompts[0].content[0].text).toContain(first.sources[0].locator)
+  expect(revised.executionWorkspace.inputs).toHaveLength(1)
+  expect(f.prompts[0].content[0].text).toContain(revised.executionWorkspace.inputs[0])
+  expect(await readFile(path.join(revised.executionWorkspace.directory,revised.executionWorkspace.inputs[0]),'utf8')).toBe('First synthetic result')
   f.events.push({ seq: 1, time: Date.now(), type: 'user/message', data: { source: { kind: 'user-rpc', rpcId: requestId } } },
     { seq: 2, time: Date.now(), type: 'turn/end', data: { reason: { kind: 'completed' } } })
   f.set({ running: false })
   await requireStatus('work-execution/research/' + f.target.taskId + '/report', 200,
-    { executionId: run.id, requestId, deviceId: run.deviceId, phase: 'finished' })
-  writeFileSync(file, 'Revised synthetic result')
-  await f.ipc('task-dsh-submit', 'Revised result', await f.ipc('task-dsh-stage-output', 'draft.txt'))
+    { executionId: run.id, requestId, deviceId: run.deviceId, turnId: run.turnId, phase: 'finished' })
+  const revisedFile=path.join(revised.executionWorkspace.directory,'draft.txt')
+  writeFileSync(revisedFile, 'Revised synthetic result')
+  await f.ipc('task-dsh-submit', 'Revised result', await f.ipc('task-dsh-stage-output', path.relative(revised.directory,revisedFile)))
   const final = await requireStatus(taskPath, 200)
   const versions = final.deliverables.sort((a: {revision: number}, b: {revision: number}) => a.revision - b.revision)
   expect(versions).toMatchObject([
     { revision: 1, summary: 'First result', sources: first.sources, review: { comment: 'Cite the discarded method.' } },
     { revision: 2, summary: 'Revised result', review: null },
   ])
-  expect(versions[1].sources[0].locator).not.toBe(first.sources[0].locator)
+  const revisedLocators=versions[1].sources.map((item:{locator:string})=>item.locator)
+  expect(revisedLocators).toContain(first.sources[0].locator)
+  const revisedLocator=revisedLocators.find((locator:string)=>locator!==first.sources[0].locator)
+  expect(revisedLocator).toBeDefined()
+  const [,revisedId,revisedVersion]=/^research-library:([^:]+):v(\d+):[a-f0-9]{64}$/.exec(revisedLocator)!
+  const revisedContent=await f.call(`research-library/files/${revisedId}/content?version=${revisedVersion}`)
+  expect(revisedContent.statusCode,revisedContent.body).toBe(200)
+  expect(revisedContent.rawPayload.toString()).toBe('Revised synthetic result')
 })
 
 it('permits the direct team lead to delegate locally without submitting or completing the task', async () => {

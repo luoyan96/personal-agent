@@ -1,3 +1,4 @@
+import {legacyColumns} from './helpers/legacy-assignment-columns.js'
 import { createHash, randomBytes } from 'node:crypto'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -259,7 +260,11 @@ describe('B2b A6–A9: transaction database and two actual HTTP processes',()=>{
     const {r,input}=await upload(id);await command('start',id,clients.B)
     const submitted=await command('submit',id,clients.B,{summary:'Preserve before transfer',artifactRefs:[r.value.data.id],sources:[]});expect(submitted.status).toBe(201)
     const withdrawal=await command('withdraw',id,clients.B,{reason:'Synthetic availability changed',remainingScope:'Remaining synthetic checks',transferToMemberId:'member_C'});expect(withdrawal.status).toBe(200)
-    expect((await request('task',{client:clients.B,params:{id}})).status).toBe(200);expect((await download(r.value.data.id,clients.B)).status).toBe(200);expect((await request('upload',input)).status).toBe(403)
+    expect((await request('task',{client:clients.C,params:{id}})).status).toBe(404)
+    expect((await detail(id,clients.B)).task).toMatchObject({leadId:'member_B',status:'in_review'})
+    const proposal=(await detail(id)).changes!.find(value=>value.status==='pending')!
+    expect((await decide(proposal.id,proposal.version,'accepted',clients.A)).status).toBe(200)
+    expect((await download(r.value.data.id,clients.B)).status).toBe(200);expect((await request('upload',input)).status).toBe(201)
     expect((await request('invitationDecision',{client:clients.B,params:{id:accepted.value.data.id},body:{expectedVersion:1,expectedTaskVersion:1,decision:'accepted',comment:null}})).status).toBe(409)
     const offered=await request('task',{client:clients.C,params:{id}});expect(offered.status).toBe(200)
     if(!('pendingInvitation' in offered.value.data)) throw new Error('summary expected')
@@ -336,15 +341,16 @@ describe('B2b A6–A9: transaction database and two actual HTTP processes',()=>{
       })
       const selectors:Record<string,string>={labs:'1',members:'1',auth_accounts:'1',sessions:'1',plans:`id='${plan.id}'`,plan_versions:`plan_id='${plan.id}'`,tasks:`id='${id}'`,task_access:`task_id='${id}'`,assignments:`task_id='${id}'`,deliverables:`task_id='${id}'`,reviews:`deliverable_id IN (SELECT id FROM deliverables WHERE task_id='${id}')`,invitation_decisions:`assignment_id IN (SELECT id FROM assignments WHERE task_id='${id}')`,outbox:`aggregate_id='${id}'`,task_events:`task_id='${id}'`,idempotency_results:`resource_id='${id}'`,runtime_meta:'1'}
       transaction(legacy,()=>{
-        for(const [table,where] of Object.entries(selectors)) for(const row of db.prepare(`SELECT * FROM ${table} WHERE ${where}`).all()) {
+        for(const [table,where] of Object.entries(selectors)) for(const row of db.prepare(`SELECT ${legacyColumns(table)} FROM ${table} WHERE ${where}`).all()) {
           const columns=Object.keys(row);legacy.prepare(`INSERT OR REPLACE INTO ${table} (${columns.join(',')}) VALUES (${columns.map(()=>'?').join(',')})`).run(...Object.values(row))
         }
         legacy.prepare('INSERT INTO member_availability VALUES (?,?)').run('member_B',JSON.stringify({from:'2000-01-01',to:'2000-01-02',timezone:'UTC',hours:null,level:'limited',updatedAt:'2000-01-01T00:00:00Z'}))
       })
-      const tables=[...Object.keys(selectors),'member_availability'],before=tables.map(t=>JSON.stringify(legacy.prepare(`SELECT * FROM ${t} ORDER BY rowid`).all()))
+      const tables=[...Object.keys(selectors),'member_availability'],before=tables.map(t=>JSON.stringify(legacy.prepare(`SELECT ${legacyColumns(t)} FROM ${t} ORDER BY rowid`).all()))
       migrate(legacy);migrate(legacy)
-      expect(tables.map(t=>JSON.stringify(legacy.prepare(`SELECT * FROM ${t} ORDER BY rowid`).all()))).toEqual(before)
-      expect(legacy.prepare('SELECT count(*) n FROM schema_migrations').get()!.n).toBe(62)
+      expect(tables.map(t=>JSON.stringify(legacy.prepare(`SELECT ${legacyColumns(t)} FROM ${t} ORDER BY rowid`).all()))).toEqual(before)
+      expect(legacy.prepare("SELECT count(*) n FROM assignments WHERE role != 'lead'").get()!.n).toBe(0)
+      expect(legacy.prepare('SELECT count(*) n FROM schema_migrations').get()!.n).toBe(66)
       expect(legacy.prepare('SELECT document FROM task_versions WHERE task_id=?').get(id)!.document).toBe(legacy.prepare('SELECT document FROM tasks WHERE id=?').get(id)!.document)
       expect(legacy.prepare('SELECT count(*) n FROM assignment_versions').get()!.n).toBe(1)
       const original=databasePath;databasePath=legacyPath

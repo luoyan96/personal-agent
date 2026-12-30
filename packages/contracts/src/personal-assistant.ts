@@ -34,7 +34,7 @@ export const FollowupRecurrence=z.discriminatedUnion('frequency',[
  z.strictObject({frequency:z.literal('daily')}),
  z.strictObject({frequency:z.literal('weekly'),weekdays:z.array(z.number().int().min(1).max(7)).min(1).max(7).refine(v=>new Set(v).size===v.length,'Duplicate weekday')}),
 ])
-export const FollowupExecution=z.strictObject({kind:z.literal('agent'),contactId:Id,budget:z.strictObject({maxTokens:z.number().int().min(1000).max(16000),maxSeconds:z.number().int().min(10).max(120)}).default({maxTokens:4000,maxSeconds:90})})
+export const FollowupExecution=z.strictObject({kind:z.literal('agent'),contactId:Id,budget:z.strictObject({maxTokens:z.number().int().min(1000).max(16000),maxSeconds:z.number().int().min(10).max(120)}).default({maxTokens:4000,maxSeconds:90}),expiresAt:Instant.optional()})
 export const FollowupDelivery=z.enum(['scheduled','due','recorded','im_sent','im_uncertain','im_denied'])
 export const PersonalFollowupRun=z.strictObject({id:Id,scheduledAt:Instant,messageId:Id.nullable(),turnId:Id.nullable(),outputMessageId:Id.nullable(),status:z.enum(['recorded','queued','running','waiting_input','succeeded','unavailable','failed','interrupted','cancelled','skipped']),failure:z.string().max(200).nullable(),delivery:FollowupDelivery})
 export const PersonalFollowupInput=z.strictObject({title:Title,body:z.string().trim().min(1).max(1000),dueAt:Instant,timeZone:Timezone,task:ObjectRef.nullable().default(null),quietHours:QuietHours.nullable().default(null),recurrence:FollowupRecurrence.nullable().default(null),execution:FollowupExecution.nullable().default(null)})
@@ -84,5 +84,8 @@ export const personalAssistantRoutes={
  personalFollowup:route('GET','/me/followups/{id}',id,empty,z.null(),data(PersonalFollowup),200,'Owner only; current task ACL and current canonical/IM outbox state rechecked.'),
  createPersonalFollowup:route('POST','/me/followups',empty,empty,PersonalFollowupInput,data(PersonalFollowup),201,'Explicit future time, null/daily/weekly recurrence, optional owned local Agent execution and fixed per-run budget. Reminder needs no model; execution rechecks authority/model. No external agents, arbitrary tools or local filesystem grant. Missed dates coalesce into one occurrence; no catchup storm.'),
  updatePersonalFollowup:route('POST','/me/followups/{id}',id,empty,PersonalFollowupInput.extend({expectedVersion:Version}),data(PersonalFollowup),200,'Owner versioned schedule edit; cancels old queued/running executions, retains history, never repeats an already-recorded one-time reminder.'),
- changePersonalFollowup:route('POST','/me/followups/{id}/state',id,empty,z.strictObject({expectedVersion:Version,action:z.enum(['pause','resume','complete','cancel'])}),data(PersonalFollowup),200,'Owner versioned transition; pause/complete/cancel fence queued/running jobs. Resume recurring jobs at next future wall time, without replaying missed occurrences.'),
+ changePersonalFollowup:route('POST','/me/followups/{id}/state',id,empty,z.discriminatedUnion('action',[
+  z.strictObject({expectedVersion:Version,action:z.enum(['pause','resume','complete','cancel'])}),
+  z.strictObject({expectedVersion:Version,action:z.literal('renew'),expiresAt:Instant}),
+ ]),data(PersonalFollowup),200,'Owner versioned transition; pause/complete/cancel fence queued/running jobs. Resume recurring jobs at next future wall time, without replaying missed occurrences.'),
 } as const

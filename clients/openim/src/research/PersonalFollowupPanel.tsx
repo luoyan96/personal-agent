@@ -7,7 +7,8 @@ import { useResearchRead } from "./useResearchRead";
 import { usePersonalOperation } from "./usePersonalOperation";
 import { useResearchStore } from "./store";
 import { useResearchContactChat } from "./useResearchContactChat";
-import { personalDueInput, personalDueInstant, personalDueLabel } from "./personal-time";
+import { followupAuthorizationNotice, personalDueInput, personalDueInstant, personalDueLabel } from "./personal-time";
+import { useWorkspaceAvailability } from "./useWorkspaceAvailability";
 
 export const followupDeliveryLabel: Record<PersonalFollowup["delivery"], string> = {
   scheduled: "等待到期", due: "等待服务处理", recorded: "已写入聊天", im_sent: "已交即时通信服务",
@@ -43,6 +44,7 @@ function RunHistory({ item, active }: { item: PersonalFollowup; active: boolean 
 
 export function PersonalFollowupPanel({ active }: { active: boolean }) {
   const { modal } = App.useApp();
+  const expiryAvailable=useWorkspaceAvailability(active).supports(78);
   const operation = usePersonalOperation(active, "personal-followups"), openChat = useResearchContactChat();
   const contacts = useResearchStore(s => s.contacts), actorId = useResearchStore(s => s.actor?.member.id);
   const agents = contacts.map(entry => entry.contact).filter(contact => contact.identity.kind === "personal_agent" && contact.identity.ownerMemberId === actorId && !contact.agentRuntime);
@@ -52,6 +54,7 @@ export function PersonalFollowupPanel({ active }: { active: boolean }) {
   const list = useResearchRead(() => researchApi("personalFollowups", { query: { status: filter, limit: 30, cursor } }), `personal-followups:${operation.scope}:${filter}:${cursor || ""}`, active);
   const settings = useResearchRead(() => researchApi("personalMemorySettings"), "personal-followup-settings", active);
   const [body, setBody] = useState(""), [due, setDue] = useState(""), [zone, setZone] = useState("");
+  const [expiry,setExpiry]=useState(""), [renewing,setRenewing]=useState<PersonalFollowup>(), [renewal,setRenewal]=useState("");
   const [editing, setEditing] = useState<PersonalFollowup>();
   const [formOpen, setFormOpen] = useState(false), [frequency, setFrequency] = useState<"once" | "daily" | "weekly">("once");
   const [weekdays, setWeekdays] = useState<number[]>([1]), [mode, setMode] = useState<"remind" | "agent">("remind"), [contactId, setContactId] = useState("");
@@ -62,6 +65,7 @@ export function PersonalFollowupPanel({ active }: { active: boolean }) {
   const clearForm = () => {
     setBody(""); setDue(""); setZone(""); setEditing(undefined); setFormOpen(false); setFrequency("once"); setMode("remind"); setContactId(""); setTokens(4000); setSeconds(90);
     setQuiet(!!settings.data?.data.quietHours); setStart(settings.data?.data.quietHours?.start || "22:00"); setEnd(settings.data?.data.quietHours?.end || "08:00");
+    setExpiry("");setRenewing(undefined);setRenewal("");
   };
   useLayoutEffect(() => { clearForm(); setFilter("active"); setPages([undefined]); initialized.current = false; setBusy(false); inFlight.current = false; setFailure(""); setSaved(""); }, [operation.scope]);
   useLayoutEffect(() => {
@@ -95,9 +99,17 @@ export function PersonalFollowupPanel({ active }: { active: boolean }) {
     if (mode === "agent" && !agents.some(agent => agent.id === selectedContact)) throw new Error("请选择你自己的站内 Agent。");
     const fields = { title: body.trim().slice(0, 200), body, dueAt, timeZone, task: editing?.task || null, quietHours: quiet ? { start, end } : null,
       recurrence: frequency === "once" ? null : frequency === "daily" ? { frequency: "daily" as const } : { frequency: "weekly" as const, weekdays: [...weekdays].sort((a, b) => a - b) },
-      execution: mode === "agent" ? { kind: "agent" as const, contactId: selectedContact!, budget: { maxTokens: tokens, maxSeconds: seconds } } : null };
+      execution: mode === "agent" ? { kind: "agent" as const, contactId: selectedContact!, budget: { maxTokens: tokens, maxSeconds: seconds },
+        ...(expiryAvailable&&expiry?{expiresAt:personalDueInstant(expiry,timeZone)}:{}) } : null };
     return editing ? researchApi("updatePersonalFollowup", { params: { id: editing.id }, body: { ...fields, expectedVersion: editing.version } }) : researchApi("createPersonalFollowup", { body: fields });
   }, true);
+  const renew=()=>void run(async()=>{
+    if(!renewing||!renewal)return;
+    const expiresAt=personalDueInstant(renewal,renewing.timeZone);
+    if(Date.parse(expiresAt)<=Math.max(Date.now(),Date.parse(renewing.dueAt),Date.parse(renewing.execution!.expiresAt!)))
+      throw Error("请选择晚于原期限和下次安排的新时间。");
+    await researchApi("changePersonalFollowup",{params:{id:renewing.id},body:{expectedVersion:renewing.version,action:"renew",expiresAt}});
+  },true,"执行授权已续期。");
   return <section className="space-y-4" aria-label="定时任务与提醒">
     <div className="flex items-start justify-between gap-3">
       <div><h3 className="m-0 text-lg font-semibold">让助理到点帮你做事</h3><p className="mt-1 text-sm text-slate-500">一次、每天或每周。结果回到聊天，随时可以暂停。</p></div>
@@ -107,6 +119,12 @@ export function PersonalFollowupPanel({ active }: { active: boolean }) {
     {(list.error || settings.error || failure) && <Alert type="error" message={failure || list.error || settings.error} />}
     {!ready && !list.error && !settings.error && <p role="status">正在读取定时任务…</p>}
     {saved && <p role="status" className="text-sm text-blue-700">{saved}</p>}
+    {renewing&&<div className="space-y-2" aria-label="定时执行授权续期">
+      <label>新截止时间（{renewing.timeZone}）<Input type="datetime-local" value={renewal} disabled={busy}
+        aria-label="续期截止时间" onChange={event=>setRenewal(event.target.value)} /></label>
+      <Space><Button type="primary" loading={busy} disabled={!renewal} onClick={renew}>确认续期</Button>
+        <Button disabled={busy} onClick={()=>setRenewing(undefined)}>返回</Button></Space>
+    </div>}
     {formOpen && <div className="space-y-3 rounded-xl border border-blue-200 bg-blue-50/30 p-4" aria-label="设置定时任务">
       <h3 className="font-semibold">{editing ? "修改安排" : "新建安排"}</h3>
       <div className="grid grid-cols-2 gap-3"><label className="text-sm">到点做什么<Select aria-label="到点做什么" className="mt-1 w-full" value={mode} disabled={busy} onChange={setMode} options={[{ value: "remind", label: "提醒我" }, { value: "agent", label: "让 Agent 执行" }]} /></label>
@@ -119,6 +137,8 @@ export function PersonalFollowupPanel({ active }: { active: boolean }) {
       {mode === "agent" && <div className="space-y-2 rounded-lg bg-white p-3 text-xs text-slate-600">
         <p>使用当前模型设置，按指定 Agent 聊天中已有的文字生成结果。暂不支持联网查询或在后台读取本地文件夹。</p>
         <Space wrap><label>每次预算 <InputNumber aria-label="每次 Token 预算" min={1000} max={16000} step={1000} value={tokens} disabled={busy} onChange={value => setTokens(value || 4000)} /> Token</label><label><InputNumber aria-label="每次时间预算" min={10} max={120} value={seconds} disabled={busy} onChange={value => setSeconds(value || 90)} /> 秒</label></Space>
+        {expiryAvailable&&<label className="block">授权截止时间（可选）<Input type="datetime-local" value={expiry}
+          aria-label="定时执行授权截止时间" disabled={busy} onChange={event=>setExpiry(event.target.value)} /></label>}
       </div>}
       <Checkbox checked={quiet} disabled={busy} onChange={e => setQuiet(e.target.checked)}>安静时段内延后处理</Checkbox>
       {quiet && <div className="flex flex-wrap items-center gap-2"><Input className="!w-28" type="time" aria-label="安静时段开始" value={start} disabled={busy} onChange={e => setStart(e.target.value)} /><span>至</span><Input className="!w-28" type="time" aria-label="安静时段结束" value={end} disabled={busy} onChange={e => setEnd(e.target.value)} /></div>}
@@ -129,10 +149,13 @@ export function PersonalFollowupPanel({ active }: { active: boolean }) {
       <div className="flex items-start gap-2"><ClockCircleOutlined className="mt-1 text-blue-500" /><div className="min-w-0 flex-1"><strong className="break-words text-sm">{item.title}</strong><div className="mt-2 flex flex-wrap gap-1"><Tag className="!m-0" color={item.execution ? "blue" : undefined}>{item.execution ? "Agent 任务" : "提醒"}</Tag><Tag className="!m-0">{followupRepeatLabel(item)}</Tag><Tag className="!m-0">{states[item.status]}</Tag></div></div></div>
       {item.body !== item.title && <p className="whitespace-pre-wrap break-words text-sm">{item.body}</p>}
       <p className="text-sm text-slate-600">{item.status === "active" && (item.recurrence || !item.messageId) ? "下次：" : "安排时间："}{personalDueLabel(item.nextDeliveryAt, item.timeZone)}</p>
+      {item.execution?.expiresAt&&<p className="text-sm text-slate-600">{followupAuthorizationNotice(item.execution.expiresAt,item.timeZone)}</p>}
       {item.lastRun && <p className="text-xs text-slate-500">最近一次：{runStates[item.lastRun.status]}{item.lastRun.failure ? ` · ${reasons[item.lastRun.failure] || item.lastRun.failure}` : ""}</p>}
       {!item.lastRun && item.messageId && <p className="text-xs text-slate-500">{followupDeliveryLabel[item.delivery]}</p>}
       <Space wrap>
-        {item.allowedActions.includes("edit") && <Button size="small" disabled={busy} onClick={() => { setEditing(item); setFormOpen(true); setBody(item.body); setZone(item.timeZone); setDue(personalDueInput(item.dueAt, item.timeZone)); setFrequency(item.recurrence?.frequency || "once"); setWeekdays(item.recurrence?.frequency === "weekly" ? item.recurrence.weekdays : [weekday(personalDueInput(item.dueAt, item.timeZone))]); setMode(item.execution ? "agent" : "remind"); setContactId(item.execution?.contactId || ""); setTokens(item.execution?.budget.maxTokens || 4000); setSeconds(item.execution?.budget.maxSeconds || 90); setQuiet(!!item.quietHours); setStart(item.quietHours?.start || "22:00"); setEnd(item.quietHours?.end || "08:00"); setSaved(""); }}>修改</Button>}
+        {item.allowedActions.includes("edit") && <Button size="small" disabled={busy} onClick={() => { setRenewing(undefined); setEditing(item); setFormOpen(true); setBody(item.body); setZone(item.timeZone); setDue(personalDueInput(item.dueAt, item.timeZone)); setFrequency(item.recurrence?.frequency || "once"); setWeekdays(item.recurrence?.frequency === "weekly" ? item.recurrence.weekdays : [weekday(personalDueInput(item.dueAt, item.timeZone))]); setMode(item.execution ? "agent" : "remind"); setContactId(item.execution?.contactId || ""); setTokens(item.execution?.budget.maxTokens || 4000); setSeconds(item.execution?.budget.maxSeconds || 90); setQuiet(!!item.quietHours); setStart(item.quietHours?.start || "22:00"); setEnd(item.quietHours?.end || "08:00"); setExpiry(item.execution?.expiresAt?personalDueInput(item.execution.expiresAt,item.timeZone):""); setSaved(""); }}>修改</Button>}
+        {expiryAvailable&&item.execution?.expiresAt&&["active","paused"].includes(item.status)&&
+          <Button size="small" disabled={busy} onClick={()=>{setFormOpen(false);setRenewing(item);setRenewal("");}}>续期授权</Button>}
         {(["pause", "resume", "complete", "cancel"] as const).map(action => item.allowedActions.includes(action) && <Button key={action} size="small" danger={action === "cancel"} disabled={busy} onClick={() => stateChange(item, action)}>{actions[action]}</Button>)}
         {item.execution && <Button size="small" disabled={busy} onClick={() => { const current = operation.capture(); void run(() => openChat(item.execution!.contactId, current.isCurrent), false, ""); }}>打开聊天</Button>}
       </Space>

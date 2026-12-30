@@ -13,7 +13,8 @@ export type ProjectTaskRelations = { upstream: ProjectDependency[]; downstream: 
 
 export function projectDependencyLabel(condition: ProjectDependency["condition"]) {
   const expected = condition.kind === "accepted_deliverable" ? "需要已验收成果" : "需要已确认决定";
-  return condition.requiredRevision === null ? expected : `${expected} · 版本 ${condition.requiredRevision}`;
+  const phase = condition.phase==="before_start"?"开始前满足":condition.phase==="before_submit"?"提交前满足":condition.phase==="reference"?"仅供参考":undefined;
+  return [phase,condition.phase==="reference" ? undefined : expected,condition.requiredRevision===null?undefined:`版本 ${condition.requiredRevision}`].filter(Boolean).join(" · ");
 }
 
 export function projectTaskMember(row: ResearchWorkspaceRow, memberId: string, actorId: string) {

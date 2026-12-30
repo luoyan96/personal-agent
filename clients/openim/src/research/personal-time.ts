@@ -49,3 +49,11 @@ export function personalDueLabel(instant: string, timeZone: string) {
 export function personalDueInput(instant: string, timeZone: string) {
   return dayjs(instant).tz(timeZone).format("YYYY-MM-DDTHH:mm");
 }
+
+export function followupAuthorizationNotice(expiresAt:string|undefined,timeZone:string,now=Date.now()) {
+  if(!expiresAt)return;
+  const remaining=Date.parse(expiresAt)-now, label=personalDueLabel(expiresAt,timeZone);
+  if(remaining<=0)return `执行授权已于 ${label} 到期，续期后才能开始下一次运行。`;
+  if(remaining<=86400000)return `执行授权将于 ${label} 到期，可续期。`;
+  return `执行授权截止 ${label}`;
+}

@@ -8,6 +8,7 @@ import { readableDialogueMessage } from './dialogue-context.js'
 import { ResearchLibraryService } from './research-library.js'
 import { planningModelRuntime } from './planning-model.js'
 import { createActiveAssistantWork, type StoredWork } from './workspace.js'
+import {assistantExecutionAwaitingApproval} from './assistant-workbench-authority.js'
 import { assistantHtmlEditCancelled, assistantHtmlEditSelection, assistantPrivateHtmlEditRequest, assistantWorkspaceContinuation, assistantWorkspaceNamesLibraryOriginal, assistantWorkspaceOriginalName, assistantWorkspaceRequest, isAssistantHtmlFilename } from './assistant-workbench-intent.js'
 import { adjacentAssistantChatUpload, assistantChatOriginal, assistantEditChatUploads, assistantEditNamesFile, isRecentAssistantChatMessage, readAssistantChatOriginal } from './assistant-chat-originals.js'
 
@@ -337,7 +338,7 @@ export function updateAssistantWorkspaceSetup(s: ChatService, id: string, input:
   const { row, doc, setup, group, agent } = readCurrentTask(s, id)
   if (setup.requestId !== input.requestId) fail('VERSION_CONFLICT')
   if (setup.automaticEdit) {
-    if (!editProtocol || setup.automaticEdit.delegation && editProtocol !== 'files-v1' || doc.resultMessageId || setup.automaticEdit.failure) fail('FORBIDDEN')
+    if (assistantExecutionAwaitingApproval(s,id) || !editProtocol || setup.automaticEdit.delegation && editProtocol !== 'files-v1' || doc.resultMessageId || setup.automaticEdit.failure) fail('FORBIDDEN')
     automaticEditTask(s, id)
   }
   const original = originalGrant(s, doc, group)
@@ -549,7 +550,7 @@ export function assistantPrivateHtmlEditChat(s: ChatService, message: ChatMessag
     title: `网页修改 · ${original.filename}`.slice(0, 200), goal: source.text!,
     contactIds: [agentId], agentContactId: agentId,
   }, { turnId: turn.id, conversationId: source.conversationId, messageId: source.id }, setup)
-  const response = planningModelRuntime(s.db, s.c.actor, s.config).enabled
+  const response = assistantExecutionAwaitingApproval(s,task.id) ? '修改要求和原件已记下。请在对应任务预览并确认执行。' : planningModelRuntime(s.db, s.c.actor, s.config).enabled
     ? '这份网页已排队，改好后把修订稿发在这里。'
     : '修改要求和原件已记下。请先在「我的 → 模型设置」启用默认模型。'
   return { taskId: task.id, turn, response }

@@ -5,7 +5,7 @@ import vm from "node:vm";
 import ts from "typescript";
 const source = await readFile(new URL("../src/research/TaskResultReview.tsx", import.meta.url), "utf8");
 const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } }).outputText;
-function host({ kind = "research", supportsComment = true, criteria, post = async () => {} } = {}) {
+function host({ kind = "research", supportsComment = true, criteria, staged = false, post = async () => {} } = {}) {
   const slots = [], calls = [];
   let cursor = 0, active = true, changed = 0;
   const jsx = (type, props) => ({ type, props });
@@ -15,6 +15,7 @@ function host({ kind = "research", supportsComment = true, criteria, post = asyn
     antd: { Button: "Button", Checkbox: "Checkbox", Modal: "Modal", Input: { TextArea: "TextArea" } },
     "./api": { researchApi: async (name, input) => { calls.push(JSON.parse(JSON.stringify({ name, input }))); await post(); } },
     "./usePersonalOperation": { usePersonalOperation: () => ({ capture: () => ({ isCurrent: () => active }) }) },
+    "./service-version": { supportsTeamCoordination: () => staged },
   };
   const module = { exports: {} };
   vm.runInNewContext(code, { module, exports: module.exports, Error, require: name => dependencies[name] });
@@ -27,9 +28,9 @@ const comment = (h, text) => nodes(h.render()).find(node => node.type === "TextA
 const dialog = (h) => nodes(h.render()).find(node => node.type === "Modal").props;
 test("team review binds feedback to the displayed delivery revision and both current versions", async () => {
   const h = host(); assert.equal(dialog(h).open, false);
-  button(h.render(), "退回修改").props.onClick();
-  assert.equal(dialog(h).open, true); assert.equal(dialog(h).okButtonProps.disabled, true);
   comment(h, " Check the source evidence ");
+  button(h.render(), "退回修改").props.onClick();
+  assert.equal(dialog(h).open, true);
   assert.equal(dialog(h).okButtonProps.disabled, false);
   assert.deepEqual(h.calls, []); await dialog(h).onOk();
   assert.deepEqual(h.calls, [{ name: "review", input: { params: { id: "delivery_exact" }, body: { expectedVersion: 4, expectedTaskVersion: 17, revision: 3, decision: "changes_requested", comment: "Check the source evidence" } } }]);
@@ -47,20 +48,24 @@ test("navigation invalidates an already opened review confirmation", async () =>
   const h = host({ kind: "personal" }); button(h.render(), "验收通过").props.onClick(); h.deactivate(); await dialog(h).onOk(); assert.deepEqual(h.calls, []);
 });
 test("review conflicts preserve feedback without claiming completion", async () => {
-  const h = host({ post: async () => { throw Error("Version changed"); } }); button(h.render(), "验收通过").props.onClick(); comment(h, "Review must survive"); await dialog(h).onOk();
+  const h = host({ post: async () => { throw Error("Version changed"); } }); comment(h, "Review must survive"); button(h.render(), "退回修改").props.onClick(); await dialog(h).onOk();
   assert.equal(h.changed, 0); assert.equal(dialog(h).open, true); assert.equal(nodes(h.render()).find(node => node.type === "TextArea").props.value, "Review must survive"); assert.ok(nodes(h.render()).some(node => node.props?.role === "alert" && node.props.children === "Version changed"));
 });
 
-test("team decision checks the actual acceptance criteria before confirming the exact reviewed version", async () => {
-  const h = host({ criteria: "来源可追溯。去重有依据；排除有说明。" });
-  const checkboxes = nodes(h.render()).filter(node => node.type === "Checkbox");
-  assert.equal(checkboxes.length, 3);
-  comment(h, "逐项人工核对");
+test("team preview starts review explicitly and permits optional feedback after binding", async () => {
+  const h = host({ staged: true, criteria: "来源可追溯。去重有依据；排除有说明。" });
   const accept = () => nodes(h.render()).find(node => node.type === "Button" && Array.isArray(node.props.children) && node.props.children.join("") === "通过 v3");
-  assert.equal(accept().props.disabled, true);
-  for (const checkbox of checkboxes) checkbox.props.onChange({target:{checked:true}});
+  assert.equal(accept(),undefined);
+  assert.deepEqual(h.calls,[]);
+  const start = nodes(h.render()).find(node => node.type==="Button" && node.props.children.join?.("")==="开始审阅 v3");
+  start.props.onClick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(h.calls,[{name:"beginTeamReview",input:{params:{id:"delivery_exact"},body:{expectedVersion:4,expectedTaskVersion:17,revision:3}}}]);
+  h.props.reviewSessionId="review-session";
   assert.equal(accept().props.disabled, false);
   accept().props.onClick(); await dialog(h).onOk();
-  assert.equal(h.calls[0].input.body.decision, "accepted");
-  assert.equal(h.calls[0].input.body.revision, 3);
+  assert.equal(h.calls[1].input.body.decision, "accepted");
+  assert.equal(h.calls[1].input.body.revision, 3);
+  assert.equal(h.calls[1].input.body.reviewSessionId, "review-session");
+  assert.equal(h.calls[1].input.body.comment,"");
 });

@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto'
 import type {DatabaseSync} from 'node:sqlite'
-import {PersonalPriority, type PriorityQuadrant, type PriorityRefresh, type RequestFor, type TaskModel} from '@research-agent-platform/contracts'
+import {PersonalPriority, TaskClassificationMode, type PriorityQuadrant, type PriorityRefresh, type RequestFor, type TaskModel} from '@research-agent-platform/contracts'
 import type {ChatService, ChatRequest} from './chat.js'
 import {hash} from './auth.js'
 import {transaction} from './database.js'
@@ -19,6 +19,11 @@ const cacheLifetime=6*60*60*1000
 const retryInterval=10_000
 const leaseDuration=40_000
 const activeLimit=8
+
+export function taskClassificationMode(s:ChatService):TaskClassificationMode{
+ const row=s.db.prepare('SELECT mode FROM personal_task_classification WHERE member_id=?').get(s.c.actor.id)
+ return row?TaskClassificationMode.parse(row.mode):'automatic'
+}
 
 type AICache={importance:string;suggestion:string;progress:number;hadDeadline:boolean}
 function aiCache(row?:PriorityRow):AICache|null{
@@ -58,6 +63,7 @@ function facts(s:ChatService,{card,key}:Entry,timeZone:string,row?:PriorityRow){
 const suggestionFingerprint=(item:PriorityAIItem,context:string,summaryOnly:boolean)=>hash(JSON.stringify({item,context,summaryOnly}))
 
 function state(s:ChatService,targetCardId?:string,now=Date.now()){
+ const mode=taskClassificationMode(s)
  const rows=new Map((s.db.prepare(`SELECT p.*,t.updated_at progress_at FROM personal_task_priorities p LEFT JOIN personal_priority_progress t
  ON t.owner_id=p.owner_id AND t.card_id=p.card_id WHERE p.owner_id=?`).all(s.c.actor.id) as unknown as PriorityRow[]).map(row=>[row.card_id,row]))
  const calendar=priorityCalendarDay(s.db,s.c.actor.id,now)
@@ -71,7 +77,7 @@ function state(s:ChatService,targetCardId?:string,now=Date.now()){
   ...corrected.filter(({item})=>item.source!=='research_task').slice(0,feedbackLimit),
   ...corrected.filter(({item})=>item.source==='research_task').slice(0,feedbackLimit),
  ].map(({item,row})=>({...item,quadrant:row!.manual_quadrant,estimatedMinutes:row!.manual_minutes,correctedAt:row!.manual_at!}))
- const cached=entries.filter(({row})=>aiCache(row)!==null).map(({item})=>item)
+ const cached=mode==='off'?[]:entries.filter(({row})=>aiCache(row)!==null).map(({item})=>item)
  const contexts=cached.length?priorityAIContexts(s.db,s.c.actor,s.config,cached,feedback,now):null
  const evaluated=entries.map(record=>{
   const {entry,row,item}=record,cache=aiCache(row)
@@ -89,7 +95,7 @@ function state(s:ChatService,targetCardId?:string,now=Date.now()){
  })),now)
  const indexed=new Map(evaluated.filter(({entry})=>!targetCardId||entry.card.id===targetCardId).map(({entry,row,item,deadline,cache,authorizedAI,aiCurrent,active})=>{
   const pressure:PriorityPressure=pressures.get(item.cardId)??{risk:'none',reason:'',urgent:false,stalled:false}
-  const stale=active&&!aiCurrent&&(row?.manual_quadrant==null||row?.manual_minutes==null)
+  const stale=mode!=='off'&&active&&!aiCurrent&&(row?.manual_quadrant==null||row?.manual_minutes==null)
   // Dated work uses current time pressure; undated work can also retain a
   // current model judgment of urgency when no independent pressure is known.
   const dynamic=active&&(deadline!==null&&!entry.card.summaryOnly||pressure.urgent)
@@ -97,12 +103,14 @@ function state(s:ChatService,targetCardId?:string,now=Date.now()){
    aiCurrent||!active||!cache!.hadDeadline?row!.ai_quadrant:pressureQuadrant(row!.ai_quadrant!,false):null
   const reason=row?.manual_quadrant?null:pressure.reason&&(dynamic||pressure.risk!=='none')?
    `${pressure.reason}${authorizedAI?' 重要性参考助理判断。':' 重要性待助理判断。'}`:authorizedAI?aiCurrent?row!.ai_reason:'参考此前助理判断，建议待刷新。':pressure.reason||null
-  const priority=PersonalPriority.parse({cardId:entry.card.id,taskId:entry.card.taskId,source:entry.card.source,quadrant:row?.manual_quadrant??aiQuadrant,
-   estimatedMinutes:row?.manual_minutes??(authorizedAI?row!.ai_minutes:null),progressPercent:row?.manual_progress??null,origin:row?.manual_quadrant?'manual':authorizedAI?'ai':'unclassified',
-   estimatedMinutesOrigin:row?.manual_minutes!=null?'manual':authorizedAI&&row!.ai_minutes!==null?'ai':'unclassified',reason,stale,version:row?.version??0})
+  const automatic=mode==='automatic'
+  const priority=PersonalPriority.parse({cardId:entry.card.id,taskId:entry.card.taskId,source:entry.card.source,quadrant:row?.manual_quadrant??(automatic?aiQuadrant:null),
+   ...(s.c.taskExecutionV1&&mode==='suggest'&&!row?.manual_quadrant&&aiCurrent&&aiQuadrant?{suggestedQuadrant:aiQuadrant}:{}),
+   estimatedMinutes:row?.manual_minutes??(automatic&&authorizedAI?row!.ai_minutes:null),progressPercent:row?.manual_progress??null,origin:row?.manual_quadrant?'manual':automatic&&authorizedAI?'ai':'unclassified',
+   estimatedMinutesOrigin:row?.manual_minutes!=null?'manual':automatic&&authorizedAI&&row!.ai_minutes!==null?'ai':'unclassified',reason,stale,version:row?.version??0})
   return [item.cardId,{item,priority,row,pressure,entry,active,deadline}] as const
  }))
- return {indexed,feedback}
+ return {indexed,feedback,mode}
 }
 
 export function priorityReview(s:ChatService,now=Date.now(),options:{researchOnly?:boolean}={}){
@@ -167,7 +175,7 @@ export async function refreshPersonalPriorities(db:DatabaseSync,key:string|null,
   const lease=randomUUID()
   db.prepare(`INSERT INTO personal_priority_refreshes VALUES (?,?,?,?) ON CONFLICT(owner_id) DO UPDATE SET
    lease_id=excluded.lease_id,lease_until=excluded.lease_until,retry_at=excluded.retry_at`).run(actor.id,lease,now+leaseDuration,now+retryInterval)
-  return {actorId:actor.id,lease,snapshot,selected}
+  return {actorId:actor.id,lease,snapshot,selected,mode:current.mode}
  })
  if('data' in job)return {data:job.data!}
  try{
@@ -177,7 +185,7 @@ export async function refreshPersonalPriorities(db:DatabaseSync,key:string|null,
    if(s.c.actor.id!==job.actorId)fail('FORBIDDEN')
    if(requestSignal.aborted)fail('INVALID_STATE')
    const active=db.prepare('SELECT lease_id,lease_until FROM personal_priority_refreshes WHERE owner_id=?').get(job.actorId)
-   if(active?.lease_id!==job.lease||Number(active.lease_until)<=Date.now())return result('busy',current)
+   if(active?.lease_id!==job.lease||Number(active.lease_until)<=Date.now()||current.mode!==job.mode)return result('busy',current)
    if(suggested.status==='unavailable')return result('unavailable',current)
    const records=job.selected.map(record=>current.indexed.get(record.item.cardId))
    if(records.some((record,index)=>!record||JSON.stringify(record.item)!==JSON.stringify(job.selected[index]!.item)||record.priority.version!==job.selected[index]!.priority.version))return result('busy',current)

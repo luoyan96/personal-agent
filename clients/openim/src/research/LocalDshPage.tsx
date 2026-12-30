@@ -4,6 +4,7 @@ import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { ExportOutlined } from "@ant-design/icons";
 import { TaskRevisionWorkbench, type WorkbenchRevision } from "./TaskRevisionWorkbench";
+import { FreeWorkspaceTransfer } from "./FreeWorkspaceTransfer";
 import { taskStatusFailure, taskStatusRouteMatches } from "./task-status-read";
 import { taskDeliveryRoute, taskWorkbenchReturn } from "./task-workbench-route";
 import {
@@ -92,7 +93,7 @@ async function readTaskBrief(target: TaskTarget, signal?: AbortSignal): Promise<
   return {
     title: task.title,
     goal: task.goal,
-    canWork: task.allowedActions.some((action) => action === "submit" || action === "complete"),
+    canWork: task.allowedActions.some((action) => action === "workbench" || action === "submit" || action === "complete"),
     canSubmit: task.allowedActions.includes("submit"),
     filesSupported: true,
     status: task.status,
@@ -631,6 +632,8 @@ export function LocalDshPage() {
       <header className="local-dsh-header">
         <h1 className="deepchat-brand"><img src={deepchatAvatar} alt="" />DeepChat</h1>
         <nav aria-label="科研工作入口">
+          {!target&&bridge?.taskPickFreeFiles&&bridge.taskTransferFreeFiles&&<FreeWorkspaceTransfer key={accountScope}
+            bridge={bridge} onOpenTask={value=>navigate(workbenchTaskPath(value.taskId,value.kind))} />}
           {taskReturn && (
             <Link to={taskReturn}>返回当前任务</Link>
           )}

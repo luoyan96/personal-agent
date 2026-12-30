@@ -11,6 +11,7 @@ export type TaskChainPointAction =
   | 'claimed'
   | 'started'
   | 'submitted'
+  | 'review_started'
   | 'reviewed'
   | 'completed'
   | 'cancelled'
@@ -18,6 +19,8 @@ export type TaskChainPointAction =
   | 'withdrawn'
   | 'change_proposed'
   | 'change_decided'
+  | 'dependency_version_selected'
+  | 'parent_changed'
 
 export type TeamTaskChainPointInput = {
   planId: string
