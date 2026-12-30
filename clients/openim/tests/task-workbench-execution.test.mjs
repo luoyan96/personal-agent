@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 import ts from "typescript";
-import * as file from "../electron/utils/taskFilePreview.ts";
+import * as file from "../../../integrations/deepseek-harness/desktop/task-file-preview.ts";
 
 async function load(file, context = {}) {
   const module = { exports: {} };

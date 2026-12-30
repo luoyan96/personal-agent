@@ -1,1 +1,1 @@
-export { taskFileContents, taskFilePreviewLimit, type TaskFileContents } from "../../electron/utils/taskFilePreview";
+export { taskFileContents, taskFilePreviewLimit, type TaskFileContents } from "../../../../integrations/deepseek-harness/desktop/task-file-preview";

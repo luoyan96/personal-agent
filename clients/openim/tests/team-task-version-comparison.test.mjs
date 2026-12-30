@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 import ts from "typescript";
-import { taskFileContents, taskFilePreviewLimit } from "../electron/utils/taskFilePreview.ts";
+import { taskFileContents, taskFilePreviewLimit } from "../../../integrations/deepseek-harness/desktop/task-file-preview.ts";
 
 const source = await readFile(new URL("../src/research/TeamTaskVersionComparison.tsx", import.meta.url), "utf8");
 const jsx = (type, props) => typeof type === "function" ? type(props) : { type, props };

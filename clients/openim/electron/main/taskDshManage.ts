@@ -17,7 +17,6 @@ import { authority, parseIsolatedLocalDocument } from "./localFolderManage";
 import { localLibraryPaths, personalLibraryPaths } from "../utils/localLibrary";
 import type { dshAccount } from "./localDshAccount";
 import { applyAssistantHtmlEdits, isAssistantWorkbenchFormat, literalAssistantWordDocument, readAssistantHtml, renderAssistantWorkbenchOutput, verifyAssistantWorkbenchOutput, type AssistantWorkbenchFormat } from "./assistantWorkbenchOutput";
-import { taskFileContents, taskFilePreviewLimit } from "../utils/taskFilePreview";
 import type {
   TaskContext,
   TaskExecutionPreview,
@@ -28,7 +27,7 @@ import type {
   AssistantComposerDraft,
   DshTaskState,
 } from "../../../../integrations/deepseek-harness/desktop/task-workspace";
-const { DshTaskWorkspace, TeamExecution, taskKey, localDeviceId, hashLocalFile, originalLimit, digestContext, greetingOnly, WorkContext, ScopedMemorySnapshot, verifiedTaskDiscussion, effectivePersonalPreferences, nativePreferenceInput, WorkbenchSetupGrant, WorkspaceSetupChatOriginal, workbenchHtmlEditMaxBytes, assistantDocumentSource, assistantDocumentComposer, assistantDayKey, localDelegationDate, formatAssistantHtmlPrompt } =
+const { DshTaskWorkspace, TeamExecution, taskKey, localDeviceId, hashLocalFile, originalLimit, digestContext, greetingOnly, WorkContext, ScopedMemorySnapshot, verifiedTaskDiscussion, effectivePersonalPreferences, nativePreferenceInput, WorkbenchSetupGrant, WorkspaceSetupChatOriginal, workbenchHtmlEditMaxBytes, assistantDocumentSource, assistantDocumentComposer, assistantDayKey, localDelegationDate, formatAssistantHtmlPrompt, taskFileContents, taskFilePreviewLimit } =
   require("./localDshRuntime") as typeof import("../../../../integrations/deepseek-harness/desktop/local-runtime");
 type Connection = {
   account: Awaited<ReturnType<typeof dshAccount>>;
