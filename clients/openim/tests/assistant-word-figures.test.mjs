@@ -25,7 +25,7 @@ test('real Electron produces Word figures, tables and section hierarchy from app
   const esbuild = createRequire(require.resolve('vite'))('esbuild');
   await esbuild.build({ entryPoints: [path.join(client, 'electron/main/assistantWorkbenchOutput.ts')],
     outfile: path.join(root, 'exporter.cjs'), bundle: true, platform: 'node', format: 'cjs', external: ['electron', './localDshRuntime'] });
-  await writeFile(path.join(root, 'localDshRuntime.js'), 'exports.workbenchHtmlEditMaxBytes = 65536;');
+  await writeFile(path.join(root, 'localDshRuntime.js'), 'exports.workbenchHtmlEditMaxBytes = 65536; exports.assistantWordMaxFigures = 8;');
   const runner = path.join(root, 'runner.cjs');
   await writeFile(runner, `
 const { app, nativeImage } = require('electron');
@@ -76,6 +76,44 @@ app.whenReady().then(async () => {
   const singleImage = nativeImage.createFromBuffer(singleZip.readFile('word/media/assistant-figure-1.png'));
   assert.deepEqual(singleImage.getSize(), { width: 880, height: 166 });
   assert.match(singleZip.readAsText('word/document.xml'), /两步核对（工作台生成的结构示意）/);
+  const maximum = {
+    title: '八幅图验证',
+    sections: Array.from({ length: 3 }, (_, index) => ({ title: '章节 ' + (index + 1), body: '对应的图示段落 ' + (index + 1) })),
+    figures: Array.from({ length: 8 }, (_, index) => ({
+      caption: '长节点示意 ' + (index + 1), sectionIndex: Math.floor(index / 3) + 1,
+      nodes: Array.from({ length: 7 }, (_, row) => '步骤' + (row + 1) + '说明。'.repeat(16) + '终'),
+    })),
+  };
+  const eightFigures = await renderAssistantWorkbenchOutput('docx', maximum, __dirname);
+  const eightZip = new AdmZip(eightFigures);
+  const eightXml = eightZip.readAsText('word/document.xml');
+  const eightRelationships = eightZip.readAsText('word/_rels/document.xml.rels');
+  assert.equal(eightZip.getEntries().filter(entry => entry.entryName.startsWith('word/media/')).length, 8);
+  assert.ok(eightFigures.length < 10 * 1024 * 1024, 'the eight-figure result fits the existing direct archive upload limit');
+  assert.doesNotMatch(eightRelationships, /TargetMode="External"/);
+  let previousFigure = -1, pngBytes = 0;
+  for (const [index, { caption, sectionIndex }] of maximum.figures.entries()) {
+    const number = index + 1;
+    const imageName = 'assistant-figure-' + number + '.png';
+    assert.ok(eightRelationships.includes('Id="rIdAssistantFigure' + number + '"'));
+    assert.ok(eightRelationships.includes('Target="media/' + imageName + '"'));
+    const png = eightZip.readFile('word/media/' + imageName);
+    assert.ok(png.length <= 2 * 1024 * 1024);
+    assert.deepEqual(nativeImage.createFromBuffer(png).getSize(), { width: 880, height: 586 });
+    pngBytes += png.length;
+    const reference = eightXml.indexOf('r:embed="rIdAssistantFigure' + number + '"');
+    assert.ok(reference > previousFigure && reference > eightXml.indexOf('对应的图示段落 ' + sectionIndex));
+    assert.ok(sectionIndex === 3 || reference < eightXml.indexOf('对应的图示段落 ' + (sectionIndex + 1)));
+    assert.ok(eightXml.indexOf('图' + number + '　' + caption, reference) > reference);
+    previousFigure = reference;
+  }
+  console.log('8 figures at 880 × 586: PNG bytes ' + pngBytes + ', DOCX bytes ' + eightFigures.length);
+  await assert.rejects(renderAssistantWorkbenchOutput('docx', {
+    ...maximum, figures: [...maximum.figures, maximum.figures[7]],
+  }, __dirname), /最多可插入 8 张/);
+  await assert.rejects(renderAssistantWorkbenchOutput('docx', {
+    ...maximum, figures: maximum.figures.slice().reverse(),
+  }, __dirname), /按正文顺序/);
   for (const figure of [
     { caption: 'file:///outside', nodes: ['a', 'b'] },
     { caption: '图示', nodes: ['a', 'b'], sectionIndex: 3 },
@@ -120,5 +158,6 @@ app.whenReady().then(async () => {
 `);
   const env = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;
-  execFileSync(require('electron'), [runner], { cwd: root, env, windowsHide: true, timeout: 30000 });
+  const result = execFileSync(require('electron'), [runner], { cwd: root, env, windowsHide: true, timeout: 30000, encoding: 'utf8' });
+  if (result.trim()) t.diagnostic(result.trim());
 });

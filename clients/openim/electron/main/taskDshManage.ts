@@ -17,7 +17,7 @@ import { authority, parseIsolatedLocalDocument } from "./localFolderManage";
 import { localLibraryPaths, personalLibraryPaths } from "../utils/localLibrary";
 import type { dshAccount } from "./localDshAccount";
 import { applyAssistantHtmlEdits, isAssistantWorkbenchFormat, literalAssistantWordDocument, readAssistantHtml, renderAssistantWorkbenchOutput, verifyAssistantWorkbenchOutput, type AssistantWorkbenchFormat } from "./assistantWorkbenchOutput";
-const { taskFileContents, taskFilePreviewLimit } = require("./localDshRuntime") as typeof import("../../../../integrations/deepseek-harness/desktop/local-runtime");
+const { taskFileContents, taskFilePreviewLimit, assistantWordMaxFigures, assistantWordMaxFiguresPerPart } = require("./localDshRuntime") as typeof import("../../../../integrations/deepseek-harness/desktop/local-runtime");
 import { taskExecutionConfiguration } from './taskExecutionConfiguration';
 import type { Contact, TaskExecutionConfig } from '@research-agent-platform/contracts';
 import type {
@@ -1120,8 +1120,8 @@ export function registerTaskDshBridge(
         ? 'Word 的 title 是实际文档标题。短稿只需要标题和正文时使用 body。原样抄录时保留原文字，不加小标题、编号或其他内容。仅在委托或原件需要章节时使用 sections。'
         : '标题字段填写文档标题。生成 XLSX 时传 rows 表格，其余格式传 sections，其中 PPTX 每节为一张幻灯片。',
       ...(stagedWord ? [
-        '每步只执行一次。读资料后用 wordDraft:{action:"start",title,outline} 列 1 至 12 段。每项填 section、可选 heading、goal 和 figureCount。一级组成部分分别列为 section，保留适用模板中的准确章节名。每张计划图单独计数，无图填 0。',
-        '用 wordDraft review 核对完整目录。资料工具给出 templateRuleIds 时，逐条在 templateReview 中对应模板要求。规则要求几个独立组成部分，就逐一对应几个一级标题。再用 append 逐段写正文。长度按委托和体例确定，每步最多 2400 字。',
+        `读资料后用 wordDraft:{action:"start",title,outline} 列 1 至 12 段。每项填 section、可选 heading、goal 和 figureCount。一级组成部分分别列为 section，保留适用模板中的准确章节名。每段最多 ${assistantWordMaxFiguresPerPart} 张图，全文最多 ${assistantWordMaxFigures} 张，无图填 0。`,
+        '根据用户要求和资料工具中的模板规则检查目录。确认完整后仅提交 {"wordDraft":{"action":"review"}}。随后每次只用一个工具调用和一个 JSON 对象提交当前指定的 part。每步最多 2400 字。',
         '图示与成文分开。每张图在 figures 数组单独填 {caption,nodes}，用 2 至 7 个有依据的节点绘图。每张依据不足的图填 {caption,gap}。缺图不用文字图注冒充。仅有 PDF 提取文字时，不得称从原图读出数字。未核实的方法、数字、引用及扩展方案标待核验。全部完成后用 finish 保存。',
       ] : a.format === 'docx' ? [
         '长稿先用 wordDraft 开始分段写作。每次调用工具只发送一段，避免单次输出被截断。先传 wordDraft:{action:"start",title,partCount}，段数为 1 至 12。有章节时另传与段数一致的 headings。第一段必须有章节名，后续留空表示续写上一节。',

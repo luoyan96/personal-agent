@@ -3,7 +3,7 @@ import { open, readFile } from "node:fs/promises";
 import path from "node:path";
 import { BrowserWindow } from "electron";
 import { researchPlugin } from "../utils/dshPlugin";
-const { workbenchHtmlEditMaxBytes } = require('./localDshRuntime') as typeof import('../../../../integrations/deepseek-harness/desktop/local-runtime');
+const { assistantWordMaxFigures, workbenchHtmlEditMaxBytes } = require('./localDshRuntime') as typeof import('../../../../integrations/deepseek-harness/desktop/local-runtime');
 
 const officeParts = {
   pptx: "ppt/presentation.xml",
@@ -160,7 +160,8 @@ async function officeExporters(home: string) {
 
 function wordFigures(value: unknown, sectionCount: number): Figure[] {
   if (value === undefined) return [];
-  if (!Array.isArray(value) || value.length > 4) throw Error('Word 最多可插入 4 张结构示意图。');
+  if (!Array.isArray(value) || value.length > assistantWordMaxFigures)
+    throw Error(`Word 最多可插入 ${assistantWordMaxFigures} 张结构示意图。`);
   const label = (text: unknown, limit: number): text is string => typeof text === 'string' && Boolean(text.trim()) &&
     text.length <= limit && !/[\p{Cc}\p{Surrogate}\ufffe\uffff]|<\s*[!?/]?[a-z][^>]*>|\b(?:https?|ftp|file|data):|(?:^|\s)(?:[\\/]|[a-z]:[\\/])/iu.test(text);
   let previous = 0;

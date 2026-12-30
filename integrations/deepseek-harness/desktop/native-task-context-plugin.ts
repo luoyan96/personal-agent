@@ -1,5 +1,8 @@
 import { assistantDailySidebar } from "./assistant-daily-sidebar";
 
+export const assistantWordMaxFigures = 8;
+export const assistantWordMaxFiguresPerPart = 4;
+
 /** Official local Cordis extension, loaded by the launch overlay. Private text
  * stays in memory and is keyed by the exact DSH Session, never by cwd. */
 export const nativeTaskContextPlugin = String.raw`
@@ -43,7 +46,8 @@ export function apply(ctx, config) {
   const wordTemplates = new Map();
   const maxWordParts = 12;
   const maxWordText = 20000;
-  const maxWordFigures = 4;
+  const maxWordFigures = ${assistantWordMaxFigures};
+  const maxWordFiguresPerPart = ${assistantWordMaxFiguresPerPart};
   const nextWordPart = draft => (draft?.parts.findIndex(body=>!body)??-1)+1;
   const blank = value => value == null || typeof value==='string'&&!value.trim() || Array.isArray(value)&&!value.length;
   const wordHeading = text => text.trim().replace(/^#{1,6}\s+(.+?)(?:\s+#+)?$/u,'$1').replace(/^\*\*(.+)\*\*$/u,'$1').trim();
@@ -58,7 +62,7 @@ export function apply(ctx, config) {
       ?? /\b(?:draw|create|include|provide)\s+(?:at least\s+)?(\d+|one|two|three|four|five)\s+(?:[a-z-]+\s+){0,3}?(?:figures?|diagrams?|illustrations?)\b/iu.exec(goal);
     if(count){
       const numbers={一:1,二:2,两:2,三:3,四:4,五:5,六:6,七:7,八:8,九:9,十:10,one:1,two:2,three:3,four:4,five:5};
-      return Number.isFinite(Number(count[1]))?Number(count[1]):numbers[count[1].toLowerCase()]??maxWordFigures+1;
+      return Number.isFinite(Number(count[1]))?Number(count[1]):numbers[count[1].toLowerCase()]??maxWordFiguresPerPart+1;
     }
     return /(?:附图|图示|示意图|流程图|结构图)$|^(?:figures?|diagrams?|illustrations?)$/iu.test(title)||
       /(?:绘制|画出|制作|生成|给出|附上)[^。；;，,]{0,15}(?:示意图|附图|图示|流程图|结构图)|\b(?:draw|create|include|provide)\s+(?:an?\s+)?(?:figure|diagram|illustration)\b/iu.test(goal)?1:0;
@@ -66,51 +70,25 @@ export function apply(ctx, config) {
   function templateLines(materials) {
     return (Array.isArray(materials.learnedGuidance)?materials.learnedGuidance.slice(0,4):[]).flatMap((skill,index)=>
       skill?.sourceRole==='template'&&Array.isArray(skill.guidelines)?skill.guidelines.slice(0,8).flatMap((line,rule)=>
-        typeof line==='string'&&line.trim()?[{id:'T'+(index+1)+'.'+(rule+1),skill:index+1,guideline:rule+1,line:line.slice(0,450)}]:[]):[]);
-  }
-  function checkTemplateReview(rules, review, outline) {
-    if(!rules.length&&!review)return;
-    if(!Array.isArray(review)||review.length!==rules.length||new Set(review.map(item=>item?.id)).size!==rules.length)
-      throw Error('请逐条核对模板规则，每个模板规则编号只能出现一次。');
-    for(const item of review){
-      const rule=rules.find(rule=>rule.id===item?.id);
-      if(!rule)throw Error('模板核对编号不匹配，请用已列出的规则编号。');
-      if(Array.isArray(item.placements)&&item.placements.length){
-        if(!blank(item.reason)||item.placements.some(placement=>{
-          const known=outline[placement?.part-1];
-          return !known||!['section','heading'].includes(placement.level)||typeof placement.title!=='string'||
-            !known[placement.level]||headingKey(known[placement.level])!==headingKey(placement.title);
-        })||new Set(item.placements.map(entry=>entry.level+':'+headingKey(entry.title))).size!==item.placements.length)
-          throw Error('规则 '+item.id+' 的章节名或层级与提纲不符。同一规则列出的独立组成部分请分开对应。');
-        if(/一级|独立|单列|另列|单独|top.level|separate sections/iu.test(rule.line)){
-          const titles=[...rule.line.matchAll(/[“「《"]([^”」》"\r\n]{1,70})[”」》"]/gu)].map(match=>headingKey(match[1]));
-          const levels=item.placements.filter(placement=>placement.level==='section');
-          const distinct=new Set(levels.map(placement=>headingKey(placement.title)));
-          const independentlyListed=/独立|单列|另列|单独|separate sections/iu.test(rule.line)&&/(?:和|与|以及|、|\band\b|(?:2|两|二)\s*(?:个|项|部分|章))/iu.test(rule.line);
-          if(distinct.size<(independentlyListed?2:1)||titles.length>=2&&titles.some(title=>!distinct.has(title)))
-            throw Error('规则 '+item.id+' 指定的每个独立组成部分都须对应各自的一级标题，请补齐后重新核对。');
-        }
-      }else if(typeof item.reason!=='string'||!item.reason.trim()||item.reason.length>180)
-        throw Error('规则 '+item.id+' 请对应到每个适用章节，若不要求新增章节，请写明原因。');
-    }
+        typeof line==='string'&&line.trim()?[{id:'T'+(index+1)+'.'+(rule+1),skill:index+1,guideline:rule+1}]:[]):[]);
   }
   function nextWordAction(id) {
     if(savedWordOutputs.has(id))return '成果已保存。仅简短说明已交付。';
     if(!readWordSources.has(id))return '本步只调用 acceptcat_workbench_sources，不起草正文。';
     const draft=wordDrafts.get(id);
-    if(!draft)return '本步只调用 acceptcat_workbench_write。用 wordDraft start 传标题和完整 outline。保留适用模板的章节名称和一级组成部分，多个独立部分不能合并成一个标题或降成局部标题。每段分别填 section、可选 heading、goal 和 figureCount。每张计划图单独计数，无图填 0。本步不写正文。';
+    if(!draft)return '本步只调用 acceptcat_workbench_write。用 wordDraft start 传标题和完整 outline。保留适用模板的章节名称和一级组成部分，多个独立部分不能合并成一个标题或降成局部标题。每段填 section、可选 heading、goal 和 figureCount。每段最多 '+maxWordFiguresPerPart+' 张图，全文最多 '+maxWordFigures+' 张。每张单独计数，无图填 0。本步不写正文。';
     if(!draft.reviewed){
       const rules=wordTemplates.get(id)??[];
-      return '本步逐项核对完整目录：'+outlineEntries(draft)+'。检查用户要求和参考模板，确认每个独立组成部分仍是独立的 section，章节名准确，计划张数与图示目标一致。发现缺项用 start 修正；全部覆盖再用 review。'
-        +(rules.length?' review 用 templateReview 对每个编号填一项，原规则仅在资料工具结果的 templateRuleIds 索引指向的位置。规则指定多个章节时，分别把每个准确名称对应到 placements:{title,part,level:"section"|"heading"}。仅样式要求或不适用时写 reason。待核对编号：'+rules.map(rule=>rule.id).join('、'):'');
+      return '本步核对完整目录：'+outlineEntries(draft)+'。检查用户要求和参考模板，确认每个独立组成部分仍是独立的 section，并核对章节名和图示张数。发现缺项用 start 修正；内容已齐只提交 {"wordDraft":{"action":"review"}}，无需填写对照表。'
+        +(rules.length?' 对照资料工具结果中的规则编号 '+rules.map(rule=>rule.id).join('、')+'。':'');
     }
     const part=nextWordPart(draft);
     if(!part)return '已完成完整目录：'+outlineEntries(draft)+'。本步只调用 acceptcat_workbench_write 保存最终稿（wordDraft finish）。';
     const entry=draft.outline[part-1];
-    return '本步只调用 acceptcat_workbench_write 写入第 '+part+' 段（wordDraft append）。当前标题「'+outlineTitle(entry)+'」。本段任务：'+entry.goal+'。'
+    return '本步只调用一次 acceptcat_workbench_write，提交一个 JSON 对象，wordDraft 只填当前第 '+part+' 段（action 为 append）。当前标题「'+outlineTitle(entry)+'」。本段任务：'+entry.goal+'。'
       +'从正文直接开始，不重复标题。保留本段相关、可核验的方法、数字及原件页码或依据，缺证据标待核验。按该部分的体例和字数要求写；较长段建议 600 至 1200 字。'
       +(entry.figureCount?' 本段须逐一处理 '+entry.figureCount+' 张图。通过 figures 数组每张填 {caption,nodes}，证据不足的那张填 {caption,gap}。':' 如果本段需要新增图示，可直接用 figures 数组逐张提交，不需要返回重写前一段。')
-      +' 剩余目录：'+(outlineEntries(draft,part+1)||'本段写完即可保存')+'。';
+      +' 此步不要添加其他段或发送第二次调用。其余段收到回执后再写。';
   }
   function validateOutline(outline) {
     if(!Array.isArray(outline)||!outline.length||outline.length>maxWordParts)throw Error('请提供 1 至 '+maxWordParts+' 段的完整目录。');
@@ -121,7 +99,7 @@ export function apply(ctx, config) {
           !blank(item.heading)&&(typeof item.heading!=='string'||!wordHeading(item.heading)||item.heading.length>200)||
           typeof item.goal!=='string'||!item.goal.trim()||item.goal.length>160||
           item.figure!==undefined&&typeof item.figure!=='boolean'||item.figureCount!==undefined&&
-            (!Number.isInteger(item.figureCount)||item.figureCount<0||item.figureCount>maxWordFigures))throw Error('请逐段给出一级组成部分、写作目标和 0 至 4 张图示。');
+            (!Number.isInteger(item.figureCount)||item.figureCount<0||item.figureCount>maxWordFiguresPerPart))throw Error('请逐段给出一级组成部分、写作目标和 0 至 '+maxWordFiguresPerPart+' 张图示。');
       let section=wordHeading(item.section);
       const key=headingKey(section), sub=blank(item.heading)?'':wordHeading(item.heading);
       if(previous?.key===key)section=previous.section;
@@ -130,7 +108,7 @@ export function apply(ctx, config) {
         seen.add(key);previous={key,section};
       }
       const figureCount=Math.max(item.figureCount??0,item.figure?1:0,figureMinimum(section,sub,item.goal));
-      if(figureCount>maxWordFigures)throw Error('单段图示超过 4 张，请拆成多个段，并逐张标注依据不足的图。');
+      if(figureCount>maxWordFiguresPerPart)throw Error('单段最多 '+maxWordFiguresPerPart+' 张图。请在开始前把该部分分段。');
       return {section,heading:headingKey(sub)===key?'':sub,goal:item.goal.trim(),figureCount};
     });
   }
@@ -160,7 +138,7 @@ export function apply(ctx, config) {
   const call = async (operation, body) => {
     const response = await fetch(config.baseURL + '/acceptcat/' + operation, {
       method:'POST', headers:{'content-type':'application/json',authorization:'Bearer '+process.env.ACCEPTCAT_DSH_TOKEN},
-      body:JSON.stringify(body), signal:AbortSignal.timeout(25000), redirect:'error',
+      body:JSON.stringify(body), signal:AbortSignal.timeout(operation==='task-output'?65000:25000), redirect:'error',
     });
     if(!response.ok)throw Error('DeepChat 任务背景当前不可核验，请重新连接任务。');
     return response.json();
@@ -204,12 +182,12 @@ export function apply(ctx, config) {
       parameters:{type:'object',properties:{title:text,body:text,sections:{type:'array',items:{type:'object',properties:{title:text,body:text},required:['title','body'],additionalProperties:false}},
         rows:{type:'array',items:{type:'array',items:text}},wordDraft:{type:'object',properties:{
           action:{type:'string',enum:['start','review','append','finish']},title:text,partCount:{type:'integer',minimum:1,maximum:maxWordParts},
-          outline:{type:'array',maxItems:maxWordParts,items:{type:'object',properties:{section:text,heading:text,goal:text,figure:{type:'boolean'},figureCount:{type:'integer',minimum:0,maximum:maxWordFigures}},required:['section','goal'],additionalProperties:false}},
-          templateReview:{type:'array',maxItems:32,items:{type:'object',properties:{id:text,reason:text,placements:{type:'array',maxItems:maxWordParts,items:{type:'object',properties:{title:text,part:{type:'integer',minimum:1,maximum:maxWordParts},level:{type:'string',enum:['section','heading']}},required:['title','part','level'],additionalProperties:false}}},required:['id'],additionalProperties:false}},
+          outline:{type:'array',maxItems:maxWordParts,items:{type:'object',properties:{section:text,heading:text,goal:text,figure:{type:'boolean'},figureCount:{type:'integer',minimum:0,maximum:maxWordFiguresPerPart}},required:['section','goal'],additionalProperties:false}},
+          templateReview:{type:'array',description:'可省略的兼容字段。确认目录只需 action:review。',maxItems:32,items:{type:'object',properties:{},additionalProperties:true}},
           headings:{type:'array',maxItems:maxWordParts,items:text},part:{type:'integer',minimum:1,maximum:maxWordParts},body:{type:'string',maxLength:2400},
           figure:{type:'object',properties:{caption:text,nodes:{type:'array',minItems:2,maxItems:7,items:text}},required:['caption','nodes'],additionalProperties:false},
           figureGap:{type:'string',maxLength:180},
-          figures:{type:'array',maxItems:maxWordFigures,items:{type:'object',properties:{caption:text,nodes:{type:'array',minItems:2,maxItems:7,items:text},gap:{type:'string',maxLength:180}},required:['caption'],additionalProperties:false}},
+          figures:{type:'array',maxItems:maxWordFiguresPerPart,items:{type:'object',properties:{caption:text,nodes:{type:'array',minItems:2,maxItems:7,items:text},gap:{type:'string',maxLength:180}},required:['caption'],additionalProperties:false}},
         },required:['action'],additionalProperties:false}},additionalProperties:false},output:toolOutput,
       execute:async(document,exec)=>{
         exec.signal.throwIfAborted();
@@ -238,6 +216,8 @@ export function apply(ctx, config) {
         if(draft.action==='start'){
           const {title,headings}=draft;
           const outline=required ? validateOutline(draft.outline) : undefined;
+          if(outline&&outline.reduce((sum,entry)=>sum+entry.figureCount,0)>maxWordFigures)
+            throw Error('当前目录的图示总数超过 '+maxWordFigures+' 张。请在开始前调整图示计划，明确哪些据实绘制、哪些需另行补充。');
           const partCount=outline?.length??draft.partCount;
           if(Object.keys(draft).some(key=>!['action','title','partCount','headings',...(required?['outline']:[])].includes(key))||
             typeof title!=='string'||!title.trim()||title.length>200||!Number.isInteger(partCount)||partCount<1||partCount>maxWordParts||
@@ -260,10 +240,9 @@ export function apply(ctx, config) {
           if(draft.action==='finish'&&Object.keys(draft).length===1)return staged.receipt;
           throw Error('分段稿已提交。');
         }
-        if(draft.action==='review'&&required&&Object.keys(draft).every(key=>['action','templateReview'].includes(key))){
-          checkTemplateReview(wordTemplates.get(sessionId)??[],draft.templateReview,staged.outline);
+        if(draft.action==='review'&&required){
           staged.reviewed=true;staged.lastStep=step;
-          return nextWordAction(sessionId);
+          return '已确认目录。收到工作台本步提示后，只写其指定的一段。';
         }
         if(required&&!staged.reviewed)throw Error(nextWordAction(sessionId));
         if(draft.action==='append'){
@@ -280,7 +259,7 @@ export function apply(ctx, config) {
           if(figures!==undefined&&(figure!==undefined||figureGap!==undefined)||figure!==undefined&&figureGap!==undefined)
             throw Error('请只用 figures 数组逐张提交绘图或缺项，不要混用旧图示字段。');
           const submitted=figures??(figure!==undefined?[figure]:figureGap!==undefined?[{caption:plan.heading||plan.section,gap:figureGap}]:[]);
-          if(!Array.isArray(submitted)||submitted.length>maxWordFigures||submitted.length<(plan?.figureCount??0))
+          if(!Array.isArray(submitted)||submitted.length>maxWordFiguresPerPart||submitted.length<(plan?.figureCount??0))
             throw Error('请仅重发第 '+part+' 段，并逐张提交本段至少 '+(plan?.figureCount??0)+' 张图的简短示意或缺项说明。');
           const drawn=[],gaps=[],captions=new Set();
           for(const item of submitted){
@@ -294,8 +273,9 @@ export function apply(ctx, config) {
             if(item.nodes)drawn.push({caption,nodes:item.nodes});
             else gaps.push(figureGap?'图示待补：'+item.gap.trim():'图示待补（'+caption+'）：'+item.gap.trim());
           }
-          if(drawn.length&&(staged.figures.flatMap(entry=>entry??[]).length+drawn.length>maxWordFigures))
-            throw Error('整份文档最多嵌入四张图。请仅重发第 '+part+' 段，并逐张注明未能嵌入的图。');
+          const reserved=staged.outline?.slice(part).reduce((sum,entry)=>sum+entry.figureCount,0)??0;
+          if(drawn.length&&(staged.figures.flatMap(entry=>entry??[]).length+drawn.length+reserved>maxWordFigures))
+            throw Error('整份文档最多嵌入 '+maxWordFigures+' 张图，后续已计划的图须预留。请仅重发第 '+part+' 段，并逐张注明未能嵌入的图。');
           if(!drawn.length&&/见下图|如下图|详见下图|\bas shown (?:below|in the following figure)\b/iu.test(content))
             throw Error('本段目前没有插图。请仅重发第 '+part+' 段的实际图示，或改正文并注明缺项。');
           const stored=[content,...gaps].join('\n');
@@ -304,7 +284,7 @@ export function apply(ctx, config) {
           staged.parts[part-1]=stored;
           if(staged.figures)staged.figures[part-1]=drawn;
           staged.lastStep=step;
-          return required?'已暂存第 '+part+' 段。'+nextWordAction(sessionId)
+          return required?'已暂存第 '+part+' 段。收到工作台提示后再继续。'
             :'已暂存第 '+part+' 段。剩余段号：'+staged.parts.flatMap((value,index)=>value?[]:[index+1]).join(', ')+'。';
         }
         if(draft.action!=='finish'||Object.keys(draft).length!==1||staged.parts.some(value=>!value))
@@ -344,7 +324,9 @@ export function apply(ctx, config) {
   });
   ctx.on('agent/request-finish', ({agent,reason,signal}, next) => {
     const id=agent?.session?.id;
-    if(!id||scopes.get(id)!=='docx'||reason.kind!=='max-tokens'||wordRecovery.has(id)||signal?.aborted)return next();
+    const malformed=stagedWordJobs.has(id)&&reason.kind==='error'&&reason.failure?.code==='INVALID_TOOL_ARGUMENTS'&&
+      reason.failure.message?.startsWith('Tool call "'+writingTool+'":');
+    if(!id||scopes.get(id)!=='docx'||reason.kind!=='max-tokens'&&!malformed||wordRecovery.has(id)||signal?.aborted)return next();
     wordRecovery.add(id);
     const draft=wordDrafts.get(id);
     return {kind:'retry',beforeResend:()=>{
@@ -355,7 +337,8 @@ export function apply(ctx, config) {
         : draft&&!missing.length ? '所有分段已暂存。请用 wordDraft finish 保存。'
         : missing.length ? '从未写完的段号 '+missing.join(', ')+' 继续。请一次只写一段，控制在 1000 字以内。'
         : '请用 wordDraft start 列出短的分段计划。';
-      contexts.set(id,[guidance,'上次生成达到输出上限。'+status].filter(Boolean).join('\n\n'));
+      const instruction=malformed?'上一次写作工具参数未执行。请只重发当前步骤的一个工具调用：参数是一个 JSON 对象，只含一个 wordDraft 对象，不要拼接多个段。':'上次生成达到输出上限。';
+      contexts.set(id,[guidance,instruction+status].filter(Boolean).join('\n\n'));
     }};
   });
   ctx.on('agent/pre-step', async ({agent}, next) => {
