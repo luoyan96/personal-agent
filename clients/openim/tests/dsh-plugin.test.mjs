@@ -11,6 +11,7 @@ import { tools } from "../../../scripts/desktop-tools.mjs";
 const require = createRequire(import.meta.url);
 const esbuild = createRequire(require.resolve("vite"))("esbuild");
 const bundled = tools.find(entry => entry.name === "dsh-research-workbench").version;
+const compatibility = "cordis-root-symbol";
 const compiled = await esbuild.build({
   entryPoints: [new URL("../electron/utils/dshPlugin.ts", import.meta.url).pathname.replace(/^\/(\w:)/, "$1")],
   bundle: true, platform: "node", format: "cjs", write: false,
@@ -30,7 +31,7 @@ async function fixture(t, current, options = {}) {
   } } };
   const manifestPath = path.join(profile, "package.json");
   if (!options.missingProfile) await writeFile(manifestPath, JSON.stringify(manifest));
-  if (current !== undefined) await writeFile(installed, JSON.stringify({ version: current }));
+  if (current !== undefined) await writeFile(installed, JSON.stringify({ version: current, deepchatCompatibility: options.compatibility }));
   const pnpm = path.join(runtime, "resources", "runtime", "primary-runtime", "dependencies", "pnpm", "bin", "pnpm.mjs");
   await mkdir(path.dirname(pnpm), { recursive: true });
   await writeFile(pnpm, "// synthetic boundary");
@@ -42,7 +43,8 @@ async function fixture(t, current, options = {}) {
     void (async () => {
       await new Promise(resolve => setImmediate(resolve));
       if (options.fail) { child.emit("close", 1); return; }
-      await writeFile(installed, JSON.stringify({ version: options.installVersion ?? bundled }));
+      await writeFile(installed, JSON.stringify({ version: options.installVersion ?? bundled,
+        ...(options.omitCompatibility ? {} : { deepchatCompatibility: compatibility }) }));
       child.emit("close", 0);
     })().catch(error => child.emit("error", error));
     return child;
@@ -77,7 +79,7 @@ for (const current of [undefined, "0.3.3", "0.4.0", "0.5.1", "0.6.0", "0.7.0", `
   });
 }
 
-for (const current of [bundled, `${bundled}+local`, "0.7.2", "0.10.0", "0.8.0-rc.1", "1.0.0"]) {
+for (const current of [bundled, `${bundled}+local`, "0.10.0", "0.8.0-rc.1", "1.0.0"]) {
   test(`restart preserves independently installed ${current} without downgrading or rewriting its profile`, async t => {
     const f = await fixture(t, current);
     const before = await readFile(f.manifestPath, "utf8");
@@ -88,8 +90,19 @@ for (const current of [bundled, `${bundled}+local`, "0.7.2", "0.10.0", "0.8.0-rc
   });
 }
 
+test("restart keeps the compatible managed package without invoking pnpm", async t => {
+  const f = await fixture(t, bundled, { compatibility });
+  assert.equal((await f.run()).changed, false);
+  assert.equal(f.calls.length, 0);
+});
+
 test("a successful package-manager exit with stale node_modules is an installation failure", async t => {
   const f = await fixture(t, "0.3.3", { installVersion: "0.3.3" });
+  await assert.rejects(f.run, /安装结果.*不一致/);
+});
+
+test("a successful package-manager exit with the plain source version is an installation failure", async t => {
+  const f = await fixture(t, "0.3.3", { omitCompatibility: true });
   await assert.rejects(f.run, /安装结果.*不一致/);
 });
 

@@ -410,7 +410,7 @@ async function quickCreationFixture(deferred = false, insights = false) {
     "./store": { useResearchStore: select({ contacts: [] }) },
     "./team-task-tree": tree,
     "./team-project": teamProject,
-    "./TaskWeekSchedule": { taskDate: () => "2026-11-26", taskDeadline: () => undefined },
+    "./TaskWeekSchedule": { taskDate: () => "2026-11-26", taskDateTime: () => "2026-11-26 14:45", taskDeadline: () => undefined },
     "./usePersonalOperation": { usePersonalOperation: () => ({
       scope,
       capture: () => {
@@ -557,6 +557,41 @@ test("the project defaults to the allocation table and collapse keeps the same p
   assert.ok(!collapsed.some(node => node.type === "button" && node.props.children === "事实核对"));
   assert.deepEqual(collapsed.find(node => node.props.className === "team-project-completed").props.children,
     ["已完成 ", 1, " 项，共 ", 1, " 项正式任务"]);
+});
+
+test("the allocation time column keeps confirmed dates, estimates and draft dates distinguishable", async () => {
+  const { props, render, flatten } = await quickCreationFixture();
+  const task = row("scheduled-task", "plan", "ready");
+  const date = value => ({ kind: "date", date: value, timezone: "Asia/Shanghai" });
+  const instant = { kind: "instant", at: "2026-11-26T14:45:00+08:00" };
+  Object.assign(task.task, { allowedActions: [], schedule: {
+    hardDeadline: { value: instant, source: "user", confirmed: true },
+    committed: { value: date("2026-11-25"), source: "member", confirmed: true },
+    checkpoint: date("2026-11-24"),
+    suggested: { value: date("2026-11-27"), source: "suggestion", confirmed: false },
+    estimatedHumanHours: 2.5,
+  } });
+  props.rows = [task];
+  props.matchingRows = new Map([[task.task.id, task]]);
+  props.data = { truncated: false, nodes: [
+    treeNode("project", null, "project", "课题项目"),
+    { ...treeNode("scheduled-node", "project", "task", "正式任务"), taskId: task.task.id, draft: null },
+    { ...treeNode("draft-node", "project", "task", "草稿任务"), draft: { deadline: date("2026-12-01") } },
+  ] };
+  const tree = render();
+  const timeColumn = node => node.props.children[2];
+  const [formal, draft] = tree.filter(node => node.type === "tr" && node.props["data-kind"] === "task").map(timeColumn);
+  const times = node => flatten(node).filter(item => item.type === "time").map(item => [item.props.dateTime, item.props.children]);
+  assert.deepEqual(times(formal), [
+    ["2026-11-27", "2026-11-27"], [instant.at, "2026-11-26 14:45"],
+    ["2026-11-25", "2026-11-25"], ["2026-11-24", "2026-11-24"],
+  ]);
+  for (const label of ["建议", "截止", "承诺", "检查点", "预计"])
+    assert.ok(flatten(formal).some(node => Array.isArray(node.props.children) &&
+      node.props.children.some(child => typeof child === "string" && child.trim() === label)));
+  assert.deepEqual(times(draft), [["2026-12-01", "2026-12-01"]]);
+  assert.match(JSON.stringify(draft), /拟定截止/);
+  assert.ok(!tree.some(node => node.type === "Button" && /甘特图|依赖图/.test(node.props.children)));
 });
 
 test("the project retains authorized adjacent summaries without inferring absent or summary-only relationships", () => {

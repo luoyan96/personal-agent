@@ -45,6 +45,7 @@ export const researchLibraryRoutes = {
  putResearchUploadPart:route('POST','/collections/{id}/uploads/parts',id,empty,z.strictObject({uploadId:z.string().uuid(),index:z.number().int().min(0).max(511),contentBase64:z.string().min(4).max(1398104).regex(/^[A-Za-z0-9+/]+={0,2}$/)}),data(z.strictObject({accepted:z.literal(true)}))),
  completeResearchUpload:route('POST','/collections/{id}/uploads/complete',id,empty,z.strictObject({uploadId:z.string().uuid(),expectedCollectionVersion:Version}),data(ResearchFile),201),
  researchCollections:route('GET','/collections',empty,z.strictObject({scope:z.enum(['mine','visible']).default('visible'),q:z.string().max(300).optional(),limit}),z.null(),data(z.array(ResearchCollection).max(100))),
+ researchCollection:route('GET','/collections/{id}',id,empty,z.null(),data(ResearchCollection)),
  createResearchCollection:route('POST','/collections',empty,empty,ResearchCollectionSettings,data(ResearchCollection),201),
  updateResearchCollection:route('POST','/collections/{id}/settings',id,empty,z.strictObject({expectedVersion:Version,settings:ResearchCollectionSettings}),data(ResearchCollection)),
  withdrawResearchCollection:route('POST','/collections/{id}/withdraw',id,empty,z.strictObject({expectedVersion:Version}),data(ResearchCollection)),

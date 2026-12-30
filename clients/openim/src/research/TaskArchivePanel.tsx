@@ -52,7 +52,7 @@ export function TaskArchivePanel({ target, state, selected, collections, busy, c
       message={pending ? `归档待核对 · 已收到 ${receipt.files.length}/${receipt.names.length} 份文件回执` : `已归档 ${receipt.files.length} 份文件到「${receipt.collectionName}」`}
       description={<>
         {receipt.transfer && <p>正在归档 {receipt.transfer.name} · {Math.floor(receipt.transfer.bytes / receipt.transfer.total * 100)}%（{Math.ceil(receipt.transfer.bytes/1048576)}/{Math.ceil(receipt.transfer.total/1048576)} MiB）</p>}
-        {receipt.files.map(f => <p key={f.id}><Link to={`/library?collection=${encodeURIComponent(receipt.collectionId)}&file=${encodeURIComponent(f.id)}`}>{f.name}</Link> · v{f.version} · {f.extraction === 'text_extracted' ? '已提取文字' : f.extraction === 'extraction_failed' ? '原件已保存，文字提取失败' : '仅保存原件'}</p>)}
+        {receipt.files.map(f => <p key={f.id}><Link to={`/library?${new URLSearchParams({ panel: 'collections', collection: receipt.collectionId, file: f.id, version: String(f.version) })}`}>{f.name}</Link> · v{f.version} · {f.extraction === 'text_extracted' ? '已提取文字' : f.extraction === 'extraction_failed' ? '原件已保存，文字提取失败' : '仅保存原件'}</p>)}
         {pending && <><p>重试使用首次归档保存的文件内容，不读取后来修改的版本。</p>
           {receipt.versionConflict && <p>集合已更新，请刷新集合并核对共享范围后继续。</p>}
           <Button disabled={busy || !pendingCollection || pendingCollection.scope !== receipt.scope}

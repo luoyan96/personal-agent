@@ -4,6 +4,7 @@
 | --- | --- |
 | 查线上服务、客户端与数据库的版本 | [当前状态](../current-state.md) · [发布回执](../project-log.md) |
 | 维护广州已有 API、worker 与 OpenIM 环境 | [广州运维说明](openim-ecs.md) |
+| 演练 SQLite 增量迁移、备份恢复与回退 | [合成演练与切换说明](delivery-recovery.md) |
 | 在独立新环境搭建服务 | [OpenIM 部署](../../deploy/openim/README.md) · [生产配置](../../deploy/openim/PRODUCTION.md) |
 | 查询旧的试用环境 | [早期 ECS 说明](ecs.md) |
 

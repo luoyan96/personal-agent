@@ -4,6 +4,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link, Navigate, useLocation, useSearchParams } from "react-router-dom";
 import type { PersonalFollowup, TeamTaskNodeModel, WorkbenchCard } from "@research-agent-platform/contracts";
 import { useResearchRead } from "./useResearchRead";
+import { useBrowserOnline } from "./useBrowserOnline";
 import { useResearchStore } from "./store";
 import { usePersonalOperation } from "./usePersonalOperation";
 import { researchApi } from "./api";
@@ -144,6 +145,7 @@ function WorkbenchOverview({ card }: { card: WorkbenchCard }) {
 }
 
 export function DesktopWorkbench() {
+  const online = useBrowserOnline();
   const [params, setParams] = useSearchParams();
   const location = useLocation();
   const relocated = relocatedWorkspace(params);
@@ -815,6 +817,7 @@ export function DesktopWorkbench() {
             researchRows={read.data?.researchRows}
             changeDecisions={changeDecisions.data?.taskIds}
             localApprovals={localApprovals.data}
+            executionStatusAvailable={online && !read.error}
             today={day}
             planned={new Set(accountPreferences ? preferences.data?.data.plans : readTodayTaskPlans(actor?.member.id, day))}
             defaultLayout={defaultTaskHome}

@@ -8,7 +8,10 @@ import {
   type TaskArtifact,
 } from "./task-artifact-download";
 
-export function TaskArtifactDownload({ artifact }: { artifact: TaskArtifact }) {
+export function TaskArtifactDownload({ artifact, authorize }: {
+  artifact: TaskArtifact;
+  authorize?: (signal: AbortSignal) => Promise<void>;
+}) {
   const operation = usePersonalOperation(
     true,
     `task-artifact:${artifact.id}:${artifact.version}:${artifact.accessStatus}`,
@@ -37,7 +40,9 @@ export function TaskArtifactDownload({ artifact }: { artifact: TaskArtifact }) {
     setError("");
     setRequested(false);
     try {
+      if (authorize) await authorize(controller.signal);
       const blob = await readTaskArtifact(artifact, controller.signal);
+      if (authorize) await authorize(controller.signal);
       if (!isCurrent() || controller.signal.aborted) return;
       saveTaskArtifact(blob, artifact.filename);
       setRequested(true);

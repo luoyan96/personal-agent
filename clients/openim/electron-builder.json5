@@ -57,7 +57,11 @@
       // electron-build.mjs builds from .electron-runtime; the verified vendor tree is its sibling.
       { from: "../.dsh-runtime", to: "dsh", filter: ["**/*", "**/.*"] },
       // Pinned tools fetched by scripts/desktop-tools.mjs: tectonic and the research plugin tarball.
-      { from: "../tools", to: "tools", filter: ["**/*", "!.cache/**"] },
+      {
+        from: "../tools",
+        to: "tools",
+        filter: ["**/*", "!.cache/**", "!plugins/dsh-research-workbench-0.7.2.tgz"],
+      },
       {
         from: "node_modules/@openim/electron-client-sdk/assets/win_${arch}/",
         to: "app.asar.unpacked/node_modules/@openim/electron-client-sdk/assets/win_${arch}",

@@ -18,7 +18,8 @@ test("bundled tools are pinned by version and hash", async () => {
 
 test("the installer ships tools next to the DSH runtime", async () => {
   const config = await read("../electron-builder.json5");
-  assert.match(config, /\{ from: "\.\.\/tools", to: "tools"/);
+  assert.match(config, /\{\s*from: "\.\.\/tools",\s*to: "tools"/);
+  assert.match(config, /!plugins\/dsh-research-workbench-0\.7\.2\.tgz/);
 });
 
 test("tectonic is on PATH for the DSH child process", async () => {

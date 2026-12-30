@@ -1,8 +1,10 @@
 {
-  "version": "0.2.1-rc.3",
+  "version": "0.4.0-rc.1",
   "platform": "win32-x64",
-  "url": "https://download.deepseek.com/dsh-desk/bin/win-x64/deepseek-harness-0.2.1-rc.3-win-x64.exe",
-  "sha512": "q5IGr2Bf+TvvCpagHj49Ypn/ZrqR7kqrYpLjqXP7VfDINmddlqZQmG+YfsdL3q3EdTRMRlKz/a3jDAEzdNdDOw==",
-  "size": 289415960,
-  "sourceCommit": "be72761ee1a6736ebcdf4f3739363b083ae53c98"
+  "url": "https://download.deepseek.com/dsh-desk/bin/win-x64/stable/deepseek-harness-0.4.0-rc.1-win-x64.exe",
+  "sha512": "eswAw7EoxHDXS002MVh/NzZAjfIYPGiaDCxJ3ElzQepsGsalbQHPbVnB/dsrl9Q9tGTtXZGaHKFR2yR52FpKVQ==",
+  "size": 313304568,
+  "sourceCommit": "ffc697bec91f2534da31a64de8202ae0f2deae60",
+  "releaseTag": "dsh-v0.4.0-rc.1",
+  "releaseCommit": "a27af8b2726eccfcbdbffc1c79b5100248bb81bc"
 }

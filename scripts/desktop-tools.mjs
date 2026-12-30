@@ -30,8 +30,9 @@ export const tools = [
     archive: 'tgz',
     url: 'https://codeload.github.com/luoyan96/dsh-research-workbench/tar.gz/377ae6e14856bec73b203c991512f32239d5568f',
     sourceDigest: 'ebb6f53bcb9b6ce9b287e857dfa08c7f6ec0aaba255cbe3693f83ee1c8c22f34',
-    sha256: 'f92a792906757682b76cfa51369079329381eaa63ce2679d445719c975a00f11',
-    member: 'dsh-research-workbench-0.7.2.tgz',
+    upstreamPackageDigest: 'f92a792906757682b76cfa51369079329381eaa63ce2679d445719c975a00f11',
+    sha256: '3cc177c9839b66d741d98fd4e23f677688b35e014008f81c23e8844de7cdfc3f',
+    member: 'dsh-research-workbench-0.7.2-deepchat-cordis.tgz',
     target: 'tools/plugins',
   },
 ];
@@ -84,7 +85,66 @@ async function download(url, file) {
   }
 }
 
-async function unpack(entry, archive, destination) {
+async function adaptWorkbenchSource(staging, manifest) {
+  const updater = path.join(staging, 'lib/workbench/updates.js');
+  const text = await readFile(updater, 'utf8');
+  const guard = "  if (typeof ctx.root?.plugin !== 'function' || typeof ctx.inject !== 'function') return;";
+  const register = 'ctx.root.plugin(';
+  if (text.split(guard).length !== 2 || text.split(register).length !== 2)
+    throw Error('科研插件的 Cordis 兼容补丁与固定源码不匹配。');
+
+  // Cordis exposes the root context through a symbol in the current Harness.
+  const resolveRoot = "  const root = typeof ctx.constructor.root === 'symbol' ? ctx[ctx.constructor.root] : ctx.root;";
+  await writeFile(updater, text.replace(guard, resolveRoot + '\n' + guard.replace('ctx.root', 'root'))
+    .replace(register, 'root.plugin('));
+
+  const papers = path.join(staging, 'lib/papers.js');
+  const requestGate = await readFile(papers, 'utf8');
+  const authorization = 'export function authorized(req, write = false, connection) {';
+  const legacyGate = "  if (typeof connection?.requestRejection !== 'function') return false;";
+  if (requestGate.split(authorization).length !== 2 || requestGate.split(legacyGate).length !== 2)
+    throw Error('科研插件的连接授权补丁与固定源码不匹配。');
+  // Required routes receive the host-authenticated peer as an argument.
+  const routeRegistration = [
+    'const admittedResearchPeers = new WeakMap();',
+    'export function registerResearchRoute(server, route) {',
+    "  return server.register({ ...route, auth: 'required', handler(req, res, peer) {",
+    '    if (peer !== undefined) admittedResearchPeers.set(req, peer);',
+    '    return route.handler(req, res);',
+    '  } });',
+    '}',
+    '',
+    '',
+  ].join('\n');
+  const admit = [
+    '  const peer = admittedResearchPeers.get(req);',
+    "  if (peer !== undefined) return peer?.principal?.kind === 'owner' && peer.signal?.aborted === false;",
+    legacyGate,
+  ].join('\n');
+  await writeFile(papers, requestGate.replace(authorization, routeRegistration + authorization).replace(legacyGate, admit));
+
+  const index = path.join(staging, 'lib/index.js');
+  const routes = await readFile(index, 'utf8');
+  const papersImport = "import { createPaperService } from './papers.js';";
+  const handler = 'ctx.webServer.register({';
+  if (routes.split(papersImport).length !== 2 || routes.split(handler).length !== 9)
+    throw Error('科研插件的路由补丁与固定源码不匹配。');
+  await writeFile(index, routes.replace(papersImport, "import { createPaperService, registerResearchRoute } from './papers.js';")
+    .replaceAll(handler, 'registerResearchRoute(ctx.webServer, {'));
+
+  manifest.deepchatCompatibility = 'cordis-root-symbol';
+  await writeFile(path.join(staging, 'package.json'), JSON.stringify(manifest, null, 2) + '\n');
+}
+
+async function packPlugin(staging) {
+  if (process.platform === 'win32') {
+    await run('cmd.exe', ['/d', '/c', 'npm.cmd pack --ignore-scripts --silent'], { cwd: staging });
+  } else {
+    await run('npm', ['pack', '--ignore-scripts', '--silent'], { cwd: staging });
+  }
+}
+
+async function unpack(entry, archive, destination, upstreamPackage) {
   if (entry.archive === 'tgz') {
     if (entry.sourceDigest) {
       // The pinned plugin commit includes its built JS and notices. Use its npm
@@ -95,10 +155,15 @@ async function unpack(entry, archive, destination) {
         const manifest = JSON.parse(await readFile(path.join(staging, 'package.json'), 'utf8'));
         if (manifest.name !== entry.name || manifest.version !== entry.version)
           throw Error('科研插件源码版本与构建配置不匹配。');
-        const windows = process.platform === 'win32';
-        if (windows) await run('cmd.exe', ['/d', '/c', 'npm.cmd pack --ignore-scripts --silent'], { cwd: staging });
-        else await run('npm', ['pack', '--ignore-scripts', '--silent'], { cwd: staging });
-        const packed = path.join(staging, entry.member);
+        const packed = path.join(staging, `${entry.name}-${entry.version}.tgz`);
+        if (upstreamPackage) {
+          await packPlugin(staging);
+          if (await digest(packed) !== entry.upstreamPackageDigest) throw Error('科研插件上游原包校验失败。');
+          await copyFile(packed, upstreamPackage);
+          await rm(packed);
+          await adaptWorkbenchSource(staging, manifest);
+        }
+        await packPlugin(staging);
         if (await digest(packed) !== entry.sha256) throw Error('科研插件打包结果校验失败。');
         await copyFile(packed, path.join(destination, entry.member));
       } finally {
@@ -132,12 +197,17 @@ export async function prepareTools(client) {
     const destination = path.join(client, entry.target);
     const file = path.join(destination, entry.member);
     const cache = path.join(client, 'tools', '.cache', `${entry.name}-${entry.version}.${entry.archive}`);
+    const upstreamPackage = entry.upstreamPackageDigest
+      ? path.join(path.dirname(cache), `${entry.name}-${entry.version}-upstream.tgz`)
+      : undefined;
     await mkdir(destination, { recursive: true });
     if (existsSync(file)) {
       if (entry.archive === 'tgz' && (await digest(file)) !== entry.sha256)
         throw Error(`${entry.name} 已有插件文件校验失败`);
-      manifest.push({ ...entry, path: `${entry.target}/${entry.member}` });
-      continue;
+      if (!upstreamPackage || (existsSync(upstreamPackage) && await digest(upstreamPackage) === entry.upstreamPackageDigest)) {
+        manifest.push({ ...entry, path: `${entry.target}/${entry.member}` });
+        continue;
+      }
     }
     const downloadDigest = entry.sourceDigest || entry.sha256;
     if (!existsSync(cache) || (await digest(cache)) !== downloadDigest) {
@@ -149,7 +219,7 @@ export async function prepareTools(client) {
       if (actual !== downloadDigest)
         throw Error(`${entry.name} 校验失败：期望 ${downloadDigest}，实际 ${actual}`);
     }
-    await unpack(entry, cache, destination);
+    await unpack(entry, cache, destination, upstreamPackage);
     const installed = await digest(file);
     if (entry.archive === 'tgz' && installed !== entry.sha256)
       throw Error(`${entry.name} 解包后校验失败`);

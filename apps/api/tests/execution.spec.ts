@@ -295,7 +295,7 @@ describe('B3 durable service with explicit deterministic model doubles (not G3 l
       migrate(legacy);migrate(legacy)
       expect(tables.map(t=>JSON.stringify(legacy.prepare(`SELECT ${legacyColumns(t)} FROM ${t} ORDER BY rowid`).all()))).toEqual(before)
       expect(legacy.prepare("SELECT count(*) n FROM assignments WHERE role != 'lead'").get()!.n).toBe(0)
-      expect(legacy.prepare('SELECT count(*) n FROM schema_migrations').get()!.n).toBe(69)
+      expect(legacy.prepare('SELECT count(*) n FROM schema_migrations').get()!.n).toBe(70)
       const original=databasePath;databasePath=legacyPath;let upgraded:Awaited<ReturnType<typeof startServer>>
       try{upgraded=await startServer()}finally{databasePath=original}
       const read=await request('task',{client:clients.A,params:{id},target:upgraded.url});expect(read.status).toBe(200);expect(read.value.data).toEqual(expected)

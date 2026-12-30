@@ -43,6 +43,42 @@
   }
 }
 
+.outcome-archive-page {
+  display: grid;
+  align-content: start;
+  gap: 16px;
+  max-width: 960px;
+
+  h2, h3, h4, p { margin: 0; }
+  h2 { font-size: 30px; color: var(--library-heading); }
+  section { display: grid; gap: 10px; }
+  p, li { overflow-wrap: anywhere; }
+}
+
+.outcome-archive-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+
+  .ant-input-search { max-width: min(100%, 350px); }
+  .ant-select { min-width: 100px; }
+}
+
+.outcome-archive-card {
+  padding: 14px 16px;
+  border: 1px solid var(--library-line);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+
+  > :not(:first-child) { margin-top: 7px; }
+}
+
+.outcome-archive-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .social-workspace.workspace-library,
 .personal-agent-desktop .social-workspace.workspace-library {
   --library-blue: #0968b4;

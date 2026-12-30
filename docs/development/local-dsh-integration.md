@@ -1,4 +1,14 @@
-# AcceptCat 内置 DSH 与账号接入
+# 内置 DSH 与账号接入
+
+## DeepChat 1.1.1 内置运行时
+
+Windows x64 构建固定使用官方 Harness `0.4.0-rc.1`，随包 Electron 为 `44.11.5`。官方 `stable.yml` 和 `nightly.yml` 在 2026-12-29 指向同一 RC 文件，大小为 `313304568` 字节。构建按 [运行时锁](../../integrations/deepseek-harness/desktop/runtime-lock.json) 校验 SHA-512 后静态解包。 [稳定更新清单](https://download.deepseek.com/dsh-desk/feeds/win-x64/stable.yml) · [夜间更新清单](https://download.deepseek.com/dsh-desk/feeds/win-x64/nightly.yml) · [上游发行记录](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.4.0-rc.1)
+
+Windows 已验证官方安装器的 Authenticode 签名。发行包中的 `dshBuildCommit` 为 `ffc697bec91f2534da31a64de8202ae0f2deae60`，公开发行标签 `dsh-v0.4.0-rc.1` 指向 `a27af8b2726eccfcbdbffc1c79b5100248bb81bc`。运行时锁保存这两项元数据。
+
+DeepChat 继续从 `resources/dsh` 启动官方桌面版内置 CLI，使用 `--profile web` 和每个账号原有的 `userData/local-dsh/accounts/<账号哈希>`。开发目录若已有旧版 `.dsh-runtime`，先将它移至备份位置，再运行下文准备命令。离线构建可用 `ACCEPTCAT_DSH_INSTALLER` 指定同一官方安装器。[该版本 CLI 说明](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.1/apps/desktop/README.md#bundled-command-runtime)
+
+## 2026-10-28 首批内置版本记录
 
 2026-10-28，PR130 / `feat/local-dsh-page`，内置首批 Windows 0.10.64，关闭预览弹窗修正版 0.10.65。继续在独立 clone `D:\deepseek-agent\acceptcat-chat-experience` 开发，实际 main 仍为 93da480。此批取代 0.10.63 的“另装 DSH、手动启动、单独填 Key”试用方式。原工作台和原聊天入口继续保留；不包含未合并的 PR129。
 

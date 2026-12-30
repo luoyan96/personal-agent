@@ -342,6 +342,8 @@ export class ResearchLibraryService {
     let result:unknown
     if(name==='researchCollections'){
       const q=req.query,rows=this.db.prepare(`SELECT c.* FROM research_collections c WHERE c.status='available' AND ${collectionAcl} ${q.scope==='mine'?'AND c.owner_id=?':''} AND (instr(lower(c.name),lower(?))>0 OR instr(lower(c.description),lower(?))>0) ORDER BY c.updated_at DESC,c.id LIMIT ?`).all(...this.aclArgs(),...(q.scope==='mine'?[this.actor.id]:[]),String(q.q??''),String(q.q??''),Number(q.limit??50));result={data:rows.map(r=>this.view(r))}
+    }else if(name==='researchCollection'){
+      result={data:this.view(this.collection(id!))}
     }else if(name==='createResearchCollection'){
       const settings=ResearchCollectionSettings.parse(body);this.validateSettings(settings);const created=randomUUID(),at=now()
       this.db.prepare('INSERT INTO research_collections VALUES (?,?,?,?,?,?,?,1,?,?,?)').run(created,this.actor.id,this.actor.labId,settings.name,settings.description,settings.scope,JSON.stringify(settings.taskIds),'available',at,at);if(settings.scope==='lab_shared')this.share(created);result={data:this.view(this.collection(created))}

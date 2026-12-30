@@ -197,7 +197,7 @@ export function registerLocalDshBridge() {
       // The research plugin ships inside the installer. DSH installs it through its
       // own pnpm so the profile and its lockfile stay DSH's; a fresh profile only
       // appears after the first start, so that case is retried and reloaded once.
-      const tarball = path.join(path.resolve(directory, ".."), "tools", "plugins", `${researchPlugin.name}-${researchPlugin.version}.tgz`);
+      const tarball = path.join(path.resolve(directory, ".."), "tools", "plugins", researchPlugin.tarball);
       const ensure = async () => {
         const research=await ensureResearchPlugin({ runtime: directory, home: runtime.state.home, tarball });
         const context=await ensureTaskContextPlugin({runtime:directory,home:runtime.state.home});

@@ -1,11 +1,12 @@
 import { Alert, Button, Input, Modal, Space } from 'antd';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { RequestFor } from '@research-agent-platform/contracts';
 import { ResearchApiError, researchApi } from './api';
 import { useResearchRead } from './useResearchRead';
 import { deviceExecutionLabels, teamWorkLabel } from './workspace-labels';
 import type { TaskTarget } from '../../../../integrations/deepseek-harness/desktop/task-workspace';
 import { usePersonalOperation } from './usePersonalOperation';
+import { useBrowserOnline } from './useBrowserOnline';
 
 type Action = RequestFor<'controlWorkExecution'>['body']['action'];
 const labels:Record<Action,string> = {
@@ -14,9 +15,10 @@ const labels:Record<Action,string> = {
 };
 
 export function TaskExecutionStatus({target}: {target:TaskTarget}){
+  const online=useBrowserOnline();
   const read=useResearchRead(
     signal=>researchApi('workExecution',{params:{kind:target.kind,id:target.taskId},signal}),
-    `execution:${target.kind}:${target.taskId}`, true,
+    `execution:${target.kind}:${target.taskId}`, online,
     {keepDataOnError: failure => !(failure instanceof ResearchApiError) || failure.status >= 500},
   );
   const operation=usePersonalOperation(true,`execution-controls:${target.kind}:${target.taskId}`);
@@ -24,8 +26,12 @@ export function TaskExecutionStatus({target}: {target:TaskTarget}){
   const [value,setValue]=useState("");
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState("");
+  useEffect(()=>{
+    if(!online)setDialog(undefined);
+  },[online]);
   const e=read.data?.data.execution,team=read.data?.data.team;
   const control=window.electronAPI?.localDsh?.taskExecutionControl;
+  if(!online)return <Alert type="warning" message="当前离线，联网后可核对执行状态。"/>;
   if(read.error)return <Alert type="warning" message="暂时无法核对共享执行状态" description={<>
     <p>{read.error}</p>
     {e && <p>设备上次回执 <time dateTime={e.heartbeatAt}>{new Date(e.heartbeatAt).toLocaleString()}</time></p>}

@@ -82,10 +82,14 @@ it('requires acceptance, arbitrates devices, retains uncertain locks and bounds 
  const a=await s.route('claimWorkExecution',{deviceId,requestId,expectedVersion:version},params,1);expect(a.statusCode,a.body).toBe(200);const e=a.json().data;
  expect((await s.route('claimWorkExecution',{deviceId,requestId},params,1)).json().data.id).toBe(e.id);
  expect((await s.route('claimWorkExecution',{deviceId:randomUUID(),requestId:randomUUID()},params,1)).statusCode).toBe(409);
- const expired={...e,heartbeatAt:'2020-01-01T00:00:00.000Z'};s.db.prepare('UPDATE work_executions SET document=? WHERE id=?').run(JSON.stringify(expired),e.id);
+ const running=await s.route('reportWorkExecution',{executionId:e.id,deviceId,requestId,phase:'running'},params,1)
+ expect(running.statusCode,running.body).toBe(200)
+ const expired={...running.json().data,heartbeatAt:'2020-01-01T00:00:00.000Z'}
+ s.db.prepare('UPDATE work_executions SET document=? WHERE id=?').run(JSON.stringify(expired),e.id)
+ await s.route('workDevice',{deviceId:randomUUID()},{},1)
  const peek=(await s.call('me/workbench?taskHome=v1',undefined,1)).json().data.find((card:any)=>card.taskId===id)
  expect(peek).toMatchObject({homeExecution:'uncertain',homeExecutionMine:true})
- expect(s.db.prepare('SELECT phase FROM work_executions WHERE id=?').get(e.id)!.phase).toBe('claimed')
+ expect(s.db.prepare('SELECT phase FROM work_executions WHERE id=?').get(e.id)!.phase).toBe('running')
  const legacy=(await s.call('me/workbench',undefined,1)).json().data.find((card:any)=>card.taskId===id)
  expect(legacy.homeExecution).toBeUndefined()
  expect((await s.route('workExecution',null,params,1)).json().data.execution.phase).toBe('uncertain');

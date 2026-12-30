@@ -1,5 +1,9 @@
 # 来源与许可说明
 
+## 2026-12-29 DeepSeek Harness Windows 运行时升级
+
+DeepChat 1.1.1 构建固定使用 DeepSeek 官方 Windows x64 Harness `0.4.0-rc.1`。签名发行包报告构建提交 `ffc697bec91f2534da31a64de8202ae0f2deae60`，上游发行标签 `dsh-v0.4.0-rc.1` 对应提交 `a27af8b2726eccfcbdbffc1c79b5100248bb81bc`。发行源、大小和 SHA-512 固定在 [运行时锁](integrations/deepseek-harness/desktop/runtime-lock.json)。构建静态解包，并在 `resources/dsh` 保留上游完整运行树及 Harness、Electron、Chromium、捆绑运行时和依赖的原始许可。 [上游发行记录](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.4.0-rc.1)
+
 ## 2026-11-28 科研同伴交流
 
 SurfCore 的分层人设、对话收尾、情境贴图以及从近期记忆形成主动交流目的的机制用作设计参考。DeepChat 的角色文字、会话关系规则与贴图提示自行编写，代码、角色文本、资产和依赖均未从 SurfCore 迁入。[参考版本与采用范围](docs/migration.md#surfcore-交流设计参考)

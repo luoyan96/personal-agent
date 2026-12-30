@@ -32,7 +32,7 @@ const nativeRuntime: any = { WorkContext, ScopedMemorySnapshot, TaskExecutionCon
 }
 const require = createRequire(path.join(client, 'electron/main/taskDshManage.ts'))
 const AdmZip = createRequire(import.meta.url)('adm-zip')
-const officeArchive = path.join(client, 'tools/plugins/dsh-research-workbench-0.7.2.tgz')
+const officeArchive = path.join(client, 'tools/plugins/dsh-research-workbench-0.7.2-deepchat-cordis.tgz')
 
 function wordDocument(title: string, body: string) {
   const zip = new AdmZip()
@@ -286,7 +286,7 @@ it.each([false, true])('previews the exact native authorization, starts on the t
   expect(f.prompts).toHaveLength(0)
   f.set({ permissionMode: 'workspace-write' })
   const receipt = await f.ipc('task-dsh-execute', 'Compare methods', requestId, preview)
-  expect(receipt).toMatchObject({ requestId, phase: 'running' })
+  expect(receipt).toMatchObject({ requestId, phase: 'claimed' })
   expect(f.businessCalls.find(call => call.url.endsWith('/claim'))?.body)
     .toMatchObject({ requestId, expectedVersion: preview.version })
   expect(f.prompts).toHaveLength(1)
@@ -414,7 +414,7 @@ it('permits the direct team lead to delegate locally without submitting or compl
   expect(before.allowedActions).toContain('complete')
   expect(before.allowedActions).not.toContain('submit')
   const preview = await f.ipc('task-dsh-execution-preview')
-  expect((await f.ipc('task-dsh-execute', 'List ideas', randomUUID(), preview)).phase).toBe('running')
+  expect((await f.ipc('task-dsh-execute', 'List ideas', randomUUID(), preview)).phase).toBe('claimed')
   await expect(f.ipc('task-dsh-submit', 'Provisional ideas', [])).rejects.toThrow('当前任务不能提交成果')
   const after = (await f.call(taskPath, undefined, 0, headers)).json().data
   expect(after.task).toMatchObject({ status: before.status, version: before.version })

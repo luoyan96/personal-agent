@@ -23,6 +23,7 @@ async function fixture() {
     './workspace.scss': {}, './library-workspace.scss': {},
     './LabStandards': { LabStandards: 'Standards' },
     './LibraryIndexPage': { LibraryIndexPage: 'Index' },
+    './OutcomeArchivePage': { OutcomeArchivePage: 'Archive' },
     './PersonalFilesPage': { PersonalFilesPage: 'PersonalFiles' },
     './ResearchLibrary': { ResearchLibrary: 'Legacy' },
     './TeamLibraryWorkspace': { TeamLibraryWorkspace: 'Team' },
@@ -135,4 +136,28 @@ test('personal files open before a server version is known and with a legacy ser
   f.confirm('0.40.0');
   assert(has(f.render(), 'PersonalFiles'));
   assert.equal(has(f.render(), 'Legacy'), false);
+});
+
+test('legacy collection and file links route to shared originals on modern and released servers', async () => {
+  const f = await fixture();
+  f.panel = 'collection=stored_collection&file=exact_original';
+  for (const version of ['0.80.0', '0.53.0', '0.43.0']) {
+    f.confirm(version);
+    const tree = f.render();
+    assert(has(tree, 'Legacy'));
+    assert.equal(has(tree, 'Team'), false);
+  }
+});
+
+test('archive deep links are version gated and stay in their own pane', async () => {
+  const f = await fixture();
+  f.panel = 'panel=outcomes&archive=approved_delivery';
+  f.confirm('0.80.0');
+  const supported = f.render();
+  assert.equal(nodes(supported).find(node => node.type === 'Archive')?.props.archiveId, 'approved_delivery');
+  f.confirm('0.79.0');
+  const older = f.render();
+  assert.equal(has(older, 'Archive'), false);
+  assert.equal(has(older, 'Team'), false);
+  assert(nodes(older).some(node => node.props?.role === 'status' && /0\.80/.test(node.props.children)));
 });

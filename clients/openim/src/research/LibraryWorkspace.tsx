@@ -13,6 +13,7 @@ import { useSearchParams } from "react-router-dom";
 import { LabStandards } from "./LabStandards";
 import { LibraryIndexPage } from "./LibraryIndexPage";
 import { PersonalFilesPage } from "./PersonalFilesPage";
+import { OutcomeArchivePage } from "./OutcomeArchivePage";
 import { ResearchLibrary } from "./ResearchLibrary";
 import { useWorkspaceAvailability } from "./useWorkspaceAvailability";
 import { WorkspaceReports } from "./WorkspaceReports";
@@ -27,6 +28,7 @@ const librarySections = [
   { key: "templates", label: "模板与方法", Icon: ReadOutlined },
   { key: "reports", label: "本机报告", Icon: FileTextOutlined },
   { key: "collections", label: "共享原件", Icon: FolderOutlined },
+  { key: "outcomes", label: "成果档案", Icon: ReadOutlined },
 ];
 
 export function LibraryWorkspace() {
@@ -40,12 +42,16 @@ export function LibraryWorkspace() {
   const standards = params.get("panel") === "standards" && standardsReady;
   const index = params.get("panel") === "index" && indexReady;
   const mine = !params.has("panel") && params.get("scope") === "mine";
+  const collections = params.get("panel") === "collections" || params.has("collection");
+  const outcomes = params.get("panel") === "outcomes";
+  const outcomesReady = availability.supports(80);
   const active = reports
     ? "reports"
     : standards
     ? ["templates", "methods"].includes(params.get("section") || "") ? "templates" : "standards"
     : index ? "index"
-    : params.get("panel") === "collections" ? "collections"
+    : outcomes ? "outcomes"
+    : collections ? "collections"
     : mine ? "mine"
     : availability.supports(44) ? "team" : "collections";
   const openSection = (key: string) => {
@@ -87,7 +93,7 @@ export function LibraryWorkspace() {
     );
   if (availability.supports(44) || (!availability.version && mine)) {
     const sections = availability.version
-      ? librarySections
+      ? librarySections.filter(({ key }) => key !== "outcomes" || outcomesReady || outcomes)
       : librarySections.filter(({ key }) => ["team", "mine", "reports"].includes(key));
     return (
       <main className="social-workspace workspace-library library-page-shell">
@@ -132,7 +138,11 @@ export function LibraryWorkspace() {
             <div className="library-workspace-content">
               <LibraryIndexPage />
             </div>
-          ) : params.get("panel") === "collections" ? (
+          ) : outcomes ? (
+            <div className="library-workspace-content">
+              {outcomesReady ? <OutcomeArchivePage archiveId={params.get("archive")} /> : <p role="status">成果档案需要服务版本 0.80 或以上。</p>}
+            </div>
+          ) : collections ? (
             <div className="library-workspace-content">
               <ResearchLibrary />
             </div>
@@ -160,12 +170,15 @@ export function LibraryWorkspace() {
               ? "standards"
               : index
               ? "index"
+              : outcomes
+              ? "outcomes"
               : mine
               ? "mine"
               : "collections"
           }
           options={[
             { label: "资料库", value: "collections" },
+            ...(outcomes ? [{ label: "成果档案", value: "outcomes" }] : []),
             { label: "我的资料", value: "mine" },
             ...(indexReady ? [{ label: "课题组文件索引", value: "index" }] : []),
             ...(standardsReady ? [{ label: "课题组规范", value: "standards" }] : []),
@@ -183,6 +196,8 @@ export function LibraryWorkspace() {
           <LibraryIndexPage />
         ) : mine ? (
           <PersonalFilesPage />
+        ) : outcomes ? (
+          <p role="status">成果档案需要服务版本 0.80 或以上。</p>
         ) : (
           <ResearchLibrary />
         )}

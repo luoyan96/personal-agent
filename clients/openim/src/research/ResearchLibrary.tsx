@@ -6,6 +6,7 @@ import type { ResponseFor } from "@research-agent-platform/contracts";
 import { researchApi, ResearchApiError } from "./api";
 import { useResearchRead } from "./useResearchRead";
 import { useResearchStore } from "./store";
+import { useWorkspaceAvailability } from "./useWorkspaceAvailability";
 import { usePersonalOperation } from "./usePersonalOperation";
 import { workspaceAvailability, readFeishuLibrarySharingAvailability } from "./workspace-availability";
 import { withRequestDeadline } from "./request-deadline";
@@ -80,15 +81,14 @@ function CollectionEditor({ collection, onClose, onSaved }: { collection?: Resea
   </Modal>;
 }
 
-function SourceDetail({ id, collection, onVersion, onChanged, onClose }: { id: string; collection: ResearchCollection; onVersion: (source: ResearchFile) => void; onChanged: () => Promise<void>; onClose: () => void }) {
+function SourceDetail({ id, collection, initialVersion, onVersion, onChanged, onClose }: { id: string; collection: ResearchCollection; initialVersion?: number; onVersion: (source: ResearchFile) => void; onChanged: () => Promise<void>; onClose: () => void }) {
   const read = useResearchRead((signal) => researchApi("researchFile", { params: { id }, signal }), `library-source:${id}`);
-  const [version, setVersion] = useState<number>(), [busy, setBusy] = useState(false), [error, setError] = useState("");
+  const [version, setVersion] = useState<number | undefined>(initialVersion), [busy, setBusy] = useState(false), [error, setError] = useState("");
   const operation = usePersonalOperation(true, `source-detail:${id}`);
   const { modal } = App.useApp();
   const data = read.data?.data;
   const source = data?.file.collectionId === collection.id ? data.file : undefined;
   const selectedVersion = data?.versions.find(v => v.version === (version ?? source?.version));
-  const available = source?.status === "available" && collection.status === "available";
   const withdraw = async () => {
     if (!source || busy) return;
     const { isCurrent } = operation.capture(); setBusy(true); setError("");
@@ -101,6 +101,7 @@ function SourceDetail({ id, collection, onVersion, onChanged, onClose }: { id: s
     {(read.error || error) && <Alert type="warning" message={error || read.error} action={<Button onClick={read.refresh}>重新读取</Button>} />}
     {!data && !read.error && <p role="status">正在读取来源…</p>}
     {data && !source && <p role="status">所选来源不在这个集合中。</p>}
+    {source && !selectedVersion && <p role="status">当前无法读取链接指定的原件版本。</p>}
     {source && selectedVersion && <>
       <h4><FileTextOutlined /> {selectedVersion.filename}</h4>
       <Select aria-label="来源版本" value={selectedVersion.version} options={data?.versions.map(v => ({ value: v.version, label: `v${v.version}${v.version === source.version ? " · 当前版本" : ""}` }))} onChange={setVersion} />
@@ -117,6 +118,8 @@ function SourceDetail({ id, collection, onVersion, onChanged, onClose }: { id: s
 function LibraryBody() {
   const [params] = useSearchParams();
   const linkedCollection = params.get('collection'), linkedFile = params.get('file');
+  const linkedVersion = Number(params.get('version'));
+  const service = useWorkspaceAvailability(Boolean(linkedCollection));
   const [feishuMode, setFeishuMode] = useState<"document" | "library">();
   const [zoteroId, setZoteroId] = useState<string>();
   const [scope, setScope] = useState<"mine" | "visible" | "lab">("visible"), [collectionSearch, setCollectionSearch] = useState(""), [selectedId, setSelectedId] = useState<string>(), [sourceId, setSourceId] = useState<string>(), [search, setSearch] = useState(""), [query, setQuery] = useState("");
@@ -128,6 +131,11 @@ function LibraryBody() {
     (signal) => readCollections(signal, collectionSearch),
     `library-collection-matches:${scope}:${collectionSearch}`,
     Boolean(collectionSearch),
+  );
+  const direct = Boolean(linkedCollection && selectedId === linkedCollection && service.supports(80));
+  const openedCollection = useResearchRead(
+    signal => researchApi("researchCollection", { params: { id: linkedCollection! }, signal }),
+    `library-linked-collection:${linkedCollection}`, direct,
   );
   const deliveryTasks = useResearchRead(
     (signal) => researchApi("workbench", { query: { category: "all", limit: 100 }, signal }),
@@ -177,7 +185,8 @@ function LibraryBody() {
   const shownCollections = storedMatches.data || candidates.size
     ? [...candidates.values()].filter(c => scope !== "lab" || c.scope === "lab_shared")
     : undefined;
-  const collection = shownCollections?.find(c => c.id === selectedId) ?? (!selectedId ? shownCollections?.[0] : undefined);
+  const collection = direct ? openedCollection.data?.data
+    : shownCollections?.find(c => c.id === selectedId) ?? (!selectedId ? shownCollections?.[0] : undefined);
   const files = useResearchRead((signal) => researchApi("researchFiles", { params: { id: collection!.id }, query: { limit: 100 }, signal }), `library-files:${collection?.id}`, !!collection && !collection.externalSource);
   const collectionTaskId = collection && deliveryTaskId(collection);
   const singleDeliveryFile =
@@ -191,8 +200,8 @@ function LibraryBody() {
     if (linkedCollection) { setScope('visible'); setCollectionSearch(''); setSelectedId(linkedCollection); setSourceId(linkedFile || undefined); setQuery(''); }
   }, [linkedCollection, linkedFile]);
   const operation = usePersonalOperation(true, "library-body"); const { modal } = App.useApp();
-  const refresh = async () => { await Promise.all([collections.refresh(), collectionMatches.refresh(), files.refresh(), matches.refresh()]); };
-  const refreshAfterImport = async () => { await Promise.all([collections.refreshChecked(), collectionMatches.refreshChecked(), files.refreshChecked(), matches.refreshChecked()]); };
+  const refresh = async () => { await Promise.all([collections.refresh(), collectionMatches.refresh(), files.refresh(), matches.refresh(), openedCollection.refresh()]); };
+  const refreshAfterImport = async () => { await Promise.all([collections.refreshChecked(), collectionMatches.refreshChecked(), files.refreshChecked(), matches.refreshChecked(), openedCollection.refreshChecked()]); };
   const openBoundCollection = async (id: string) => {
     const { isCurrent } = operation.capture();
     await collections.refreshChecked();
@@ -277,9 +286,14 @@ function LibraryBody() {
             </details>
           )}
           {collection.owned && <div className="research-library-withdraw"><Button type="text" danger onClick={() => modal.confirm({ title: "撤回此资料集合？", content: "后续查询将停止使用此集合，飞书原表保持。", onOk: withdraw })}>撤回集合</Button></div>}
-        </> : storedMatches.error ? <div className="research-library-empty"><h3>暂时无法读取集合</h3><p>请重试读取后再选择或新建集合。</p><Button onClick={storedMatches.refresh}>重新读取</Button></div> : !shownCollections ? <p role="status">正在读取集合…</p> : shownCollections.length === 0 ? <div className="research-library-empty"><FolderOutlined /><h3>{collectionSearch ? "没有匹配的资料集合" : scope === "lab" ? "暂无课题组共享集合" : "还没有资料集合"}</h3><p>{collectionSearch ? "换个名称搜索，或新建一个集合。" : scope === "lab" ? "新建集合并选择课题组共享，再导入原件。" : "新建集合，再导入论文、笔记或素材。"}</p><Button type="primary" onClick={() => setEditing("new")}>新建资料集合</Button></div> : <div className="research-library-empty"><h3>选择资料集合</h3><p>查看原件、版本与检索结果。</p></div>}
+        </> : direct ? <div className="research-library-empty" role="status">
+          <h3>{openedCollection.error ? "当前无法读取此集合" : "正在读取链接中的集合…"}</h3>
+          {openedCollection.error && <Button onClick={openedCollection.refresh}>重新读取</Button>}
+        </div> : storedMatches.error ? <div className="research-library-empty"><h3>暂时无法读取集合</h3><p>请重试读取后再选择或新建集合。</p><Button onClick={storedMatches.refresh}>重新读取</Button></div> : !shownCollections ? <p role="status">正在读取集合…</p> : shownCollections.length === 0 ? <div className="research-library-empty"><FolderOutlined /><h3>{collectionSearch ? "没有匹配的资料集合" : scope === "lab" ? "暂无课题组共享集合" : "还没有资料集合"}</h3><p>{collectionSearch ? "换个名称搜索，或新建一个集合。" : scope === "lab" ? "新建集合并选择课题组共享，再导入原件。" : "新建集合，再导入论文、笔记或素材。"}</p><Button type="primary" onClick={() => setEditing("new")}>新建资料集合</Button></div> : <div className="research-library-empty"><h3>选择资料集合</h3><p>查看原件、版本与检索结果。</p></div>}
       </section>
-      {sourceId && collection && <SourceDetail key={sourceId} id={sourceId} collection={collection} onClose={() => setSourceId(undefined)} onChanged={refresh} onVersion={source => setImporting({ collection, source })} />}
+      {sourceId && collection && <SourceDetail key={`${sourceId}:${linkedFile}:${linkedVersion}`} id={sourceId} collection={collection}
+        initialVersion={sourceId === linkedFile && Number.isSafeInteger(linkedVersion) && linkedVersion > 0 ? linkedVersion : undefined}
+        onClose={() => setSourceId(undefined)} onChanged={refresh} onVersion={source => setImporting({ collection, source })} />}
     </div>
     {feishuMode && <FeishuImport libraryRead={feishuMode === "library"} onLibraryBound={openBoundCollection} collectionId={collection?.owned && collection.scope === "owner_private" && !collection.externalSource ? collection.id : undefined} onClose={() => setFeishuMode(undefined)} onSaved={refreshAfterImport} />}
     {zoteroId && collection?.id === zoteroId && collection.owned && collection.scope === "owner_private" && <ZoteroImport key={zoteroId} collection={collection} onClose={() => setZoteroId(undefined)} onSaved={refresh} />}

@@ -12,6 +12,7 @@ import { taskStateLabels } from "./workspace-labels";
 import { TaskDeliveryDownload } from "./TaskDeliveryDownload";
 import { TaskResultReview } from "./TaskResultReview";
 import { TaskArtifactDownload } from "./TaskArtifactDownload";
+import { TaskOutcomeArchive } from "./TaskOutcomeArchive";
 import { usePersonalOperation } from "./usePersonalOperation";
 import { useResearchRead } from "./useResearchRead";
 import { workbenchChainTaskPath, workbenchTaskPath } from "./workbench-links";
@@ -541,6 +542,9 @@ export function ResearchTaskPanel({
           ))}
         </article>
       ))}
+      {!embedded && task.status === "completed" && task.reviewerId === actor?.member.id &&
+        <TaskOutcomeArchive taskId={taskId} kind="research" taskVersion={task.version}
+          candidates={deliverables.filter(delivery => delivery.review?.decision === "accepted" && delivery.review.reviewerId === actor.member.id)} />}
       {!embedded && latest && allowed("review") && <TaskResultReview key={`${latest.id}:${task.version}`}
         target={{kind:"research",taskId}} taskVersion={task.version} delivery={latest}
         criteria={task.acceptanceCriteria} reviewSessionId={value.reviewSession?.id} onChanged={async()=>{await refresh();await onChanged?.();}} />}
