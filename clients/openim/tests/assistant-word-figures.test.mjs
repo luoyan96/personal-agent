@@ -11,7 +11,7 @@ const client = fileURLToPath(new URL('../', import.meta.url));
 const archive = path.join(client, 'tools/plugins/dsh-research-workbench-0.7.2-deepchat-cordis.tgz');
 const available = await stat(archive).then(value => value.isFile(), () => false);
 
-test('real Electron embeds drawn figures, safe captions and section hierarchy in Word', {
+test('real Electron produces Word figures, tables and section hierarchy from approved structure', {
   skip: !available && 'Pinned Office exporter bundle has not been prepared',
 }, async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'acceptcat-word-figures-'));
@@ -76,6 +76,37 @@ app.whenReady().then(async () => {
   ]) await assert.rejects(renderAssistantWorkbenchOutput('docx', { ...value, figures: [figure] }, __dirname));
   const literal = await renderAssistantWorkbenchOutput('docx', { title: '逐字保留', body: '逐字保留\\n原始正文' }, __dirname);
   assert.equal([...new AdmZip(literal).readAsText('word/document.xml').matchAll(/逐字保留/g)].length, 2);
+  const pipeRows = [
+    '|来源|模型|结果|',
+    '|甲|拟合|通过|',
+    '|乙||保留空单元格|',
+    '|丙|A' + String.fromCharCode(92) + '|B|转义竖线|',
+    '|丁|&值|确认|',
+  ];
+  const formula = '偏差幅值等于 |x| + |y|。';
+  const standalone = '|x| + |y|';
+  const mismatch = ['|一|二|', '|三|', '|四|五|'];
+  const twoRows = ['|短|甲|', '|短|乙|'];
+  const codeFence = String.fromCharCode(96).repeat(3);
+  const section = [formula, '', standalone, '', ...pipeRows, '', ...mismatch, '', ...twoRows, '',
+    codeFence, '', ...pipeRows, '', codeFence].join('\\r\\n');
+  const tableDoc = await renderAssistantWorkbenchOutput('docx', {
+    title: '表格核对', sections: [{ title: '数据', body: section }, { title: '结论', body: '完成核对。' }],
+  }, __dirname);
+  const tableXML = new AdmZip(tableDoc).readAsText('word/document.xml');
+  const tables = tableXML.split('<w:tbl>').slice(1);
+  assert.equal(tables.length, 1);
+  const table = tables[0].split('</w:tbl>')[0];
+  assert.equal([...table.matchAll(/<w:tr>/g)].length, 5);
+  assert.equal([...table.matchAll(/<w:tc>/g)].length, 15);
+  assert.ok(table.includes('<w:t xml:space="preserve"></w:t>'));
+  assert.ok(table.includes('A|B'));
+  assert.ok(table.includes('&amp;值'));
+  for (const raw of [formula, standalone, ...mismatch, ...twoRows, pipeRows[0]]) assert.ok(tableXML.includes(raw), raw);
+  const literalTable = await renderAssistantWorkbenchOutput('docx', { title: '逐字保留', body: pipeRows.join('\\n') }, __dirname);
+  const literalTableXML = new AdmZip(literalTable).readAsText('word/document.xml');
+  assert.ok(!literalTableXML.includes('<w:tbl>'));
+  for (const raw of pipeRows.slice(0, 4)) assert.ok(literalTableXML.includes(raw), raw);
   app.exit(0);
 }).catch(error => { console.error(error); app.exit(1); });
 `);

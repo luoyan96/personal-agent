@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { open, readFile } from "node:fs/promises";
 import path from "node:path";
-import { BrowserWindow, type NativeImage } from "electron";
+import { BrowserWindow } from "electron";
 import { researchPlugin } from "../utils/dshPlugin";
 const { workbenchHtmlEditMaxBytes } = require('./localDshRuntime') as typeof import('../../../../integrations/deepseek-harness/desktop/local-runtime');
 
@@ -179,52 +179,78 @@ function wordFigures(value: unknown, sectionCount: number): Figure[] {
   });
 }
 
+const wordFigureWidth = 880;
+const wordFigureHeight = (count: number) => 20 + 62 * count + 22 * (count - 1);
+// The renderer reads escaped JSON from an inert DOM element. This fixed code
+// never interpolates labels, file paths, or URLs into executable JavaScript.
+const drawWordFigures = String.raw`JSON.parse(document.getElementById('figure-data').textContent).map(({ nodes, width, height }, index) => {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+  context.fillStyle = '#fff';
+  context.fillRect(0, 0, width, height);
+  const centre = width / 2;
+  context.font = '600 22px "Microsoft YaHei UI", "Noto Sans CJK SC", system-ui, sans-serif';
+  context.textAlign = 'center';
+  context.textBaseline = 'middle';
+  nodes.forEach((node, row) => {
+    const top = 10 + row * 84;
+    context.beginPath();
+    context.roundRect(25, top + 1, width - 50, 60, 8);
+    context.fillStyle = 'rgb(' + (234 + index * 3) + ',245,250)';
+    context.fill();
+    context.strokeStyle = '#39738f';
+    context.lineWidth = 2;
+    context.stroke();
+    const lines = [''];
+    for (const character of node) {
+      const last = lines.length - 1;
+      if (lines.length === 2 || context.measureText(lines[last] + character).width <= width - 90) lines[last] += character;
+      else lines.push(character);
+    }
+    context.fillStyle = '#142a3c';
+    lines.forEach((text, line) => context.fillText(text, centre, top + 31 + (line - (lines.length - 1) / 2) * 26, width - 90));
+    if (row === nodes.length - 1) return;
+    const gap = top + 62;
+    context.fillStyle = '#39738f';
+    context.fillRect(centre - 1.5, gap, 3, 13);
+    context.beginPath();
+    context.moveTo(centre - 6, gap + 12);
+    context.lineTo(centre + 6, gap + 12);
+    context.lineTo(centre, gap + 20);
+    context.fill();
+  });
+  return canvas.toDataURL('image/png');
+})`;
+
 async function renderWordFigures(figures: Figure[]) {
   if (!figures.length) return [];
-  const width = 880;
-  const canvasHeight = 600;
-  const stage = new BrowserWindow({ show: false, useContentSize: true, width, height: canvasHeight,
-    webPreferences: { contextIsolation: true, sandbox: true, javascript: false, offscreen: true } });
-  const images: { png: Buffer; ratio: number }[] = [];
+  const stage = new BrowserWindow({ show: false,
+    webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false, backgroundThrottling: false } });
+  const inputs = figures.map(({ nodes }) => ({ nodes, width: wordFigureWidth, height: wordFigureHeight(nodes.length) }));
+  const html = `<!doctype html><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'"><div id="figure-data" hidden>${markup(JSON.stringify(inputs))}</div>`;
+  const error = '工作台未能生成完整的示意图。';
+  let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
-    for (const [index, { nodes }] of figures.entries()) {
-      const height = 20 + nodes.length * 62 + (nodes.length - 1) * 22;
-      const red = 234 + index * 3;
-      const arrows = '<div class="arrow" aria-hidden="true"></div>';
-      const boxes = nodes.map(node => `<div class="node">${markup(node)}</div>`).join(arrows);
-      const html = `<!doctype html><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
-<style>*{box-sizing:border-box}body{margin:0;background:#fff;color:#142a3c;padding:10px 24px;font:600 22px/26px "Microsoft YaHei UI",system-ui,sans-serif}.node{height:62px;display:grid;place-content:center;text-align:center;padding:3px 16px;overflow-wrap:anywhere;background:rgb(${red},245,250);border:2px solid #39738f;border-radius:8px}.arrow{height:22px;position:relative}.arrow:before,.arrow:after{content:"";position:absolute;left:50%;transform:translateX(-50%);top:0}.arrow:before{width:3px;height:13px;background:#39738f}.arrow:after{top:12px;border:6px solid transparent;border-top:8px solid #39738f}</style>${boxes}`;
-      let timeout: ReturnType<typeof setTimeout> | undefined;
-      let onPaint: (event: unknown, dirty: unknown, image: NativeImage) => void;
-      const painted = new Promise<NativeImage>((resolve, reject) => {
-        timeout = setTimeout(() => reject(Error('工作台未能生成完整的示意图。')), 6000);
-        onPaint = (_event, _dirty, image) => {
-          const size = image.getSize();
-          if (size.width < width / 2 || Math.abs(size.height / size.width - canvasHeight / width) > 0.02) return;
-          // The previous or blank frame can arrive first. Match the current
-          // fill color in both boxes before cropping to the diagram bounds.
-          const bitmap = image.toBitmap();
-          const x = Math.round(48 * size.width / width);
-          const scale = size.height / canvasHeight;
-          const box = (y: number) => {
-            const offset = (Math.round(y * scale) * size.width + x) * 4;
-            return bitmap[offset] === 250 && bitmap[offset + 1] === 245 && bitmap[offset + 2] === red;
-          };
-          if (box(36) && box(height - 36)) resolve(image.crop({ x: 0, y: 0, width: size.width, height: Math.round(height * scale) }));
-        };
-        stage.webContents.on('paint', onPaint);
-      });
-      try {
-        const [image] = await Promise.all([painted, stage.loadURL(`data:text/html;base64,${Buffer.from(html).toString('base64')}`)]);
-        const size = image.getSize();
-        const png = image.toPNG();
-        if (png.length < 1024 || png.length > 2 * 1024 * 1024) throw Error('工作台未能生成完整的示意图。');
-        images.push({ png, ratio: size.height / size.width });
-      } catch { throw Error('工作台未能生成完整的示意图。'); }
-      finally { clearTimeout(timeout); stage.webContents.removeListener('paint', onPaint!); }
-    }
-    return images;
-  } finally { stage.destroy(); }
+    const render = async () => {
+      await stage.loadURL(`data:text/html;base64,${Buffer.from(html).toString('base64')}`);
+      return stage.webContents.executeJavaScriptInIsolatedWorld(1001, [{ code: drawWordFigures }]);
+    };
+    const deadline = new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(Error(error)), 10000); });
+    const values: unknown = await Promise.race([render(), deadline]);
+    if (!Array.isArray(values) || values.length !== inputs.length) throw Error(error);
+    const pngPrefix = 'data:image/png;base64,';
+    return values.map((value, index) => {
+      if (typeof value !== 'string' || !value.startsWith(pngPrefix) || value.length > 3 * 1024 * 1024) throw Error(error);
+      const png = Buffer.from(value.slice(pngPrefix.length), 'base64');
+      const { width, height } = inputs[index];
+      if (png.length < 1024 || png.length > 2 * 1024 * 1024 || png.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a' ||
+          png.readUInt32BE(16) !== width || png.readUInt32BE(20) !== height) throw Error(error);
+      return { png, ratio: height / width };
+    });
+  } catch { throw Error(error); }
+  finally { clearTimeout(timeout); stage.destroy(); }
 }
 
 function inlineFigure(pngName: string, relationship: string, number: number, caption: string, ratio: number) {
@@ -246,10 +272,77 @@ function inlineFigure(pngName: string, relationship: string, number: number, cap
   ].join('');
 }
 
+function wordParagraph(style: string, line: string) {
+  return `<w:p><w:pPr><w:pStyle w:val="${style}"/>${style.startsWith('Heading') ? '<w:keepNext/>' : ''}</w:pPr><w:r><w:t xml:space="preserve">${markup(line)}</w:t></w:r></w:p>`;
+}
+
+function pipeTableRow(line: string): string[] | undefined {
+  const text = line.trim();
+  if (!text.startsWith('|') || !text.endsWith('|')) return;
+  const cells: string[] = [];
+  let cell = '';
+  for (let i = 1; i < text.length; i++) {
+    const character = text[i], next = text[i + 1];
+    if (character === '\\' && (next === '|' || next === '\\')) {
+      cell += next === '|' ? '|' : '\\\\';
+      i++;
+    } else if (character === '|') {
+      cells.push(cell.trim());
+      if (i === text.length - 1) return cells;
+      cell = '';
+    } else cell += character;
+  }
+}
+
+function wordTable(rows: string[][]) {
+  const width = Math.floor(9000 / rows[0].length);
+  const borders = ['top', 'left', 'bottom', 'right', 'insideH', 'insideV'].map(side =>
+    `<w:${side} w:val="single" w:sz="4" w:color="B7C9D8"/>`).join('');
+  const grid = rows[0].map(() => `<w:gridCol w:w="${width}"/>`).join('');
+  const contents = rows.map((row, index) => {
+    const header = index === 0;
+    const cells = row.map(cell => `<w:tc><w:tcPr><w:tcW w:w="${width}" w:type="dxa"/>${header ? '<w:shd w:fill="EAF1F7"/>' : ''}</w:tcPr>` +
+      `<w:p><w:pPr><w:spacing w:after="80" w:before="80"/></w:pPr><w:r>${header ? '<w:rPr><w:b/></w:rPr>' : ''}` +
+      `<w:t xml:space="preserve">${markup(cell)}</w:t></w:r></w:p></w:tc>`).join('');
+    return `<w:tr>${header ? '<w:trPr><w:tblHeader/></w:trPr>' : ''}${cells}</w:tr>`;
+  }).join('');
+  return `<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/><w:tblBorders>${borders}</w:tblBorders>` +
+    `<w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid>${grid}</w:tblGrid>${contents}</w:tbl>`;
+}
+
+function wordSectionBody(text: string) {
+  const lines = text.split(/\r\n?|\n/u);
+  const contents: string[] = [];
+  let literalFence: string | undefined;
+  for (let i = 0; i < lines.length;) {
+    const line = lines[i], trimmed = line.trim();
+    const fence = /^(?:`{3,}|~{3,})/u.exec(trimmed)?.[0] ?? (trimmed === '$$' ? '$$' : undefined);
+    if (literalFence) {
+      if (trimmed.startsWith(literalFence) && trimmed === fence) literalFence = undefined;
+    } else if (fence) literalFence = fence;
+    else if (!lines[i - 1]?.trim() && trimmed.startsWith('|') && trimmed.endsWith('|')) {
+      // Take the entire candidate as a block. A mismatched or ambiguous row
+      // leaves every line intact, including any empty or escaped cell text.
+      let end = i + 1;
+      while (lines[end]?.trim().startsWith('|') && lines[end].trim().endsWith('|')) end++;
+      const block = lines.slice(i, end);
+      const rows = block.map(pipeTableRow);
+      const columns = rows[0]?.length ?? 0;
+      if (rows.length >= 3 && columns >= 2 && !lines[end]?.trim() && rows.every((row): row is string[] => row?.length === columns)) {
+        const divider = rows[1].every(cell => /^:?-{3,}:?$/u.test(cell));
+        contents.push(wordTable(divider ? [rows[0], ...rows.slice(2)] : rows));
+      } else contents.push(...block.map(value => wordParagraph('BodyText', value)));
+      i = end;
+      continue;
+    }
+    contents.push(wordParagraph('BodyText', line));
+    i++;
+  }
+  return contents.join('');
+}
+
 async function wordDocument(document: Document, exporters: OfficeExporters) {
-  const paragraph = (style: string, line: string) =>
-    `<w:p><w:pPr><w:pStyle w:val="${style}"/>${style.startsWith('Heading') ? '<w:keepNext/>' : ''}</w:pPr><w:r><w:t xml:space="preserve">${markup(line)}</w:t></w:r></w:p>`;
-  const paragraphs = (style: string, value: string) => value.split(/\r\n?|\n/u).map(line => paragraph(style, line)).join('');
+  const paragraphs = (style: string, value: string) => value.split(/\r\n?|\n/u).map(line => wordParagraph(style, line)).join('');
   // Reuse the verified exporter's package, styles, and page setup. Supply the
   // actual paragraphs here because its section format always inserts numbers.
   const AdmZip = require("adm-zip");
@@ -302,7 +395,8 @@ async function wordDocument(document: Document, exporters: OfficeExporters) {
         const [line, ...later] = text.trimStart().split(/\r\n?|\n/u);
         if (line.trim() === documentTitle && later.join('\n').trim()) text = later.join('\n');
       }
-      return heading + title + paragraphs('BodyText', structured ? text.trimStart() : text) + (diagrams.get(index + 1) ?? '');
+      const bodyText = structured ? wordSectionBody(text.trimStart()) : paragraphs('BodyText', text);
+      return heading + title + bodyText + (diagrams.get(index + 1) ?? '');
     }).join(''));
   zip.updateFile(part, Buffer.from(main.replace(body, () => '<w:body>' + contents)));
   return zip.toBuffer() as Buffer;

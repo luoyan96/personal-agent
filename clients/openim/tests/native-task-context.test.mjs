@@ -232,7 +232,9 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
       ? { workbenchFormat: body.sessionId.startsWith('acceptcat-job-html-') ? 'html' : 'docx',
         ...(body.sessionId==='acceptcat-job-pdf-fixture'?{stagedWord:true,content:'Synthetic scoped guidance'}:{}),
         ...(body.sessionId==='acceptcat-job-fixture'?{content:'{"learnedGuidance":[{"title":"Synthetic writing conventions"}]}'}:{}) }
-      : url.endsWith('task-sources') ? {files:[],learnedGuidance:[{title:'Synthetic writing conventions'}]} : {} };
+      : url.endsWith('task-sources') ? {files:[],learnedGuidance:body.sessionId==='acceptcat-job-pdf-fixture'
+        ? [{title:'Synthetic template',sourceRole:'template',guidelines:['将“Summary”和“Evidence”分别列为两个独立部分。', '用准确单位。']}]
+        : [{title:'Synthetic writing conventions'}]} : {} };
   };
   const code = nativeTaskContextPlugin.replace(/export (const|function)/g, '$1');
   vm.runInNewContext(code + "\napply(ctx,{baseURL:'http://test'});", { ctx, fetch, process, AbortSignal, setTimeout, clearTimeout });
@@ -311,7 +313,8 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     assert.match(assembled.sections[0].text, /只使用当前原生工具/);
     assert.doesNotMatch(assembled.sections[0].text, /exec_command/);
     assert.equal(await events.get('system-prompt/assemble')(original, { scope: html }, async () => original), original);
-    await registered.get('acceptcat_workbench_sources').execute({}, { agent: pdf, signal });
+    const sourceResult = JSON.parse(await registered.get('acceptcat_workbench_sources').execute({}, { agent: pdf, signal }));
+    assert.deepEqual(sourceResult.templateRuleIds, [{ id: 'T1.1', skill: 1, guideline: 1 }, { id: 'T1.2', skill: 1, guideline: 2 }]);
     const advancePdf = () => events.get('agent/pre-step')({ agent: pdf }, async () => {});
     await advancePdf();
     assert.match(taskContext.text({ scope: pdf }), /完整 outline/);
@@ -320,32 +323,43 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     const outline = [
       { section: 'Summary', goal: 'State the verified outcome.' },
       { section: 'Evidence', heading: 'Measurement', goal: 'Explain the method.' },
-      { section: 'Evidence', heading: 'Measurement', goal: 'Record the numerical result.' },
-      { section: 'Flow', goal: 'Show the supported workflow.', figure: true },
+      { section: '2. Evidence', heading: '2.2 Measurement', goal: 'Record the numerical result.' },
+      { section: 'Flow', goal: '绘制两示意，使用已支持的步骤。' },
       { section: 'Missing evidence', goal: 'Mark the unavailable reference.', figure: true },
     ];
     await writePdfWord({ title, body: '', wordDraft: { action: 'start', title, outline, headings: [], body: '' } });
     await assert.rejects(writePdfWord({ wordDraft: { action: 'review' } }), /每步只执行一次/);
     await advancePdf();
     assert.match(taskContext.text({ scope: pdf }), /核对完整目录.*Summary.*Evidence.*Flow.*Missing evidence/);
+    assert.match(taskContext.text({ scope: pdf }), /Flow（图示 2 张）/);
+    assert.doesNotMatch(taskContext.text({ scope: pdf }), /用准确单位/);
     await assert.rejects(writePdfWord({ wordDraft: { action: 'append', part: 1, body: 'Before review' } }), /核对完整目录/);
-    await writePdfWord({ wordDraft: { action: 'review' } });
+    const review = [
+      { id: 'T1.1', placements: [{ title: 'Summary', part: 1, level: 'section' }, { title: 'Evidence', part: 2, level: 'section' }] },
+      { id: 'T1.2', reason: 'Formatting rule applies within the evidence section.' },
+    ];
+    await assert.rejects(writePdfWord({ wordDraft: { action: 'review', templateReview: [{ ...review[0], placements: review[0].placements.slice(0, 1) }, review[1]] } }), /每个独立组成部分/);
+    await writePdfWord({ wordDraft: { action: 'review', templateReview: review } });
     await advancePdf();
     assert.match(taskContext.text({ scope: pdf }), /当前标题「Summary」.*剩余目录.*Missing evidence/);
     await assert.rejects(writePdfWord({ wordDraft: { action: 'append', part: 2, body: 'Future' } }), /写入第 1 段/);
     const append = (part, body, auxiliary) => writePdfWord({ wordDraft: { action: 'append', part, body, ...auxiliary } });
     await assert.rejects(append(1, '## Summary:'), /只有重复标题/);
-    await append(1, '## Summary:\n\nVerified result.');
+    const surprise = { caption: 'Figure 1: Overview', nodes: ['Start', 'Observe'] };
+    await append(1, '## Summary:\n\nVerified result.', { figure: surprise });
     await advancePdf();
     await append(2, '**Measurement**\nRun each trial three times.');
     await advancePdf();
-    await append(3, 'Measurement\nThe measured duration was 7 ms on page 3.');
+    await append(3, '## 2.2 Measurement\nThe measured duration was 7 ms on page 3.');
     await advancePdf();
-    await assert.rejects(append(4, 'Workflow supported by page 2.'), /另附结构示意/);
-    await assert.rejects(append(4, 'Workflow supported by page 2.', { figure: { caption: 'Flow', nodes: ['Input', 'https://example.invalid/extra'] } }), /提供图注/);
+    await assert.rejects(append(3, 'Previous part.'), /请仅提交当前段.*第 4 段/);
+    await assert.rejects(append(4, 'Workflow supported by page 2.'), /第 4 段.*2 张图/);
+    await assert.rejects(append(4, 'Workflow supported by page 2.', { figures: [{ caption: 'Flow', nodes: ['Input', 'https://example.invalid/extra'] }, { caption: 'Second', gap: 'Unavailable' }] }), /逐张使用不同的图注/);
     const figure = { caption: 'Synthesized workflow', nodes: ['Input', 'Measure', 'Record'] };
-    await append(4, 'Workflow supported by page 2.', { figure });
+    const second = { caption: 'Second workflow', nodes: ['Receive', 'Process'] };
+    await append(4, 'Workflow supported by page 2.', { figures: [figure, second] });
     await advancePdf();
+    await assert.rejects(append(5, '详见下图。', { figureGap: 'Source contains no readable image.' }), /本段目前没有插图/);
     await append(5, 'Reference requires verification.', { figureGap: 'Source contains no readable image.' });
     await advancePdf();
     await writePdfWord({ title, sections: [], wordDraft: { action: 'finish', title, body: '' } });
@@ -354,7 +368,7 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
       { group: 'Evidence', title: 'Measurement', body: 'Run each trial three times.\nThe measured duration was 7 ms on page 3.' },
       { group: 'Flow', title: 'Flow', body: 'Workflow supported by page 2.' },
       { group: 'Missing evidence', title: 'Missing evidence', body: 'Reference requires verification.\n图示待补：Source contains no readable image.' },
-    ], figures: [{ ...figure, sectionIndex: 3 }] });
+    ], figures: [{ ...surprise, caption: 'Overview', sectionIndex: 1 }, { ...figure, sectionIndex: 3 }, { ...second, sectionIndex: 3 }] });
     assert.ok(guard({ agent: pdf, name: 'exec_command' }));
   } finally { cleanup.forEach(dispose => dispose?.()); }
 });

@@ -319,9 +319,9 @@ test('actual task receipt opens its exact personal task without pretending model
   conversationId:null,sourceConversationId:null,sourceMessageId:null,agentContactId:null,turnId:null,result:null,
   version:1,createdAt:'2026-12-01T00:00:00Z',updatedAt:'2026-12-01T00:00:00Z',allowedActions:[],
  });
- const imports={react:{},'react/jsx-runtime':{jsx,jsxs:jsx},antd:{Button:'Button'},'react-router-dom':{useNavigate:()=>path=>navigations.push(path)},
+ const imports={react:{useState:()=>[undefined,()=>{}],useLayoutEffect(){}},'react/jsx-runtime':{jsx,jsxs:jsx},antd:{Button:'Button'},'react-router-dom':{useNavigate:()=>path=>navigations.push(path)},
   './api':{},'./useResearchRead':{useResearchRead:()=>({data:{data:task}})},
-  './usePersonalOperation':{},'./PersonalAssistantPanel':{},'./personal-time':{},'./CreatedAgentChatButton':{},'./AssistantWorkTaskButton':{},
+  './usePersonalOperation':{usePersonalOperation:()=>({scope:'synthetic'})},'./PersonalAssistantPanel':{},'./personal-time':{},'./CreatedAgentChatButton':{},'./AssistantWorkTaskButton':{},
   './workbench-job-status':workbenchJobStatus,
   './ChatTeamTreePreview':{ChatTeamTreePreview:'ChatTeamTreePreview'},
   './workbench-links':{workbenchTaskPath:id=>'/workbench/personal/'+id},'./NativeWorkbenchTaskButton':{NativeWorkbenchTaskButton:'NativeWorkbenchTaskButton'}};
@@ -341,6 +341,47 @@ test('actual task receipt opens its exact personal task without pretending model
   const receipt=nodes(WorkTaskReceipt({taskId:task.id}));
   assert.equal(receipt.find(node=>node.type==='p').props.children,expected);
  }
+});
+
+test('a claimed personal workbench receipt waits for return only for the same task and request',async()=>{
+ const jsx=(type,props)=>({type,props}), layout=[];
+ const task={id:'task-one',title:'Synthetic',participants:[],status:'running'};
+ let claim, actorScope='owner-one';
+ const imports={
+  react:{useState:()=>[claim,update=>{claim=update(claim);}],useLayoutEffect:effect=>layout.push(effect)},
+  'react/jsx-runtime':{jsx,jsxs:jsx},antd:{Button:'Button'},'react-router-dom':{useNavigate:()=>()=>{}},
+  './api':{},'./useResearchRead':{useResearchRead:()=>({data:{data:task}})},
+  './usePersonalOperation':{usePersonalOperation:(_active,panel)=>({scope:actorScope+':'+panel})},
+  './PersonalAssistantPanel':{},'./personal-time':{},'./CreatedAgentChatButton':{},'./AssistantWorkTaskButton':{},
+  './workbench-job-status':workbenchJobStatus,'./ChatTeamTreePreview':{},'./workbench-links':{},'./NativeWorkbenchTaskButton':{},
+ };
+ const {WorkTaskReceipt}=await load('../src/research/PersonalReceiptCard.tsx',imports);
+ const render = (status, requestId='request-one', fields={}) => {
+  task.workbenchJob={status,requestId,...fields};
+  const tree=nodes(WorkTaskReceipt({taskId:task.id}));
+  while(layout.length) layout.shift()();
+  return tree.find(node=>node.type==='p').props.children;
+ };
+ assert.equal(render('pending_device'),'在等桌面工作台接手');
+ assert.equal(render('running'),'桌面工作台已领取');
+ assert.equal(render('pending_device'),'等待工作台回传进度或文件');
+ assert.equal(render('pending_device','request-two'),'在等桌面工作台接手');
+ assert.equal(render('running','request-two'),'桌面工作台已领取');
+ task.id='task-two';
+ assert.equal(render('pending_device','request-two'),'在等桌面工作台接手');
+ render('running','request-two');
+ actorScope='owner-two';
+ assert.equal(render('pending_device','request-two'),'在等桌面工作台接手');
+ render('running','request-two');
+ assert.equal(render('pending_device','request-two',{authorizationRequired:true}),'等你确认工作台授权');
+ assert.equal(render('pending_device','request-two'),'在等桌面工作台接手');
+ render('running','request-two');
+ assert.equal(render('pending_device','request-two',{failure:'execution_failed'}),'在等桌面工作台接手');
+ render('running','request-two');
+ assert.equal(render('blocked','request-two',{failure:'execution_failed'}),'工作台这次没能完成，可以打开任务查看');
+ assert.equal(render('pending_device','request-two'),'在等桌面工作台接手');
+ render('running','request-two');
+ assert.equal(render('awaiting_review','request-two'),'文件已交付，等你查看');
 });
 
 test('delivery card uses its historical text and only offers review for the current eligible result',async()=>{
