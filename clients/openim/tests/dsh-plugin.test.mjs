@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { createRequire } from "node:module";
-import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
@@ -70,7 +70,7 @@ for (const current of [undefined, "0.3.3", "0.4.0", "0.5.1", "0.6.0", "0.7.0", `
     assert.equal(r.changed, true); assert.equal(r.version, bundled);
     assert.equal(f.calls.length, 1);
     assert.deepEqual(Array.from(f.calls[0].args.slice(-4)), ["add", `dsh-research-workbench@file:${f.tarball}`, "--offline", "--ignore-scripts"]);
-    assert.equal(f.calls[0].options.cwd, f.profile);
+    assert.equal(f.calls[0].options.cwd, process.platform === "win32" ? await realpath(f.profile) : f.profile);
     assert.equal(f.calls[0].options.windowsHide, true);
     const manifest = JSON.parse(await readFile(f.manifestPath, "utf8"));
     assert.deepEqual(manifest.dependencies, { "other-plugin": "1.0.0" });

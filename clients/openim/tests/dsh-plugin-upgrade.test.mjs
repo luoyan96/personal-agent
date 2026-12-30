@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, writeFile, readFile, rm, symlink } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, realpath, rm, symlink } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -40,7 +40,7 @@ for (const scenario of ["installed 0.3.1", "previous failed upgrade", "unmodifie
       const children = [], output = [];
       t.after(async () => {
         for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill();
-        assert.equal(path.dirname(path.resolve(root)), path.resolve(os.tmpdir()));
+        assert.equal(path.dirname(await realpath(root)), await realpath(os.tmpdir()));
         assert(path.basename(root).startsWith("acceptcat-plugin-upgrade-"));
         await rm(root, { recursive: true, force: true });
       });
