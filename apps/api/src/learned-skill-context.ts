@@ -177,8 +177,9 @@ export function learnedArtifactIsDerived(db: DatabaseSync, fileId: string, versi
 
 export function learnedSkillSourceNote(skills: LearnedProvenance[]) {
   const display=(value:string)=>value.replace(/[\r\n\p{Cc}]/gu,' ').replace(/[\\`*_[\]<>]/g,'\\$&')
+  const pathLimit = skills.length > 2 ? 80 : 140
   return '\n\n参考的资料库技能\n'+skills.map(skill=>{
-    const sources=[...new Set(skill.sources.map(source=>`${display(source.relativePath.slice(0,140))}（版本 ${source.revision.slice(0,8)}，字符 ${source.start}–${source.end}）`))]
+    const sources=[...new Set(skill.sources.map(source=>`${display(source.relativePath.slice(0,pathLimit))}（版本 ${source.revision.slice(0,8)}，字符 ${source.start}–${source.end}）`))]
     return `- ${display(skill.title.slice(0,100))}（技能版本 ${skill.version}）${sources.length ? ' · '+sources.join('、') : ''}`
   }).join('\n')
 }
