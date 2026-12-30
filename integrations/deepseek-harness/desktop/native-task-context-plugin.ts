@@ -48,7 +48,10 @@ export function apply(ctx, config) {
   const maxWordText = 20000;
   const maxWordFigures = ${assistantWordMaxFigures};
   const maxWordFiguresPerPart = ${assistantWordMaxFiguresPerPart};
-  const nextWordPart = draft => (draft?.parts.findIndex(body=>!body)??-1)+1;
+  const ownFigurePointer=/(?:详)?见下图|如下图(?:所示)?|\bas shown (?:below|in the following figure)\b/iu;
+  const remainingWordFigures=(draft,index)=>draft.outline?Math.max(0,Math.max(draft.outline[index].figureCount,
+    ownFigurePointer.test(draft.parts[index])?1:0)-(draft.figures?.[index]?.length??0)):0;
+  const nextWordPart = draft => (draft?.parts.findIndex((body,index)=>!body||remainingWordFigures(draft,index))??-1)+1;
   const blank = value => value == null || typeof value==='string'&&!value.trim() || Array.isArray(value)&&!value.length;
   const wordHeading = text => text.trim().replace(/^#{1,6}\s+(.+?)(?:\s+#+)?$/u,'$1').replace(/^\*\*(.+)\*\*$/u,'$1').trim();
   const headingKey = text => wordHeading(text).normalize('NFKC').replace(/^(?:第[一二三四五六七八九十百零0-9]+(?:章|节|篇|部分)\s*|\d+(?:\.\d+)+\s+|\(?[一二三四五六七八九十百零0-9]+(?:[)、]|\.(?!\d))\s*)/u,'').replace(/:\s*$/u,'').trim();
@@ -64,8 +67,8 @@ export function apply(ctx, config) {
       const numbers={一:1,二:2,两:2,三:3,四:4,五:5,六:6,七:7,八:8,九:9,十:10,one:1,two:2,three:3,four:4,five:5};
       return Number.isFinite(Number(count[1]))?Number(count[1]):numbers[count[1].toLowerCase()]??maxWordFiguresPerPart+1;
     }
-    return /(?:附图|图示|示意图|流程图|结构图)$|^(?:figures?|diagrams?|illustrations?)$/iu.test(title)||
-      /(?:绘制|画出|制作|生成|给出|附上)[^。；;，,]{0,15}(?:示意图|附图|图示|流程图|结构图)|\b(?:draw|create|include|provide)\s+(?:an?\s+)?(?:figure|diagram|illustration)\b/iu.test(goal)?1:0;
+    return /(?:附图|图示|示意图|流程图|结构图|概览图|摘要图)$|^(?:figures?|diagrams?|illustrations?)$/iu.test(title)||
+      /(?:绘制|画出|制作|生成|附上|插入|嵌入)[^。；;，,]{0,15}(?:示意图|附图|图示|流程图|结构图|图\s*\d)|\b(?:draw|create|insert|embed)\s+(?:an?\s+)?(?:figure|diagram|illustration)\b/iu.test(goal)?1:0;
   }
   function templateLines(materials) {
     return (Array.isArray(materials.learnedGuidance)?materials.learnedGuidance.slice(0,4):[]).flatMap((skill,index)=>
@@ -76,7 +79,7 @@ export function apply(ctx, config) {
     if(savedWordOutputs.has(id))return '成果已保存。仅简短说明已交付。';
     if(!readWordSources.has(id))return '本步只调用 acceptcat_workbench_sources，不起草正文。';
     const draft=wordDrafts.get(id);
-    if(!draft)return '本步只调用 acceptcat_workbench_write。用 wordDraft start 传标题和完整 outline。保留适用模板的章节名称和一级组成部分，多个独立部分不能合并成一个标题或降成局部标题。每段填 section、可选 heading、goal 和 figureCount。每段最多 '+maxWordFiguresPerPart+' 张图，全文最多 '+maxWordFigures+' 张。每张单独计数，无图填 0。本步不写正文。';
+    if(!draft)return '本步只调用 acceptcat_workbench_write。用 wordDraft start 传标题和完整 outline。保留模板的章节名称和一级组成部分，每段填 section、可选 heading、goal 和 figureCount。每张图只指定一个实际绘制并嵌入的段，goal 写明绘图。正文的图号引用和图注说明不重复计数，这些段填 0。单段最多 '+maxWordFiguresPerPart+' 张，全文最多 '+maxWordFigures+' 张。本步不写正文。';
     if(!draft.reviewed){
       const rules=wordTemplates.get(id)??[];
       return '本步核对完整目录：'+outlineEntries(draft)+'。检查用户要求和参考模板，确认每个独立组成部分仍是独立的 section，并核对章节名和图示张数。发现缺项用 start 修正；内容已齐只提交 {"wordDraft":{"action":"review"}}，无需填写对照表。'
@@ -85,6 +88,7 @@ export function apply(ctx, config) {
     const part=nextWordPart(draft);
     if(!part)return '已完成完整目录：'+outlineEntries(draft)+'。本步只调用 acceptcat_workbench_write 保存最终稿（wordDraft finish）。';
     const entry=draft.outline[part-1];
+    if(draft.parts[part-1])return '第 '+part+' 段「'+outlineTitle(entry)+'」正文已暂存，不要重写。还缺 '+remainingWordFigures(draft,part-1)+' 张图示。只调用一次 wordDraft append，填写 part:'+part+' 和新增 figures，不传 body。已收的图不要重发；确无依据的图用 {caption,gap} 逐张说明。';
     return '本步只调用一次 acceptcat_workbench_write，提交一个 JSON 对象，wordDraft 只填当前第 '+part+' 段（action 为 append）。当前标题「'+outlineTitle(entry)+'」。本段任务：'+entry.goal+'。'
       +'从正文直接开始，不重复标题。保留本段相关、可核验的方法、数字及原件页码或依据，缺证据标待核验。按该部分的体例和字数要求写；较长段建议 600 至 1200 字。'
       +(entry.figureCount?' 本段须逐一处理 '+entry.figureCount+' 张图。通过 figures 数组每张填 {caption,nodes}，证据不足的那张填 {caption,gap}。':' 如果本段需要新增图示，可直接用 figures 数组逐张提交，不需要返回重写前一段。')
@@ -107,7 +111,9 @@ export function apply(ctx, config) {
         if(seen.has(key))throw Error('同一组成部分的分段需要排在一起。');
         seen.add(key);previous={key,section};
       }
-      const figureCount=Math.max(item.figureCount??0,item.figure?1:0,figureMinimum(section,sub,item.goal));
+      const intended=Math.max(figureMinimum(section,sub,item.goal),sub?figureMinimum(section,'',item.goal):0);
+      const referenceOnly=!intended&&/(?:引用|参见|参考|结合|见|对照)[^，。；;\n]{0,16}(?:图\s*\d|原件图|图号)|\b(?:refer to|cite|reference)\b[^.\n]{0,30}\bfigures?\b/iu.test(item.goal);
+      const figureCount=referenceOnly?0:Math.max(item.figureCount??0,item.figure?1:0,intended);
       if(figureCount>maxWordFiguresPerPart)throw Error('单段最多 '+maxWordFiguresPerPart+' 张图。请在开始前把该部分分段。');
       return {section,heading:headingKey(sub)===key?'':sub,goal:item.goal.trim(),figureCount};
     });
@@ -129,9 +135,14 @@ export function apply(ctx, config) {
       const group=entry?.section;
       const previous=sections.at(-1);
       const previousGroup=previous?.group;
+      const items=draft.figures?.[index]??[];
+      const drawn=items.filter(item=>item.nodes);
+      if(!drawn.length&&items.length)body=body.replace(new RegExp(ownFigurePointer.source,'giu'),'图示待补');
+      const gaps=items.filter(item=>item.gap).map(item=>item.generic?'图示待补：'+item.gap:'图示待补（'+item.caption+'）：'+item.gap);
+      body=[body,...gaps].join('\n');
       if(previous&&((!entry&&!heading)||(headingKey(heading)===headingKey(previous.title)&&group===previousGroup)))previous.body+='\n'+body;
       else sections.push({title:heading,body,...(group?{group}:{})});
-      for(const figure of draft.figures?.[index]??[])figures.push({...figure,sectionIndex:sections.length});
+      for(const figure of drawn)figures.push({caption:figure.caption,nodes:figure.nodes,sectionIndex:sections.length});
     });
     return {...value,sections,...(figures.length?{figures}:{})};
   }
@@ -249,45 +260,54 @@ export function apply(ctx, config) {
           const {part,body,figure,figureGap,figures}=draft;
           const plan=staged.outline?.[part-1];
           if(required&&part!==nextWordPart(staged))throw Error('请仅提交当前段，不需要重写上一段。'+nextWordAction(sessionId));
-          if(!Number.isInteger(part)||part<1||part>staged.parts.length||typeof body!=='string'||!body.trim()||body.length>2400)
-            throw Error('请提交当前段号及 1 至 2400 字正文。');
+          if(!Number.isInteger(part)||part<1||part>staged.parts.length)throw Error('请提交正确的当前段号。');
+          const existing=required?staged.parts[part-1]:'';
+          if(!existing&&(typeof body!=='string'||!body.trim()||body.length>2400))throw Error('此段尚无正文，请先提交 1 至 2400 字正文。');
           if(Object.keys(draft).some(key=>!['action','part','body',...(plan?['figure','figureGap','figures']:[])].includes(key)))
             throw Error('本步仅接受当前段正文及图示字段。');
           const titles=plan?[plan.section,...(plan.heading?[plan.heading]:[])]:staged.headings?.[part-1]?[wordHeading(staged.headings[part-1])]:[];
-          const content=stripDuplicateHeading(body,titles);
+          const content=existing||stripDuplicateHeading(body,titles);
           if(!content)throw Error('本段只有重复标题。请补上正文。');
+          if(/^(?:(?:详)?见下图|如下图(?:所示)?)[。.!]?$/u.test(content))throw Error('本段目前没有正文。指向插图的一句说明不算正文。');
           if(figures!==undefined&&(figure!==undefined||figureGap!==undefined)||figure!==undefined&&figureGap!==undefined)
             throw Error('请只用 figures 数组逐张提交绘图或缺项，不要混用旧图示字段。');
           const submitted=figures??(figure!==undefined?[figure]:figureGap!==undefined?[{caption:plan.heading||plan.section,gap:figureGap}]:[]);
-          if(!Array.isArray(submitted)||submitted.length>maxWordFiguresPerPart||submitted.length<(plan?.figureCount??0))
-            throw Error('请仅重发第 '+part+' 段，并逐张提交本段至少 '+(plan?.figureCount??0)+' 张图的简短示意或缺项说明。');
-          const drawn=[],gaps=[],captions=new Set();
+          if(!Array.isArray(submitted)||submitted.length>maxWordFiguresPerPart)
+            throw Error('请仅提交第 '+part+' 段，单次最多 '+maxWordFiguresPerPart+' 张图示。');
+          const combined=[...(staged.figures?.[part-1]??[])];
+          const elsewhere=staged.figures?.flatMap((items,index)=>index===part-1?[]:items??[])??[];
+          const captionKey=text=>text.normalize('NFKC').replace(/\s+/gu,'').toLowerCase();
+          const nodeKey=nodes=>JSON.stringify(nodes.map(captionKey));
           for(const item of submitted){
-            const caption=typeof item?.caption==='string'?item.caption.trim().replace(/^(?:图\s*\d+|fig(?:ure)?\.?\s*\d+)\s*[：:、.]?\s*/iu,''):'';
-            if(!item||Object.keys(item).some(key=>!['caption','nodes','gap'].includes(key))||!figureLabel(caption,100)||captions.has(caption)||
+            const caption=typeof item?.caption==='string'?item.caption.trim():'';
+            if(!item||Object.keys(item).some(key=>!['caption','nodes','gap'].includes(key))||!figureLabel(caption,100)||
                 (item.nodes===undefined)===(item.gap===undefined)||item.nodes!==undefined&&
                   (!Array.isArray(item.nodes)||item.nodes.length<2||item.nodes.length>7||item.nodes.some(label=>!figureLabel(label,52)))||
                 item.gap!==undefined&&!figureLabel(item.gap,180))
               throw Error('请仅重发第 '+part+' 段。逐张使用不同的图注，提供 2 至 7 个短节点或缺项原因。');
-            captions.add(caption);
-            if(item.nodes)drawn.push({caption,nodes:item.nodes});
-            else gaps.push(figureGap?'图示待补：'+item.gap.trim():'图示待补（'+caption+'）：'+item.gap.trim());
+            const same=combined.findIndex(prior=>captionKey(prior.caption)===captionKey(caption));
+            if(same>=0&&(!item.nodes||combined[same].nodes))continue;
+            if(item.nodes&&combined.some(prior=>prior.nodes&&nodeKey(prior.nodes)===nodeKey(item.nodes)))continue;
+            const entry=item.nodes?{caption,nodes:item.nodes}:{caption,gap:item.gap.trim(),generic:figureGap!==undefined};
+            if(same>=0)combined[same]=entry;
+            else combined.push(entry);
           }
+          if(combined.length>maxWordFiguresPerPart)throw Error('本段最多 '+maxWordFiguresPerPart+' 张图示或缺项，请只补本段缺少的图。');
           const reserved=staged.outline?.slice(part).reduce((sum,entry)=>sum+entry.figureCount,0)??0;
-          if(drawn.length&&(staged.figures.flatMap(entry=>entry??[]).length+drawn.length+reserved>maxWordFigures))
+          const countDrawn=items=>items.filter(item=>item.nodes).length;
+          if(countDrawn(combined)&&countDrawn(elsewhere)+countDrawn(combined)+reserved>maxWordFigures)
             throw Error('整份文档最多嵌入 '+maxWordFigures+' 张图，后续已计划的图须预留。请仅重发第 '+part+' 段，并逐张注明未能嵌入的图。');
-          if(!drawn.length&&/见下图|如下图|详见下图|\bas shown (?:below|in the following figure)\b/iu.test(content))
-            throw Error('本段目前没有插图。请仅重发第 '+part+' 段的实际图示，或改正文并注明缺项。');
-          const stored=[content,...gaps].join('\n');
-          if(staged.parts.reduce((total,section,index)=>total+(index===part-1?0:section.length+1),stored.length)>maxWordText)
+          const gapLength=items=>items.reduce((sum,item)=>sum+(item.gap?item.caption.length+item.gap.length+12:0),0);
+          if(staged.parts.reduce((total,section,index)=>total+(index===part-1?0:section.length+1),content.length)+gapLength(combined)+gapLength(elsewhere)>maxWordText)
             throw Error('Word 正文总计最多 20000 字。请缩短当前段，并为后续组成部分保留篇幅。');
-          staged.parts[part-1]=stored;
-          if(staged.figures)staged.figures[part-1]=drawn;
+          staged.parts[part-1]=content;
+          if(staged.figures)staged.figures[part-1]=combined;
           staged.lastStep=step;
+          if(required&&remainingWordFigures(staged,part-1))return nextWordAction(sessionId);
           return required?'已暂存第 '+part+' 段。收到工作台提示后再继续。'
             :'已暂存第 '+part+' 段。剩余段号：'+staged.parts.flatMap((value,index)=>value?[]:[index+1]).join(', ')+'。';
         }
-        if(draft.action!=='finish'||Object.keys(draft).length!==1||staged.parts.some(value=>!value))
+        if(draft.action!=='finish'||Object.keys(draft).length!==1||nextWordPart(staged))
           throw Error('分段稿需要所有段落填写完成后才能提交。');
         const value=assembleWord(staged);
         staged.saving=true;
