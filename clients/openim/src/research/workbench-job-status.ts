@@ -22,7 +22,7 @@ export function workbenchJobLabel(job: WorkbenchJob): string {
   }
   return {
     pending_device: "在等桌面工作台接手",
-    running: "工作台正在处理",
+    running: "桌面工作台已领取",
     awaiting_review: "文件已交付，等你查看",
     completed: "文件已验收",
     cancelled: "任务已取消",

@@ -63,6 +63,7 @@ export function taskHomeEntries(
   completed = false,
   actorId?: string,
   localApprovals?: ReadonlySet<string>,
+  executionStatusAvailable = true,
 ) {
   const byTask = new Map<string, TaskHomeEntry>();
   for (const card of cards) {
@@ -91,8 +92,9 @@ export function taskHomeEntries(
             acceptedDependencies.some((dependency) => !researchRows?.has(dependency.taskId)))
           waiting = "前置成果状态待核对";
       }
-      if (localApprovals?.has(personalTaskKey(card))) decisions.push("核对工作台工具请求");
-      if (card.homeExecution === "running") waiting ??= "AI 正在执行";
+      if (executionStatusAvailable && localApprovals?.has(personalTaskKey(card))) decisions.push("核对工作台工具请求");
+      if (card.homeExecution === "running" || !card.homeExecution && card.status === "running")
+        waiting ??= executionStatusAvailable ? "AI 正在执行" : "执行状态待联网核对";
       if (card.homeExecution === "queued") waiting ??= "等待执行设备";
       if (card.homeExecution === "pause_requested") waiting ??= "等待设备确认暂停";
       if (card.homeExecution === "stop_requested") waiting ??= "等待设备确认停止";
@@ -121,7 +123,6 @@ export function taskHomeEntries(
         }
       }
       if (!waiting && card.status === "blocked") waiting = /^(缺少|.*受阻)/.test(card.progress.label) ? card.progress.label : "任务受阻";
-      if (!waiting && card.status === "running") waiting = "AI 正在执行";
       if (!waiting && card.progress.label === "等待桌面工作台") waiting = card.progress.label;
       if (!waiting && /^(in_review|awaiting_review)$/.test(card.status)) waiting = "等待验收意见";
       if (!waiting && card.status === "awaiting_acceptance") waiting = "等待承接";

@@ -5,13 +5,19 @@ import { nativeTaskContextPlugin, buildNativeTaskContextClient } from './native-
 
 import { workbenchBrandClient } from './workbench-brand';
 
+// The relay admits these two DeepSeek API model IDs for an eligible account.
+// Use stable labels for the aliases, which can resolve to a different release over time.
+const deepSeekModels = [
+  { id: 'deepseek-flash', name: 'DeepSeek Flash' },
+  { id: 'deepseek-v4-pro', name: 'DeepSeek Pro' },
+];
+
 /** Official --patch overlay; the user's profile and installed plugin list remain owned by DSH. */
 export async function prepareAccountProfile(home: string, gateway: { baseURL: string; protocol: string; provider?: string; model: string; maxTokens: number }, avatar?: string) {
-  // Official model metadata checked 2026-10-28: https://api-docs.deepseek.com/api/list-models/
-  // Keep unknown/custom providers conservative; a matching model name alone is not authority.
-  const contextWindow = gateway.provider === 'deepseek' && ['deepseek-flash', 'deepseek-v4-pro'].includes(gateway.model) ? 1048576 : 65536;
-  const nativeDeepSeek = gateway.provider === 'deepseek' && gateway.protocol === 'anthropic-messages'
-    && ['deepseek-flash', 'deepseek-v4-pro'].includes(gateway.model);
+  // Use the documented DeepSeek context window only for the standard provider and IDs.
+  const knownDeepSeek = gateway.provider === 'deepseek' && deepSeekModels.some(({ id }) => id === gateway.model);
+  const contextWindow = knownDeepSeek ? 1048576 : 65536;
+  const nativeDeepSeek = knownDeepSeek && gateway.protocol === 'anthropic-messages';
   const file = path.join(home, 'acceptcat-managed.patch.json');
   const plugin = path.join(home, 'acceptcat-task-context');
   const profileExists=await fs.access(path.join(home,'profiles','web','package.json')).then(()=>true,()=>false);
@@ -31,17 +37,14 @@ export async function prepareAccountProfile(home: string, gateway: { baseURL: st
       apiKeyEnv: 'ACCEPTCAT_DSH_TOKEN', baseURL: gateway.baseURL,
       maxTokens: gateway.maxTokens, defaultContextWindow: contextWindow,
       retryPolicy: { mode: 'normal', maxRetries: 0 },
-      models: [
-        { id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash', contextWindow, maxTokens: gateway.maxTokens },
-        { id: 'deepseek-v4-pro', name: 'DeepSeek-V4-Pro', contextWindow, maxTokens: gateway.maxTokens },
-      ],
+      models: deepSeekModels.map(model => ({ ...model, contextWindow, maxTokens: gateway.maxTokens })),
     } }] : []),
     { id: 'agent-default-model', config: { provider: nativeDeepSeek ? 'deepseek-official' : 'acceptcat', model: gateway.model } },
     // The relay carries inference only, as before. Native adapter telemetry must
     // not add full session logs or installed-package inventories to that request.
     { id: 'session-log-deepseek', config: { enabled: false } },
     { id: 'plugin-package-inventory-deepseek', config: { enabled: false } },
-    // DeepChat handles onboarding. Suppress only the pinned DSH rc.3 product notice
+    // DeepChat handles onboarding. Suppress the DSH product notice
     // through its public settings field; tool permissions and other prompts stay intact.
     { id: 'ui-settings-general', config: { welcomeNoticeVersion: '2026-09-28.1' } },
     ...(profileExists?[{ insert: [{ id:'acceptcat-task-context', name:'acceptcat-task-context', config:{baseURL:gateway.baseURL} }] }]:[]),

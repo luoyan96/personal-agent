@@ -41,7 +41,10 @@ export async function stageRuntime(clientRoot) {
   const staged = path.join(cache, `extracted-${Date.now()}`); mkdirSync(staged);
   const extraction = spawnSync(seven, ['x',installer,`-o${staged}`,'-y','-bso0','-bsp0'], { stdio: 'inherit', windowsHide: true });
   if (extraction.status !== 0) throw Error('Pinned DSH extraction failed');
-  for (const file of ['DeepSeek Harness.exe','resources/app.asar','LICENSE.electron.txt','LICENSES.chromium.html','resources/runtime/cli/bin/dsh.cmd'])
+  for (const file of [
+    'DeepSeek Harness.exe', 'resources/app.asar', 'LICENSE.electron.txt', 'LICENSES.chromium.html',
+    'resources/runtime/cli/bin/dsh.cmd', 'resources/runtime/primary-runtime/dependencies/pnpm/bin/pnpm.mjs',
+  ])
     if (!existsSync(path.join(staged, file))) throw Error(`DSH distribution missing ${file}`);
   writeFileSync(path.join(staged, '.acceptcat-runtime.json'), JSON.stringify({ ...lock, tree: await digestTree(staged) }, null, 2));
   renameSync(staged, target); console.log(`Staged complete DSH ${lock.version} with upstream licenses and bundled dependencies`);

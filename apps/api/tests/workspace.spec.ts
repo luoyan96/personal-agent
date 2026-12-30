@@ -219,6 +219,58 @@ describe('social workspace actual HTTP/SQLite; model and IM transport deliberate
   expect((await s.call('researchFileContent',null,{id:file.id},1,'?version=1')).status).toBe(404)
  })
 
+ it('keeps accepted personal outcomes private and linked to authorized original versions', async () => {
+  const s = await setup()
+  const task = await s.ok('createPersonalWorkTask', { title: '合成个人档案', goal: '核对合成文件', contactIds: [] })
+  const params = { id: task.id }
+  const ready = await s.ok('activatePersonalWorkTask', { expectedVersion: task.version }, params)
+  expect(ready.conversationId).toBeNull()
+  const collection = await s.ok('createResearchCollection', { name: '历史原件', scope: 'owner_private', taskIds: [] })
+  const collectionParams = { id: collection.id }
+  expect(await s.ok('researchCollection', null, collectionParams)).toMatchObject({ id: collection.id, scope: 'owner_private' })
+  expect((await s.call('researchCollection', null, collectionParams, 1)).status).toBe(404)
+  await s.ok('updateResearchCollection', { expectedVersion: collection.version,
+    settings: { name: collection.name, description: '', scope: 'task_scoped', taskIds: [task.id] } }, collectionParams)
+  const bytes = Buffer.from('synthetic personal original')
+  const file = await s.ok('importResearchFile', { expectedCollectionVersion: collection.version + 1,
+    filename: 'accepted.txt', mediaType: 'text/plain', contentBase64: bytes.toString('base64') }, collectionParams)
+  const source = { kind: 'note', locator: `research-library:${file.id}:v${file.version}:${file.sha256}`, label: file.filename }
+  const pending = await s.ok('submitPersonalWorkResult', { expectedVersion: ready.version, text: '合成交付内容', sources: [source] }, params)
+  const rejectedVersion = pending.result.deliverableId
+  const rejected = await s.ok('reviewPersonalWorkResult', { expectedVersion: pending.version, deliverableId: rejectedVersion,
+    decision: 'request_changes', comment: '合成修改意见' }, params)
+  const submitted = await s.ok('submitPersonalWorkResult', { expectedVersion: rejected.version, text: '合成个人文件交付', sources: [source] }, params)
+  const approved = await s.ok('reviewPersonalWorkResult', { expectedVersion: submitted.version,
+    deliverableId: submitted.result.deliverableId, decision: 'accept' }, params)
+  expect(approved.conversationId).toBeNull()
+  expect(await s.ok('archivedOutcomes')).toEqual([])
+  const cmd = { expectedTaskVersion: approved.version, source: { id: approved.result.deliverableId, version: approved.version }, scope: 'owner_private', confirm: true }
+  const archiveParams = { ...params, kind: 'personal' }
+  expect((await s.call('archiveTaskOutcome', { ...cmd, confirm: false }, archiveParams)).status).toBe(400)
+  expect((await s.call('archiveTaskOutcome', { ...cmd, source: { ...cmd.source, id: rejectedVersion } }, archiveParams)).status).toBe(409)
+  expect((await s.call('archiveTaskOutcome', { ...cmd, scope: 'task_scoped' }, archiveParams)).status).toBe(403)
+  expect((await s.call('archiveTaskOutcome', cmd, archiveParams, 1)).status).toBe(404)
+  const key = randomUUID()
+  const archive = await s.ok('archiveTaskOutcome', cmd, archiveParams, 0, '', key)
+  expect(archive).toMatchObject({ taskKind: 'personal', taskId: task.id, source: { id: approved.result.deliverableId }, originals: [source], reuses: [] })
+  const destination = { id: archive.id }
+  expect((await s.call('archivedOutcome', null, destination, 1)).status).toBe(404)
+  const reuse = await s.ok('createArchivedOutcomeReuse', { kind: 'method', title: '合成流程', content: '先核对原件，再记录结果。', confirm: true }, destination)
+  expect((await s.ok('archivedOutcome', null, destination)).reuses).toMatchObject([{ id: reuse.id }])
+  await s.ok('withdrawArchivedOutcomeReuse', {}, { ...destination, reuseId: reuse.id })
+  expect((await s.ok('archivedOutcome', null, destination)).reuses).toEqual([])
+  const raw = await s.call('researchFileContent', null, { id: file.id }, 0, '?version=1')
+  expect(raw.text).toBe(bytes.toString())
+  await s.ok('withdrawResearchFile', { expectedVersion: file.version }, { id: file.id })
+  expect((await s.call('researchFileContent', null, { id: file.id }, 0, '?version=1')).status).toBe(404)
+  expect((await s.call('archiveTaskOutcome', cmd, archiveParams, 0, '', key)).status).toBe(404)
+  expect((await s.call('archivedOutcome', null, destination)).status).toBe(404)
+  expect(await s.ok('archivedOutcomes')).toEqual([])
+  const freshCollection = await s.ok('researchCollection', null, collectionParams)
+  await s.ok('withdrawResearchCollection', { expectedVersion: freshCollection.version }, collectionParams)
+  expect((await s.call('researchCollection', null, collectionParams)).status).toBe(404)
+ })
+
  it('a new personal run cannot inherit a returned result or its feedback',async()=>{
   const s=await setup(),agent=await s.ok('createPersonalAgent',profile)
   let task=await s.ok('createPersonalWorkTask',{title:'Restart after feedback',goal:'Produce a revised result',contactIds:[agent.id],agentContactId:agent.id})
@@ -372,6 +424,6 @@ describe('social workspace actual HTTP/SQLite; model and IM transport deliberate
  it('020 adds only new tables/indexes and preserves all019 rows/checksums on repeated migration',async()=>{
   const s=await setup();await s.own();s.db.exec(rewindCompanionMigrations+'DROP TABLE IF EXISTS agent_consultations; DELETE FROM schema_migrations WHERE version=43; DROP TABLE IF EXISTS assistant_greetings; DELETE FROM schema_migrations WHERE version=42; DROP TABLE IF EXISTS assistant_topic_curator_jobs; DROP TABLE IF EXISTS assistant_topic_revisions; DROP TABLE IF EXISTS assistant_topics; DELETE FROM schema_migrations WHERE version=41; DROP TABLE IF EXISTS assistant_project_events; DROP TABLE IF EXISTS assistant_project_commitments; DROP TABLE IF EXISTS assistant_projects; DELETE FROM schema_migrations WHERE version=40; DROP VIEW IF EXISTS assistant_memory_index; DROP TABLE IF EXISTS assistant_memory_compression_jobs; DROP TABLE IF EXISTS assistant_memory_revisions; DROP TABLE IF EXISTS assistant_memories; DELETE FROM schema_migrations WHERE version>=37; DROP TABLE IF EXISTS assistant_feedback; DROP TABLE IF EXISTS group_dialogue_preferences; DELETE FROM schema_migrations WHERE version=36; DROP TABLE IF EXISTS group_notices; DROP TABLE IF EXISTS group_governance_events; DROP TABLE IF EXISTS group_retired_agents; DELETE FROM schema_migrations WHERE version=35; DROP TABLE IF EXISTS personal_work_rule_revisions; DROP TABLE IF EXISTS personal_work_rules; DELETE FROM schema_migrations WHERE version=34; DROP TABLE IF EXISTS team_library_repositories; DELETE FROM schema_migrations WHERE version=33; DROP TABLE IF EXISTS library_index_entries; DELETE FROM schema_migrations WHERE version=32; DROP TABLE task_handoffs; DELETE FROM schema_migrations WHERE version=31; DROP TABLE team_work; DROP TABLE work_executions; DROP TABLE work_devices; DELETE FROM schema_migrations WHERE version=30; DROP TABLE work_context_revisions; DROP TABLE work_context_records; DELETE FROM schema_migrations WHERE version=29; DROP TABLE chat_message_retractions; DROP TABLE chat_message_relations; DELETE FROM schema_migrations WHERE version=28; DROP TABLE deleted_personal_agents; DROP TABLE peer_library_signals; DROP TABLE peer_library_requests; DROP TABLE peer_library_devices; DROP TABLE chat_turn_lab_contexts; DROP TABLE research_collection_labs; DROP TABLE lab_member_invitations; DROP TABLE member_lab_contexts; DROP VIEW effective_lab_memberships; DROP TABLE lab_memberships; DROP TABLE feishu_library_sources; DROP TABLE feishu_previews; DROP TABLE feishu_connections; DROP TABLE feishu_oauth_states; DROP TABLE research_agent_bindings; DROP TABLE research_file_pages; DROP TABLE research_file_versions; DROP TABLE research_files; DROP TABLE research_collections; DROP TABLE installed_skill_uses; DROP TABLE installed_skill_versions; DROP TABLE installed_skills; DROP TABLE social_groups; DROP TABLE personal_work_participants; DROP TABLE personal_work_tasks; DROP TABLE capability_publications; DELETE FROM schema_migrations WHERE version>=20')
   const tables=s.db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(r=>String(r.name)),hashes=()=>Object.fromEntries(tables.map(t=>[t,createHash('sha256').update(JSON.stringify(s.db.prepare(`SELECT * FROM ${t} ${t==='schema_migrations'?'WHERE version<=19':''} ORDER BY rowid`).all())).digest('hex')]))
-  const before=hashes();migrate(s.db);migrate(s.db);expect(hashes()).toEqual(before);expect(s.db.prepare('SELECT max(version) v FROM schema_migrations').get()!.v).toBe(69);expect(s.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+  const before=hashes();migrate(s.db);migrate(s.db);expect(hashes()).toEqual(before);expect(s.db.prepare('SELECT max(version) v FROM schema_migrations').get()!.v).toBe(70);expect(s.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
  })
 })

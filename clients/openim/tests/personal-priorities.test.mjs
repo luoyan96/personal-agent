@@ -362,6 +362,22 @@ test("actual execution and tool approvals drive home handling without putting AI
   assert.deepEqual(closed[0].decisions, []);
 });
 
+test("the task home substitutes an unavailable status for cached running claims", () => {
+  const cached = { ...personalCard, status: "running", homeExecution: "running" };
+  const legacy = { ...cached, id: "legacy", homeExecution: undefined };
+  const uncertain = { ...cached, id: "uncertain", homeExecution: "uncertain", homeExecutionMine: true };
+  const getEntry = (card, available) => home.taskHomeEntries([card], undefined, undefined, false, "member",
+    new Set([home.personalTaskKey(card)]), available)[0];
+  for (const card of [cached, legacy]) {
+    assert.equal(getEntry(card, false).waiting, "执行状态待联网核对");
+    assert.deepEqual(getEntry(card, false).decisions, []);
+    assert.equal(getEntry(card, true).waiting, "AI 正在执行");
+  }
+  const entry = getEntry(uncertain, false);
+  assert.equal(entry.waiting, undefined);
+  assert.deepEqual(entry.decisions, ["核对原设备运行"]);
+});
+
 test("the selected-task inspector renders actual priority facts and commits private progress without task completion", () => {
   const matrix = priorityComponentFixture("PersonalPriorityMatrix");
   const ui = priorityComponentFixture("PersonalPriorityInspector", { "./PersonalPriorityMatrix": matrix.exports });

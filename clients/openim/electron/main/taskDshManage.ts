@@ -1488,6 +1488,10 @@ export function registerTaskDshBridge(
     const deviceId=starts?await localDeviceId(a.store.root):undefined;
     const current:WorkExecution|null=(await business(a.c,url)).execution;
     if(current?.id!==input.executionId||!current.scope)throw Error("此轮执行已变化。");
+    const moving=starts&&current.deviceId!==deviceId;
+    if(moving&&(!current.checkpoint?.portable||
+        !(input.action==='resume'&&current.phase==='paused'||input.action==='answer'&&current.phase==='waiting_input')))
+      throw Error("请在原设备继续此轮执行。");
     const recoverInitial=input.action==="resume"&&current.deviceId===deviceId&&
       ["claimed","uncertain"].includes(current.phase)&&current.turnId===current.requestId;
     const retryDispatch=starts&&current.deviceId===deviceId&&["claimed","uncertain"].includes(current.phase)&&
@@ -1505,6 +1509,7 @@ export function registerTaskDshBridge(
     if(recoverInitial&&prepared&&inputs)return a.coordinator.prompt(a.context,current.scope.goal,current.requestId,inputs,undefined,{
       ...prepared,expiresAt:current.expiresAt,
     });
+    if(moving)await a.coordinator.heartbeat();
     const execution:WorkExecution=retryDispatch?current:await business(a.c,url+"/control",{...input,deviceId},randomUUID());
     if(prepared&&inputs)return a.coordinator.continue(a.context,execution,inputs,prepared);
     await a.coordinator.tick();

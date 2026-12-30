@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
-import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { createReadStream, existsSync } from "node:fs";
+import { lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 /**
@@ -8,18 +9,56 @@ import path from "node:path";
  * own package manager, so the profile stays DSH's: pnpm writes the manifest and
  * lockfile, and we only add the bundle name DSH needs to load it.
  */
-export const researchPlugin = { name: "dsh-research-workbench", version: "0.7.2" };
+export const researchPlugin = {
+  name: "dsh-research-workbench",
+  version: "0.7.2",
+  tarball: "dsh-research-workbench-0.7.2-deepchat-cordis.tgz",
+};
+const researchCompatibility = "cordis-root-symbol";
+const originalResearchTree = "4a6a082c6260afbac2a3cc16fabe5b2f5bf6d272d8da0703d7ed2a76af54ac33";
 
 type EnsureResult = { changed: boolean; version?: string; reason?: string };
 
-function runPnpm(runtime: string, profile: string, args: string[]) {
+async function normalizePnpmVirtualStore(profile: string) {
+  const modules = await realpath(path.join(profile, "node_modules")).catch(() => undefined);
+  if (!modules) return;
+  const manifest = path.join(modules, ".modules.yaml");
+  const info = await lstat(manifest).catch(() => undefined);
+  if (!info?.isFile()) return;
+  const before = await readFile(manifest, "utf8");
+  let metadata;
+  try {
+    // DSH's bundled pnpm 11 writes JSON in this file. Leave older layouts to pnpm.
+    metadata = JSON.parse(before);
+  } catch {
+    return;
+  }
+  const recorded = metadata?.virtualStoreDir;
+  const expected = path.join(modules, ".pnpm");
+  if (typeof recorded !== "string" || !path.isAbsolute(recorded) || !path.relative(recorded, expected)) return;
+  // pnpm compares the path strings, so a junction, short name or extended path
+  // may look like a different store. Resolve both before changing its metadata.
+  const [recordedStore, expectedStore] = await Promise.all([recorded, expected].map(file => realpath(file).catch(() => undefined)));
+  if (!recordedStore || !expectedStore || path.relative(recordedStore, expectedStore)) return;
+  const temporary = `${manifest}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, JSON.stringify({ ...metadata, virtualStoreDir: expected }, null, 2), { flag: "wx" });
+    if (await readFile(manifest, "utf8") === before) await rename(temporary, manifest);
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
+async function runPnpm(runtime: string, profile: string, args: string[]) {
   const pnpm = path.join(runtime, "resources", "runtime", "primary-runtime", "dependencies", "pnpm", "bin", "pnpm.mjs");
-  if (!existsSync(pnpm)) return Promise.reject(Error("这个 DSH 版本没有内置 pnpm，暂时无法安装插件。"));
+  if (!existsSync(pnpm)) throw Error("这个 DSH 版本没有内置 pnpm，暂时无法安装插件。");
+  const cwd = process.platform === "win32" ? await realpath(profile) : profile;
+  if (process.platform === "win32") await normalizePnpmVirtualStore(cwd);
   return new Promise<void>((resolve, reject) => {
     // DSH runs pnpm through its own Electron binary; reuse that instead of
     // requiring a system Node or pnpm.
     const child = spawn(path.join(runtime, "DeepSeek Harness.exe"), ["--expose-internals", pnpm, ...args], {
-      cwd: profile,
+      cwd,
       env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
@@ -34,15 +73,37 @@ function runPnpm(runtime: string, profile: string, args: string[]) {
   });
 }
 
-async function installedVersion(profile: string) {
+async function installedResearchPlugin(profile: string) {
   try {
     const manifest = JSON.parse(await readFile(path.join(profile, "node_modules", researchPlugin.name, "package.json"), "utf8"));
     if (typeof manifest.version !== "string") throw Error("已安装科研插件缺少版本号。");
-    return manifest.version;
+    return { version: manifest.version as string, compatibility: manifest.deepchatCompatibility as unknown };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw Error("无法核对已安装科研插件的版本，已保留现有插件，请在插件管理中检查。");
   }
+}
+
+/** Compare the complete installed package against the verified upstream tarball before replacing the same version. */
+async function hasOriginalResearchFiles(directory: string) {
+  const hash = createHash("sha256");
+  async function fingerprint(folder: string, prefix: string): Promise<boolean> {
+    const entries = await readdir(folder, { withFileTypes: true });
+    entries.sort((left, right) => left.name === right.name ? 0 : left.name < right.name ? -1 : 1);
+    for (const entry of entries) {
+      const location = path.join(folder, entry.name), relative = prefix + entry.name;
+      if (entry.isDirectory()) {
+        if (!(await fingerprint(location, relative + "/"))) return false;
+      } else {
+        if (!entry.isFile()) return false;
+        const file = createHash("sha256");
+        for await (const chunk of createReadStream(location)) file.update(chunk);
+        hash.update(relative).update("\0").update(file.digest("hex"));
+      }
+    }
+    return true;
+  }
+  return await fingerprint(directory, "") && hash.digest("hex") === originalResearchTree;
 }
 
 // Compare against our stable bundled release. A newer independently installed
@@ -72,15 +133,18 @@ export async function ensureResearchPlugin(input: {
   const manifestPath = path.join(profile, "package.json");
   if (!existsSync(manifestPath)) return { changed: false, reason: "profile 尚未创建" };
   if (!existsSync(input.tarball)) return { changed: false, reason: "安装包内没有插件文件" };
-  const current = await installedVersion(profile);
+  let current = await installedResearchPlugin(profile);
   const bundled = researchPlugin.version;
+  const needsCompatibility = current?.version === bundled && current.compatibility === undefined
+    && await hasOriginalResearchFiles(path.join(profile, "node_modules", researchPlugin.name));
   let changed = false;
-  if (current === undefined || olderThanBundled(current, bundled)) {
+  if (current === undefined || olderThanBundled(current.version, bundled) || needsCompatibility) {
     // Name the dependency explicitly: a bare file: argument makes pnpm 11 try
     // to restore an existing GitHub dependency before replacing it, which fails
     // offline even though the replacement tarball is already in the installer.
     await runPnpm(input.runtime, profile, ["add", `${researchPlugin.name}@file:${input.tarball}`, "--offline", "--ignore-scripts"]);
-    if (await installedVersion(profile) !== bundled)
+    current = await installedResearchPlugin(profile);
+    if (current?.version !== bundled || current.compatibility !== researchCompatibility)
       throw Error(`科研插件安装结果与内置 ${bundled} 不一致，请重试或在插件管理中检查。`);
     changed = true;
   }
@@ -94,7 +158,7 @@ export async function ensureResearchPlugin(input: {
     await writeFile(manifestPath, JSON.stringify(manifest, null, 2));
     changed = true;
   }
-  return { changed, version: await installedVersion(profile) };
+  return { changed, version: current.version };
 }
 
 /** App-owned connection extension uses DSH's package manager and launch

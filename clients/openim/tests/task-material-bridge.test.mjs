@@ -880,7 +880,7 @@ function fixtureDocx(body = 'Scoped workbench delivery fixture.') {
   return zip.toBuffer();
 }
 
-const officeArchive = path.join(client,'tools','plugins','dsh-research-workbench-0.7.2.tgz');
+const officeArchive = path.join(client,'tools','plugins','dsh-research-workbench-0.7.2-deepchat-cordis.tgz');
 const bundledOfficeExporter = await fs.stat(officeArchive).then(stat=>stat.isFile(),()=>false);
 
 async function officeExporterDirectory(root) {

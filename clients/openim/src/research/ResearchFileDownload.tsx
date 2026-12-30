@@ -12,10 +12,12 @@ export function ResearchFileDownload({
   id,
   version,
   disabled,
+  authorize,
 }: {
   id: string;
   version: ResearchFileVersion;
   disabled: boolean;
+  authorize?: (signal: AbortSignal) => Promise<void>;
 }) {
   const operation = usePersonalOperation(
     !disabled,
@@ -44,7 +46,9 @@ export function ResearchFileDownload({
     setError("");
     setRequested(false);
     try {
+      if (authorize) await authorize(controller.signal);
       const blob = await readResearchFileBytes(id, version, controller.signal);
+      if (authorize) await authorize(controller.signal);
       if (!isCurrent() || controller.signal.aborted) return;
       requestFileSave(blob, version.filename);
       setRequested(true);

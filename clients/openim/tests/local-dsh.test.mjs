@@ -10,6 +10,7 @@ import { EventEmitter } from 'node:events';
 import { buildLocalDshRuntime } from "../../../integrations/deepseek-harness/desktop/build.mjs";
 
 const require = createRequire(import.meta.url);
+const runtimeLock = require("../../../integrations/deepseek-harness/desktop/runtime-lock.json");
 const { outputFiles } = buildLocalDshRuntime(fileURLToPath(new URL("../", import.meta.url)));
 const module = { exports: {} };
 vm.runInNewContext(outputFiles[0].text, { module, exports: module.exports, require, process, Buffer,TextEncoder, URL, setTimeout, clearTimeout });
@@ -45,6 +46,7 @@ test("child environment does not inherit model keys, Node injection or DSH overr
 });
 
 test("pins installed product identity, runtime version and CLI existence", async (t) => {
+  assert.equal(supportedDshVersion, runtimeLock.version);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acceptcat-dsh-test-"));
   t.after(() => fs.rmSync(dir, { recursive: true }));
   const archive = path.join(dir, "resources", "app.asar");

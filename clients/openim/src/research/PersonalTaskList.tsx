@@ -61,6 +61,7 @@ export function PersonalTaskList({
   researchRows,
   changeDecisions,
   localApprovals,
+  executionStatusAvailable,
   today,
   planned,
   onPlan,
@@ -103,6 +104,7 @@ export function PersonalTaskList({
   researchRows?: ReadonlyMap<string, ResearchWorkspaceRow>;
   changeDecisions?: ReadonlySet<string>;
   localApprovals?: ReadonlySet<string>;
+  executionStatusAvailable: boolean;
   today: string;
   planned: ReadonlySet<string>;
   onPlan: (key: string, planned: boolean) => Promise<void>;
@@ -160,7 +162,8 @@ export function PersonalTaskList({
   const inFlight = useRef<symbol>();
   const operation = usePersonalOperation(true, "personal-todo-list");
   const matrix = layout === "matrix";
-  const entries = taskHomeEntries(cards, researchRows, changeDecisions, completed, operation.actorId, localApprovals);
+  const entries = taskHomeEntries(cards, researchRows, changeDecisions, completed, operation.actorId,
+    localApprovals, executionStatusAvailable);
   const matrixCards = entries.filter((entry) => entry.actionable).map(({ card }) => card);
   const groups = completed ? [{ id: "completed", label: "已结束", items: entries }] : taskHomeSections(entries, today, planned, deadline);
   const selectedCard = (matrix ? matrixCards : cards).find(matches);

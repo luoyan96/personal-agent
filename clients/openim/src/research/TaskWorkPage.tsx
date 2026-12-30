@@ -26,6 +26,7 @@ import { TaskDeliveryDownload } from "./TaskDeliveryDownload";
 import { taskWorkState } from "./task-work-state";
 import { Section, TaskBrief } from "./TaskWorkSections";
 import { TaskArchivePanel } from "./TaskArchivePanel";
+import { TaskOutcomeArchive } from "./TaskOutcomeArchive";
 import { TaskExecutionStatus } from "./TaskExecutionStatus";
 import { TaskWorkingFilesSync } from "./TaskWorkingFilesSync";
 import { TaskKnowledgePanel } from "./TaskKnowledgePanel";
@@ -227,6 +228,16 @@ export function TaskWorkPage({
     kind === "personal" && task && "result" in task ? task.result : undefined;
   const deliveries = detail.data?.deliverables || [];
   const teamTask = detail.data?.teamTask;
+  const personalOwnerId = task && "result" in task && task.status === "completed" && personalResult?.accepted
+    ? task.owner?.contactId : undefined;
+  const personalOwner = useResearchRead(
+    signal => researchApi("chatContact", { params: { id: personalOwnerId! }, signal }),
+    `outcome-owner:${personalOwnerId}`, Boolean(personalOwnerId), { poll: false },
+  ).data?.data.identity;
+  const personalSource = personalResult?.deliverableId ?? personalResult?.messageId;
+  const archiveCandidates = teamTask?.status === "completed" && teamTask.reviewerId === operation.actorId
+    ? deliveries.filter(delivery => delivery.review?.decision === "accepted" && delivery.review.reviewerId === operation.actorId)
+    : [];
   const {
     hasServerDelivery, latestDelivery, latestAccepted, completed, awaitingReview,
     statusLabel, reviewMessageId, reviewPersonalDeliveryId, reviewDelivery, currentResult, returnedDelivery, returnedResult,
@@ -960,6 +971,11 @@ export function TaskWorkPage({
               ))}
           </div>
         )}
+        {task?.version && archiveCandidates.length > 0 && <TaskOutcomeArchive
+          taskId={taskId} kind="research" taskVersion={task.version} candidates={archiveCandidates} />}
+        {task?.version && personalSource && personalResult?.accepted && personalOwner?.kind === "human" &&
+          personalOwner.memberId === operation.actorId && <TaskOutcomeArchive taskId={taskId} kind="personal"
+            taskVersion={task.version} candidates={[{ id: personalSource, version: task.version, summary: personalResult.summary }]} />}
         {(actions.includes("submit") ||
           state?.binding.delivery?.status === "pending" ||
           (submitted && !hasServerDelivery)) &&

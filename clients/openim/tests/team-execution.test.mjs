@@ -126,9 +126,14 @@ test('scoped execution stages only selected files and continues a question in th
  assert.equal(f.promptArgs[1].sessionId,binding.sessionId);
  assert.match(f.promptArgs[1].content[0].text,/Prepared the table.*Use grams/s);
  await f.coordinator.tick();
- assert.equal(f.execution().phase,'running');
+ assert.equal(f.execution().phase,'claimed');
  f.events.push({seq:4,type:'user/message',data:{source:{kind:'user-rpc',rpcId:'continue_one'}}},
-  {seq:5,type:'turn/end',data:{reason:{kind:'completed'}}});
+  {seq:5,type:'turn/start',data:{}});
+ f.running(true);
+ await f.coordinator.tick();
+ assert.equal(f.execution().phase,'running');
+ f.running(false);
+ f.events.push({seq:6,type:'turn/end',data:{reason:{kind:'completed'}}});
  await f.coordinator.tick();
  assert.equal(f.execution().phase,'finished');
  assert.equal(f.prompts(),2);
@@ -156,4 +161,70 @@ test('pause keeps the run before a terminal device event and resumes the same lo
  await f.coordinator.continue(target,f.advance({phase:'claimed',turnId:'resume_one',continuation:{action:'resume'}}),inputs,confirmation);
  assert.equal(f.prompts(),2);
  assert.equal(f.promptArgs[0].sessionId,f.promptArgs[1].sessionId);
+});
+
+test('restarting a scoped session with no live turn keeps the lock for the original device',async t=>{
+ const f=await fixture(t),requestId='scoped_disconnect';
+ const scope={fingerprint:'c'.repeat(64),goal:'Check synthetic files',taskVersion:target.version,materials:[],writes:'task_workspace',tools:[]};
+ const confirmation={scope,fingerprint:scope.fingerprint,
+  prepare:()=>f.store.prepareExecutionWorkspace(target,requestId,[]),
+  verify:b=>f.store.verifyTaskExecutionPermissions(b)};
+ const first=await f.coordinator.prompt(target,scope.goal,requestId,inputs,undefined,confirmation);
+ assert.equal(first.phase,'claimed');
+ f.events.push({seq:1,type:'user/message',data:{source:{kind:'user-rpc',rpcId:requestId}}},
+  {seq:2,type:'turn/start',data:{}});
+ f.running(true);
+ await f.coordinator.tick();
+ assert.equal(f.execution().phase,'running');
+ f.running(false);
+ const restarted=f.make();await restarted.start();restarted.dispose();
+ await restarted.tick();
+ assert.equal(f.execution().phase,'uncertain');
+ await restarted.tick();
+ assert.equal(f.execution().phase,'uncertain');
+ await assert.rejects(restarted.prompt(target,scope.goal,'new_request',inputs,undefined,confirmation),/occupied/);
+ assert.equal(f.prompts(),1);
+ f.events.push({seq:3,type:'turn/end',data:{reason:{kind:'completed'}}});
+ await restarted.tick();
+ assert.equal(f.execution().phase,'finished');
+});
+
+test('a question reached after a tool call stays tied to the original local workspace',async t=>{
+ const f=await fixture(t),requestId='scoped_tool_question';
+ const scope={fingerprint:'d'.repeat(64),goal:'Check synthetic sources',taskVersion:target.version,materials:[],writes:'task_workspace',tools:[]};
+ const confirmation={scope,fingerprint:scope.fingerprint,
+  prepare:()=>f.store.prepareExecutionWorkspace(target,requestId,[]),
+  verify:b=>f.store.verifyTaskExecutionPermissions(b)};
+ await f.coordinator.prompt(target,scope.goal,requestId,inputs,undefined,confirmation);
+ f.events.push({seq:1,type:'user/message',data:{source:{kind:'user-rpc',rpcId:requestId}}},
+  {seq:2,type:'tool/call',data:{}},
+  {seq:3,type:'assistant/message',data:{message:{content:[{type:'text',text:'<acceptcat-question>{"question":"Which unit?","progress":"Checked the workspace."}</acceptcat-question>'}]}}},
+  {seq:4,type:'turn/end',data:{reason:{kind:'completed'}}});
+ await f.coordinator.tick();
+ assert.equal(f.execution().phase,'waiting_input');
+ assert.equal(f.execution().checkpoint.portable,false);
+});
+
+test('the device assigned to a portable checkpoint restores the progress and answer in its own session',async t=>{
+ const source=await fixture(t),destination=await fixture(t);
+ const sourceBinding=await source.store.load(target);
+ const destinationBinding=await destination.store.load(target);
+ const requestId='scoped_portable',scope={fingerprint:'e'.repeat(64),goal:'Compare the notes',
+  taskVersion:target.version,materials:[],writes:'task_workspace',tools:[]};
+ const execution={id:'original_execution',requestId,deviceId:destinationBinding.deviceId,
+  phase:'claimed',turnId:'continued_on_second_device',scope,deadlineAt:new Date(Date.now()+180000).toISOString(),
+  checkpoint:{portable:true,progress:'Listed two measurements.',question:'Which unit?'},
+  continuation:{action:'answer',answer:'Use grams.'}};
+ const confirmation={scope,fingerprint:scope.fingerprint,
+  prepare:()=>destination.store.prepareExecutionWorkspace(target,requestId,[]),
+  verify:b=>destination.store.verifyTaskExecutionPermissions(b)};
+ await assert.rejects(source.coordinator.continue(target,execution,inputs,confirmation),/本设备未领取/);
+ const claimed=destination.advance(execution);
+ assert.equal((await destination.coordinator.continue(target,claimed,inputs,confirmation)).id,execution.id);
+ assert.equal(source.prompts(),0);
+ assert.equal(destination.prompts(),1);
+ const [prompt]=destination.promptArgs;
+ assert.notEqual(prompt.sessionId,sourceBinding.sessionId);
+ assert.equal(prompt.sessionId,(await destination.store.load(target)).sessionId);
+ assert.match(prompt.content[0].text,/Listed two measurements\..*Which unit\?.*Use grams\./s);
 });

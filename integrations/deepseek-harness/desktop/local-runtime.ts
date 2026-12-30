@@ -16,7 +16,7 @@ export { ResearchCollection, ResearchFile } from "../../../packages/contracts/sr
 export { assistantLiteratureRoutes, LiteratureRecommendationFeed, WorkbenchLiteratureRecommendationFeed } from "../../../packages/contracts/src/assistant-literature";
 export { WorkbenchSetupGrant, WorkspaceSetupChatOriginal, workbenchHtmlEditMaxBytes } from '../../../packages/contracts/src/workbench-setup';
 
-export const supportedDshVersion = "0.2.1-rc.3";
+export const supportedDshVersion = "0.4.0-rc.1";
 export type LocalDshState = {
   phase: "stopped" | "starting" | "running" | "stopping" | "error";
   directory: string;

@@ -358,6 +358,77 @@ it('preserves legacy task access, details and review history when an initiator p
   expect((await s.tree('B')).data.map(node => node.id)).toEqual([project.id])
 })
 
+it('archives only an explicitly selected accepted team version and withholds derived material on withdrawal', async () => {
+  const s = await setup()
+  const leaf = await s.create('task', '合成组内验收档案', null)
+  const draft = await s.edit(leaf.id, { expectedVersion: 1,
+    draft: { deliverable: '可核对报告', acceptanceCriteria: '保留来源', memberId: 'member_B' } })
+  const taskId = (await s.ok('activateTeamTaskNode', { params: { ...lab, nodeId: leaf.id }, body: { expectedVersion: draft.version } })).data.taskId!
+  const taskParams = { id: taskId }
+  const pending = (await s.ok('task', { actor: 'B', params: taskParams })).data
+  if (!('projection' in pending) || !pending.pendingInvitation) throw new Error('Expected invitation summary')
+  await s.ok('invitationDecision', { actor: 'B', params: { id: pending.pendingInvitation.id }, body: {
+    expectedVersion: pending.pendingInvitation.version, expectedTaskVersion: pending.version, decision: 'accepted', comment: null,
+  } })
+  const task = async () => {
+    const current = (await s.ok('task', { params: taskParams })).data
+    if (!('task' in current)) throw new Error('Expected full task detail')
+    return current.task
+  }
+  await s.ok('start', { actor: 'B', params: taskParams, body: { expectedVersion: (await task()).version } })
+  const artifact = (await s.ok('upload', { actor: 'B', body: { taskId, expectedVersion: (await task()).version,
+    filename: 'synthetic-review.txt', mediaType: 'text/plain', contentBase64: 'eA==' } })).data
+  const submitted = (await s.ok('submit', { actor: 'B', params: taskParams, body: {
+    expectedVersion: (await task()).version, summary: '合成执行结果', artifactRefs: [artifact.id], sources: [],
+  } })).data
+  const archiveParams = { ...taskParams, kind: 'research' }
+  const archive = (source: typeof submitted, expectedTaskVersion: number, scope = 'task_scoped') => ({
+    params: archiveParams, key: randomUUID(), body: { source: { id: source.id, version: source.version }, expectedTaskVersion, scope, confirm: true },
+  })
+  expect((await s.call('archiveTaskOutcome', archive(submitted, (await task()).version))).status).toBe(409)
+  const approved = (await s.ok('review', { params: { id: submitted.id }, body: {
+    expectedVersion: submitted.version, expectedTaskVersion: (await task()).version, revision: submitted.revision,
+    decision: 'accepted', comment: '已核对合成材料',
+  } })).data
+  expect((await s.ok('archivedOutcomes')).data).toEqual([])
+  const command = archive(approved, (await task()).version)
+  expect((await s.call('archiveTaskOutcome', { ...command, actor: 'B' })).status).toBe(403)
+  expect((await s.call('archiveTaskOutcome', archive(submitted, command.body.expectedTaskVersion))).status).toBe(409)
+  const shared = (await s.ok('archiveTaskOutcome', command)).data
+  expect((await s.ok('archiveTaskOutcome', command)).data.id).toBe(shared.id)
+  expect(shared).toMatchObject({ scope: 'task_scoped', source: { id: approved.id, version: approved.version, revision: approved.revision },
+    artifacts: [{ id: artifact.id, version: artifact.version }], reuses: [] })
+  const params = { id: shared.id }
+  const privateArchive = (await s.ok('archiveTaskOutcome', archive(approved, (await task()).version, 'owner_private'))).data
+  expect((await s.ok('archivedOutcomes', { actor: 'B' })).data.map(item => item.id)).toEqual([shared.id])
+  expect((await s.call('archivedOutcome', { actor: 'B', params: { id: privateArchive.id } })).status).toBe(404)
+  expect((await s.call('archivedOutcome', { actor: 'C', params })).status).toBe(404)
+  const reuse = { actor: 'B' as const, params, key: randomUUID(),
+    body: { kind: 'template', title: '合成复核模板', content: '逐项核对校验值', confirm: true } }
+  expect((await s.call('createArchivedOutcomeReuse', { ...reuse, actor: 'C' })).status).toBe(404)
+  const saved = (await s.ok('createArchivedOutcomeReuse', reuse)).data
+  expect((await s.ok('createArchivedOutcomeReuse', reuse)).data.id).toBe(saved.id)
+  expect((await s.ok('archivedOutcomes', { query: { search: '复核模板', kind: 'template' } })).data.map(item => item.id)).toEqual([shared.id])
+  expect((await s.ok('archivedOutcomes', { query: { kind: 'method' } })).data).toEqual([])
+  const receipt = s.db.prepare("SELECT response_json FROM idempotency_results WHERE key=? AND command='createArchivedOutcomeReuse'").get(reuse.key)
+  expect(JSON.parse(String(receipt?.response_json))).toEqual({ id: saved.id })
+  await s.ok('revokeAccess', { params: taskParams, body: { expectedVersion: (await task()).version, reason: '撤回参与者授权', memberId: 'member_B' } })
+  expect((await s.call('archivedOutcome', { actor: 'B', params })).status).toBe(404)
+  expect((await s.ok('archivedOutcomes', { actor: 'B', query: { search: '复核模板' } })).data).toEqual([])
+  expect((await s.call('createArchivedOutcomeReuse', reuse)).status).toBe(404)
+  await s.ok('withdrawArchivedOutcome', { params })
+  expect((await s.call('archiveTaskOutcome', command)).status).toBe(404)
+  expect((await s.call('archivedOutcome', { params })).status).toBe(404)
+  const fresh = await s.ok('archiveTaskOutcome', archive(approved, (await task()).version))
+  expect(fresh.data.id).not.toBe(shared.id)
+  expect(fresh.data.reuses).toEqual([])
+  await s.restart()
+  expect((await s.ok('archivedOutcome', { params: { id: fresh.data.id } })).data.summary).toBe('合成执行结果')
+  await s.ok('revokeArtifact', { params: { id: artifact.id }, body: { expectedVersion: artifact.version, reason: '撤回来源附件' } })
+  expect((await s.call('archivedOutcome', { params: { id: fresh.data.id } })).status).toBe(404)
+  expect((await s.ok('archivedOutcomes')).data).toEqual([])
+})
+
 it('expands a task to its authorized plan and separately activated project siblings', async () => {
   const s = await setup()
   const project = await s.create('project', '共享项目', null)

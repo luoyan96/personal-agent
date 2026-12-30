@@ -67,8 +67,11 @@ export class TeamExecution {
       if(file!==taskKey(r.target)+'.json')throw Error('本机执行记录损坏。');
       this.receipts.set(taskKey(r.target),r);
     }
-    await this.business('/api/v1/work/devices/heartbeat',{deviceId:await localDeviceId(this.store.root)});
+    await this.heartbeat();
     this.timer=setInterval(()=>{void this.tick().catch(()=>{});},5000);this.timer.unref();
+  }
+  async heartbeat(){
+    await this.business('/api/v1/work/devices/heartbeat',{deviceId:await localDeviceId(this.store.root)});
   }
   dispose(){if(this.timer)clearInterval(this.timer);this.timer=undefined;}
   private report(r:Receipt,phase:ReportPhase,details?:{checkpoint?:ExecutionCheckpoint;retryable?:boolean}):Promise<WorkExecution>{
@@ -166,7 +169,9 @@ export class TeamExecution {
           await this.report(receipt!,'claimed');
         },
       });
-      return await this.report(receipt,'running');
+      // The prompt acknowledgement may represent a queued request. The next
+      // poll independently verifies the matching live turn.
+      return execution;
     }catch(error){
       if(receipt){
         if(terminalFailure(error))await this.store.cancel(context).catch(()=>{});
@@ -219,7 +224,9 @@ export class TeamExecution {
       if(end.data.reason?.kind==='completed'){
         const checkpoint=question(events.filter(event=>event.seq>(state.requestEvidence?.inputSeq??r.baseline)),end);
         if(checkpoint)await this.report(r,'waiting_input',{checkpoint:{
-          ...checkpoint,portable:!current.scope?.materials.length&&await this.store.portableExecutionCheckpoint(state.binding),
+          ...checkpoint,portable:!current.scope?.materials.length&&
+            !events.some(event=>event.type==='tool/call'||event.type==='tool/result')&&
+            await this.store.portableExecutionCheckpoint(state.binding),
         }});
         else await this.report(r,'finished');
       }else if(end.data.reason?.kind==='aborted')await this.report(r,'stopped');
@@ -232,13 +239,15 @@ export class TeamExecution {
       await this.report(r,'uncertain');
       return;
     }
-    if(state.requestEvidence?.received||state.binding.lastRequestId===current.turnId)await this.report(r,'running');
+    const received=state.requestEvidence?.received;
+    if(state.phase==='running'&&received&&!end)await this.report(r,'running');
+    else if(current.phase==='running'||state.phase==='interrupted'&&received)await this.report(r,'uncertain');
   }
   async tick(){
     if(this.busy)return;this.busy=true;
     try{
       try{await this.valid();}catch{this.dispose();return;}
-      await this.business('/api/v1/work/devices/heartbeat',{deviceId:await localDeviceId(this.store.root)}).catch(()=>{});
+      await this.heartbeat().catch(()=>{});
       for(const r of this.receipts.values()){
         if(this.dispatching.has(taskKey(r.target)))continue;
         if(r.execution.scope){
@@ -250,7 +259,7 @@ export class TeamExecution {
             if(terminalFailure(error)||r.networkFailures>=3){
               await this.store.cancel(r.target).catch(()=>{});
               const state=await this.store.status(r.target,{requestId:r.execution.turnId!,baseline:r.baseline}).catch(()=>undefined);
-              if(state?.requestEvidence?.end&&state.phase!=='running')
+              if(state?.requestEvidence?.end?.data.reason?.kind==='aborted'&&state.phase!=='running')
                 await this.report(r,'stopped').then(()=>this.remove(r)).catch(()=>{});
               else await this.report(r,'uncertain').catch(()=>{});
             }

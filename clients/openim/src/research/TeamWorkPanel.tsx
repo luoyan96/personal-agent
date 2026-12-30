@@ -10,6 +10,7 @@ import { useResearchStore } from './store';
 import { usePersonalOperation } from './usePersonalOperation';
 import { useGroupChatRoster, groupContactDescription } from './GroupChatRoster';
 import { useChatTimeline } from './chat-timeline';
+import { useBrowserOnline } from './useBrowserOnline';
 
 import { teamWorkLabel } from "./workspace-labels";
 export const useTeamWorkDraft=create<{source?:{conversationId:string;messageId:string;generation:number};choose:(source:{conversationId:string;messageId:string;generation:number})=>void}>((set)=>({choose:source=>set({source})}));
@@ -24,7 +25,8 @@ export function TeamWorkPanel({imID}:{imID?:string}){
   const request=useRef<{key:string;body:RequestFor<'createTeamWork'>['body']}>();
   const open=!!id&&source?.conversationId===id&&source.generation===generation;
   const operation=usePersonalOperation(!!id,`team-work:${id}`);
-  const list=useResearchRead(signal=>researchApi('teamWork',{params:{id},signal}),`team-work:${id}`,!!id);
+  const online=useBrowserOnline();
+  const list=useResearchRead(signal=>researchApi('teamWork',{params:{id},signal}),`team-work:${id}`,!!id&&online);
   const group=useResearchRead(signal=>researchApi('chatConversation',{params:{id},signal}),`team-work-source:${id}`,open);
   const identities=useResearchStore(s=>s.contacts);
   const joinedOwners=new Set((roster.memberContacts??[]).filter(c=>c.identity.kind==='human').map(c=>c.identity.kind==='human'?c.identity.memberId:''));
@@ -47,6 +49,7 @@ export function TeamWorkPanel({imID}:{imID?:string}){
     <Button type="text" onClick={()=>setDrawer(true)}>协作任务{list.data?.data.length?` (${list.data.data.length})`:''}</Button>
     <Drawer title="群内协作任务" width={520} open={drawer} onClose={()=>setDrawer(false)}>
       <p>右键一条群消息，选择“安排文献任务”。负责人承接后在自己的设备上执行，成果由发起人验收。</p>
+      {!online&&<Alert type="warning" message="当前离线，联网后可核对执行状态。"/>}
       {list.error&&<Alert type="error" message={list.error}/>}
       {list.data?.data.length===0&&<p>还没有从本群消息安排的任务。</p>}
       {list.data?.data.map(item=><article key={item.id} style={{padding:'16px 0',borderBottom:'1px solid #eee'}}>

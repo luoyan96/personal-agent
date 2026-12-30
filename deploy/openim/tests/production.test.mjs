@@ -86,9 +86,11 @@ test('real production CLI and HTTP: explicit current migration, private bootstra
     assert.equal(run('migrate').status, 0); assert.equal(run('migrate').status, 0);
     let db = new DatabaseSync(databasePath);
     try {
-      assert.equal(db.prepare('SELECT max(version) v FROM schema_migrations').get().v, 69);
+      assert.equal(db.prepare('SELECT max(version) v FROM schema_migrations').get().v, 70);
       assert.equal(db.prepare('SELECT count(*) n FROM members').get().n, 0);
       assert.equal(db.prepare('SELECT count(*) n FROM labs').get().n, 0);
+      assert.equal(db.prepare('SELECT count(*) n FROM archived_task_outcomes').get().n, 0);
+      assert.equal(db.prepare('SELECT count(*) n FROM archived_outcome_reuses').get().n, 0);
     } finally { db.close(); }
     const first = run('bootstrap'); assert.equal(first.status, 0, first.stderr);
     const inviteFile = join(dir, 'research/bootstrap/lab_ifrc.json');

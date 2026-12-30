@@ -74,6 +74,7 @@ import { turnProgress } from './continuous-chat.js'
 import { prepareLiveTurnRevision, readLiveTurn, waitForLiveTurn } from './live-chat-turn.js'
 import { chatTextProjection, legacyDisplayProgress } from './chat-text-compat.js'
 import { analyzeProject, assistReview } from './project-insights.js'
+import { runOutcomeArchive } from './outcome-archive.js'
 import { projectInsightStateCommands, runProjectInsightState } from './project-insight-settings.js'
 
 export function createServer(config: Config, options:{imClient?:OpenImClient;externalCall?:ExternalAgentCall;feishuTransport?:FeishuTransport;dshTransport?:DshTransport;literatureSearch?:ArxivSearch;literatureModel?:ModelCall;priorityModel?:ModelCall;teamTreeModel?:ModelCall;personalModelProbeTransport?:PersonalModelProbeTransport;projectInsightModel?:ModelCall}={}) {
@@ -433,6 +434,11 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
       const execute = () => {
         const actor = authenticate(connection, token)
         if (route.method !== 'GET') requireCsrf(actor, request.headers['x-csrf-token'])
+        if (route.stage === 'ARCHIVE1') {
+          const chat = new ChatService(new Collaboration(connection, actor, config.blobRoot), config)
+          return route.response.parse(runOutcomeArchive(chat, name as Parameters<typeof runOutcomeArchive>[1],
+            parsed.data as Parameters<typeof runOutcomeArchive>[2]))
+        }
         if (projectInsightStateCommands.includes(name)) {
           const chat = new ChatService(new Collaboration(connection, actor, config.blobRoot), config)
           const result = runProjectInsightState(chat, name as Parameters<typeof runProjectInsightState>[1],

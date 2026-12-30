@@ -37,7 +37,7 @@ import { AssistantProgressScope, useProjectInsights } from "./AssistantProgressS
 import { ProjectAnalysisButton } from "./ProjectInsights";
 import { isFullTask } from "./research-team";
 import { useResearchStore } from "./store";
-import { taskDate, taskDeadline } from "./TaskWeekSchedule";
+import { taskDate, taskDateTime, taskDeadline } from "./TaskWeekSchedule";
 import {
   filterTeamTaskForest,
   layoutTeamTaskForest,
@@ -75,6 +75,19 @@ function projectStatusLabel(status: ReturnType<typeof projectTaskStatus>, task?:
   if (status === "draft") return "草稿";
   if (status === "unavailable") return "状态暂不可见";
   return teamTaskLabel(status, Boolean(task?.allowedActions.includes("claim")));
+}
+
+function allocationSchedule(task?: ResearchWorkspaceRow["task"], draft?: TeamTaskNodeModel["draft"]) {
+  const schedule = task?.schedule;
+  const due = schedule?.hardDeadline;
+  const commitment = schedule?.committed;
+  return [
+    { label: "建议", date: schedule?.suggested?.value },
+    { label: due?.confirmed && due.source !== "suggestion" ? "截止" : "待确认截止", date: due?.value },
+    { label: commitment?.confirmed && commitment.source !== "suggestion" ? "承诺" : "待确认承诺", date: commitment?.value },
+    { label: "检查点", date: schedule?.checkpoint },
+    { label: "拟定截止", date: task ? undefined : draft?.deadline },
+  ];
 }
 
 function useTeamAvatars(actorId: string) {
@@ -466,6 +479,8 @@ export function TeamTaskTree({
     const open = !closed.has(node.id);
     const row=node.taskId?byTaskId.get(node.taskId):undefined;
     const meta = task ? taskDetails(row, node.draft) : undefined;
+    const schedule = task ? allocationSchedule(row?.task, node.draft) : [];
+    const estimatedHours = row?.task.schedule?.estimatedHumanHours;
     const parentTask = row && isFullTask(row.task) && row.task.parentTaskId
       ? byTaskId.get(row.task.parentTaskId)?.task : undefined;
     const links = node.taskId ? dependencies.byTask.get(node.taskId) : undefined;
@@ -487,7 +502,14 @@ export function TeamTaskTree({
             </div>
           </th>
           <td>{meta?.owner}{Boolean(meta?.collaborators?.length) && <div className="team-project-waiting">协作 {meta?.collaborators?.join("、")}</div>}</td>
-          <td>{meta?.deadline}</td>
+          <td>
+            {schedule.map(({ label, date }) => date && (
+              <div key={label}>{label} <time dateTime={date.kind === "date" ? date.date : date.at}>
+                {date.kind === "date" ? date.date : taskDateTime(date.at)}
+              </time></div>
+            ))}
+            {estimatedHours != null && <div>预计 {estimatedHours} 人时</div>}
+          </td>
           <td>{meta?.deliverable}</td>
           <td>{meta?.status}{row?.parentGoalReady ? <div className="team-project-waiting">待核对整体目标</div> :
             meta?.waiting && <div className="team-project-waiting">{meta.waiting}</div>}</td>

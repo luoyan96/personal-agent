@@ -91,7 +91,10 @@ async function workPageHost({ kind = "research", status = "completed", completio
   const ts = (await import("typescript")).default;
   const vm = await import("node:vm");
   const source = await read("../src/research/TaskWorkPage.tsx");
-  const task = { id: "synthetic_task", title: "Synthetic report", goal: "Compare the evidence", acceptanceCriteria: "Show source limitations", version: 3, status, allowedActions, ...(kind === "research" ? {schedule: {}, leadId: "lead", reviewerId: "reviewer", completionMode } : {}), ...(kind === "personal" ? { result, conversationId, sourceConversationId } : {}), ...(todo ? { personalTodo: true, fileDeliverySupported: false, sourceMessageId: "synthetic_source", conversationId: null, dueDate, notes } : {}) };
+  const task = { id: "synthetic_task", title: "Synthetic report", goal: "Compare the evidence", acceptanceCriteria: "Show source limitations", version: 3, status, allowedActions, ...(kind === "research" ? {schedule: {}, leadId: "lead", reviewerId: "reviewer", completionMode } : {}), ...(kind === "personal" ? {
+    owner: { contactId: "synthetic_owner", displayName: "Synthetic owner", kind: "human", status: "accepted" },
+    result, conversationId, sourceConversationId,
+  } : {}), ...(todo ? { personalTodo: true, fileDeliverySupported: false, sourceMessageId: "synthetic_source", conversationId: null, dueDate, notes } : {}) };
   const jsx = (type, props) => typeof type === "function" ? type(props) : { type, props };
   let hook = 0;
   const state = [];
