@@ -1,10 +1,11 @@
 import deepchatAvatar from "@/assets/avatar/dafeiyu.png";
 import { Alert, Button, Drawer, Input, Spin } from "antd";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { ExportOutlined } from "@ant-design/icons";
 import { TaskRevisionWorkbench, type WorkbenchRevision } from "./TaskRevisionWorkbench";
 import { taskStatusFailure, taskStatusRouteMatches } from "./task-status-read";
+import { taskDeliveryRoute, taskWorkbenchReturn } from "./task-workbench-route";
 import {
   workbenchTaskPath,
   workbenchTaskTarget,
@@ -39,6 +40,13 @@ const labels = {
   stopping: "正在停止",
   error: "启动异常",
 };
+const taskExecutionLabels = {
+  ready: "工作区已就绪",
+  running: "本轮正在执行",
+  finished: "本轮执行已结束，成果待核对",
+  interrupted: "本轮执行已中断",
+  failed: "本轮执行未完成",
+} satisfies Record<DshTaskState["phase"], string>;
 type TaskBrief = {
   title: string;
   goal: string;
@@ -46,7 +54,6 @@ type TaskBrief = {
   automaticEdit?: boolean;
   canSubmit: boolean;
   filesSupported: boolean;
-  version: number;
   status: string;
   revision?: WorkbenchRevision & { reviewerId?: string };
 };
@@ -64,7 +71,6 @@ async function readTaskBrief(target: TaskTarget, signal?: AbortSignal): Promise<
       automaticEdit: task.workbenchJob?.delegation === true || task.workbenchJob?.format === "html",
       canSubmit: task.allowedActions.includes("submit"),
       filesSupported: task.fileDeliverySupported,
-      version: task.version,
       status: task.status,
       revision: task.result?.changesRequested ? {
         reviewer: task.owner.displayName,
@@ -86,10 +92,9 @@ async function readTaskBrief(target: TaskTarget, signal?: AbortSignal): Promise<
   return {
     title: task.title,
     goal: task.goal,
-    canWork: task.allowedActions.includes("submit"),
+    canWork: task.allowedActions.some((action) => action === "submit" || action === "complete"),
     canSubmit: task.allowedActions.includes("submit"),
     filesSupported: true,
-    version: task.version,
     status: task.status,
     revision: task.status === "changes_requested" && review?.decision === "changes_requested" ? {
       reviewerId: review.reviewerId,
@@ -104,6 +109,7 @@ async function readTaskBrief(target: TaskTarget, signal?: AbortSignal): Promise<
 export function LocalDshPage() {
   const [params] = useSearchParams();
   const navigate = useNavigate();
+  const location = useLocation();
   const task = workbenchTaskTarget(params);
   const bridge = window.electronAPI?.localDsh;
   const actor = useResearchStore((s) => s.actor);
@@ -146,6 +152,8 @@ export function LocalDshPage() {
     task.valid && task.id
       ? { taskId: task.id, kind: task.kind as TaskTarget["kind"] }
       : undefined;
+  const taskReturn = target && (taskWorkbenchReturn(location.state?.taskReturn, target) ||
+    workbenchTaskPath(target.taskId, target.kind));
   const materialIds = selectedTeamEntryIds(params),
     materialId = materialIds.join(",");
   const materialRevision = params.get("teamRevision"),
@@ -346,7 +354,7 @@ export function LocalDshPage() {
             "teamRules",
           ])
             next.delete(key);
-          navigate("/dsh?" + next.toString(), { replace: true });
+          navigate("/dsh?" + next.toString(), { replace: true, state: taskReturn ? { taskReturn } : undefined });
         }
       } catch (failure) {
         if (current()) {
@@ -498,8 +506,8 @@ export function LocalDshPage() {
       )
         return;
       const names = await bridge.taskStageDelivery(target);
-      if (visibleScope.current === scope && names.length)
-        navigate(workbenchTaskPath(target.taskId, target.kind) + "&delivery=1", {
+      if (visibleScope.current === scope && names.length && taskReturn)
+        navigate(taskDeliveryRoute(taskReturn), {
           state: { stagedDelivery: { ...target, actorId: memberId, generation, names } },
         });
     } catch (failure) {
@@ -564,18 +572,11 @@ export function LocalDshPage() {
       throw Error("科研服务已切换，请从当前服务的任务重新打开工作台。");
     return alive.current && visibleScope.current === routeScope;
   };
-  const refreshWorkspace = async (details = false) => {
+  const refreshWorkspace = async () => {
     if (!target || !bridge || !(await verifyWorkspace())) return;
-    const [next, nextBrief] = await Promise.all([
-      bridge.taskStatus(target),
-      details ? readTaskBrief(target) : Promise.resolve(undefined),
-    ]);
+    const next = await bridge.taskStatus(target);
     if (!(await verifyWorkspace())) return;
     setWorkspace(next);
-    if (nextBrief) {
-      setBrief({ ...nextBrief, scope: routeScope });
-      setCanStage(nextBrief.canSubmit);
-    }
   };
   const revision = brief?.revision && {
     ...brief.revision,
@@ -605,33 +606,23 @@ export function LocalDshPage() {
   const outputs = workbenchOutputs(attachedWorkspace);
   const directory = attachedWorkspace?.binding.directory;
   const folder = directory?.split(/[\\/]/).filter(Boolean).at(-1);
-  const contextSummary = receipt?.entries
-    .reduce<string[]>((summary, entry) => {
-      const label = (
-        {
-          task: "任务背景",
-          platform: "平台规则",
-          rule: "适用规范",
-          memory: "偏好",
-          skill: "方法",
-          source: "资料",
-          link: "聊天来源",
-          handoff: "交接",
-        } as Record<string, string>
-      )[entry.kind];
-      if (label && !summary.includes(label)) summary.push(label);
-      return summary;
-    }, [])
-    .join(" · ");
   return (
     <section className="local-dsh-page" aria-label="工作台">
-      {fileView && bridge && target && fileWorkspace && brief ? (
+      {fileView && bridge && target && fileWorkspace && brief && taskReturn ? (
         <TaskRevisionWorkbench key={viewScope} bridge={bridge} target={target} title={brief.title}
-          revision={revision} workspace={fileWorkspace} version={brief.version} status={brief.status}
-          canSubmit={brief.canSubmit} filesSupported={brief.filesSupported}
-          verified={verifyWorkspace} refresh={() => refreshWorkspace()} onResult={() => refreshWorkspace(true)}
+          revision={revision} workspace={fileWorkspace} status={brief.status}
+          canWork={brief.canWork} canSubmit={brief.canSubmit} filesSupported={brief.filesSupported}
+          verified={verifyWorkspace} refresh={refreshWorkspace}
           onTasks={() => setTasksOpen(true)}
-          onTaskDetail={() => navigate(workbenchTaskPath(target.taskId, target.kind))}
+          onTaskDetail={() => navigate(taskReturn)}
+          onDelivery={async (name) => {
+            if (!(await verifyWorkspace())) throw Error("请从当前任务重新打开工作台。");
+            const names = name && bridge.taskStageOutput ? await bridge.taskStageOutput(target, name) : [];
+            if (!(await verifyWorkspace())) throw Error("任务工作区已切换。");
+            navigate(taskDeliveryRoute(taskReturn), {
+              state: { stagedDelivery: { ...target, actorId: memberId, generation, names } },
+            });
+          }}
           onAssistant={brief.canWork ? () => {
             setView({ scope: viewScope, mode: "assistant" });
             if (!connected) setAttempt((value) => value + 1);
@@ -640,10 +631,11 @@ export function LocalDshPage() {
       <header className="local-dsh-header">
         <h1 className="deepchat-brand"><img src={deepchatAvatar} alt="" />DeepChat</h1>
         <nav aria-label="科研工作入口">
-          {target && brief && (
-            <Link to={workbenchTaskPath(target.taskId, target.kind) + (outputs.length ? "&delivery=1" : "")}>
-              {outputs.length ? `带 ${outputs.length} 份成果回任务` : "返回当前任务"}
-            </Link>
+          {taskReturn && (
+            <Link to={taskReturn}>返回当前任务</Link>
+          )}
+          {taskReturn && canStage && outputs.length > 0 && (
+            <Link to={taskDeliveryRoute(taskReturn)}>{`带 ${outputs.length} 份成果回任务`}</Link>
           )}
           {canStage && brief && (
             <Button
@@ -689,14 +681,8 @@ export function LocalDshPage() {
               {brief ? `当前任务 · ${brief.title}` : busy ? "正在读取任务" : "任务尚未接入"}
             </strong>
             <span>
-              {busy
-                ? "正在接入任务背景…"
-                : previousRun
-                ? receipt
-                  ? "正在执行 · 沿用本轮已有背景"
-                  : "正在执行 · 本轮背景未记录"
-                : receipt
-                ? `已接上 · ${contextSummary}`
+              {busy ? "正在接入任务背景…" : attachedWorkspace?.needsApproval
+                ? "等待工具确认" : attachedWorkspace ? taskExecutionLabels[attachedWorkspace.phase]
                 : "任务背景尚未接上"}
             </span>
           </div>
@@ -916,9 +902,9 @@ export function LocalDshPage() {
                   </Button>
                 </article>
               ))}
-              <Link to={workbenchTaskPath(target!.taskId, target!.kind) + "&delivery=1"}>
+              {taskReturn && canStage && <Link to={taskDeliveryRoute(taskReturn)}>
                 回任务核对并交付
-              </Link>
+              </Link>}
             </>
           )}
           <p>接入背景后，在 DSH 输入框继续提出要求。成果仍由你回到任务核对、提交。</p>

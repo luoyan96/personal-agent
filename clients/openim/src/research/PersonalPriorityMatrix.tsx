@@ -1,5 +1,5 @@
 import { useState, type FormEvent, type ReactNode } from "react";
-import { CalendarOutlined, CheckOutlined, ClockCircleOutlined, CoffeeOutlined, FileTextOutlined, FireOutlined, PlusOutlined, RedoOutlined, SettingOutlined, ThunderboltOutlined } from "@ant-design/icons";
+import { CalendarOutlined, CheckOutlined, ClockCircleOutlined, CoffeeOutlined, FileTextOutlined, FireOutlined, RedoOutlined, SettingOutlined, ThunderboltOutlined } from "@ant-design/icons";
 import { Alert, Button, Input, InputNumber, Modal, Select, Tooltip } from "antd";
 import type { PersonalPriority, WorkbenchCard } from "@research-agent-platform/contracts";
 import { workbenchNextAction } from "./task-inbox";
@@ -88,14 +88,14 @@ export function PersonalPriorityMatrix({
   const create = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!quick?.title.trim() || busy) return;
-    onCreate(quick.quadrant, quick.title.trim(), () => setQuick({ quadrant: quick.quadrant, title: "" }));
+    onCreate(quick.quadrant, quick.title.trim(), () => setQuick(undefined));
   };
 
   const cardView = (card: WorkbenchCard) => {
     const priority = entry(card);
     const done = card.status === "completed";
     const due = deadline(card);
-    const canToggle = card.personalTodo && card.taskId && card.allowedActions.some((action) => action === "complete" || action === "reopen");
+    const canToggle = card.taskId && (card.allowedActions.includes("complete") || card.personalTodo && card.allowedActions.includes("reopen"));
     return (
       <article key={card.id} className="priority-card" data-selected={matches(card)} data-dragging={dragId === card.id}
         draggable={canEdit(card) && !completed && !busy}
@@ -135,8 +135,20 @@ export function PersonalPriorityMatrix({
           const items = cards.filter((card) => entry(card)?.quadrant === quadrant.key);
           const estimated = items.reduce((total, card) => total + (entry(card)?.estimatedMinutes || 0), 0);
           const withoutEstimate = items.filter((card) => entry(card)?.estimatedMinutes == null).length;
+          const canCreate = available && writable && !completed && !busy;
+          const openQuickInput = () => setQuick((current) => current?.quadrant === quadrant.key ? current : { quadrant: quadrant.key, title: "" });
           return <section key={quadrant.key} className="priority-quadrant" data-tone={quadrant.tone}
             data-drop-target={over === quadrant.key} aria-label={quadrant.title}
+            tabIndex={canCreate ? 0 : undefined} aria-keyshortcuts={canCreate ? "Enter" : undefined}
+            onDoubleClick={(event) => {
+              if (canCreate && event.target instanceof Element && !event.target.closest(".priority-card, .priority-quick-form, header")) openQuickInput();
+            }}
+            onKeyDown={(event) => {
+              if (canCreate && event.target === event.currentTarget && event.key === "Enter") {
+                event.preventDefault();
+                openQuickInput();
+              }
+            }}
             onDragOver={(event) => {
               if (!dragId || busy || completed) return;
               event.preventDefault();
@@ -149,21 +161,18 @@ export function PersonalPriorityMatrix({
             onDrop={(event) => {
               event.preventDefault();
               const priority = dragId ? entries?.get(dragId) : undefined;
-              if (priority && !busy && priority.quadrant !== quadrant.key) onUpdate(priority, { quadrant: quadrant.key });
+              if (priority && !busy && (priority.quadrant !== quadrant.key || priority.origin !== "manual"))
+                onUpdate(priority, { quadrant: quadrant.key });
               setDragId(undefined);
               setOver(undefined);
             }}>
             <header><quadrant.Icon aria-hidden className="priority-quadrant-icon" /><h3>{quadrant.title}</h3>
               <span>{items.length} 项</span>
-              {available && writable && !completed && <button type="button" className="priority-quick" disabled={Boolean(busy)}
-                aria-label={`在${quadrant.title}新建`} aria-expanded={quick?.quadrant === quadrant.key}
-                onClick={() => setQuick((current) => current?.quadrant === quadrant.key ? undefined : { quadrant: quadrant.key, title: "" })}>
-                <PlusOutlined aria-hidden />
-              </button>}
             </header>
             <div className="priority-quadrant-items">
               {items.map(cardView)}
-              {loaded && items.length === 0 && <p className="priority-quadrant-empty">暂无任务</p>}
+              {loaded && items.length === 0 && quick?.quadrant !== quadrant.key &&
+                <p className="priority-quadrant-empty">{canCreate ? "双击空白处新建任务" : "暂无任务"}</p>}
             </div>
             {available && writable && !completed && quick?.quadrant === quadrant.key && <form className="priority-quick-form" onSubmit={create}>
               <Input autoFocus aria-label={`在${quadrant.title}新建任务`} value={quick.title} maxLength={200} placeholder="输入待办标题" readOnly={busy === "create"}

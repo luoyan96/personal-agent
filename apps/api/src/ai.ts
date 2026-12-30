@@ -112,6 +112,7 @@ export class AiService {
   validateNewRun(id:string,b:RequestFor<'run'>['body']){
     const task=this.c.task(id)
     if(task.leadId!==this.c.actor.id)fail('FORBIDDEN')
+    if(task.completionMode==='direct')fail('INVALID_STATE')
     this.c.checkVersion(task.version,b.expectedVersion);this.available(b.capability)
     if(!['ready','in_progress','changes_requested'].includes(task.status))fail('INVALID_STATE')
     if(this.db.prepare("SELECT 1 FROM execution_jobs WHERE task_id=? AND status IN ('queued','running','waiting_input')").get(id))fail('INVALID_STATE')

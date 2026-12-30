@@ -13,6 +13,7 @@ const active=(e:WorkExecution|null)=>!!e&&['claimed','running','uncertain'].incl
 /** Journals survive renderer navigation/restart. A lost heartbeat never grants another device the lock. */
 export class TeamExecution {
   private busy=false;
+  private dispatching=new Set<string>();
   private timer?:ReturnType<typeof setInterval>;
   private receipts=new Map<string,Receipt>();
   private directory:string;
@@ -45,7 +46,8 @@ export class TeamExecution {
     if(active(execution))throw Error('已有设备执行或结果待核对，请在原设备核对本轮结果后继续。');
   }
   async prompt(context:TaskContext,text:string,requestId:string,inputs:WorkInputs,
-    beforeDispatch?: (binding: TaskBinding) => Promise<void>){
+    beforeDispatch?: (binding: TaskBinding) => Promise<void>,
+    confirmation?: { fingerprint: string; verify: (binding: TaskBinding) => Promise<void> }){
     // One bridge invocation per task, including claim and its local durable receipt.
     return this.store.exclusive({...context,taskId:context.taskId+'-lease'},async()=>{
       const before=await this.store.status(context);if(!before)throw Error('请先打开工作区。');
@@ -53,22 +55,32 @@ export class TeamExecution {
       if(before.phase==='running'&&previous?.execution.requestId!==requestId)
         throw Error('本机会话已有运行，请先核对。');
       const deviceId=await localDeviceId(this.store.root);
-      const execution:WorkExecution=await this.business(this.url(context)+'/claim',{deviceId,requestId},requestId);
-      if(!active(execution))return; // A retried acknowledgement cannot execute a completed request twice.
-      let r=this.receipts.get(taskKey(context));
+      const execution:WorkExecution=await this.business(this.url(context)+'/claim',{
+        deviceId,requestId,...(confirmation?{expectedVersion:context.version}:{}),
+      },requestId).catch(async error=>{
+        if(!confirmation || typeof (error as {status?:number}).status==='number')throw error;
+        const current=await this.business(this.url(context)).catch(()=>undefined);
+        if(current?.execution?.requestId===requestId&&current.execution.deviceId===deviceId)return current.execution;
+        throw error;
+      });
+      if(!active(execution))return execution;
+      const key=taskKey(context);
+      let r=this.receipts.get(key);
       if(r&&r.execution.id!==execution.id)throw Error('上一轮本机回执尚未核对。');
-      if(!r){
-        if(before.phase==='running')throw Error('本机会话已有运行，请先核对。');
-        r={target:{kind:context.kind,taskId:context.taskId},execution,sessionId:before.binding.sessionId,
-          baseline:Math.max(0,...before.events.map(e=>e.seq)),...(beforeDispatch?{exactRequest:true}:{})};
-        await this.save(r);
-      }
-      await this.report(r,'running');
+      this.dispatching.add(key);
       try{
-        await this.store.prompt(context,text,requestId,inputs,beforeDispatch);
+        if(!r){
+          if(before.phase==='running')throw Error('本机会话已有运行，请先核对。');
+          r={target:{kind:context.kind,taskId:context.taskId},execution,sessionId:before.binding.sessionId,
+            baseline:Math.max(0,...before.events.map(e=>e.seq)),...(beforeDispatch||confirmation?{exactRequest:true}:{})};
+          await this.save(r);
+        }
+        await this.store.prompt(context,text,requestId,inputs,beforeDispatch,confirmation);
         const b=await this.store.load(context);
         if(b&&b.sessionId!==r.sessionId){r.sessionId=b.sessionId;r.baseline=0;await this.save(r);}
-      }catch(error){await this.report(r,'uncertain').catch(()=>{});throw error;}
+        return await this.report(r,'running') as WorkExecution;
+      }catch(error){if(r)await this.report(r,'uncertain').catch(()=>{});throw error;}
+      finally{this.dispatching.delete(key);}
     });
   }
   async tick(){
@@ -77,13 +89,13 @@ export class TeamExecution {
       try{await this.valid();}catch{this.dispose();return;}
       await this.business('/api/v1/work/devices/heartbeat',{deviceId:await localDeviceId(this.store.root)}).catch(()=>{});
       for(const r of this.receipts.values()){
+        if(this.dispatching.has(taskKey(r.target)))continue;
         try{
-          const state=await this.store.status(r.target);
+          const state=await this.store.status(r.target,r.exactRequest?{requestId:r.execution.requestId,baseline:r.baseline}:undefined);
           if(!state||state.binding.sessionId!==r.sessionId){await this.report(r,'uncertain');continue;}
           const events=state.events.filter(e=>e.seq>r.baseline);
-          const input=r.exactRequest?events.find(e=>e.type==='user/message'&&e.data.source?.rpcId===r.execution.requestId):undefined;
           const end=r.exactRequest
-            ? input&&events.find(e=>e.type==='turn/end'&&e.seq>input.seq)
+            ? state.requestEvidence?.end
             : [...events].reverse().find(e=>e.type==='turn/end');
           // queue acceptance, idle session, or an old turn/end alone is never proof of completion.
           if(end&&state.phase!=='running'){
@@ -95,6 +107,9 @@ export class TeamExecution {
           const attempts=state.events.filter(e=>e.seq>r.baseline&&e.type==='assistant/attempt').length;
           if(Date.now()>=Date.parse(r.execution.deadlineAt)||attempts>=12){
             await this.store.cancel(r.target);await this.report(r,'uncertain');continue;
+          }
+          if(r.exactRequest&&!state.requestEvidence?.received&&state.binding.lastRequestId!==r.execution.requestId){
+            await this.report(r,'uncertain');continue;
           }
           await this.report(r,'running');
         }catch{

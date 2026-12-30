@@ -44,7 +44,6 @@ const isMarkdown = /\.(md|markdown)$/i;
 const isNativeDocument =
   /\.(md|markdown|txt|csv|tsv|json|docx|xlsx|pptx|pdf|png|jpe?g|webp|gif)$/i;
 const isStaged = /^delivery-[a-f0-9]{64}[\\/]/i;
-const summaryLimit = 8000;
 
 function DocumentIcon({ name }: { name: string }) {
   if (/\.(xlsx?|csv|tsv)$/i.test(name))
@@ -116,32 +115,32 @@ export function TaskRevisionWorkbench({
   title,
   revision,
   workspace,
-  version,
   status,
+  canWork,
   canSubmit,
   filesSupported,
   verified,
   refresh,
   onTasks,
   onTaskDetail,
+  onDelivery,
   onAssistant,
-  onResult,
 }: {
   bridge: LocalDshBridge;
   target: TaskTarget;
   title: string;
   revision?: WorkbenchRevision;
   workspace: DshTaskState;
-  version: number;
   status: string;
+  canWork: boolean;
   canSubmit: boolean;
   filesSupported: boolean;
   verified: () => Promise<boolean>;
   refresh: () => Promise<void>;
   onTasks: () => void;
   onTaskDetail: () => void;
+  onDelivery: (name?: string) => Promise<void>;
   onAssistant?: () => void;
-  onResult: () => Promise<void>;
 }) {
   const files = workspace.files;
   const outputs = workbenchOutputs(workspace);
@@ -187,7 +186,6 @@ export function TaskRevisionWorkbench({
   const [message, setMessage] = useState("");
   const [fileError, setFileError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [receipt, setReceipt] = useState<number>();
   const editor = useRef<HTMLTextAreaElement>(null);
   const flight = useRef(false);
   const alive = useRef(false);
@@ -195,24 +193,21 @@ export function TaskRevisionWorkbench({
   readScope.current = verified;
   const document = loaded?.name === active ? loaded : undefined;
   const dirty = Boolean(document && draft !== document.text);
-  const blocker = useBlocker(dirty);
+  const leavingForDelivery = useRef(false);
+  const blocker = useBlocker(() => dirty && !leavingForDelivery.current);
   const pending =
     workspace.binding.delivery?.status === "pending"
       ? workspace.binding.delivery
       : undefined;
-  const sent =
-    ["in_review", "awaiting_review"].includes(status) ||
-    (receipt !== undefined && version <= receipt);
-  const canEdit = canSubmit && workspace.phase !== "running" && !pending && !sent;
+  const sent = ["in_review", "awaiting_review"].includes(status);
+  const canEdit = canWork && workspace.phase !== "running" && !pending && !sent;
   const selectedOutput = outputs.find((file) => file.name === active);
   const canSend =
-    canEdit &&
+    canEdit && canSubmit &&
     filesSupported &&
     !loading &&
     !isStaged.test(active) &&
     Boolean(selectedOutput && (selectedOutput.size > 0 || (dirty && draft)));
-  const body = document?.editable ? draft.trim() : "";
-  const fullBody = body.length <= summaryLimit;
   const fileTitle =
     document &&
     (!isMarkdown.test(active) || !hasMarkdownTitle(editing ? document.text : draft)) ? (
@@ -337,30 +332,13 @@ export function TaskRevisionWorkbench({
   const submit = (retry = false) =>
     void run(async () => {
       if (retry ? !pending : !canSend) return;
-      const saved = await save();
-      const summary = retry
-        ? pending!.summary
-        : body.slice(0, summaryLimit).replace(/[\uD800-\uDBFF]$/, "") ||
-          `提交 1 个文件：${deliveryFilename(active)}`;
+      await save();
+      leavingForDelivery.current = true;
       try {
-        await bridge.taskSubmit(
-          target,
-          summary,
-          retry ? pending!.names : [active],
-          retry ? undefined : saved?.digest,
-        );
-        if (alive.current) {
-          setReceipt(version);
-          setEditing(false);
-        }
-      } finally {
-        if (alive.current) {
-          try {
-            await onResult();
-          } catch {
-            /* A separate read can be retried. */
-          }
-        }
+        await onDelivery(retry ? undefined : active);
+      } catch (error) {
+        leavingForDelivery.current = false;
+        throw error;
       }
     });
 
@@ -522,29 +500,13 @@ export function TaskRevisionWorkbench({
             </Button>
           ) : pending ? (
             <Button loading={busy} onClick={() => submit(true)}>
-              核对并重试
+              回任务核对回执
             </Button>
-          ) : (
-            <Popconfirm
-              title={revision ? "提交修订稿供验收？" : "提交当前文件供验收？"}
-              description={
-                active && (
-                  <>
-                    <div>{label(active)}</div>
-                    {!fullBody && <div>验收页将显示前 8000 字，全文可从附件查看。</div>}
-                  </>
-                )
-              }
-              okText="确认提交"
-              cancelText="取消"
-              disabled={!canSend || busy}
-              onConfirm={() => submit()}
-            >
-              <Button type="primary" disabled={!canSend || busy} loading={busy}>
-                {revision ? "提交修订稿" : "提交成果"}
-              </Button>
-            </Popconfirm>
-          )}
+          ) : canSubmit ? (
+            <Button type="primary" disabled={!canSend || busy} loading={busy} onClick={() => submit()}>
+              {revision ? "核对修订稿交付" : "核对成果交付"}
+            </Button>
+          ) : null}
         </header>
         {(message || sent || pending) && (
           <Alert

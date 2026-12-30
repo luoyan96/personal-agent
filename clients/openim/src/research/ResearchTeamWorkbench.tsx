@@ -6,6 +6,7 @@ import { researchApi, ResearchApiError } from "./api";
 import { useResearchStore } from "./store";
 import { useResearchRead } from "./useResearchRead";
 import {
+  collectTeamMembers,
   isFullTask,
   teamDeadline,
   teamTaskStatus,
@@ -22,6 +23,7 @@ import { transientReadFailure } from "./read-errors";
 import { TaskWeekSchedule, taskDate, taskDeadline, taskSchedule } from "./TaskWeekSchedule";
 import { TeamTaskTree } from "./TeamTaskTree";
 import { collectTeamTaskTree, teamParentOptions } from "./team-task-tree";
+import { projectDependencies, projectTaskMember } from "./team-project";
 
 type Filter = "all" | "review" | "deadline";
 
@@ -55,6 +57,7 @@ export function ResearchTeamWorkbench({
   const [stage, setStage] = useState("all");
   const [search, setSearch] = useState("");
   const [direction, setDirection] = useState<string>();
+  const [projectMember, setProjectMember] = useState<string>();
   const [page, setPage] = useState(1);
   const [membersOpen, setMembersOpen] = useState(false);
   const [closed, setClosed] = useState<Set<string>>(() => new Set());
@@ -66,7 +69,7 @@ export function ResearchTeamWorkbench({
           (query, signal) =>
             researchApi("researchWorkspace", {
               params: { id: actor!.member.labId },
-              query: { scope, ...query },
+              query: { scope: treeMode ? "lab" : scope, ...query },
               signal,
             }),
           signal,
@@ -97,12 +100,9 @@ export function ResearchTeamWorkbench({
     { timeoutMs: 10000, keepDataOnError: transientReadFailure },
   );
   const members = useResearchRead(
-    (signal) =>
-      researchApi("members", {
-        params: { id: actor!.member.labId },
-        query: { limit: 100 },
-        signal,
-      }),
+    async (signal) => ({ data: await collectTeamMembers(cursor => researchApi("members", {
+      params: { id: actor!.member.labId }, query: { limit: 100, cursor }, signal,
+    })) }),
     `team-progress-members:${actor?.member.labId}`,
     laboratory,
     { timeoutMs: 10000 },
@@ -116,6 +116,7 @@ export function ResearchTeamWorkbench({
     setStage("all");
     setSearch("");
     setDirection(undefined);
+    setProjectMember(undefined);
     setPage(1);
     setMembersOpen(false);
     setClosed(new Set());
@@ -131,6 +132,9 @@ export function ResearchTeamWorkbench({
   const name = (id: string | null) =>
     id ? people.get(id) || "成员姓名待读取" : "未指定成员";
   const rows = read.data?.data || [];
+  const projectNodes = read.data?.tree?.nodes.filter(node => node.kind === "project") || [];
+  const projectIds = new Set(projectNodes.map(node => node.id));
+  const projectOptions = teamParentOptions(read.data?.tree?.nodes || []).filter(node => projectIds.has(node.value));
   const directions = useMemo(() => teamDirections(rows), [read.data]);
   const assignments = useMemo(() => {
     const counts = new Map<
@@ -167,6 +171,7 @@ export function ResearchTeamWorkbench({
     if (!treeMode && direction && direction !== group.id) return [];
     if (stage !== "all" && stage !== group.stage) return [];
     const matches = group.rows.filter((row) => {
+      if (treeMode && projectMember && !projectTaskMember(row, projectMember, actor!.member.id)) return false;
       const status = teamTaskStatus(row.task),
         deadline = teamDeadline(row.task);
       return (
@@ -190,7 +195,8 @@ export function ResearchTeamWorkbench({
   const pageCount = Math.max(1, Math.ceil(visible.length / 8)),
     currentPage = Math.min(page, pageCount);
   const selectedRow = rows.find((row) => row.task.id === selectedTask);
-  const fullTaskOpen = Boolean(selectedTask && (detailOpen || layout === "list"));
+  const taskRelations = selectedTask ? projectDependencies(rows, new Set([selectedTask])).byTask.get(selectedTask) : undefined;
+  const fullTaskOpen = Boolean(selectedTask && (detailOpen || (layout === "list" && !treeMode)));
   const selectedNode = read.data?.tree?.nodes.find(node => node.taskId === selectedTask);
   const ancestors: string[] = [];
   const seenParents = new Set<string>();
@@ -218,6 +224,8 @@ export function ResearchTeamWorkbench({
       kind="research"
       reviewContext={ancestors.join(" / ") || selectedRow?.planGoal || "团队任务"}
       memberNames={people}
+      taskRelations={taskRelations}
+      onOpenRelatedTask={(id) => onSelectTask(id, detailOpen)}
       onChanged={async () => {
         read.invalidate();
         await read.refresh();
@@ -250,9 +258,9 @@ export function ResearchTeamWorkbench({
   const today = taskDate(new Date());
   const toolbar = (quickCreate?: ReactNode, previewing = false) => (
     <div className="blue-team-tools">
-      {quickCreate && <h2>组会全景</h2>}
+      {quickCreate && <h2>课题组项目</h2>}
       <Button type="text" icon={<FilterOutlined />} disabled={previewing} aria-expanded={!previewing && filtersOpen}
-        onClick={() => setFiltersOpen(!filtersOpen)}>筛选{scope === "mine" || stage !== "all" || direction || filter !== "all" || query ? "（已启用）" : ""}</Button>
+        onClick={() => setFiltersOpen(!filtersOpen)}>筛选{scope === "mine" || stage !== "all" || filter !== "all" || query || projectMember ? "（已启用）" : ""}</Button>
       <Button type="text" icon={<ReloadOutlined />} loading={read.loading} onClick={() => void read.refresh()}>刷新</Button>
       {read.data && <Button type="text" icon={<TeamOutlined />} onClick={() => setMembersOpen(true)}>成员分工</Button>}
       {quickCreate}
@@ -261,15 +269,18 @@ export function ResearchTeamWorkbench({
   );
   const filters = filtersOpen && (
     <div className="blue-team-filters">
-      <Segmented aria-label="科研任务范围" value={scope}
+      {!treeMode && <Segmented aria-label="科研任务范围" value={scope}
         options={[{ label: "课题组可见", value: "lab" }, { label: "我参与的", value: "mine" }]}
         onChange={(value) => {
           setScope(value as typeof scope);
           setDirection(undefined);
           setPage(1);
           onSelectTask();
-        }} />
-      <Input aria-label="查找课题组任务" placeholder="搜索目标、任务或成果" value={search} allowClear
+        }} />}
+      {treeMode && <Select aria-label="按参与成员筛选" placeholder="全部成员" value={projectMember} allowClear
+        showSearch optionFilterProp="label" options={Array.from(people, ([value, label]) => ({ value, label }))}
+        onChange={(value) => { setProjectMember(value); onSelectTask(); }} />}
+      <Input aria-label="查找课题组任务" placeholder={treeMode ? "搜索任务或分组名称" : "搜索目标、任务或成果"} value={search} allowClear
         onChange={(event) => { setSearch(event.target.value); setPage(1); }} />
       <Select aria-label="计划阶段" value={stage}
         options={[
@@ -279,23 +290,35 @@ export function ResearchTeamWorkbench({
           { value: "closed", label: "已结束" },
         ]}
         onChange={(value) => { setStage(value); setPage(1); }} />
-      <Select aria-label={treeMode ? "按节点筛选" : "按计划筛选"}
-        placeholder={treeMode ? "全部节点" : "全部计划"} value={direction} allowClear
+      {!treeMode && <Select aria-label="按计划筛选"
+        placeholder="全部计划" value={direction} allowClear
         onChange={(value) => { setDirection(value); setPage(1); }}
-        options={treeMode
-          ? teamParentOptions(read.data?.tree?.nodes || []).slice(1)
-          : directions.map((group) => ({ value: group.id, label: group.title }))} />
+        options={directions.map((group) => ({ value: group.id, label: group.title }))} />}
       <Segmented aria-label="进度筛选" value={filter}
         options={[{ label: "全部", value: "all" }, { label: "待验收", value: "review" }, { label: "临近截止", value: "deadline" }]}
         onChange={(value) => { setFilter(value as Filter); setPage(1); }} />
+    </div>
+  );
+  const projectSwitcher = (previewing?: boolean) => projectOptions.length > 1 && (
+    <div className="blue-team-filters">
+      <Select aria-label="搜索并切换项目" showSearch optionFilterProp="label" allowClear
+        placeholder="全部项目 · 搜索切换" value={direction} options={projectOptions} disabled={previewing}
+        onChange={(value) => {
+          setDirection(value);
+          setProjectMember(undefined);
+          setSearch("");
+          setStage("all");
+          setFilter("all");
+          onSelectTask();
+        }} />
     </div>
   );
   const groups = visible.slice((currentPage - 1) * 8, currentPage * 8);
   return (
     <>
       {fullTaskOpen && selectedTask && <div className="team-task-full-page">
-        <Button type="text" icon={<ArrowLeftOutlined />} onClick={() => onSelectTask(layout === "week" ? selectedTask : undefined)}>
-          {layout === "week" ? "返回周安排" : treeMode ? "返回任务树" : "返回任务列表"}
+        <Button type="text" icon={<ArrowLeftOutlined />} onClick={() => onSelectTask(layout === "week" || treeMode ? selectedTask : undefined)}>
+          {layout === "week" ? "返回周安排" : treeMode ? "返回项目详情" : "返回任务列表"}
         </Button>
         {detail}
       </div>}
@@ -322,7 +345,7 @@ export function ResearchTeamWorkbench({
           </> : <div className="workspace-empty"><h2>选择一项团队任务</h2></div>)}
         </TaskWorkspace>
       ) : treeMode ? (
-        <section className="blue-team-list blue-team-tree" aria-label="课题组任务树">
+        <section className="blue-team-list blue-team-tree" aria-label="课题组项目">
           <TeamTaskTree
             key={`${generation}:${actor.member.labId}`}
             labId={actor.member.labId}
@@ -336,8 +359,8 @@ export function ResearchTeamWorkbench({
             search={query}
             parentId={direction}
             draftMatches={(node) => filter === "all" && (stage === "all" || stage === "planned") &&
-              (scope === "lab" || node.createdBy === actor.member.id || node.draft?.memberId === actor.member.id)}
-            filterTasks={scope !== "lab" || stage !== "all" || filter !== "all"}
+              (!projectMember || node.draft?.memberId === projectMember)}
+            filterTasks={Boolean(projectMember) || stage !== "all" || filter !== "all"}
             selectedTask={selectedTask}
             rootCreationRequested={rootCreationRequested}
             onRootCreationHandled={onRootCreationHandled}
@@ -348,9 +371,10 @@ export function ResearchTeamWorkbench({
               setStage("all");
               setFilter("all");
               setSearch("");
+              setProjectMember(undefined);
               setDirection(undefined);
             }}
-            renderToolbar={(quickCreate, previewing) => <>{toolbar(quickCreate, previewing)}{!previewing && filters}{notices}</>}
+            renderToolbar={(quickCreate, previewing) => <>{toolbar(quickCreate, previewing)}{projectSwitcher(previewing)}{!previewing && filters}{notices}</>}
             rowsTruncated={Boolean(read.data?.truncated)}
           />
         </section>
@@ -421,6 +445,12 @@ export function ResearchTeamWorkbench({
         </section>
       )}
       </div>
+      {treeMode && selectedTask && !fullTaskOpen && <Drawer title="任务详情" open placement="right"
+        width="min(720px, 100vw)" onClose={() => onSelectTask()}
+        styles={{ body: { padding: 0, display: "flex", flexDirection: "column" } }}
+        extra={<Button type="text" icon={<ExpandOutlined />} onClick={() => onSelectTask(selectedTask, true)}>展开工作页</Button>}>
+        {detail}
+      </Drawer>}
       <Drawer title="成员分工" open={membersOpen} width={420} onClose={() => setMembersOpen(false)}>
         {read.data?.truncated && <Alert type="warning" message="当前仅统计已读取的任务。" />}
         {members.error && <Alert type="warning" message="成员姓名暂不可用，可刷新后查看。" />}

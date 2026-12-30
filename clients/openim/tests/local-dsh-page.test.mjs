@@ -113,6 +113,7 @@ function host({
   readOnly = false,
   automaticEdit = false,
   existingSession = true,
+  taskReturn,
 } = {}) {
   let index = 0,
     tree;
@@ -215,6 +216,7 @@ function host({
     "react-router-dom": {
       Link: "Link",
       useNavigate: () => navigate,
+      useLocation: () => ({ state: { taskReturn } }),
       useSearchParams: () => [values],
     },
     "./TaskRevisionWorkbench": { TaskRevisionWorkbench: "TaskRevisionWorkbench" },
@@ -253,6 +255,7 @@ function host({
     "./team-material-selection": selection,
     "./local-dsh-context": helper,
     "./task-status-read": loadHelper("task-status-read.ts"),
+    "./task-workbench-route": loadHelper("task-workbench-route.ts"),
     "@ant-design/icons": { ExportOutlined: "ExportIcon" },
     "./native-workbench-handoff": {
       readWorkbenchServiceOrigin: async () => service.origin,
@@ -399,7 +402,7 @@ test("arrival restores exact task, imports pinned materials and attaches context
     page.calls.some((call) => call[0] === "prompt"),
     false,
   );
-  assert.match(text(page.tree), /已接上 · 任务背景 · 适用规范/);
+  assert.match(text(page.tree), /工作区已就绪/);
   assert.match(text(page.tree), /当前任务 · Synthetic task/);
   assert.equal(
     find(page.tree, node => node.props?.["aria-label"] === "打开工作文件夹 task")[0].props.title,
@@ -583,7 +586,7 @@ test("running reentry retains the exact session with its previous receipt and at
   });
   page.render();
   await page.settle();
-  assert.match(text(page.tree), /正在执行 · 沿用本轮已有背景/);
+  assert.match(text(page.tree), /本轮正在执行/);
   assert.match(text(page.tree), /本轮开始前接入/);
   assert.doesNotMatch(text(page.tree), /已接上/);
   assert.equal(
@@ -599,7 +602,7 @@ test("running reentry retains the exact session with its previous receipt and at
     page.calls.find((call) => call[0] === "import")[2].revision,
     "pinned_revision",
   );
-  assert.match(text(page.tree), /已接上/);
+  assert.match(text(page.tree), /本轮执行已结束，成果待核对/);
 });
 
 const draftActor = {

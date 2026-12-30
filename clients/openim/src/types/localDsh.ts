@@ -1,4 +1,4 @@
-import type { TaskDocument, TaskTarget } from "../../../../integrations/deepseek-harness/desktop/task-workspace";
+import type { TaskDocument, TaskExecutionPreview, TaskTarget } from "../../../../integrations/deepseek-harness/desktop/task-workspace";
 import type { WorkbenchPanelSnapshot } from "../../../../integrations/deepseek-harness/desktop/workbench-panel";
 
 export type LocalDshSnapshot = {
@@ -53,6 +53,7 @@ export type LocalDshBridge = {
     | import("../../../../integrations/deepseek-harness/desktop/task-workspace").DshTaskState
     | undefined
   >;
+  taskHomeApprovals?: (targets: (TaskTarget & {requestId: string})[]) => Promise<TaskTarget[]>;
   taskAbandonPending: (target: import('../../../../integrations/deepseek-harness/desktop/task-workspace').TaskTarget)=>Promise<void>;
   taskKnowledge: (target: import('../../../../integrations/deepseek-harness/desktop/task-workspace').TaskTarget) => Promise<{policy: import('@research-agent-platform/contracts').WorkContext; skills:{name:string;description:string;version:string}[]}>;
   taskPreferences: (target: import('../../../../integrations/deepseek-harness/desktop/task-workspace').TaskTarget, value:{personalMemory:boolean;skills:string[]})=>Promise<void>;
@@ -63,6 +64,13 @@ export type LocalDshBridge = {
     text: string,
     requestId: string,
   ) => Promise<void>;
+  taskExecutionPreview?: (target: TaskTarget) => Promise<TaskExecutionPreview>;
+  taskExecute?: (
+    target: TaskTarget,
+    text: string,
+    requestId: string,
+    approval: Pick<TaskExecutionPreview, "version" | "fingerprint">,
+  ) => Promise<import("@research-agent-platform/contracts").WorkExecution>;
   taskNote: (
     target: import("../../../../integrations/deepseek-harness/desktop/task-workspace").TaskTarget,
     note: string,
@@ -74,6 +82,7 @@ export type LocalDshBridge = {
     target: import("../../../../integrations/deepseek-harness/desktop/task-workspace").TaskTarget,
   ) => Promise<void>;
   taskStageDelivery: (target: import("../../../../integrations/deepseek-harness/desktop/task-workspace").TaskTarget, paths?: string[]) => Promise<string[]>;
+  taskStageOutput?: (target: TaskTarget, name: string) => Promise<string[]>;
   taskDownloadDelivery: (target: import("../../../../integrations/deepseek-harness/desktop/task-workspace").TaskTarget, locator: string) => Promise<boolean>;
   taskSubmit: (
     target: import("../../../../integrations/deepseek-harness/desktop/task-workspace").TaskTarget,

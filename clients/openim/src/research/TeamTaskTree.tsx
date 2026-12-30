@@ -1,5 +1,6 @@
 import "./team-task-tree.scss";
 import "./team-task-canvas.scss";
+import "./team-project.scss";
 import {
   CalendarOutlined,
   DownOutlined,
@@ -15,6 +16,7 @@ import {
 } from "@ant-design/icons";
 import { Alert, Button, Dropdown, Input } from "antd";
 import {
+  Fragment,
   useEffect,
   useId,
   useLayoutEffect,
@@ -30,7 +32,7 @@ import type {
 import OIMAvatar from "@/components/OIMAvatar";
 import { useContactStore, useConversationStore, useUserStore } from "@/store";
 import { researchApi } from "./api";
-import { isFullTask, teamTaskStatus } from "./research-team";
+import { isFullTask } from "./research-team";
 import { useResearchStore } from "./store";
 import { taskDate, taskDeadline } from "./TaskWeekSchedule";
 import {
@@ -41,7 +43,9 @@ import {
   teamNodeLabel,
   teamTaskForest,
   teamTaskSearchText,
+  type TeamTaskBranch,
 } from "./team-task-tree";
+import { layoutProjectDependencies, projectDeliverable, projectDependencies, projectDependencyLabel, projectGraphCard, projectTaskStatus, type ProjectDependency } from "./team-project";
 import {
   TeamNodeCreate,
   TeamTaskNodeEditor,
@@ -63,6 +67,12 @@ const nodeKinds = Object.entries(teamNodeLabel).map(([key, label]) => ({
   key,
   label: `新建${label}`,
 }));
+
+function projectStatusLabel(status: ReturnType<typeof projectTaskStatus>, task?: ResearchWorkspaceRow["task"]) {
+  if (status === "draft") return "草稿";
+  if (status === "unavailable") return "状态暂不可见";
+  return teamTaskLabel(status, Boolean(task?.allowedActions.includes("claim")));
+}
 
 function useTeamAvatars(actorId: string) {
   const contacts = useResearchStore((state) => state.contacts);
@@ -93,21 +103,20 @@ function taskMetadata({
   draft,
   people,
   avatars,
+  actorId,
 }: {
   row?: ResearchWorkspaceRow;
   draft?: TeamTaskNodeModel["draft"];
   people: Map<string, string>;
   avatars: Map<string, string>;
+  actorId: string;
 }) {
   const task = row?.task;
-  const status = task ? teamTaskStatus(task) : draft ? "draft" : "unavailable";
-  const statusLabel = task
-    ? teamTaskLabel(teamTaskStatus(task), task.allowedActions.includes("claim"))
-    : draft ? "草稿" : "状态待读取";
-  const memberId =
-    row?.acceptedAssignment?.memberId ||
-    row?.pendingInvitation?.memberId ||
-    (task && isFullTask(task) ? task.leadId : draft?.memberId);
+  const full = task && isFullTask(task) ? task : undefined;
+  const status = projectTaskStatus(row, draft);
+  const statusLabel = projectStatusLabel(status, task);
+  const invitationMember = task && !isFullTask(task) ? task.pendingInvitation ? actorId : undefined : row?.pendingInvitation?.memberId;
+  const memberId = full ? row?.acceptedAssignment?.memberId || full.leadId || invitationMember : invitationMember ?? draft?.memberId;
   const ownerName = memberId ? people.get(memberId) : undefined;
   const due = draft?.deadline;
   const date = task
@@ -122,33 +131,48 @@ function taskMetadata({
     ? "承诺"
     : "截止";
   const ownerLabel = memberId
-    ? ownerName || "成员姓名待读取"
-    : (task && !isFullTask(task)) || status === "unavailable"
+    ? `${!full?.leadId && !row?.acceptedAssignment ? "拟分工 · " : ""}${ownerName || "成员姓名待读取"}`
+    : (task && !full) || status === "unavailable"
       ? "负责人暂不可见"
       : "未分配";
+  const waitingMember = status === "awaiting_acceptance" ? invitationMember
+    : status === "in_review" ? full?.reviewerId
+      : status === "blocked" ? full?.blocker?.requestedMemberId
+        : status === "changes_requested" ? memberId : null;
+  const waitingAction = status === "awaiting_acceptance" && (invitationMember || !task?.allowedActions.includes("claim")) ? "确认分工"
+    : status === "in_review" ? "验收"
+      : status === "blocked" ? "处理阻碍"
+        : status === "changes_requested" ? "修订" : null;
+  const waiting = waitingAction ? `等待${waitingMember === actorId ? "你" : waitingMember ? people.get(waitingMember) || "相关成员" : ""}${waitingAction}`
+    : invitationMember ? `等待${invitationMember === actorId ? "你" : people.get(invitationMember) || "相关成员"}确认承接` : undefined;
+  const owner = (
+    <span className="team-canvas-owner" title={ownerLabel}>
+      <span aria-hidden="true">
+        <OIMAvatar
+          shape="circle"
+          size={26}
+          src={memberId ? avatars.get(memberId) : undefined}
+          text={ownerName ? Array.from(ownerName).slice(-2).join("") : undefined}
+          icon={ownerName ? undefined : <UserOutlined />}
+        />
+      </span>
+      <span>{ownerLabel}</span>
+    </span>
+  );
+  const deadline = date ? <time dateTime={date}>{date} {deadlineLabel}</time> : undefined;
   return {
     status: <span className="team-canvas-status" data-status={status}>{statusLabel}</span>,
+    owner,
+    collaborators: full?.participantIds?.filter(id => id !== memberId).map(id => people.get(id) || "成员姓名待读取"),
+    deliverable: projectDeliverable(row) || draft?.deliverable,
+    deadline,
+    waiting,
     byline: (
       <span className="team-canvas-byline">
-        <span className="team-canvas-owner" title={ownerLabel}>
-          <span aria-hidden="true">
-            <OIMAvatar
-              shape="circle"
-              size={26}
-              src={memberId ? avatars.get(memberId) : undefined}
-              text={ownerName ? Array.from(ownerName).slice(-2).join("") : undefined}
-              icon={ownerName ? undefined : <UserOutlined />}
-            />
-          </span>
-          <span>{ownerLabel}</span>
-        </span>
+        {owner}
         <span className="team-canvas-due">
           <CalendarOutlined aria-hidden />
-          {date ? (
-            <time dateTime={date}>
-              {date} {deadlineLabel}
-            </time>
-          ) : status === "unavailable" ? "截止日期待读取" : "无截止日期"}
+          {deadline || (status === "unavailable" ? "截止日期暂不可见" : "无截止日期")}
         </span>
       </span>
     ),
@@ -161,6 +185,7 @@ type UnclassifiedTask = {
   node?: TeamTaskNodeModel;
   row?: ResearchWorkspaceRow;
 };
+type ProjectView = "allocation" | "dependencies" | "tree";
 
 type TeamTaskTreeProps = {
   labId: string;
@@ -176,7 +201,7 @@ type TeamTaskTreeProps = {
   selectedTask?: string;
   rootCreationRequested?: TeamTaskNodeModel["kind"];
   onRootCreationHandled: () => void;
-  onOpenTask: (id: string, detail: true) => void;
+  onOpenTask: (id: string) => void;
   onRefresh: () => void;
   onClearFilters: () => void;
   renderToolbar: (quickCreate: ReactNode, previewing?: boolean) => ReactNode;
@@ -224,6 +249,11 @@ export function TeamTaskTree({
   const [newUnclassifiedId, setNewUnclassifiedId] = useState<string>();
   const unclassifiedId = useId();
   const [collapse, setCollapse] = useState<{ filterKey: string; ids: Set<string> }>();
+  const [selection, setSelection] = useState<{ parentId?: string; view: ProjectView }>();
+  const view = selection?.parentId === parentId ? selection?.view ?? "allocation" : "allocation";
+  const setView = (view: ProjectView) => setSelection({ parentId, view });
+  const [lastOpenedTask, setLastOpenedTask] = useState<{ parentId?: string; id: string }>();
+  const highlightedTask = selectedTask ?? (lastOpenedTask?.parentId === parentId ? lastOpenedTask?.id : undefined);
   const filterKey = JSON.stringify([search, parentId, filterTasks]);
   const closed = collapse?.filterKey === filterKey ? collapse.ids : noClosedNodes;
   const [quickTitle, setQuickTitle] = useState("");
@@ -270,6 +300,34 @@ export function TeamTaskTree({
   const newTaskIndex = unclassified.findIndex(({ id }) => id === newUnclassifiedId);
   if (newTaskIndex > 0) unclassified.unshift(...unclassified.splice(newTaskIndex, 1));
 
+  const taskDetails = (row?: ResearchWorkspaceRow, draft?: TeamTaskNodeModel["draft"]) =>
+    taskMetadata({ row, draft, people, avatars, actorId });
+  const visibleIds = new Set<string>();
+  const statusCounts = new Map<string, number>();
+  let completed = 0, total = 0;
+  const countTask = (row?: ResearchWorkspaceRow, node?: TeamTaskNodeModel) => {
+    const taskId = row?.task.id ?? node?.taskId;
+    if (taskId && visibleIds.has(taskId)) return;
+    if (taskId) visibleIds.add(taskId);
+    const status = projectTaskStatus(row, node?.draft);
+    const label = projectStatusLabel(status, row?.task);
+    statusCounts.set(label, (statusCounts.get(label) ?? 0) + 1);
+    if (status === "completed") completed++;
+    if (status !== "draft" && status !== "unavailable" && status !== "cancelled") total++;
+  };
+  const countBranches = (branches: TeamTaskBranch[]) => {
+    for (const { node, children } of branches) {
+      if (node.kind === "task") countTask(node.taskId ? byTaskId.get(node.taskId) : undefined, node);
+      countBranches(children);
+    }
+  };
+  if (!overlay) {
+    countBranches(hierarchy);
+    for (const { row, node } of unclassified) countTask(row, node);
+  }
+  const dependencies = projectDependencies(rows, visibleIds);
+  const currentView = overlay ? "tree" : view === "dependencies" && !dependencies.edges.length ? "allocation" : view;
+
   const editing = editingId ? byId.get(editingId) : undefined;
   const placing = placingId ? byTaskId.get(placingId) : undefined;
   const onChanged = (node: TeamTaskNodeModel) => {
@@ -289,8 +347,12 @@ export function TeamTaskTree({
     }
     onChanged(node);
   };
+  const openTask = (id: string) => {
+    setLastOpenedTask({ parentId, id });
+    onOpenTask(id);
+  };
   const openNode = (node: TeamTaskNodeModel) => {
-    if (node.taskId) onOpenTask(node.taskId, true);
+    if (node.taskId) openTask(node.taskId);
     else setEditingId(node.id);
   };
   const toggleNode = (id: string) => {
@@ -352,7 +414,7 @@ export function TeamTaskTree({
       onClick={() => { setAssistResult(undefined); setAssistOpen(true); }}>让助理整理</Button>
   </>);
   const renderUnclassified = ({ id, title, node, row }: UnclassifiedTask) => {
-    const meta = taskMetadata({ row, draft: node?.draft, people, avatars });
+    const meta = taskDetails(row, node?.draft);
     const marker = overlay?.markers.get(id);
     if (overlay) return <div className="team-canvas-task-row" key={id} data-preview={marker}>
       <div className="team-canvas-task-row-main">
@@ -364,14 +426,14 @@ export function TeamTaskTree({
     const canPlace = !node && row && isFullTask(row.task) && row.task.initiatorId === actorId;
     const canMove = node?.taskId && node.canEdit;
     return (
-      <div className="team-canvas-task-row" key={id} aria-current={Boolean(row && row.task.id === selectedTask) || undefined}>
+      <div className="team-canvas-task-row" key={id} aria-current={Boolean(row && row.task.id === highlightedTask) || undefined}>
         <button
           type="button"
           className="team-canvas-task-row-main"
           title={node && !node.taskId ? "打开任务草稿" : "打开任务工作页"}
           onClick={() => {
             if (node) openNode(node);
-            else if (row) onOpenTask(row.task.id, true);
+            else if (row) openTask(row.task.id);
           }}
         >
           <span className="team-canvas-row-title" title={title}>
@@ -393,6 +455,66 @@ export function TeamTaskTree({
       </div>
     );
   };
+  const renderAllocation = (branches: TeamTaskBranch[], depth = 0): ReactNode => branches.map(({ node, children }) => {
+    const task = node.kind === "task";
+    const Icon = kindIcons[node.kind];
+    const open = !closed.has(node.id);
+    const meta = task ? taskDetails(node.taskId ? byTaskId.get(node.taskId) : undefined, node.draft) : undefined;
+    const links = node.taskId ? dependencies.byTask.get(node.taskId) : undefined;
+    return (
+      <Fragment key={node.id}>
+        <tr data-kind={node.kind} aria-current={Boolean(node.taskId && node.taskId === highlightedTask) || undefined}>
+          <th scope="row">
+            <div className="team-project-task" style={{ paddingInlineStart: 12 + Math.min(depth, 12) * 18 }}>
+              {children.length > 0 && (
+                <button type="button" className="team-canvas-icon" aria-expanded={open}
+                  aria-label={`${open ? "收起" : "展开"} ${node.title}`} onClick={() => toggleNode(node.id)}>
+                  {open ? <DownOutlined aria-hidden /> : <RightOutlined aria-hidden />}
+                </button>
+              )}
+              <Icon aria-hidden />
+              <button type="button" className="team-project-title" onClick={() => openNode(node)}>{node.title}</button>
+              {!task && <span className="team-project-kind">{teamNodeLabel[node.kind]}</span>}
+            </div>
+          </th>
+          <td>{meta?.owner}{Boolean(meta?.collaborators?.length) && <div className="team-project-waiting">协作 {meta?.collaborators?.join("、")}</div>}</td>
+          <td>{meta?.deadline}</td>
+          <td>{meta?.deliverable}</td>
+          <td>{meta?.status}{meta?.waiting && <div className="team-project-waiting">{meta.waiting}</div>}</td>
+          <td>{links && (
+            <details className="team-project-relations">
+              <summary>上游 {links.upstream.length} · 下游 {links.downstream.length}</summary>
+              {links.upstream.map(({ from, condition }) => (
+                <div key={`up:${from.id}:${condition.kind}`}>上游 <button type="button" className="team-project-title"
+                  onClick={() => openTask(from.id)}>{from.title}</button>{projectDeliverable(byTaskId.get(from.id)) && ` · ${projectDeliverable(byTaskId.get(from.id))}`}</div>
+              ))}
+              {links.downstream.map(({ to, condition }) => (
+                <div key={`down:${to.id}:${condition.kind}`}>下游 <button type="button" className="team-project-title"
+                  onClick={() => openTask(to.id)}>{to.title}</button>{projectDeliverable(byTaskId.get(to.id)) && ` · ${projectDeliverable(byTaskId.get(to.id))}`}</div>
+              ))}
+            </details>
+          )}</td>
+          <td>
+            {!task && (
+              <Dropdown trigger={["click"]} menu={{
+                items: nodeKinds,
+                onClick: ({ key }) => setCreation({ kind: key as TeamTaskNodeModel["kind"], parentId: node.id }),
+              }}>
+                <button type="button" className="team-canvas-icon" aria-label={`在 ${node.title} 下新建`} title="新建下级">
+                  <PlusOutlined aria-hidden />
+                </button>
+              </Dropdown>
+            )}
+            {task && node.taskId && node.canEdit && (
+              <button type="button" className="team-canvas-icon" aria-label={`移动 ${node.title}`}
+                title="移动任务" onClick={() => setEditingId(node.id)}><NodeIndexOutlined aria-hidden /></button>
+            )}
+          </td>
+        </tr>
+        {open && renderAllocation(children, depth + 1)}
+      </Fragment>
+    );
+  });
   const filtered = Boolean(parentId || search || filterTasks);
   const displayUnclassified = showUnclassified || Boolean(overlay && rootTasks.some(node => overlay.markers.has(node.id)));
   const showEmpty = data && !hierarchy.length && !unclassified.length && !data.truncated && !rowsTruncated;
@@ -415,7 +537,21 @@ export function TeamTaskTree({
         onClose={() => setAssistResult(undefined)} />}
       {quickError && <Alert type="error" message={quickError} />}
       {data?.truncated && <Alert type="warning" message="当前只显示已读取的任务树节点。" />}
-      {data && (!parentId || overlay) && (!data.truncated && !rowsTruncated || unclassified.length > 0) && (
+      {data && !overlay && (
+        <div className="team-project-view">
+          <div className="team-project-tabs" role="group" aria-label="项目视图">
+            <Button aria-pressed={currentView === "allocation"} onClick={() => setView("allocation")}>分工表</Button>
+            {dependencies.edges.length > 0 && <Button aria-pressed={currentView === "dependencies"}
+              onClick={() => setView("dependencies")}>依赖图</Button>}
+            <Button aria-pressed={currentView === "tree"} onClick={() => setView("tree")}>归属树</Button>
+          </div>
+          {statusCounts.size > 0 && <div className="team-project-progress" aria-label="读到的任务状态">
+            {total > 0 && <span className="team-project-completed">已完成 {completed} 项，共 {total} 项正式任务</span>}
+            {Array.from(statusCounts, ([label, count]) => label !== "已完成" && <span key={label}>{label} {count}</span>)}
+          </div>}
+        </div>
+      )}
+      {currentView !== "dependencies" && data && (!parentId || overlay) && (!data.truncated && !rowsTruncated || unclassified.length > 0) && (
         <section className="team-canvas-unclassified" aria-label="未归类任务">
           <div className="team-canvas-unclassified-head">
             <button
@@ -448,19 +584,28 @@ export function TeamTaskTree({
           )}
         </section>
       )}
-      {hierarchy.length > 0 && (
+      {currentView === "allocation" && hierarchy.length > 0 && (
+        <div className="team-project-table-wrap" tabIndex={0} role="region" aria-label="项目分工表，可滚动">
+          <table className="team-project-table" aria-label="项目分工表">
+            <thead><tr><th scope="col">方向、项目与任务</th><th scope="col">主要责任人与协作</th><th scope="col">时间</th><th scope="col">预期交付</th>
+              <th scope="col">状态与等待事项</th><th scope="col">任务依赖</th><th scope="col"><span className="team-project-sr-only">操作</span></th></tr></thead>
+            <tbody>{renderAllocation(hierarchy)}</tbody>
+          </table>
+        </div>
+      )}
+      {currentView === "dependencies" && (
+        <ProjectDependencyGraph edges={dependencies.edges} tasks={rows.flatMap(({ task }) => visibleIds.has(task.id) ? [task] : [])}
+          visibleIds={visibleIds} selectedTask={highlightedTask}
+          details={task => taskDetails(byTaskId.get(task.id))} onOpenTask={openTask} />
+      )}
+      {currentView === "tree" && hierarchy.length > 0 && (
         <TreeCanvas
           layout={layoutTeamTaskForest(hierarchy, overlay ? noClosedNodes : closed)}
           previewMarkers={overlay?.markers}
           renderNode={({ node, left, top, width, height, root, hasChildren }) => {
             const task = node.kind === "task";
             const Icon = kindIcons[node.kind];
-            const meta = task ? taskMetadata({
-              row: node.taskId ? byTaskId.get(node.taskId) : undefined,
-              draft: node.draft,
-              people,
-              avatars,
-            }) : undefined;
+            const meta = task ? taskDetails(node.taskId ? byTaskId.get(node.taskId) : undefined, node.draft) : undefined;
             const open = !closed.has(node.id);
             const marker = overlay?.markers.get(node.id);
             return (
@@ -469,7 +614,7 @@ export function TeamTaskTree({
                 className="team-canvas-node"
                 data-kind={root ? "root" : node.kind}
                 data-preview={marker}
-                aria-current={Boolean(node.taskId && node.taskId === selectedTask) || undefined}
+                aria-current={Boolean(node.taskId && node.taskId === highlightedTask) || undefined}
                 style={{ left, top, width, height }}
               >
                 <Icon className="team-canvas-node-icon" aria-hidden />
@@ -538,13 +683,72 @@ export function TeamTaskTree({
       {editing && (
         <TeamTaskNodeEditor key={editing.id} labId={labId} actorId={actorId}
           node={editing} nodes={nodes} people={people} onClose={() => setEditingId(undefined)}
-          onChanged={onChanged} onRefresh={onRefresh} onActivate={(id) => onOpenTask(id, true)} />
+          onChanged={onChanged} onRefresh={onRefresh} onActivate={openTask} />
       )}
       {placing && (
         <TeamTaskPlacement key={placing.task.id} labId={labId} nodes={nodes}
           row={placing} onClose={() => setPlacingId(undefined)} onChanged={onChanged} />
       )}
     </>
+  );
+}
+
+function ProjectDependencyGraph({ edges, tasks, visibleIds, selectedTask, details, onOpenTask }: {
+  edges: ProjectDependency[];
+  tasks: ResearchWorkspaceRow["task"][];
+  visibleIds: ReadonlySet<string>;
+  selectedTask?: string;
+  details: (task: ResearchWorkspaceRow["task"]) => ReturnType<typeof taskMetadata>;
+  onOpenTask: (id: string) => void;
+}) {
+  const arrow = useId();
+  const { nodes, width, height } = layoutProjectDependencies(edges, tasks);
+  const positions = new Map(nodes.map(node => [node.task.id, node]));
+  return (
+    <section className="team-project-graph" aria-label="任务依赖图">
+      <div className="team-project-graph-scroll" tabIndex={0} role="region" aria-label="依赖图画布，可滚动">
+        <div className="team-project-graph-plane" style={{ width, height }}>
+          <svg width={width} height={height} aria-hidden="true">
+            <defs><marker id={arrow} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M 0 0 L 10 5 L 0 10 z" />
+            </marker></defs>
+            {edges.map(({ from, to, condition }) => {
+              const source = positions.get(from.id)!, target = positions.get(to.id)!;
+              const startX = source.x + projectGraphCard.width;
+              const startY = source.y + projectGraphCard.height / 2;
+              const endX = target.x - 3, endY = target.y + projectGraphCard.height / 2;
+              const midpoint = (startX + endX) / 2;
+              return <path key={JSON.stringify([from.id, to.id, condition.kind])} className="team-project-edge"
+                d={`M ${startX} ${startY} C ${midpoint} ${startY}, ${midpoint} ${endY}, ${endX} ${endY}`}
+                markerEnd={`url(#${arrow})`} />;
+            })}
+          </svg>
+          {nodes.map(({ task, x, y }) => {
+            const meta = details(task);
+            return (
+              <button key={task.id} type="button" className="team-project-graph-card" aria-current={selectedTask === task.id || undefined}
+                style={{ left: x, top: y, ...projectGraphCard }} title={task.title} onClick={() => onOpenTask(task.id)}>
+                <strong>{task.title}</strong>
+                <span>{meta.status}{!visibleIds.has(task.id) && <span className="team-project-kind">关联任务</span>}</span>
+                {meta.owner}
+                {meta.waiting && <span className="team-project-waiting" title={meta.waiting}>{meta.waiting}</span>}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+      <details className="team-project-graph-edges">
+        <summary>查看依赖关系（{edges.length} 条）</summary>
+        <ul>{edges.map(({ from, to, condition }) => (
+          <li key={JSON.stringify([from.id, to.id, condition.kind])}>
+            <button type="button" className="team-project-title" onClick={() => onOpenTask(from.id)}>{from.title}</button>
+            <span> → </span>
+            <button type="button" className="team-project-title" onClick={() => onOpenTask(to.id)}>{to.title}</button>
+            <span> · {projectDependencyLabel(condition)}</span>
+          </li>
+        ))}</ul>
+      </details>
+    </section>
   );
 }
 

@@ -29,6 +29,7 @@
   .task-work-title-row .workspace-status[data-task-status="in_review"] { background: #fff0d6; color: #995400; }
   .task-work-title-row .workspace-status[data-task-status="completed"] { background: #e5f4eb; color: #237045; }
   .team-task-work-grid { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); align-items: start; gap: 18px; }
+  .team-task-detail-order { grid-template-columns: minmax(0, 1fr); }
   .team-task-work-main, .team-task-work-corner { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
   .team-task-work-main > .task-work-brief > .team-task-module-title { font-size: 18px; color: #142c4d; margin-bottom: 2px; }
   .team-task-work-main[data-focused] > :not([data-module]) { display: none; }
@@ -43,6 +44,8 @@
     border: 1px solid var(--task-border); border-radius: 12px; background: #fff; min-width: 0;
   }
   .team-task-work-main .task-work-delivery, .team-task-work-corner > section { padding: 17px; }
+  .team-task-work-main > .team-task-current { padding: 16px; background: #edf5fc; border: 1px solid #bed9f8; border-radius: 12px; }
+  details.team-task-current > summary { cursor: pointer; font-size: 16px; font-weight: 650; }
   .team-task-module-title { font-size: 18px; font-weight: 650; color: #142c4d; margin: 0 0 14px; display: flex; align-items: center; gap: 9px; }
   .team-task-work-corner > .team-task-current {
     border-color: #bed9f8;

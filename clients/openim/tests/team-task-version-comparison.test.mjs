@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 import ts from "typescript";
+import { taskFileContents, taskFilePreviewLimit } from "../src/research/task-file-preview.ts";
 
 const source = await readFile(new URL("../src/research/TeamTaskVersionComparison.tsx", import.meta.url), "utf8");
 const jsx = (type, props) => typeof type === "function" ? type(props) : { type, props };
@@ -70,8 +71,8 @@ test("the version download uses the native disk-saving bridge from the selected 
   const downloadModule = { exports: {} };
   const dependencies = {
     ...imports,
-    antd: { Button: "Button" },
-    react: { useState: initial => [initial, () => {}] },
+    antd: { Button: "Button", Modal: "Modal" },
+    react: { useState: initial => [initial, () => {}], useEffect() {} },
     "react-router-dom": {
       useLocation: () => ({ pathname: "/workbench", search: "?view=team&task=task&taskKind=research&detail=1" }),
       useNavigate: () => unexpected,
@@ -82,6 +83,7 @@ test("the version download uses the native disk-saving bridge from the selected 
     "./usePersonalOperation": { usePersonalOperation: () => ({ capture: () => ({ isCurrent: () => true }) }) },
     "./useResearchRead": { useResearchRead: () => ({}) },
     "./workbench-links": { workbenchTaskPath: unexpected },
+    "./task-file-preview": { taskFileContents, taskFilePreviewLimit },
   };
   vm.runInNewContext(ts.transpileModule(downloadSource, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },

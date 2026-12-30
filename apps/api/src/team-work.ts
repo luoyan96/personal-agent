@@ -14,12 +14,13 @@ const decode = (v:unknown) => JSON.parse(String(v))
 const active = (phase:string) => ['claimed','running','uncertain'].includes(phase)
 const labels:Record<string,string> = {awaiting_acceptance:'待负责人承接',ready:'已承接，等待设备开始',in_progress:'任务进行中',in_review:'成果已提交，待验收',completed:'成果已验收',cancelled:'任务已取消',claimed:'设备已领取',running:'本机正在执行',uncertain:'设备中断，结果待核对',finished:'本轮结束，待核对并提交成果',failed:'本轮失败，待处理',stopped:'本轮已停止',unavailable:'群成员或来源权限已变化'}
 
-function lastExecution(s:ChatService,kind:string,id:string):WorkExecution|null {
+function lastExecution(s:ChatService,kind:string,id:string,persist=true):WorkExecution|null {
   const row=s.db.prepare('SELECT document FROM work_executions WHERE kind=? AND task_id=? ORDER BY rowid DESC LIMIT 1').get(kind,id)
   if(!row)return null
   const value=WorkExecution.parse(decode(row.document)),now=s.clock()
   if(['claimed','running'].includes(value.phase)&&(now-Date.parse(value.heartbeatAt)>30000||now>Date.parse(value.deadlineAt))){
-    value.phase='uncertain';s.db.prepare('UPDATE work_executions SET phase=?,document=? WHERE id=?').run(value.phase,JSON.stringify(value),value.id)
+    value.phase='uncertain'
+    if(persist)s.db.prepare('UPDATE work_executions SET phase=?,document=? WHERE id=?').run(value.phase,JSON.stringify(value),value.id)
   }
   return value
 }
@@ -52,7 +53,7 @@ function teamItem(s:ChatService,row:TeamRow,notify=true):TeamWorkItem {
 function authorizeTask(s:ChatService,kind:string,id:string,write=false) {
   const team=kind==='research'?s.db.prepare('SELECT * FROM team_work WHERE task_id=?').get(id) as TeamRow|undefined:undefined
   if(kind==='research'){
-    if(write){const task=s.c.actions(s.c.task(id));if(!task.allowedActions.includes('submit'))fail('FORBIDDEN')}
+    if(write){const task=s.c.actions(s.c.task(id));if(!task.allowedActions.some(action=>action==='submit'||action==='complete'))fail('FORBIDDEN')}
     else s.c.taskRow(id)
   }else{
     const task=personalWork(s,id)
@@ -61,6 +62,11 @@ function authorizeTask(s:ChatService,kind:string,id:string,write=false) {
   }
   if(team){teamAuthority(s,team);if(write&&team.owner_id!==s.c.actor.id)fail('FORBIDDEN')}
   return team
+}
+
+export function readWorkbenchExecution(s:ChatService,kind:'research'|'personal',id:string){
+  try { authorizeTask(s,kind,id) } catch { return null }
+  return lastExecution(s,kind,id,false)
 }
 
 export function runTeamWork(s:ChatService,name:Command,input:RequestFor<Command>):unknown {
@@ -130,6 +136,10 @@ export function runTeamWork(s:ChatService,name:Command,input:RequestFor<Command>
   const latest=lastExecution(s,kind,id)
   if(name==='workExecution')return {data:{execution:latest,team:team?teamItem(s,team):null}}
   const b=req.body as RequestFor<'claimWorkExecution'>['body']
+  if(b.expectedVersion!==undefined){
+    const version=kind==='research'?s.c.task(id).version:personalWork(s,id).version
+    s.c.checkVersion(version,b.expectedVersion)
+  }
   if(kind==='personal'){
     authorizeAssistantWorkbenchExecution(s,id,b.requestId)
     authorizeAutomaticEditExecution(s,id,b.requestId,b.deviceId)

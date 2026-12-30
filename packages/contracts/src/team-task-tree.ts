@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { DateValue, Id, Version } from './models.js'
+import { DateValue, Id, TaskCompletionMode, Version } from './models.js'
 
 export const teamHandoffCapabilityHeader = 'X-AcceptCat-Team-Handoff' as const
 export const teamHandoffCapabilityVersion = 'dependencies-v1' as const
@@ -14,6 +14,7 @@ export const TeamTaskDraft = z.strictObject({
   acceptanceCriteria: DraftText,
   memberId: Id.nullable(),
   deadline: DateValue.nullable(),
+  completionMode: TaskCompletionMode.optional(),
 })
 export const TeamTaskNode = z.strictObject({
   id: Id,

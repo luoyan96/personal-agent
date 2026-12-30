@@ -13,7 +13,7 @@ const sources = `WITH full_tasks AS (SELECT value AS id FROM json_each(?)),
   events AS (
     SELECT e.id,e.task_id,e.document,ROW_NUMBER() OVER (PARTITION BY e.task_id,json_extract(e.document,'$.kind'),json_extract(e.document,'$.resourceVersion') ORDER BY e.rowid) AS occurrence
     FROM task_events e JOIN full_tasks t ON e.task_id=t.id
-    WHERE json_extract(e.document,'$.kind') IN ('confirmed','invited','invitation_cancelled','accepted','declined','claimed','started','blocked','resumed','withdrawn','access_revoked','cancelled','dependency_impacted','impacts_acknowledged')
+    WHERE json_extract(e.document,'$.kind') IN ('confirmed','invited','invitation_cancelled','accepted','declined','claimed','started','blocked','resumed','completed','withdrawn','access_revoked','cancelled','dependency_impacted','impacts_acknowledged')
   ),
   sources AS (
     SELECT id,task_id,id AS source_id,json_extract(document,'$.timestamp') AS occurred_at,json_extract(document,'$.kind') AS action,'task_event' AS source_kind FROM events WHERE occurrence=1
@@ -32,6 +32,7 @@ const sources = `WITH full_tasks AS (SELECT value AS id FROM json_each(?)),
 const eventLabels: Record<string, string> = {
   confirmed: '任务确认', invited: '邀请承接', invitation_cancelled: '取消邀请', accepted: '接受邀请',
   declined: '拒绝邀请', claimed: '承接任务', started: '开始任务', blocked: '任务阻塞', resumed: '恢复任务',
+  completed: '直接办结',
   withdrawn: '退出任务', access_revoked: '撤回成员权限', cancelled: '取消任务', dependency_impacted: '依赖发生变化', impacts_acknowledged: '确认依赖变化',
 }
 

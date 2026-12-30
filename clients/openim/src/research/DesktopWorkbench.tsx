@@ -1,6 +1,6 @@
 import { Alert, Button, Drawer, Dropdown, Input, Modal, Segmented, Select } from "antd";
-import { AppstoreOutlined, ArrowLeftOutlined, CalendarOutlined, EllipsisOutlined, MenuOutlined, PlusOutlined, SearchOutlined, SettingOutlined } from "@ant-design/icons";
-import { useLayoutEffect, useRef, useState } from "react";
+import { ArrowLeftOutlined, CalendarOutlined, EllipsisOutlined, PlusOutlined, SearchOutlined, SettingOutlined } from "@ant-design/icons";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link, Navigate, useLocation, useSearchParams } from "react-router-dom";
 import type { PersonalFollowup, TeamTaskNodeModel, WorkbenchCard } from "@research-agent-platform/contracts";
 import { useResearchRead } from "./useResearchRead";
@@ -15,7 +15,8 @@ import {
   WorkspaceTaskDetail,
 } from "./TaskWorkspace";
 import { transientReadFailure } from "./read-errors";
-import { collectTaskInbox, todoDateGroups } from "./task-inbox";
+import { collectTaskInbox } from "./task-inbox";
+import { readDefaultTaskHome, readTodayTaskPlans, saveDefaultTaskHome, saveTodayTaskPlans, taskHasEnded, type PersonalTaskHome } from "./personal-task-home";
 import { collectTeamWorkspace } from "./team-progress";
 import SafeMessageMarkdown from "./SafeMessageMarkdown";
 import "./workspace.scss";
@@ -145,7 +146,30 @@ export function DesktopWorkbench() {
   const [params, setParams] = useSearchParams();
   const location = useLocation();
   const relocated = relocatedWorkspace(params);
-  const { tab, layout, planId, requestId, filter } = workbenchView(params);
+  const generation = useResearchStore((s) => s.generation),
+    actor = useResearchStore((s) => s.actor),
+    contacts = useResearchStore((s) => s.contacts);
+  const [, refreshTaskHome] = useState(0);
+  const [day, setDay] = useState(() => taskDate(new Date()));
+  useEffect(() => {
+    const refresh = () => setDay(taskDate(new Date()));
+    const timer = window.setInterval(refresh, 30_000);
+    window.addEventListener("focus", refresh);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+    };
+  }, []);
+  const availability = useWorkspaceAvailability(!relocated);
+  const accountPreferences = availability.supports(77);
+  const preferences = useResearchRead(
+    (signal) => researchApi("taskHomePreferences", {query: {day}, signal}),
+    `task-home-preferences:${day}`,
+    !!actor && accountPreferences && !relocated,
+    { keepDataOnError: transientReadFailure },
+  );
+  const defaultTaskHome = preferences.data?.data.defaultLayout ?? readDefaultTaskHome(actor?.member.id);
+  const { tab, layout, planId, requestId, filter } = workbenchView(params, defaultTaskHome);
   const openPersonalAssistant = useOwnAssistantConversation();
   const [creating, setCreating] = useState<"personal" | "research">();
   const [workbenchRevision, setWorkbenchRevision] = useState(0);
@@ -160,23 +184,18 @@ export function DesktopWorkbench() {
   const [taskSort, setTaskSort] = useState<TaskSort>("recent");
   const [reminderId, setReminderId] = useState<string>();
   const [remindersOpen, setRemindersOpen] = useState(false);
-  const generation = useResearchStore((s) => s.generation),
-    actor = useResearchStore((s) => s.actor),
-    contacts = useResearchStore((s) => s.contacts);
   const chainScope = tab === "team" ? "lab" : "personal";
   const chainBrowserKey = `${generation}:${location.key}:${chainScope}`;
   const [chainBrowser, setChainBrowser] = useState<string>();
-  const availability = useWorkspaceAvailability(!relocated);
   const supported = availability.supports(21);
   const teamCreationAvailable = supported && availability.supports(23) &&
     actor?.spaceKind === "laboratory";
   const teamTreeAvailable = teamCreationAvailable && availability.supports(68);
   const read = useResearchRead(
-    (signal) =>
-      collectTaskInbox(
+    (signal) => collectTaskInbox(
         (cursor, signal) =>
           researchApi("workbench", {
-            query: { category: "all", cursor, limit: 100 },
+            query: { category: "all", cursor, limit: 100, ...(accountPreferences ? {taskHome: "v1"} : {}) },
             signal,
           }),
         actor?.spaceKind === "laboratory" && availability.supports(23)
@@ -193,10 +212,45 @@ export function DesktopWorkbench() {
           : undefined,
         signal,
       ),
-    `workbench:${actor?.member.labId}:${availability.supports(23)}`,
+    `workbench:${actor?.member.labId}:${availability.supports(23)}:${accountPreferences}`,
     tab === "tasks" && supported && !!actor,
     { timeoutMs: 10000, keepDataOnError: transientReadFailure },
   );
+  const running = (read.data?.data ?? []).flatMap(card => card.taskId && card.homeExecutionRequestId ? [{
+    kind: card.source === "research_task" ? "research" as const : "personal" as const,
+    taskId: card.taskId,
+    requestId: card.homeExecutionRequestId,
+  }] : []);
+  const approvalStatus = window.electronAPI?.localDsh?.taskHomeApprovals;
+  const localApprovals = useResearchRead(async signal => {
+    const approvals = new Set<string>();
+    for (let start = 0; start < running.length; start += 20) {
+      signal.throwIfAborted();
+      const tasks = await approvalStatus!(running.slice(start, start + 20));
+      for (const task of tasks)
+        approvals.add(`${task.kind === "research" ? "research_task" : "personal_task"}:${task.taskId}`);
+    }
+    return approvals;
+  }, `task-home-approvals:${running.map(task => `${task.kind}:${task.taskId}:${task.requestId}`).sort().join("|")}`,
+  tab === "tasks" && Boolean(approvalStatus && running.length), { timeoutMs: 5000 });
+  const changeDecisions = useResearchRead(async (signal) => {
+    const taskIds = new Set<string>();
+    const cursors = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const result = await researchApi("actionItems", {
+        params: { id: actor!.member.labId }, query: { kind: "change_response", cursor, limit: 100 }, signal,
+      });
+      for (const item of result.data) if (item.kind === "change_response") taskIds.add(item.task.id);
+      cursor = result.nextCursor ?? undefined;
+      if (!cursor) return { taskIds, truncated: false };
+      if (cursors.has(cursor)) throw new Error("待处理事项分页重复，请重新读取。");
+      cursors.add(cursor);
+    } while (cursors.size < 10);
+    return { taskIds, truncated: true };
+  }, `inbox-task-decisions:${actor?.member.labId}`,
+  tab === "tasks" && actor?.spaceKind === "laboratory" && availability.supports(23),
+  { keepDataOnError: transientReadFailure });
   const members = useResearchRead(
     (signal) => researchApi("members", {
       params: { id: actor!.member.labId },
@@ -267,7 +321,8 @@ export function DesktopWorkbench() {
   const completed = filter === "completed";
   const allCards = read.data?.data || [];
   const requestedCard = allCards.find((card) => card.source === "personal_task" && card.taskId === requestedTask);
-  const teamTaskOpen = tab === "tasks" && requestedValid && requestedKind === "research";
+  const selectedTeamTask = tab === "tasks" && requestedValid && requestedKind === "research";
+  const teamTaskOpen = selectedTeamTask && (layout === "week" || params.get("detail") === "1");
   const requestedTeamCard = allCards.find((card) => card.source === "research_task" && card.taskId === requestedTask);
   const personalRead = useResearchRead(
     (signal) => researchApi("personalWorkTask", { params: { id: requestedTask! }, signal }),
@@ -280,13 +335,12 @@ export function DesktopWorkbench() {
     (personalRecord?.personalTodo || !personalRecord && requestedCard?.personalTodo));
   const pendingPersonalRecord = requestedValid && requestedKind === "personal" && !personalRecord && !requestedCard;
   const priorities = usePersonalPriorities(tab === "tasks" && availability.supports(71) &&
-    (layout === "matrix" || openPersonalRecord || teamTaskOpen), allCards.map((card) => `${card.id}:${card.version}:${card.updatedAt}`).sort().join("|"));
+    (layout === "matrix" || openPersonalRecord || selectedTeamTask), allCards.map((card) => `${card.id}:${card.version}:${card.updatedAt}`).sort().join("|"));
   useLayoutEffect(() => {
     if (teamTaskOpen) returnToList.current?.focus();
   }, [teamTaskOpen, requestedTask]);
-  const completedCount = allCards.filter((card) => card.category === "completed").length;
   const cards = allCards
-    .filter((card) => card.status !== "cancelled" && (card.category === "completed") === completed &&
+    .filter((card) => taskHasEnded(card) === completed &&
       (!query || [card.title, card.goal, card.owner.displayName, ...card.participants.map((person) => person.displayName),
         card.source === "research_task" ? "团队任务" : card.source === "followup" ? "定时安排" :
           card.todoSource === "assistant" ? "个人助理" : card.personalTodo ? "个人待办" : "个人协作"]
@@ -323,7 +377,6 @@ export function DesktopWorkbench() {
     const schedule = row && taskDeadlineValue(row.task.schedule);
     return schedule?.kind === "instant" && !card.dueDate ? `${dateLabel} ${taskDateTime(schedule.at).slice(11)}` : dateLabel;
   };
-  const groups = todoDateGroups(cards, taskDate(new Date()), completed, deadline);
   const cardMemberName = (card: WorkbenchCard) => {
     const row = researchRow(card);
     return memberNames.get(row?.acceptedAssignment?.memberId || row?.pendingInvitation?.memberId || "") ||
@@ -361,10 +414,18 @@ export function DesktopWorkbench() {
     setTaskSearch("");
     setTaskSearchOpen(false);
     const next = new URLSearchParams(params);
-    if (layout === "week" || layout === "list" && tab === "tasks") next.set("layout", layout);
+    if (layout === "week" || tab === "tasks") next.set("layout", layout);
     else next.delete("layout");
     next.delete("detail");
     setParams(next);
+  };
+  const setPersonalTaskView = (view: PersonalTaskHome | "completed") => {
+    setSelected(undefined);
+    setReminderId(undefined);
+    setTaskSearch("");
+    setTaskSearchOpen(false);
+    setParams(new URLSearchParams({ view: "tasks", layout: view === "completed" ? "list" : view,
+      ...(view === "completed" ? { category: "completed" } : {}) }));
   };
   const select = (card: WorkbenchCard, replace = false) => {
     if (document.activeElement instanceof HTMLElement) selectionTrigger.current = document.activeElement;
@@ -387,15 +448,37 @@ export function DesktopWorkbench() {
     }
     setParams(next, { replace });
   };
-  const visibleSelection = cards.some(matches);
 
   const refreshCards = async () => {
     read.invalidate();
-    await read.refresh();
+    changeDecisions.invalidate();
+    await Promise.all([read.refresh(), changeDecisions.refresh()]);
+  };
+  const updateHomePreference = async (setting: {layout: PersonalTaskHome} | {task: string; planned: boolean}) => {
+    const memberId = actor?.member.id;
+    if (!memberId) return;
+    const currentDay = taskDate(new Date());
+    if (currentDay !== day) setDay(currentDay);
+    if (accountPreferences) {
+      await researchApi("updateTaskHomePreferences", {
+        body: "layout" in setting ? {action: "default", day: currentDay, ...setting} : {action: "plan", day: currentDay, ...setting},
+        idempotencyKey: crypto.randomUUID(),
+      });
+      if (useResearchStore.getState().generation !== generation) return;
+      if ("layout" in setting) saveDefaultTaskHome(memberId, setting.layout);
+      preferences.invalidate();
+      await preferences.refreshChecked();
+      return;
+    }
+    const tasks = readTodayTaskPlans(memberId, currentDay);
+    const saved = "layout" in setting ? saveDefaultTaskHome(memberId, setting.layout) :
+      saveTodayTaskPlans(memberId, currentDay, setting.planned ? [...new Set([...tasks, setting.task])] : tasks.filter(value => value !== setting.task));
+    if (!saved) throw Error("当前设备无法保存个人设置。");
+    refreshTaskHome(revision => revision + 1);
   };
   const clearSelection = () => {
     const next = new URLSearchParams(params);
-    for (const key of ["task", "taskKind", "delivery", "materials", "chain"]) next.delete(key);
+    for (const key of ["task", "taskKind", "delivery", "materials", "chain", "detail"]) next.delete(key);
     setSelected(undefined);
     setReminderId(undefined);
     setParams(next, { replace: true });
@@ -471,7 +554,7 @@ export function DesktopWorkbench() {
       const next = new URLSearchParams(
         workbenchTaskPath(taskId, creating === "research" ? "research" : "personal").split("?")[1],
       );
-      if (layout === "week" || layout === "list" && creating !== "research") next.set("layout", layout);
+      if (layout === "week" || creating !== "research") next.set("layout", layout);
       if (creating === "research") {
         next.set("view", "team");
         if (layout !== "week") next.set("detail", "1");
@@ -560,6 +643,24 @@ export function DesktopWorkbench() {
       <Button onClick={() => setRemindersOpen(true)}>管理任务与提醒</Button>
     </section>
   ) : null;
+  const personalRecordDetail = tab === "tasks" && openPersonalRecord && requestedTask && <PersonalTaskRecord
+    key={`${generation}:${requestedTask}`} taskId={requestedTask} task={personalRecord?.personalTodo ? personalRecord : undefined}
+    progressAvailable={availability.supports(72)} priorityAvailable={availability.supports(71)}
+    priority={requestedCard && priorities.data?.entries.get(requestedCard.id)}
+    expansionOptions={accountPreferences ? {
+      labId: teamCreationAvailable ? actor?.member.labId : undefined,
+      members: (members.data?.data ?? []).filter(member => member.id !== actor?.member.id)
+        .map(member => ({value: member.id, label: member.displayName})),
+      dependencies: [...read.data?.researchRows.values() ?? []].flatMap(({task}) =>
+        "projection" in task || task.completionMode === "direct" || task.status === "cancelled" ? [] : [{value: task.id, label: task.title}]),
+    } : undefined}
+    onPriorityChanged={priorities.reload} loading={personalRead.loading} error={personalRead.error}
+    onRefresh={async () => {
+      personalRead.invalidate();
+      await Promise.all([personalRead.refresh(), refreshCards()]);
+    }}
+    onClose={clearSelection} inline={layout !== "week"}
+  />;
   const matrixHeader = tab === "tasks" && layout === "matrix" && supported;
   const matrixMenu = { ...creationMenu, items: [...creationMenu.items,
     { key: "assistant-settings", label: <Link to="/me?view=assistant-settings"><SettingOutlined aria-hidden /> 个人助理设置</Link> }] };
@@ -571,26 +672,27 @@ export function DesktopWorkbench() {
           {tab === "history" ? <strong>计划记录</strong> : <Segmented
             className="blue-task-scope-control"
             aria-label="任务视图"
-            value={tab}
-            onChange={(value) => setTab(value as WorkbenchTab)}
+            value={tab === "team" ? "team" : completed ? "completed" : layout === "matrix" ? "matrix" : "list"}
+            onChange={(value) => {
+              if (value === "team") setTab("team");
+              else setPersonalTaskView(value as PersonalTaskHome | "completed");
+            }}
             options={[
-              { label: "我的待办", value: "tasks" },
-              { label: "团队任务", value: "team" },
+              { label: "我的任务", value: "list" },
+              { label: "项目", value: "team" },
+              { label: "四象限", value: "matrix" },
+              { label: "已结束", value: "completed" },
             ]}
           />}
           {matrixHeader && <>
-            <Segmented className="personal-matrix-layout-control" aria-label="待办展示方式" value="matrix"
-              options={[{ value: "matrix", label: "四象限", icon: <AppstoreOutlined /> },
-                { value: "list", label: "列表", icon: <MenuOutlined /> },
-                { value: "week", label: "周安排", icon: <CalendarOutlined /> }]}
-              onChange={(value) => setLayout(value as WorkbenchLayout)} />
+            <Button icon={<CalendarOutlined aria-hidden />} onClick={() => setLayout("week")}>周安排</Button>
             <Button className="personal-matrix-search-button" icon={<SearchOutlined />} aria-label="搜索任务" aria-pressed={taskSearchOpen}
               onClick={() => { if (taskSearchOpen) setTaskSearch(""); setTaskSearchOpen(!taskSearchOpen); }} />
           </>}
           {(tab === "team" || tab === "tasks" && layout === "week") && (
             <Button icon={<CalendarOutlined aria-hidden />} aria-pressed={layout === "week"}
-              onClick={() => setLayout(layout === "week" ? tab === "tasks" ? "matrix" : "list" : "week")}>
-              {layout === "week" ? tab === "team" && teamTreeAvailable ? "任务树" : tab === "tasks" ? "返回四象限" : "返回列表" : "周安排"}
+              onClick={() => setLayout(layout === "week" ? tab === "tasks" ? defaultTaskHome : "list" : "week")}>
+              {layout === "week" ? tab === "team" && teamTreeAvailable ? "任务树" : tab === "tasks" ? "返回任务" : "返回列表" : "周安排"}
             </Button>
           )}
           {tab === "team" && (
@@ -675,11 +777,12 @@ export function DesktopWorkbench() {
         ) : <>
           {teamTaskOpen && <section className="personal-teams-task-workspace">
             <div>
-              <Button ref={returnToList} icon={<ArrowLeftOutlined />} onClick={clearSelection}>返回我的待办</Button>
+              <Button ref={returnToList} icon={<ArrowLeftOutlined />} onClick={clearSelection}>返回任务列表</Button>
               {requestedTeamCard && <TaskPriorityDialog key={`${generation}:${requestedTeamCard.id}`} card={requestedTeamCard}
                 priority={priorities.data?.entries.get(requestedTeamCard.id)} deadline={deadlineLabel(requestedTeamCard)}
                 available={availability.supports(71)} onRefresh={priorities.reload} />}
             </div>
+            {requestedTeamCard?.hasPrivateHistory && <Link to={workbenchTaskPath(requestedTeamCard.taskId!)}>查看原私人记录</Link>}
             {taskDetail}
           </section>}
           <div ref={collectionRef} className="personal-task-collection" hidden={teamTaskOpen}>
@@ -690,16 +793,34 @@ export function DesktopWorkbench() {
             priorityAvailable={availability.supports(71)}
             priorities={priorities}
             cards={cards}
-            groups={groups}
+            researchRows={read.data?.researchRows}
+            changeDecisions={changeDecisions.data?.taskIds}
+            localApprovals={localApprovals.data}
+            today={day}
+            planned={new Set(accountPreferences ? preferences.data?.data.plans : readTodayTaskPlans(actor?.member.id, day))}
+            defaultLayout={defaultTaskHome}
+            accountPreferences={accountPreferences}
+            onDefaultLayout={(layout) => updateHomePreference({layout})}
+            onPlan={(task, planned) => updateHomePreference({task, planned})}
             deadline={deadline}
             deadlineLabel={deadlineLabel}
             searchOpen={taskSearchOpen}
             externalMatrixHeader={matrixHeader}
+            showPriorityInspector={!openPersonalRecord && !selectedTeamTask}
+            detailActions={selectedTeamTask && !teamTaskOpen && <>
+              {requestedTeamCard?.hasPrivateHistory && <Link to={workbenchTaskPath(requestedTeamCard.taskId!)}>查看原私人记录</Link>}
+              {requestedTeamCard && <TaskPriorityDialog key={`${generation}:${requestedTeamCard.id}`} card={requestedTeamCard}
+                priority={priorities.data?.entries.get(requestedTeamCard.id)} deadline={deadlineLabel(requestedTeamCard)}
+                available={availability.supports(71)} onRefresh={priorities.reload} />}
+              <Button size="small" onClick={() => {
+                const next = new URLSearchParams(params);
+                next.set("detail", "1");
+                setParams(next);
+              }}>展开完整页面</Button>
+            </>}
             matrixToolbarExtra={<Dropdown trigger={["click"]} menu={matrixMenu}>
               <Button aria-label="更多任务操作" icon={<EllipsisOutlined />} disabled={!supported} />
             </Dropdown>}
-            activeCount={allCards.filter((card) => card.category !== "completed" && card.status !== "cancelled").length}
-            completedCount={completedCount}
             truncated={Boolean(read.data?.truncated)}
             completed={completed}
             writable={!!actor && availability.supports(70)}
@@ -709,6 +830,11 @@ export function DesktopWorkbench() {
             sort={taskSort}
             notices={<>
               {read.data?.truncated && <Alert type="warning" message="当前仅显示已读取的任务。" />}
+              {preferences.error && <TaskReadNotice error={preferences.error} stale={!!preferences.data}
+                loading={preferences.loading} onRetry={preferences.refresh} />}
+              {changeDecisions.data?.truncated && <Alert type="warning" message="当前仅显示已读取的变更待处理事项。" />}
+              {changeDecisions.error && <TaskReadNotice error={changeDecisions.error} stale={!!changeDecisions.data}
+                loading={changeDecisions.loading} onRetry={changeDecisions.refresh} />}
               <TaskReadNotice error={read.error} stale={!!read.data} loading={read.loading} onRetry={read.refresh} />
               {!read.data && !read.error && <p className="workspace-task-list-note" role="status">正在读取任务…</p>}
             </>}
@@ -716,15 +842,6 @@ export function DesktopWorkbench() {
             memberName={cardMemberName}
             onSearch={setTaskSearch}
             onSort={setTaskSort}
-            onCategory={(showCompleted) => {
-              if (showCompleted === completed) return;
-              setSelected(undefined);
-              const next = new URLSearchParams({ view: "tasks" });
-              if (layout === "list") next.set("layout", "list");
-              if (showCompleted) next.set("category", "completed");
-              setParams(next);
-            }}
-            onLayout={setLayout}
             onOpenWeek={() => setLayout("week")}
             onCloseDetail={clearSelection}
             onSelect={select}
@@ -733,12 +850,12 @@ export function DesktopWorkbench() {
               setTaskSearch("");
               setSelected(undefined);
               const next = new URLSearchParams(workbenchTaskPath(id).split("?")[1]);
-              if (layout === "list") next.set("layout", "list");
+              next.set("layout", layout);
               setParams(next);
             }}
             onStateChanged={(card) => { if (matches(card)) clearSelection(); }}
           >
-            {!teamTaskOpen && (!query || visibleSelection) && taskDetail}
+            {!teamTaskOpen && (personalRecordDetail || taskDetail)}
           </PersonalTaskList>
         ) : (
           <TaskWorkspace
@@ -794,17 +911,7 @@ export function DesktopWorkbench() {
           </div>
         </>}
       </div>
-      {tab === "tasks" && openPersonalRecord && requestedTask && <PersonalTaskRecord
-        key={`${generation}:${requestedTask}`} taskId={requestedTask} task={personalRecord?.personalTodo ? personalRecord : undefined}
-        progressAvailable={availability.supports(72)} priorityAvailable={availability.supports(71)}
-        priority={requestedCard && priorities.data?.entries.get(requestedCard.id)}
-        onPriorityChanged={priorities.reload} loading={personalRead.loading} error={personalRead.error}
-        onRefresh={async () => {
-          personalRead.invalidate();
-          await Promise.all([personalRead.refresh(), refreshCards()]);
-        }}
-        onClose={clearSelection}
-      />}
+      {layout === "week" && personalRecordDetail}
       {remindersOpen && <PersonalAssistantPanel open initialTab="followups" onClose={() => setRemindersOpen(false)} />}
       {chainBrowser === chainBrowserKey && <Drawer open width={560} title={chainScope === "lab" ? "团队任务链" : "个人任务链"}
         onClose={() => setChainBrowser(undefined)}><TaskChainBrowser initialScope={chainScope} /></Drawer>}

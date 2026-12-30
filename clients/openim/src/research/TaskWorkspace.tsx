@@ -4,6 +4,7 @@ import { Alert, Button } from "antd";
 import { PersonalWorkDetail } from "./PersonalWorkDetail";
 import { ResearchTaskPanel } from "./ResearchTaskPanel";
 import { TaskWorkPage } from "./TaskWorkPage";
+import type { ProjectTaskRelations } from "./team-project";
 
 export function TaskReadNotice({
   error,
@@ -77,6 +78,8 @@ export function WorkspaceTaskDetail({
   onChanged,
   reviewContext,
   memberNames,
+  taskRelations,
+  onOpenRelatedTask,
   deliveryOpen,
   materialsOpen,
   onTodoStateChanged,
@@ -86,12 +89,14 @@ export function WorkspaceTaskDetail({
   onChanged: () => Promise<void>;
   reviewContext?: string;
   memberNames?: Map<string, string>;
+  taskRelations?: ProjectTaskRelations;
+  onOpenRelatedTask?: (id: string) => void;
   deliveryOpen?: boolean;
   materialsOpen?: boolean;
   onTodoStateChanged?: () => void;
 }) {
   return (
-    <TaskWorkPage taskId={taskId} kind={kind} onChanged={onChanged} reviewContext={reviewContext} memberNames={memberNames} deliveryOpen={deliveryOpen} materialsOpen={materialsOpen} onTodoStateChanged={onTodoStateChanged}>
+    <TaskWorkPage taskId={taskId} kind={kind} onChanged={onChanged} reviewContext={reviewContext} memberNames={memberNames} taskRelations={taskRelations} onOpenRelatedTask={onOpenRelatedTask} deliveryOpen={deliveryOpen} materialsOpen={materialsOpen} onTodoStateChanged={onTodoStateChanged}>
       {(refresh) =>
         kind === "research" ? (
           <div className="workspace-task-detail">

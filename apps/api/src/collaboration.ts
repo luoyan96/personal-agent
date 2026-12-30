@@ -38,9 +38,14 @@ function canonical(value: unknown): string {
   if (value && typeof value === 'object') return `{${Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([key, v]) => `${JSON.stringify(key)}:${canonical(v)}`).join(',')}}`
   return JSON.stringify(value)
 }
-export const collaborationCommands = [...coordinationCommands, ...teamTaskTreeCommands, ...teamProgressCommands, 'researchWorkspace', 'planTasks', 'overview', 'plans', 'actionItems', 'availability', 'me', 'members', 'createPlan', 'getPlan', 'editPlan', 'confirmPlan', 'tasks', 'task', 'invite', 'cancelInvitation', 'invitationDecision', 'claim', 'start', 'submit', 'review'] as const satisfies readonly RouteName[]
+export const collaborationCommands = [...coordinationCommands, ...teamTaskTreeCommands, ...teamProgressCommands, 'researchWorkspace', 'planTasks', 'overview', 'plans', 'actionItems', 'availability', 'me', 'members', 'createPlan', 'getPlan', 'editPlan', 'confirmPlan', 'tasks', 'task', 'invite', 'cancelInvitation', 'invitationDecision', 'claim', 'start', 'completeTeamTask', 'submit', 'review'] as const satisfies readonly RouteName[]
 export type CollaborationCommand = typeof collaborationCommands[number]
-type Handlers = { [K in Exclude<CollaborationCommand,CoordinationCommand | TeamTaskTreeCommand>]: (request: RequestFor<K>) => unknown }
+type PlanExpansion = { taskId: string; taskVersion: number; createdAt: string; dependencies: TaskModel['dependencies']; reviewerId?: string }
+type Handlers = { [K in Exclude<CollaborationCommand,CoordinationCommand | TeamTaskTreeCommand>]: K extends 'confirmPlan'
+  ? (request: RequestFor<K>, expansion?: PlanExpansion) => {data:{plan:PlanModel;taskIds:string[]}}
+  : K extends 'createPlan'
+    ? (request: RequestFor<K>) => {data:PlanModel}
+    : (request: RequestFor<K>) => unknown }
 
 export class Collaboration {
   readSnapshot?: { token: string; at: string; expiresAt: string }
@@ -134,18 +139,23 @@ export class Collaboration {
     const allowedActions: TaskModel['allowedActions'] = []
     if (!task.leadId && task.status === 'awaiting_acceptance' && this.taskRow(task.id).claimable === 1) allowedActions.push('claim')
     if (task.initiatorId === this.actor.id && ['unassigned', 'awaiting_acceptance'].includes(task.status) && !this.db.prepare("SELECT id FROM assignments WHERE task_id=? AND status IN ('pending','accepted')").get(task.id)) allowedActions.push('invite')
-    if (task.status === 'awaiting_acceptance' && this.db.prepare("SELECT id FROM assignments WHERE task_id=? AND status='pending'").get(task.id)) {
-      const handoff = pendingHandoff(this.db,task.id)
+    const handoff = pendingHandoff(this.db,task.id)
+    if ((task.status === 'awaiting_acceptance' || handoff?.retains_lead) && this.db.prepare("SELECT id FROM assignments WHERE task_id=? AND status='pending'").get(task.id)) {
       if (task.initiatorId === this.actor.id || handoff?.from_member_id === this.actor.id) allowedActions.push('cancel_invitation')
     }
     if (task.leadId === this.actor.id) {
       if (['ready', 'changes_requested'].includes(task.status)) allowedActions.push('start')
-      if (['in_progress', 'changes_requested'].includes(task.status)) allowedActions.push('submit')
-      if(this.execution?.enabled && ['ready','in_progress','changes_requested'].includes(task.status) && !this.db.prepare("SELECT 1 FROM execution_jobs WHERE task_id=? AND status IN ('queued','running','waiting_input')").get(task.id)){try{if(new AiService(this,true,this.execution.model).capability()?.status==='available'){this.coordination.runnable(task);allowedActions.push('run')}}catch{/* dependency or impact blocks execution */}}
+      if (task.completionMode === 'direct') {
+        if (['ready', 'in_progress', 'changes_requested'].includes(task.status) &&
+            this.db.prepare("SELECT 1 FROM assignments WHERE task_id=? AND member_id=? AND status='accepted'").get(task.id,this.actor.id) &&
+            this.coordination.dependenciesReady(task))
+          allowedActions.push('complete')
+      } else if (['in_progress', 'changes_requested'].includes(task.status)) allowedActions.push('submit')
+      if(task.completionMode!=='direct'&&this.execution?.enabled && ['ready','in_progress','changes_requested'].includes(task.status) && !this.db.prepare("SELECT 1 FROM execution_jobs WHERE task_id=? AND status IN ('queued','running','waiting_input')").get(task.id)){try{if(new AiService(this,true,this.execution.model).capability()?.status==='available'){this.coordination.runnable(task);allowedActions.push('run')}}catch{/* dependency or impact blocks execution */}}
     }
     if (task.reviewerId === this.actor.id && task.status === 'in_review') allowedActions.push('review')
     if(task.status!=='cancelled') {
-      if(task.leadId && [task.leadId,task.initiatorId].includes(this.actor.id)) allowedActions.push('propose_change')
+      if(task.leadId && !handoff && [task.leadId,task.initiatorId].includes(this.actor.id)) allowedActions.push('propose_change')
       if(task.initiatorId===this.actor.id) {allowedActions.push('revoke_access');if(task.status!=='completed')allowedActions.push('cancel')}
       if(task.status!=='completed' && [task.leadId,task.initiatorId].includes(this.actor.id)) allowedActions.push('upload')
       if(task.leadId===this.actor.id && task.status!=='completed') allowedActions.push('withdraw')
@@ -157,7 +167,8 @@ export class Collaboration {
   summary(taskId: string) {
     const row = this.db.prepare('SELECT summary_document,version,lead_id,status,claimable FROM tasks WHERE id=?').get(taskId)!
     const invitation = this.db.prepare("SELECT id,version,offer_scope,offer_schedule FROM assignments WHERE task_id=? AND member_id=? AND status='pending'").get(taskId, this.actor.id)
-    return TaskSummary.parse({ ...JSON.parse(String(row.summary_document)), version: row.version, visibleStatus: row.status,
+    const transfer = invitation && pendingHandoff(this.db,taskId)?.retains_lead
+    return TaskSummary.parse({ ...JSON.parse(String(row.summary_document)), ...(transfer ? {deliverable:invitation.offer_scope,summary:invitation.offer_scope,schedule:JSON.parse(String(invitation.offer_schedule))} : {}), version: row.version, visibleStatus: row.status,
       allowedActions: invitation ? ['decide'] : row.claimable === 1 && row.lead_id === null && row.status === 'awaiting_acceptance' ? ['claim'] : [],
       pendingInvitation: invitation ? { id: invitation.id, version: invitation.version, scope: invitation.offer_scope, schedule: JSON.parse(String(invitation.offer_schedule)) } : null })
   }
@@ -184,6 +195,7 @@ export class Collaboration {
     this.db.prepare('UPDATE tasks SET lead_id=?,status=?,version=?,document=? WHERE id=?').run(task.leadId, task.status, task.version, encode(task), task.id)
     this.db.prepare('INSERT INTO task_versions VALUES (?,?,?)').run(task.id,task.version,encode(task))
     this.coordination.supersede(task)
+    if(task.status==='completed') this.coordination.cancelReplacement(task)
   }
   saveAssignment(a: AssignmentModel) {
     Assignment.parse(a)
@@ -221,6 +233,7 @@ export class Collaboration {
   validatePlan(plan: RequestFor<'createPlan'>['body']) {
     this.sameLab(plan.labId)
     const ids = new Set(plan.proposedItems.map(item => item.id))
+    const direct = new Set(plan.proposedItems.filter(item=>item.completionMode==='direct').map(item=>item.id))
     if (ids.size !== plan.proposedItems.length) fail('VALIDATION_ERROR')
     for (const item of plan.proposedItems) {
       this.validateSchedule(item.schedule)
@@ -229,7 +242,8 @@ export class Collaboration {
         this.member(item.allocation.memberId)
         if (item.allocation.memberId === this.actor.id) fail('VALIDATION_ERROR')
       }
-      if (item.dependencies.some(dependency => !ids.has(dependency))) fail('VALIDATION_ERROR')
+      if (item.dependencies.some(dependency => !ids.has(dependency)||direct.has(dependency))) fail('VALIDATION_ERROR')
+      if (item.completionMode==='direct'&&item.allocation.kind==='public_agent') fail('VALIDATION_ERROR')
     }
     // Supplements are context, never tasks: only their anchor has to be real.
     for (const supplement of plan.supplements ?? []) if (!ids.has(supplement.nodeId)) fail('VALIDATION_ERROR')
@@ -271,11 +285,15 @@ export class Collaboration {
       if (task.initiatorId !== this.actor.id && task.leadId !== this.actor.id && handoff?.from_member_id !== this.actor.id) fail('FORBIDDEN')
       return
     }
-    if (['invite', 'start', 'submit'].includes(name)) {
+    if (['invite', 'start', 'submit', 'completeTeamTask'].includes(name)) {
       const task = this.task(resourceId)
       this.coordination.active(task)
-      if (name==='submit') {const b=body as RequestFor<'submit'>['body'];this.coordination.attachments(task.id,[...new Set([...b.artifactRefs,...b.sources.filter(s=>s.kind==='artifact').map(s=>s.locator)])])}
       if (name === 'invite' ? task.initiatorId !== this.actor.id : task.leadId !== this.actor.id) fail('FORBIDDEN')
+      if (name==='submit') {
+        if (task.completionMode==='direct') fail('INVALID_STATE')
+        const b=body as RequestFor<'submit'>['body']
+        this.coordination.attachments(task.id,[...new Set([...b.artifactRefs,...b.sources.filter(s=>s.kind==='artifact').map(s=>s.locator)])])
+      }
     }
   }
   run<K extends CollaborationCommand>(name: K, request: RequestFor<K>): unknown {
@@ -424,7 +442,7 @@ export class Collaboration {
       const deliveries = this.db.prepare(`SELECT COUNT(*) submitted,SUM(CASE WHEN r.deliverable_id IS NOT NULL AND json_extract(r.document,'$.decision')='accepted' THEN 1 ELSE 0 END) accepted
         FROM deliverables d LEFT JOIN reviews r ON r.deliverable_id=d.id WHERE d.task_id IN (SELECT t.id ${v.sql} AND acl.access='full')`).get(...v.values)!
       const actions = this.db.prepare(`SELECT
-        SUM(CASE WHEN EXISTS(SELECT 1 FROM assignments a WHERE a.task_id=t.id AND a.member_id=? AND a.status='pending') AND t.status='awaiting_acceptance' THEN 1 ELSE 0 END) invitations,
+        SUM(CASE WHEN EXISTS(SELECT 1 FROM assignments a WHERE a.task_id=t.id AND a.member_id=? AND a.status='pending') AND t.status NOT IN ('completed','cancelled') THEN 1 ELSE 0 END) invitations,
         SUM(CASE WHEN acl.access='full' AND t.reviewer_id=? AND t.status='in_review' THEN 1 ELSE 0 END) reviews
         ${v.sql}`).get(this.actor.id, this.actor.id, ...v.values)!
       const changeCount=this.db.prepare(`SELECT count(*) n FROM change_proposals p WHERE p.status='pending' AND p.task_id IN (SELECT t.id ${v.sql} AND acl.access='full') AND EXISTS(SELECT 1 FROM json_each(p.document,'$.requiredMemberIds') WHERE value=?) AND NOT EXISTS(SELECT 1 FROM change_decisions d WHERE d.proposal_id=p.id AND d.member_id=?)`).get(...v.values,this.actor.id,this.actor.id)!
@@ -435,7 +453,7 @@ export class Collaboration {
       this.sameLab(params.id)
       const base={kind:'actionItems',filter:query.kind??'all',limit:query.limit??30},cursor=this.cursor(base,query.cursor),v=this.visible('mine')
       const rows=this.db.prepare(`WITH visible AS (SELECT t.id,t.created_at,t.status,t.reviewer_id,t.lead_id,t.initiator_id,acl.access ${v.sql}), items AS (
-        SELECT v.id,v.created_at,'invitation_response' kind,NULL proposal_id FROM visible v WHERE v.status='awaiting_acceptance' AND EXISTS(SELECT 1 FROM assignments a WHERE a.task_id=v.id AND a.member_id=? AND a.status='pending')
+        SELECT v.id,v.created_at,'invitation_response' kind,NULL proposal_id FROM visible v WHERE v.status NOT IN ('completed','cancelled') AND EXISTS(SELECT 1 FROM assignments a WHERE a.task_id=v.id AND a.member_id=? AND a.status='pending')
         UNION ALL SELECT v.id,v.created_at,'deliverable_review',NULL FROM visible v WHERE v.status='in_review' AND v.reviewer_id=? AND v.access='full'
         UNION ALL SELECT v.id,v.created_at,'change_response',p.id FROM visible v JOIN change_proposals p ON p.task_id=v.id AND p.status='pending' WHERE v.access='full' AND EXISTS(SELECT 1 FROM json_each(p.document,'$.requiredMemberIds') WHERE value=?) AND NOT EXISTS(SELECT 1 FROM change_decisions d WHERE d.proposal_id=p.id AND d.member_id=?)
         UNION ALL SELECT v.id,v.created_at,'execution_attention',r.id FROM visible v JOIN execution_jobs r ON r.task_id=v.id WHERE v.access='full' AND v.status NOT IN ('completed','cancelled') AND (v.lead_id=? OR v.initiator_id=?) AND ${attentionRun}
@@ -473,14 +491,15 @@ export class Collaboration {
       const updated = { ...plan, ...input, version: plan.version + 1 }
       this.savePlan(updated); return { data: updated }
     },
-    confirmPlan: ({ params, body }) => {
+    confirmPlan: ({ params, body }, expansion) => {
       const plan = this.plan(params.id); this.checkVersion(plan.version, body.expectedVersion)
       if (!this.canConfirmPlan(plan)) fail('INVALID_STATE')
       this.validatePlan(plan)
       new ReuseService(this).validatePlanRange(params.id,plan)
       if (!plan.proposedItems.length) fail('VALIDATION_ERROR')
       for(const item of plan.proposedItems) if(item.allocation.kind==='public_agent'){if(item.allocation.humanLeadId!==this.actor.id)fail('FORBIDDEN');if(!item.allocation.capability||!item.budget)fail('CAPABILITY_UNAVAILABLE');new AiService(this,this.execution?.enabled??false,this.execution?.model??'deepseek-v4-flash').available(item.allocation.capability)}
-      const mapping = new Map(plan.proposedItems.map(item => [item.id, id()]))
+      if (expansion && plan.proposedItems.length !== 1) fail('INVALID_STATE')
+      const mapping = new Map(plan.proposedItems.map(item => [item.id, expansion?.taskId ?? id()]))
       const confirmedPoints: { task: TaskModel; eventId: string }[] = []
       for (const [index, item] of plan.proposedItems.entries()) {
         const own = item.allocation.kind === 'self' || item.allocation.kind === 'public_agent'
@@ -488,11 +507,13 @@ export class Collaboration {
         const closing = index === plan.proposedItems.length - 1 && plan.outcome?.trim()
         const merged = closing ? `${item.acceptanceCriteria}\n整体成果：${plan.outcome!.trim()}` : item.acceptanceCriteria
         const acceptanceCriteria = merged.length <= 8000 ? merged : item.acceptanceCriteria
-        const task = Task.parse({ id: mapping.get(item.id), labId: plan.labId, parentTaskId: null, planId: plan.id, planVersion: plan.version, title: item.title, taskType: 'other', goal: item.goal, acceptanceCriteria, initiatorId: this.actor.id, leadId: own ? this.actor.id : null, reviewerId: this.actor.id, participantIds: [], status: own ? 'ready' : 'awaiting_acceptance', blocker: null, dependencies: item.dependencies.map(dependency => ({ taskId: mapping.get(dependency), kind: 'accepted_deliverable', requiredRevision: null })), schedule: item.schedule, access: { visibility: item.allocation.kind === 'claim' ? 'lab_summary' : 'participants', summary: item.allocation.kind === 'claim' ? item.allocation.summary : null }, version: 1, createdAt: now(), updatedAt: now(), allowedActions: [] })
-        const summary = TaskSummary.parse({ projection: 'claim_summary', id: task.id, labId: task.labId, title: item.title, summary: item.allocation.kind === 'claim' ? item.allocation.summary : item.deliverable, deliverable: item.deliverable, acceptanceCriteria, schedule: item.schedule, initiatorId: task.initiatorId, reviewerId: task.reviewerId, version: 1, allowedActions: [], pendingInvitation: null })
-        this.db.prepare('INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)').run(task.id, task.labId, plan.id, item.id, task.initiatorId, task.leadId, task.reviewerId, task.status, item.allocation.kind === 'claim' ? 1 : 0, 1, task.createdAt, encode(task), encode(summary))
+        const task = Task.parse({ id: mapping.get(item.id), labId: plan.labId, parentTaskId: null, planId: plan.id, planVersion: plan.version, title: item.title, taskType: 'other', goal: item.goal, acceptanceCriteria, completionMode: item.completionMode, initiatorId: this.actor.id, leadId: own ? this.actor.id : null, reviewerId: expansion?.reviewerId ?? this.actor.id, participantIds: [], status: own ? 'ready' : 'awaiting_acceptance', blocker: null, dependencies: expansion?.dependencies ?? item.dependencies.map(dependency => ({ taskId: mapping.get(dependency), kind: 'accepted_deliverable', requiredRevision: null })), schedule: item.schedule, access: { visibility: item.allocation.kind === 'claim' ? 'lab_summary' : 'participants', summary: item.allocation.kind === 'claim' ? item.allocation.summary : null }, version: expansion?.taskVersion ?? 1, createdAt: expansion?.createdAt ?? now(), updatedAt: now(), allowedActions: [] })
+        if (expansion) this.coordination.validateDependencies(task, task.dependencies)
+        const summary = TaskSummary.parse({ projection: 'claim_summary', id: task.id, labId: task.labId, title: item.title, summary: item.allocation.kind === 'claim' ? item.allocation.summary : item.deliverable, deliverable: item.deliverable, acceptanceCriteria, schedule: item.schedule, initiatorId: task.initiatorId, reviewerId: task.reviewerId, version: task.version, allowedActions: [], pendingInvitation: null })
+        this.db.prepare('INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)').run(task.id, task.labId, plan.id, item.id, task.initiatorId, task.leadId, task.reviewerId, task.status, item.allocation.kind === 'claim' ? 1 : 0, task.version, task.createdAt, encode(task), encode(summary))
         this.db.prepare('INSERT INTO task_versions VALUES (?,?,?)').run(task.id,task.version,encode(task))
         this.grant(task.id, this.actor.id, 'full')
+        if (task.reviewerId !== this.actor.id) this.grant(task.id, task.reviewerId, 'full')
         new ReuseService(this).copy('plan',task.planId,'task',task.id)
         if (own) this.createAssignment(task, 'self', this.actor.id, item.deliverable, item.schedule)
         if (item.allocation.kind === 'invitation') { this.createAssignment(task, 'invitation', item.allocation.memberId, item.deliverable, item.schedule); this.outbox(task, 'invitation_created') }
@@ -538,17 +559,20 @@ export class Collaboration {
     },
     cancelInvitation: ({ params, body }) => {
       const task = this.task(params.id); this.checkVersion(task.version, body.expectedVersion)
-      if (task.status !== 'awaiting_acceptance') fail('INVALID_STATE')
+      const handoff=pendingHandoff(this.db,task.id)
+      if (task.status !== 'awaiting_acceptance' && !handoff?.retains_lead) fail('INVALID_STATE')
       const beforeStatus = task.status
       const pending = this.db.prepare("SELECT document FROM assignments WHERE task_id=? AND status='pending'").get(task.id)
       if (!pending) fail('INVALID_STATE')
-      const offer = Assignment.parse(JSON.parse(String(pending.document))),handoff=pendingHandoff(this.db,task.id)
+      const offer = Assignment.parse(JSON.parse(String(pending.document)))
       offer.status = 'cancelled'; offer.version++; this.saveAssignment(offer)
       const former=handoff&&String(handoff.from_member_id)
       const mayRestore=former&&hasLabMembership(this.db,former,task.labId)
         &&this.db.prepare("SELECT 1 FROM task_access WHERE task_id=? AND member_id=? AND access='full'").get(task.id,former)
         &&this.db.prepare('SELECT 1 FROM auth_accounts WHERE member_id=? AND disabled=0').get(former)
-      if (handoff&&mayRestore) {
+      if (handoff?.retains_lead) {
+        this.db.prepare("UPDATE outbox SET status='cancelled' WHERE aggregate_id=? AND kind='transfer_invitation_created' AND status IN ('pending','leased')").run(task.id)
+      } else if (handoff&&mayRestore) {
         const original=this.db.prepare('SELECT document FROM assignments WHERE id=?').get(handoff.from_assignment_id!)!
         const restored = Assignment.parse(JSON.parse(String(original.document))); restored.status = 'accepted'; restored.transferToMemberId = null; restored.version++; this.saveAssignment(restored)
         task.leadId = restored.memberId; task.status = handoff.prior_status as TaskModel['status'];task.schedule=JSON.parse(String(handoff.prior_schedule))
@@ -558,7 +582,7 @@ export class Collaboration {
       }
       if(handoff)this.db.prepare("UPDATE task_handoffs SET status='cancelled' WHERE offer_id=?").run(offer.id)
       this.db.prepare("DELETE FROM task_access WHERE task_id=? AND member_id=? AND access='summary'").run(task.id,offer.memberId!)
-      this.coordination.stopDispatch(task.id)
+      if (!handoff?.retains_lead) this.coordination.stopDispatch(task.id)
       task.version++; task.updatedAt = now(); this.saveTask(task); const eventId = this.event(task, 'invitation_cancelled')
       this.recordTaskChain(task, { action: 'invitation_cancelled', fromStatus: beforeStatus, sourceKind: 'task_event', sourceId: eventId, sourceVersion: task.version, detail: '取消邀请' })
       return { data: this.actions(task) }
@@ -567,26 +591,31 @@ export class Collaboration {
       const offer = this.assignment(params.id), assignment = offer.model
       this.checkVersion(assignment.version, body.expectedVersion)
       const row = this.taskRow(assignment.taskId); this.checkVersion(Number(row.version), body.expectedTaskVersion)
-      if (assignment.status !== 'pending' || row.status !== 'awaiting_acceptance' || row.lead_id) fail('INVALID_STATE')
+      const handoff=pendingHandoff(this.db,assignment.taskId)
+      const retainsLead=Boolean(handoff?.retains_lead && handoff.offer_id===assignment.id && row.lead_id===handoff.from_member_id)
+      if (assignment.status !== 'pending' || (retainsLead ? row.status==='cancelled' || (row.status==='completed' && body.decision==='accepted') : row.status !== 'awaiting_acceptance' || row.lead_id)) fail('INVALID_STATE')
       const task = Task.parse(JSON.parse(String(this.db.prepare('SELECT document FROM tasks WHERE id=?').get(assignment.taskId)!.document)))
       const beforeStatus = task.status
-      const handoff=pendingHandoff(this.db,task.id)
       this.db.prepare('INSERT INTO invitation_decisions VALUES (?,?,?,?,?,?,?)').run(assignment.id, this.actor.id, assignment.version, task.version, body.decision, body.comment, now())
       assignment.status = body.decision; assignment.version++
       if (body.decision === 'accepted') {
         const schedule={...offer.schedule,committed:body.committed??offer.schedule.committed};this.validateSchedule(schedule,true)
         assignment.commitment = { scope: offer.scope, schedule, acceptedAt: now() }
         task.leadId = this.actor.id; task.schedule = assignment.commitment.schedule; this.grant(task.id, this.actor.id, 'full')
-        this.coordination.acceptedState(task)
+        if (!retainsLead) this.coordination.acceptedState(task)
         new ReuseService(this).copy('plan',task.planId,'task',task.id)
         if(handoff) {
           const row=this.db.prepare('SELECT document FROM assignments WHERE id=?').get(handoff.from_assignment_id!)!
           const old=Assignment.parse(JSON.parse(String(row.document)));old.status='transferred';old.version++;this.saveAssignment(old)
         }
-      } else { if(body.committed) fail('VALIDATION_ERROR');task.status = 'unassigned'; this.db.prepare("DELETE FROM task_access WHERE task_id=? AND member_id=? AND access='summary'").run(task.id, this.actor.id) }
+      } else { if(body.committed) fail('VALIDATION_ERROR');if(!retainsLead)task.status = 'unassigned'; this.db.prepare("DELETE FROM task_access WHERE task_id=? AND member_id=? AND access='summary'").run(task.id, this.actor.id) }
       if(handoff) {
-        if(![task.initiatorId,task.reviewerId,...task.participantIds].includes(String(handoff.from_member_id)))this.db.prepare("UPDATE task_access SET access='revoked' WHERE task_id=? AND member_id=?").run(task.id,handoff.from_member_id!)
+        if((!retainsLead||body.decision==='accepted')&&![task.initiatorId,task.reviewerId,...task.participantIds].includes(String(handoff.from_member_id)))this.db.prepare("UPDATE task_access SET access='revoked' WHERE task_id=? AND member_id=?").run(task.id,handoff.from_member_id!)
         this.db.prepare('UPDATE task_handoffs SET status=? WHERE offer_id=?').run(body.decision,assignment.id)
+        if(retainsLead&&body.decision==='accepted'){
+          this.coordination.stopDispatch(task.id)
+          this.db.prepare("UPDATE tasks SET summary_document=json_set(summary_document,'$.deliverable',?,'$.schedule',json(?)) WHERE id=?").run(offer.scope,encode(task.schedule),task.id)
+        }
       }
       this.saveAssignment(assignment); task.version++; task.updatedAt = now(); this.saveTask(task); const eventId = this.event(task, body.decision)
       this.recordTaskChain(task, { action: body.decision, fromStatus: beforeStatus, sourceKind: 'task_event', sourceId: eventId, sourceVersion: task.version, detail: body.decision === 'accepted' ? '接受邀请' : '拒绝邀请' })
@@ -618,9 +647,24 @@ export class Collaboration {
       this.recordTaskChain(task, { action: 'started', fromStatus: beforeStatus, sourceKind: 'task_event', sourceId: eventId, sourceVersion: task.version, detail: '开始任务' })
       return { data: this.actions(task) }
     },
+    completeTeamTask: ({ params, body }) => {
+      const task = this.task(params.id)
+      if (task.leadId !== this.actor.id ||
+          !this.db.prepare("SELECT 1 FROM assignments WHERE task_id=? AND member_id=? AND status='accepted'").get(task.id,this.actor.id))
+        fail('FORBIDDEN')
+      this.checkVersion(task.version, body.expectedVersion)
+      if (task.completionMode !== 'direct' || !['ready','in_progress','changes_requested'].includes(task.status) ||
+          !this.coordination.dependenciesReady(task, true)) fail('INVALID_STATE')
+      const beforeStatus = task.status
+      task.status = 'completed'
+      task.completionNote = body.note
+      const eventId = this.coordination.touch(task, 'completed', body.note)
+      this.recordTaskChain(task, { action: 'completed', fromStatus: beforeStatus, sourceKind: 'task_event', sourceId: eventId, sourceVersion: task.version, detail: '直接办结' })
+      return {data:this.actions(task)}
+    },
     submit: ({ params, body }) => {
       const task = this.task(params.id); this.checkVersion(task.version, body.expectedVersion)
-      if (!['in_progress', 'changes_requested'].includes(task.status)) fail('INVALID_STATE')
+      if (task.completionMode==='direct'||!['in_progress', 'changes_requested'].includes(task.status)) fail('INVALID_STATE')
       const beforeStatus = task.status
       this.coordination.runnable(task,true)
       this.coordination.attachments(task.id,body.artifactRefs)

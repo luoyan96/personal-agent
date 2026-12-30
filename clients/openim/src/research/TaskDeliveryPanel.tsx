@@ -3,10 +3,11 @@ import {
   MessageOutlined,
   PaperClipOutlined,
 } from "@ant-design/icons";
-import { Alert, Button, Input } from "antd";
+import { Alert, Button, Checkbox, Input } from "antd";
 import { useRef, useState } from "react";
 import type { TaskTarget } from "../../../../integrations/deepseek-harness/desktop/task-workspace";
 import { taskDeliveryAction, taskDeliveryMode } from "./task-delivery-mode";
+import { taskFilePreviewLimit } from "./task-file-preview";
 
 import {
   deliveryFilename as filename,
@@ -23,6 +24,7 @@ export function TaskDeliveryPanel({
   submit,
   stage,
   revealFile,
+  previewFile,
   submitted,
   pending,
   retry,
@@ -30,6 +32,8 @@ export function TaskDeliveryPanel({
   canSubmit = true,
   filesSupported = true,
   initialNames = [],
+  summary,
+  onSummaryChange,
 }: {
   target: TaskTarget;
   title: string;
@@ -38,6 +42,7 @@ export function TaskDeliveryPanel({
   submit: (names: string[], summary?: string) => Promise<void>;
   stage: (paths?: string[]) => Promise<string[]>;
   revealFile?: (name: string) => void;
+  previewFile?: (name: string) => void;
   submitted?: { names: string[]; status: string; summary: string };
   pending?: boolean;
   retry: () => Promise<void>;
@@ -45,11 +50,16 @@ export function TaskDeliveryPanel({
   canSubmit?: boolean;
   filesSupported?: boolean;
   initialNames?: string[];
+  summary?: string;
+  onSummaryChange?: (text: string) => void;
 }) {
   const filesAllowed = filesSupported && taskDeliveryMode(target.kind) === "files";
   const [over, setOver] = useState(false),
     [assistant, setAssistant] = useState(false);
-  const [resultText, setResultText] = useState("");
+  const [localSummary, setLocalSummary] = useState("");
+  const [includeText, setIncludeText] = useState(true);
+  const resultText = summary ?? localSummary;
+  const setResultText = onSummaryChange ?? setLocalSummary;
   const [text, setText] = useState(""),
     [selection, setSelection] = useState<string[]>(initialNames);
   const [attached, setAttached] = useState<string[]>(initialNames);
@@ -60,7 +70,7 @@ export function TaskDeliveryPanel({
   const [busyLabel, setBusyLabel] = useState("");
   const flight = useRef(false);
   const run = async (label: string, action: () => Promise<void>) => {
-    if (flight.current || disabled || !canSubmit) return;
+    if (flight.current || disabled || !canSubmit || pending) return;
     flight.current = true;
     setBusy(true);
     setBusyLabel(label);
@@ -117,6 +127,10 @@ export function TaskDeliveryPanel({
         在文件夹中查看
       </Button>
     );
+  const renderPreview = (name: string) => previewFile && taskFilePreviewLimit(name) > 0 && (
+    <Button type="text" size="small" disabled={busy} aria-label={`预览 ${filename(name)}`}
+      onClick={() => previewFile(name)}>预览</Button>
+  );
   const choose = async (paths?: string[]) => {
     if (!filesAllowed) return;
     await run("正在准备文件…", async () => {
@@ -175,7 +189,7 @@ export function TaskDeliveryPanel({
           }
         />
       )}
-      {!filesSupported && canSubmit && (
+      {!filesSupported && canSubmit && target.kind === "personal" && (
         <Alert
           type="info"
           message="当前后台尚未支持个人任务文件交付，请升级配套后台；仍可提交文字成果。"
@@ -198,7 +212,7 @@ export function TaskDeliveryPanel({
               aria-expanded={assistant}
               onClick={() => setAssistant((value) => !value)}
             >
-              让助理帮我交
+              按描述选文件
             </Button>
           )}
         </div>
@@ -246,14 +260,16 @@ export function TaskDeliveryPanel({
           <summary>从工作文件夹选择（{outputs.length}）</summary>
           <div className="task-delivery-choices">
             {outputs.map((file) => (
-              <Button
-                key={file.name}
-                aria-pressed={selection.includes(file.name)}
+              <div className="task-delivery-choice" key={file.name}>
+              <Checkbox
+                checked={selection.includes(file.name)}
                 disabled={disabled || busy}
-                onClick={() => toggleFile(file.name)}
+                onChange={() => toggleFile(file.name)}
               >
                 {renderFile(file.name)}
-              </Button>
+              </Checkbox>
+              {renderPreview(file.name)}
+              </div>
             ))}
           </div>
           {outputs.length <= maxTaskDeliveryFiles && (
@@ -273,7 +289,7 @@ export function TaskDeliveryPanel({
           )}
         </details>
       )}
-      {target.kind === "personal" && canSubmit && (
+      {canSubmit && (target.kind === "personal" || onSummaryChange) && (
         <div className="task-delivery-text">
           <Input.TextArea
             aria-label="提交文字成果"
@@ -281,22 +297,14 @@ export function TaskDeliveryPanel({
             rows={3}
             maxLength={8000}
             onChange={(event) => setResultText(event.target.value)}
-            placeholder="写下成果，或粘贴结果"
+            placeholder={selection.length ? "补充所选文件的交付说明" : "写下成果，或粘贴结果"}
             disabled={disabled || busy}
           />
-          <Button
-            type="primary"
-            disabled={disabled || busy || !canSubmit || !resultText.trim()}
-            loading={busy}
-            onClick={() =>
-              void run("正在提交，等待回执…", async () => {
-                await submit([], resultText.trim());
-                setResultText("");
-              })
-            }
-          >
-            提交文字成果
-          </Button>
+          {filesAllowed && Boolean(resultText.trim()) && <Checkbox
+            checked={includeText} disabled={disabled || busy}
+            onChange={(event) => setIncludeText(event.target.checked)}>
+            随本次交付提交文字
+          </Checkbox>}
         </div>
       )}
       {assistant && canSubmit && (
@@ -346,6 +354,7 @@ export function TaskDeliveryPanel({
                     {renderFile(name)}
                   </Button>
                   {renderReveal(name)}
+                  {renderPreview(name)}
                 </div>
               ))}
             </div>
@@ -359,6 +368,7 @@ export function TaskDeliveryPanel({
             <div className="task-delivery-selected-file" key={name}>
               {renderFile(name)}
               {renderReveal(name)}
+              {renderPreview(name)}
               <Button
                 type="text"
                 size="small"
@@ -373,23 +383,6 @@ export function TaskDeliveryPanel({
               </Button>
             </div>
           ))}
-          {selection.length > 0 && !alternatives.length && (
-            <Button
-              type="primary"
-              loading={busy}
-              disabled={disabled || !canSubmit}
-              onClick={() =>
-                void run("正在提交，等待回执…", async () => {
-                  await submit(selection);
-                  setSelection([]);
-                  setAttached([]);
-                  setText("");
-                })
-              }
-            >
-              确认提交
-            </Button>
-          )}
           <Button
             onClick={() => {
               setSelection([]);
@@ -402,6 +395,20 @@ export function TaskDeliveryPanel({
             先不交
           </Button>
         </div>
+      )}
+      {canSubmit && (selection.length > 0 || (includeText && Boolean(resultText.trim()))) && (
+        <Button type="primary" loading={busy} disabled={disabled || Boolean(alternatives.length)}
+          onClick={() => void run("正在提交，等待回执…", async () => {
+            if (alternatives.length) return;
+            await submit(selection, includeText ? resultText.trim() || undefined : undefined);
+            if (selection.length) setText("");
+            setSelection([]);
+            setAttached([]);
+            setIncludeText(true);
+            setResultText("");
+          })}>
+          确认提交
+        </Button>
       )}
       {busy && <p role="status">{busyLabel || "正在核对提交回执…"}</p>}
       {error && <Alert type="error" message={error} />}

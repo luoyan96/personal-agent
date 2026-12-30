@@ -73,23 +73,24 @@ async function loadTaskWorkDependencies(ts, vm, dependencies) {
   dependencies["./SafeMessageMarkdown"] = { default: "Markdown" };
   dependencies["./TaskDeliveryDownload"] = { TaskDeliveryDownload: "TaskDeliveryDownload" };
   dependencies["@ant-design/icons"] = new Proxy({}, { get: (_, key) => String(key) });
-  for (const [name, file] of [["./task-work-state", "task-work-state.ts"], ["./TaskWorkSections", "TaskWorkSections.tsx"], ["./TeamTaskVersionComparison", "TeamTaskVersionComparison.tsx"]]) {
+  dependencies["./workbench-links"] = { nativeWorkbenchTaskPath: (id, kind) => `/dsh?task=${id}&taskKind=${kind}` };
+  for (const [name, file] of [["./task-work-state", "task-work-state.ts"], ["./TaskWorkSections", "TaskWorkSections.tsx"], ["./TeamTaskVersionComparison", "TeamTaskVersionComparison.tsx"], ["./task-workbench-route", "task-workbench-route.ts"]]) {
     const module = { exports: {} };
     const source = await read("../src/research/" + file);
     vm.runInNewContext(ts.transpileModule(source, {
       compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
-    }).outputText, { module, exports: module.exports, require: name => dependencies[name] });
+    }).outputText, { module, exports: module.exports, URLSearchParams, require: name => dependencies[name] });
     dependencies[name] = module.exports;
   }
 }
 
 // Execute the actual work page against returned service snapshots. Transport and
 // the React host are controlled; no account data or desktop IPC is touched.
-async function workPageHost({ kind = "research", status = "completed", deliveries = [], result, localState, allowedActions = [], bridge, materialsOpen = false, cancellation, conversationId, sourceConversationId, onOpenConversation, todo = false, todoSourceDetails, dueDate, notes, progressEntries, canRecordProgress } = {}) {
+async function workPageHost({ kind = "research", status = "completed", completionMode, deliveries = [], result, localState, allowedActions = [], bridge, materialsOpen = false, cancellation, conversationId, sourceConversationId, onOpenConversation, todo = false, todoSourceDetails, dueDate, notes, progressEntries, canRecordProgress } = {}) {
   const ts = (await import("typescript")).default;
   const vm = await import("node:vm");
   const source = await read("../src/research/TaskWorkPage.tsx");
-  const task = { id: "synthetic_task", title: "Synthetic report", goal: "Compare the evidence", acceptanceCriteria: "Show source limitations", version: 3, status, allowedActions, ...(kind === "research" ? {schedule: {}, leadId: "lead", reviewerId: "reviewer" } : {}), ...(kind === "personal" ? { result, conversationId, sourceConversationId } : {}), ...(todo ? { personalTodo: true, fileDeliverySupported: false, sourceMessageId: "synthetic_source", conversationId: null, dueDate, notes } : {}) };
+  const task = { id: "synthetic_task", title: "Synthetic report", goal: "Compare the evidence", acceptanceCriteria: "Show source limitations", version: 3, status, allowedActions, ...(kind === "research" ? {schedule: {}, leadId: "lead", reviewerId: "reviewer", completionMode } : {}), ...(kind === "personal" ? { result, conversationId, sourceConversationId } : {}), ...(todo ? { personalTodo: true, fileDeliverySupported: false, sourceMessageId: "synthetic_source", conversationId: null, dueDate, notes } : {}) };
   const jsx = (type, props) => typeof type === "function" ? type(props) : { type, props };
   let hook = 0;
   const state = [];
@@ -171,16 +172,43 @@ test("actual team and personal work task pages expose one task-scoped execution 
     assert.equal(record[0].props.scope, scope);
     assert.equal(record[0].props.taskId, "synthetic_task");
     assert.equal(record[0].props.teamHistory, kind === "research");
-    assert.equal(record[0].props.showChain, true);
+    assert.equal(record[0].props.showChain, kind === "personal");
   }
+});
+
+test("team detail orders its action, responsibility, dependency, work document, delivery and history regions", async () => {
+  const tree = nodes(await renderWorkPage({ status: "in_progress", allowedActions: ["submit"] }));
+  const index = (match) => tree.findIndex(match);
+  const sections = [
+    index(node => node.props?.["aria-label"] === "当前动作"),
+    index(node => node.props?.["aria-label"] === "责任分工"),
+    index(node => node.type === "TeamTaskDependencies"),
+    index(node => node.props?.["aria-label"] === "工作文档"),
+    index(node => node.props?.["aria-label"] === "交付成果"),
+    index(node => node.type === "TaskExecutionRecords"),
+  ];
+  assert.ok(sections.every((position, at) => position > (sections[at - 1] ?? -1)));
+  assert.ok(tree.find(node => node.type === "TeamTaskAdjustments"));
+  assert.equal(tree.some(node => node.type === "TaskResultReview"), false);
+});
+
+test("direct team work displays completion without asking for delivery or review", async () => {
+  const ready = await renderWorkPage({ status: "ready", completionMode: "direct", allowedActions: ["complete"] });
+  assert.ok(nodes(ready).some(node => node.type === "Button" && node.props.children === "完成任务"));
+  const completed = await renderWorkPage({ status: "completed", completionMode: "direct" });
+  assert.match(renderText(completed), /已完成/);
+  assert.doesNotMatch(renderText(completed), /已验收|验收标准|验收记录待核对|暂无可查看的交付记录/);
+  assert.equal(nodes(completed).some(node => node.props?.["aria-label"] === "交付成果"), false);
 });
 
 test("returned work keeps direct resubmission available without a misleading start action", async () => {
   const tree = await renderWorkPage({ status: "changes_requested", deliveries: [delivery(1, "changes_requested")], allowedActions: ["start", "submit"] });
   assert.equal(nodes(tree).some(node => node.props?.className === "task-work-start"), false);
-  const submitButtons = nodes(tree).filter(node => node.type === "Button" && /提交\s*v\s*2\s*验收/.test(renderText(node)));
-  assert.equal(submitButtons.length, 1);
-  assert.equal(submitButtons[0].props.disabled, true);
+  const panels = nodes(tree).filter(node => node.type === "TaskDeliveryPanel");
+  assert.equal(panels.length, 1);
+  assert.equal(panels[0].props.canSubmit, true);
+  assert.equal(panels[0].props.filesSupported, false);
+  assert.equal(panels[0].props.summary, "");
   assert.equal(nodes(tree).some(node => node.type === "NativeWorkbenchTaskButton"), false);
   const next = nodes(tree).find(node => node.props?.className === "team-task-current-next");
   assert.match(renderText(next), /按 v1 退回意见修改/);
@@ -192,7 +220,7 @@ test("returned work keeps direct resubmission available without a misleading sta
     { id: "first", version: 1, authorName: "First author", text: "Older note", createdAt: "2026-12-18T10:00:00Z" },
     { id: "latest", version: 1, authorName: "Latest author", text: "Latest note", createdAt: "2026-12-19T10:00:00Z" },
   ] });
-  const current = nodes(reviewer).find(node => node.props?.["aria-label"] === "当前任务");
+  const current = nodes(reviewer).find(node => node.props?.["aria-label"] === "当前动作");
   assert.match(renderText(current), /Latest author.*Latest note/);
   assert.doesNotMatch(renderText(current), /Older note/);
   assert.match(renderText(current), /核对.*v2.*验收决定/);
@@ -586,7 +614,7 @@ test("local task materials copy from the explicitly selected personal or shared 
   click("从我的资料取用");
   pick("personal", "personal.md");
   await new Promise(setImmediate);
-  openSection("授权资料");
+  openSection("工作文档");
   click("从课题组本机目录取用");
   pick("shared", "group.md");
   await new Promise(setImmediate);

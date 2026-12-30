@@ -36,7 +36,7 @@ export const teamWorkRoutes = {
   }),data(z.array(TeamWorkItem).max(5))),
   workDevice:route('POST','/work/devices/heartbeat',empty,empty,z.strictObject({deviceId:Id}),data(z.strictObject({seenAt:Instant})),true),
   workExecution:route('GET','/work-execution/{kind}/{id}',WorkTarget,empty,z.null(),data(z.strictObject({execution:WorkExecution.nullable(),team:TeamWorkItem.nullable()}))),
-  claimWorkExecution:route('POST','/work-execution/{kind}/{id}/claim',WorkTarget,empty,z.strictObject({deviceId:Id,requestId:Id}),data(WorkExecution)),
+  claimWorkExecution:route('POST','/work-execution/{kind}/{id}/claim',WorkTarget,empty,z.strictObject({deviceId:Id,requestId:Id,expectedVersion:Version.optional()}),data(WorkExecution)),
   reportWorkExecution:route('POST','/work-execution/{kind}/{id}/report',WorkTarget,empty,z.strictObject({
     executionId:Id,deviceId:Id,requestId:Id,phase:z.enum(['running','uncertain','finished','failed','stopped']),
   }),data(WorkExecution),true),

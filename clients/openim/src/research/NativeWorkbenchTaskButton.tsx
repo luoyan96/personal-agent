@@ -1,7 +1,7 @@
 import { Button } from "antd";
 import { ExportOutlined } from "@ant-design/icons";
 import { useEffect, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { researchApi } from "./api";
 import {
   loadWorkbenchChatContext,
@@ -12,6 +12,7 @@ import {
 } from "./native-workbench-handoff";
 import { useResearchStore } from "./store";
 import { usePersonalOperation } from "./usePersonalOperation";
+import { taskWorkbenchReturn } from "./task-workbench-route";
 
 export function NativeWorkbenchTaskButton({
   target,
@@ -27,6 +28,7 @@ export function NativeWorkbenchTaskButton({
   label?: string;
 }) {
   const navigate = useNavigate();
+  const location = useLocation();
   const operation = usePersonalOperation(
     true,
     `native-task:${target.kind}:${target.taskId}:${source?.conversationId}:${source?.messageId}`,
@@ -76,7 +78,10 @@ export function NativeWorkbenchTaskButton({
             if ((await readWorkbenchServiceOrigin()) !== serviceOrigin)
               throw Error("科研服务已切换，请重新打开任务。");
             if (!isCurrent()) return;
-            navigate(storeNativeWorkbenchHandoff(scope, target, chat, undefined, revision ? "assistant" : undefined).path);
+            const taskReturn = taskWorkbenchReturn(location.pathname + location.search, target);
+            navigate(storeNativeWorkbenchHandoff(scope, target, chat, undefined, revision ? "assistant" : undefined).path, {
+              state: { taskReturn },
+            });
           } catch (failure) {
             if (isCurrent())
               setError(

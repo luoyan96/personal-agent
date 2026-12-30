@@ -7,6 +7,7 @@ import { serviceFor } from './execution-worker.js'
 import { hasLabMembership } from './lab-access.js'
 import type { Config } from './config.js'
 import {GroupNoticeWorker} from './group-notices.js'
+import { pendingHandoff } from './task-handoffs.js'
 
 // Deliver task invitation notices (invite + transfer) to the invited member's
 // personal assistant. support_requested and other historical kinds stay dormant.
@@ -15,13 +16,15 @@ export class TaskInvitationWorker {
   async tick() { const notice=new GroupNoticeWorker(this.db,this.config).tick();return transaction(this.db,()=>{
     const row=this.db.prepare("SELECT * FROM outbox WHERE kind IN ('invitation_created','transfer_invitation_created') AND status='pending' AND available_at<=? ORDER BY rowid LIMIT 1").get(new Date().toISOString())
     if(!row)return notice
-    const payload=JSON.parse(String(row.payload_json)) as {taskId:string;requestedBy?:string}
+    const payload=JSON.parse(String(row.payload_json)) as {taskId:string;requestedBy?:string;offerId?:string}
     const saved=this.db.prepare('SELECT document FROM tasks WHERE id=?').get(payload.taskId)
     const task=saved?Task.parse(JSON.parse(String(saved.document))):null
-    const assignment=this.db.prepare("SELECT member_id FROM assignments WHERE task_id=? AND status='pending' ORDER BY rowid DESC LIMIT 1").get(payload.taskId)
+    const assignment=this.db.prepare("SELECT id,member_id FROM assignments WHERE task_id=? AND status='pending' ORDER BY rowid DESC LIMIT 1").get(payload.taskId)
     const target=assignment?String(assignment.member_id):null
     const active=(id:string)=>this.db.prepare('SELECT 1 FROM auth_accounts WHERE member_id=? AND disabled=0').get(id)
-    const permitted=task&&target&&task.status==='awaiting_acceptance'&&task.version===row.aggregate_version
+    const retained=task&&row.kind==='transfer_invitation_created'&&pendingHandoff(this.db,task.id)?.retains_lead
+    const permitted=task&&target&&((task.status==='awaiting_acceptance'&&task.version===row.aggregate_version) ||
+      (retained&&assignment?.id===payload.offerId&&task.status!=='completed'&&task.status!=='cancelled'))
       &&active(target)
       &&hasLabMembership(this.db,target,task.labId)
       &&!this.db.prepare("SELECT 1 FROM task_access WHERE task_id=? AND member_id=? AND access='revoked'").get(task.id,target)

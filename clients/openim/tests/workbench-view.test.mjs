@@ -38,7 +38,12 @@ test("the workbench defaults to tasks and supports the full history page", () =>
   assert.equal(initial.planId, undefined);
   assert.equal(initial.requestId, undefined);
   assert.equal(initial.filter, "all");
-  assert.equal(initial.layout, "matrix");
+  assert.equal(initial.layout, "list");
+  assert.equal(workbenchView(new URLSearchParams(), "matrix").layout, "matrix");
+  assert.equal(workbenchView(new URLSearchParams("layout=list"), "matrix").layout, "list");
+  assert.equal(workbenchView(new URLSearchParams("layout=matrix")).layout, "matrix");
+  assert.equal(workbenchView(new URLSearchParams("category=completed"), "matrix").layout, "list");
+  assert.equal(workbenchView(new URLSearchParams("category=completed&layout=week"), "matrix").layout, "list");
   assert.equal(workbenchView(new URLSearchParams("view=tasks&layout=list")).layout, "list");
   assert.equal(workbenchView(new URLSearchParams("view=team")).layout, "list");
   assert.equal(workbenchView(new URLSearchParams("view=team&layout=week")).layout, "week");
@@ -82,8 +87,10 @@ test("the task menu offers both creation paths and existing plan links still res
     new URL("../src/research/DesktopWorkbench.tsx", import.meta.url),
     "utf8",
   );
-  assert.match(page, /label: "我的待办"/);
-  assert.match(page, /label: "团队任务"/);
+  assert.match(page, /label: "我的任务"/);
+  assert.match(page, /label: "项目"/);
+  assert.match(page, /label: "四象限"/);
+  assert.match(page, /label: "已结束"/);
   assert.doesNotMatch(page, /label: "计划记录"/);
   assert.match(page, /<PlanningHistory/);
   assert.doesNotMatch(page, /label: "计划"/);

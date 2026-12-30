@@ -1,5 +1,10 @@
 /** Use only when simulating a historical schema from a fully migrated fixture. */
-export const rewindAssistantProgressMigration = `
+export const rewindTaskHomeMigration = `
+  DROP TABLE personal_task_home_plans;
+  DROP TABLE personal_task_home_defaults;
+  DELETE FROM schema_migrations WHERE version=62;
+`
+export const rewindAssistantProgressMigration = rewindTaskHomeMigration + `
   DROP TRIGGER assistant_progress_conversation;
   DROP TRIGGER assistant_progress_account;
   DROP TRIGGER assistant_progress_policy_insert;

@@ -1,6 +1,6 @@
 import {personalWorkProjection} from "./personal-work-compat.js"
 import {runTeamWork, notifyTeamDecision} from './team-work.js'
-import { taskWorkflowProjection } from './task-workflow-compat.js'
+import { taskHomeProjection, taskWorkflowProjection } from './task-workflow-compat.js'
 import { taskProgressProjection } from './task-progress-compat.js'
 import { teamProgressCommands } from './task-progress.js'
 import {runWorkContext} from './work-context.js'
@@ -507,10 +507,15 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
           reconcileChat(connection,config)
           const personalTodos = request.headers['x-acceptcat-personal-todo'] === 'todo-v1'
           const todoEditing = personalTodos && request.headers['x-acceptcat-personal-todo-editing'] === 'todo-v2'
-          return chatTextProjection(name,teamTreeReceiptProjection(name,personalWorkProjection(name,taskProgressProjection(name,result,request.headers['x-acceptcat-task-progress']==='progress-v1'),request.headers['x-acceptcat-task-files']==='files-v1',request.headers['x-acceptcat-workbench-jobs']==='jobs-v1',automaticWorkbenchEdit,personalFileDelegation,personalTodos,todoEditing),request.headers['x-acceptcat-team-tree']==='preview-v1'),longChatText)
+          const taskAware = taskHomeProjection(name,result,request.headers['x-acceptcat-task-home']==='v1'||name==='expandPersonalTodo'||
+            name==='workbench'&&(parsed.data.query as {taskHome?:string}).taskHome==='v1')
+          return chatTextProjection(name,teamTreeReceiptProjection(name,personalWorkProjection(name,taskProgressProjection(name,taskAware,request.headers['x-acceptcat-task-progress']==='progress-v1'),request.headers['x-acceptcat-task-files']==='files-v1',request.headers['x-acceptcat-workbench-jobs']==='jobs-v1',automaticWorkbenchEdit,personalFileDelegation,personalTodos,todoEditing),request.headers['x-acceptcat-team-tree']==='preview-v1'),longChatText)
         }
         if((reuseCommands as readonly string[]).includes(name)){const result=new ReuseService(collaboration).run(name as ReuseCommand,parsed.data as RequestFor<ReuseCommand>);reconcile(connection,config);return result}
-        if((aiCommands as readonly string[]).includes(name))return new AiService(collaboration,labAi.enabled,labAi.model,name==='planRequest'?planningModelRuntime(connection,actor,config):undefined,planningColleagueReader(new ChatService(collaboration,config))).run(name as AiCommand,parsed.data as RequestFor<AiCommand>)
+        if((aiCommands as readonly string[]).includes(name)){
+          const result=new AiService(collaboration,labAi.enabled,labAi.model,name==='planRequest'?planningModelRuntime(connection,actor,config):undefined,planningColleagueReader(new ChatService(collaboration,config))).run(name as AiCommand,parsed.data as RequestFor<AiCommand>)
+          return taskHomeProjection(name,result,request.headers['x-acceptcat-task-home']==='v1')
+        }
         if (!(collaborationCommands as readonly string[]).includes(name)) fail('NOT_IMPLEMENTED')
         const result=collaboration.run(name as CollaborationCommand, parsed.data as RequestFor<CollaborationCommand>)
         if(route.method!=='GET'&&name!=='placeTeamTask'&&name!=='editTeamTaskNode'&&!(teamProgressCommands as readonly string[]).includes(name))
@@ -518,7 +523,8 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         reconcile(connection,config)
         reconcileChat(connection,config)
         if(name==='content') {const file=collaboration.coordination.artifact((parsed.data.params as {id:string}).id).model;reply.header('Content-Type',file.mediaType);reply.header('Content-Disposition',`attachment; filename="download"; filename*=UTF-8''${encodeURIComponent(file.filename)}`);return Buffer.from(result as Uint8Array)}
-        return taskWorkflowProjection(name,taskProgressProjection(name,result,request.headers['x-acceptcat-task-progress']==='progress-v1'),request.headers['x-acceptcat-task-workflow']==='handoff-v1')
+        const taskAware = taskHomeProjection(name,result,request.headers['x-acceptcat-task-home']==='v1'||name==='completeTeamTask')
+        return taskWorkflowProjection(name,taskProgressProjection(name,taskAware,request.headers['x-acceptcat-task-progress']==='progress-v1'),request.headers['x-acceptcat-task-workflow']==='handoff-v1')
       }
       try {
         return transaction(connection, execute)

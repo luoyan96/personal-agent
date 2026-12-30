@@ -14,7 +14,7 @@ const target={kind:'research',taskId:'synthetic_task',title:'Literature',goal:'C
 const inputs={fingerprint:'original',entries:[],omitted:[]};
 async function fixture(t){
  const root=await fs.mkdtemp(path.join(os.tmpdir(),'acceptcat-team-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
- const sessions=new Set(),events=[],requests=new Set();let running=false,execution=null,deny=false,lose=false,cancels=0,prompts=0;
+ const sessions=new Set(),events=[],requests=new Set();let running=false,execution=null,deny=false,lose=false,loseClaim=false,cancels=0,prompts=0;
  const rpc=async(method,args)=>{
   if(method==='workspace/create')return {workspace:{workspaceId:'workspace'}};
   if(method==='session/create'){sessions.add(args.sessionId);return {sessionId:args.sessionId};}
@@ -31,7 +31,9 @@ async function fixture(t){
   if(url.endsWith('/claim')){
    if(execution?.requestId===body.requestId)return execution;
    if(execution&&['claimed','running','uncertain'].includes(execution.phase))throw Error('occupied');
-   execution={id:'execution_'+body.requestId,deviceId:body.deviceId,requestId:body.requestId,phase:'claimed',deadlineAt:new Date(Date.now()+180000).toISOString()};return execution;
+   execution={id:'execution_'+body.requestId,deviceId:body.deviceId,requestId:body.requestId,phase:'claimed',deadlineAt:new Date(Date.now()+180000).toISOString()};
+   if(loseClaim){loseClaim=false;throw Error('lost claim acknowledgement');}
+   return execution;
   }
   if(deny&&body.phase==='running')throw Error('permission revoked');
   execution={...execution,phase:body.phase};return execution;
@@ -39,7 +41,8 @@ async function fixture(t){
  const store=new DshTaskWorkspace(root,rpc,async()=>{});await store.open(target);
  const make=()=>{const c=new TeamExecution(store,business,async()=>{});t.after(()=>c.dispose());return c;};
  const coordinator=make();await coordinator.start();coordinator.dispose();
- return {root,store,coordinator,make,events,execution:()=>execution,prompts:()=>prompts,cancels:()=>cancels,deny:()=>deny=true,lose:()=>lose=true,running:v=>running=v,expire:()=>execution.deadlineAt='2020-01-01T00:00:00.000Z'};
+ return {root,store,coordinator,make,events,execution:()=>execution,prompts:()=>prompts,cancels:()=>cancels,
+  deny:()=>deny=true,lose:()=>lose=true,loseClaim:()=>loseClaim=true,running:v=>running=v,expire:()=>execution.deadlineAt='2020-01-01T00:00:00.000Z'};
 }
 test('queue acknowledgement and an older completion never release the execution lock',async t=>{
  const f=await fixture(t);f.events.push({seq:1,type:'turn/end',data:{reason:{kind:'completed'}}});
@@ -70,4 +73,18 @@ test('an already running unmanaged local session cannot reserve a new server exe
  const f=await fixture(t);f.running(true);
  await assert.rejects(f.coordinator.prompt(target,'Compare sources','request_occupied',inputs),/已有运行/);
  assert.equal(f.execution(),null);assert.equal(f.prompts(),0);
+});
+test('a lost claim acknowledgement is recovered by exact request and device before dispatch',async t=>{
+ const f=await fixture(t);f.loseClaim();
+ const confirmation={fingerprint:'approved',verify:async()=>{}};
+ const receipt=await f.coordinator.prompt(target,'Compare sources','request_confirmed',inputs,undefined,confirmation);
+ assert.equal(receipt.phase,'running');
+ assert.equal(f.prompts(),1);
+ f.events.push({seq:1,type:'turn/end',data:{reason:{kind:'completed'}}});
+ await f.coordinator.tick();assert.equal(f.execution().phase,'running');
+ f.events.push({seq:2,type:'user/message',data:{source:{kind:'user-rpc',rpcId:'request_confirmed'}}},
+  {seq:3,type:'turn/end',data:{reason:{kind:'completed'}}});
+ await f.coordinator.tick();assert.equal(f.execution().phase,'finished');
+ await f.coordinator.prompt(target,'Compare sources','request_confirmed',inputs,undefined,confirmation);
+ assert.equal(f.prompts(),1);
 });

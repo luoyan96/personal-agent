@@ -4,7 +4,6 @@ import type {
   TeamTaskNodeModel,
   TeamTreePreview,
 } from "@research-agent-platform/contracts";
-import { isFullTask } from "./research-team";
 
 type TreePage = ResponseFor<"teamTaskTree">;
 type TreeQuery = { cursor?: string; snapshot: string; limit: number };
@@ -176,14 +175,7 @@ export function overlayTeamTreePreview(nodes: TeamTaskNodeModel[], preview: Team
 }
 
 export function teamTaskSearchText(row: ResearchWorkspaceRow) {
-  return [
-    row.task.title,
-    isFullTask(row.task) ? row.task.goal : row.task.summary,
-    row.latestDeliverable?.summary,
-    row.planGoal,
-  ]
-    .join(" ")
-    .toLocaleLowerCase();
+  return row.task.title.toLocaleLowerCase();
 }
 
 export function filterTeamTaskForest(
@@ -219,13 +211,7 @@ export function filterTeamTaskForest(
       return !filterTasks && titleMatches ? [{ node, children: [] }] : [];
     const row = node.taskId ? rows.get(node.taskId) : undefined;
     const matches = node.taskId ? Boolean(row) || !filterTasks : draftMatches(node);
-    const textMatches =
-      titleMatches ||
-      (row && teamTaskSearchText(row).includes(search)) ||
-      [node.draft?.goal, node.draft?.deliverable, node.draft?.acceptanceCriteria]
-        .join(" ")
-        .toLocaleLowerCase()
-        .includes(search);
+    const textMatches = titleMatches || (row && teamTaskSearchText(row).includes(search));
     return matches && textMatches ? [{ node, children: [] }] : [];
   };
   return roots.flatMap((root) => visit(root, !parentId, !search));

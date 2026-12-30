@@ -23,8 +23,8 @@ async function setup(){
   await provisionTestAccounts(db,'test',accounts)
   let app=createServer(config),url=await app.listen({host:'127.0.0.1',port:0});cleanup.push(()=>app.close())
   const people:{cookie:string;csrf:string}[]=[]
-  const call=async(name:RouteName,body:unknown=null,params:Record<string,string>={},actor=0,query='',key=randomUUID())=>{
-    const route=routes[name],response=await fetch(url+route.path.replace(/\{(\w+)\}/g,(_,name:string)=>params[name]!)+query,{method:route.method,headers:{origin:config.origin,'content-type':'application/json','Idempotency-Key':key,...(people[actor]?{cookie:people[actor].cookie,'x-csrf-token':people[actor].csrf}:{})},...(route.method==='GET'?{}:{body:JSON.stringify(body)})})
+  const call=async(name:RouteName,body:unknown=null,params:Record<string,string>={},actor=0,query='',key=randomUUID(),headers:Record<string,string>={})=>{
+    const route=routes[name],response=await fetch(url+route.path.replace(/\{(\w+)\}/g,(_,name:string)=>params[name]!)+query,{method:route.method,headers:{origin:config.origin,'content-type':'application/json','Idempotency-Key':key,...(people[actor]?{cookie:people[actor].cookie,'x-csrf-token':people[actor].csrf}:{}),...headers},...(route.method==='GET'?{}:{body:JSON.stringify(body)})})
     const text=await response.text(),value=JSON.parse(text)
     if(response.ok)route.response.parse(value)
     return {status:response.status,value,text,cookie:response.headers.get('set-cookie')?.split(';')[0]??''}
@@ -61,6 +61,11 @@ describe('research team real HTTP, synthetic accounts and isolated SQLite',{time
     const s=await setup(),p=await s.confirmed([item('self'),item('invite','invitation'),item('open','claim')])
     const owner=await s.workspace(0,'?limit=1');expect(owner.value.data).toHaveLength(1);expect(owner.value.summary).toMatchObject({total:3,active:1,awaitingAcceptance:2,accepted:0,pendingMyInvitation:0})
     const next=await s.workspace(0,'?limit=1&cursor='+encodeURIComponent(owner.value.nextCursor));expect(next.value.summary).toEqual(owner.value.summary);expect(next.value.data[0].task.id).not.toBe(owner.value.data[0].task.id)
+    expect(owner.text).not.toContain('expectedDeliverable')
+    const modernOwner=await s.call('researchWorkspace',null,{id:'lab_synthetic'},0,'',randomUUID(),{'X-AcceptCat-Task-Home':'v1'})
+    expect(modernOwner.value.data).toContainEqual(expect.objectContaining({expectedDeliverable:'Synthetic checked result'}))
+    const modernInvitee=await s.call('researchWorkspace',null,{id:'lab_synthetic'},1,'',randomUUID(),{'X-AcceptCat-Task-Home':'v1'})
+    expect(modernInvitee.text).not.toContain('expectedDeliverable');expect(modernInvitee.text).not.toContain('TASK_PRIVATE_GOAL')
     const invited=await s.workspace(1);expect(invited.value.summary).toMatchObject({total:2,pendingMyInvitation:1,accepted:0})
     expect(invited.text).not.toContain('TASK_PRIVATE_GOAL');expect(invited.text).not.toContain('OWNER_PRIVATE_PLAN_NOTES');expect(invited.text).not.toContain('planId')
     expect(invited.value.data.every((row:{acceptedAssignment:unknown;pendingInvitation:unknown;latestDeliverable:unknown})=>row.acceptedAssignment===null&&row.pendingInvitation===null&&row.latestDeliverable===null)).toBe(true)

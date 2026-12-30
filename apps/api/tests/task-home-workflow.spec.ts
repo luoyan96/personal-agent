@@ -1,0 +1,206 @@
+import {randomBytes, randomUUID} from 'node:crypto'
+import {mkdtempSync, mkdirSync, rmSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {afterEach, expect, it} from 'vitest'
+import {routes, type ResponseFor, type RouteName} from '@research-agent-platform/contracts'
+import {provisionTestAccounts} from '../src/auth.js'
+import {readConfig} from '../src/config.js'
+import {migrate, openDatabase, seed} from '../src/database.js'
+import {createServer} from '../src/server.js'
+import {taskHomeProjection} from '../src/task-workflow-compat.js'
+
+const cleanup: (() => unknown | Promise<unknown>)[] = []
+afterEach(async () => {
+  for (const dispose of cleanup.splice(0).reverse()) await dispose()
+})
+
+it('projects legacy task DTOs without changing unrelated chat data or file bytes', () => {
+  const unrelated = {data: {message: {metadata: {completionMode: 'direct', homeExecution: 'queued'}}}}
+  const bytes = new Uint8Array([0, 25, 255])
+  expect(taskHomeProjection('sendChatMessage', unrelated, false)).toBe(unrelated)
+  expect(taskHomeProjection('assistantWorkbenchChatSourceContent', bytes, false)).toBe(bytes)
+  const task = {data: {task: {completionMode: 'direct', completionNote: '合成备注', allowedActions: ['start', 'complete']}}}
+  expect(taskHomeProjection('task', task, true)).toBe(task)
+  expect(taskHomeProjection('task', task, false)).toEqual({data: {task: {allowedActions: ['start']}}})
+})
+
+async function setup() {
+  const directory = mkdtempSync(join(tmpdir(), 'task-home-workflow-'))
+  cleanup.push(() => rmSync(directory, {recursive: true, force: true}))
+  const config = readConfig({NODE_ENV: 'test', DATABASE_PATH: join(directory,'db'), BLOB_ROOT: join(directory,'blobs'), APP_ORIGIN: 'http://127.0.0.1:4498'})
+  mkdirSync(config.blobRoot)
+  const db = openDatabase(config.databasePath, true)
+  cleanup.push(() => db.close())
+  migrate(db)
+  seed(db, 'test')
+  const password = randomBytes(24).toString('hex')
+  const users = ['A','B','C'].map(letter => ({memberId: `member_${letter}`, username: `task_home_${letter.toLowerCase()}`, password}))
+  await provisionTestAccounts(db, 'test', users)
+  const app = createServer(config)
+  cleanup.push(() => app.close())
+  const credentials = await Promise.all(users.map(async ({username}) => {
+    const login = await app.inject({method: 'POST', url: routes.login.path, headers: {origin: config.origin}, payload: {username, password}})
+    expect(login.statusCode, login.body).toBe(200)
+    const cookie = String(login.headers['set-cookie']).split(';')[0]!
+    const session = await app.inject({url: routes.session.path, headers: {cookie}})
+    return {cookie, 'x-csrf-token': session.json<ResponseFor<'session'>>().data.csrfToken}
+  }))
+  async function request<K extends RouteName>(name: K, options: {
+    body?: Record<string, unknown>; id?: string; query?: string; actor?: number; key?: string; legacy?: boolean
+  } = {}) {
+    const route = routes[name]
+    return app.inject({
+      method: route.method, url: route.path.replace('{id}', options.id ?? 'missing') + (options.query ?? ''),
+      headers: {
+        ...credentials[options.actor ?? 0], origin: config.origin, 'idempotency-key': options.key ?? randomUUID(),
+        'x-acceptcat-personal-todo': 'todo-v1', 'x-acceptcat-personal-todo-editing': 'todo-v2',
+        'x-acceptcat-task-files': 'files-v1', 'x-acceptcat-task-progress': 'progress-v1',
+        'x-acceptcat-task-workflow': 'handoff-v1',
+        ...(!options.legacy ? {'x-acceptcat-task-home': 'v1'} : {}),
+      },
+      ...(options.body ? {payload: options.body} : {}),
+    })
+  }
+  async function read<K extends RouteName>(name: K, options?: Parameters<typeof request>[1]) {
+    const response = await request(name, options)
+    expect(response.statusCode, response.body).toBe(routes[name].status)
+    return routes[name].response.parse(response.json()) as ResponseFor<K>
+  }
+  return {db, request, read}
+}
+
+it('stores date-specific plans and the default view for the current account without changing its task', {timeout: 20000}, async () => {
+  const s = await setup()
+  const day = '2026-12-29'
+  const tomorrow = '2026-12-30'
+  const {data: todo} = await s.read('createPersonalTodo', {body: {title: '整理合成笔记'}})
+  const {data: edited} = await s.read('updatePersonalTodo', {
+    id: todo.id, body: {expectedVersion: todo.version, title: todo.title, dueDate: '2027-01-03', notes: ''},
+  })
+  const task = `personal_task:${todo.id}`
+  expect((await s.read('taskHomePreferences', {query: `?day=${day}`})).data).toEqual({day, defaultLayout: null, plans: []})
+  await s.read('updateTaskHomePreferences', {body: {action: 'default', day, layout: 'matrix'}})
+  await s.read('updateTaskHomePreferences', {body: {action: 'plan', day, task, planned: true}})
+  expect((await s.read('taskHomePreferences', {query: `?day=${day}`})).data).toEqual({day, defaultLayout: 'matrix', plans: [task]})
+  expect((await s.read('taskHomePreferences', {query: `?day=${tomorrow}`})).data).toEqual({day: tomorrow, defaultLayout: 'matrix', plans: []})
+  expect((await s.read('taskHomePreferences', {query: `?day=${day}`, actor: 1})).data).toEqual({day, defaultLayout: null, plans: []})
+  expect((await s.request('updateTaskHomePreferences', {actor: 1, body: {action: 'plan', day, task, planned: true}})).statusCode).toBe(404)
+  await s.read('updateTaskHomePreferences', {body: {action: 'plan', day, task, planned: false}})
+  const {data: loaded} = await s.read('personalWorkTask', {id: todo.id})
+  expect(loaded).toMatchObject({id: todo.id, version: edited.version, dueDate: '2027-01-03', status: 'ready'})
+  await s.read('cancelPersonalWorkTask', {id: todo.id, body: {expectedVersion: edited.version}})
+  expect((await s.read('workbench', {query: '?category=completed&taskHome=v1'})).data)
+    .toContainEqual(expect.objectContaining({taskId: todo.id, status: 'cancelled', category: 'completed'}))
+  expect((await s.read('workbench', {query: '?category=completed', legacy: true})).data.some(card => card.taskId === todo.id)).toBe(false)
+})
+
+it('expands one task in place, keeps original history private, and only lets the accepted lead finish direct work', {timeout: 20000}, async () => {
+  const s = await setup()
+  const {data: todo} = await s.read('createPersonalTodo', {body: {title: '确认合成会议时间', quadrant: 'important_not_urgent'}})
+  const id = todo.id
+  const {data: edited} = await s.read('updatePersonalTodo', {
+    id, body: {expectedVersion: todo.version, title: todo.title, dueDate: '2027-01-03', notes: 'PRIVATE_NOTE_SENTINEL'},
+  })
+  await s.read('createPersonalTodoProgress', {id, body: {text: 'PRIVATE_PROGRESS_SENTINEL'}})
+  const {data: work} = await s.read('expandPersonalTodo', {
+    id, body: {kind: 'personal', expectedVersion: edited.version, goal: 'PRIVATE_WORKSPACE_GOAL'},
+  })
+  expect(work).toMatchObject({id, personalWorkspace: true, dueDate: '2027-01-03', notes: 'PRIVATE_NOTE_SENTINEL'})
+  expect(work.allowedActions).toContain('run')
+  expect(work.allowedActions).toContain('complete')
+  const {data: privateCollection} = await s.read('createResearchCollection', {
+    body: {name: 'PRIVATE_COLLECTION_SENTINEL', scope: 'task_scoped', taskIds: [id]},
+  })
+  const {data: privateFile} = await s.read('importResearchFile', {
+    id: privateCollection.id,
+    body: {expectedCollectionVersion: privateCollection.version, filename: 'private.txt', mediaType: 'text/plain', contentBase64: Buffer.from('PRIVATE_FILE_SENTINEL').toString('base64')},
+  })
+  const team = {kind: 'team', expectedVersion: work.version, labId: 'lab_synthetic', leadId: 'member_B', completionMode: 'direct', goal: '同步公开会议方案'}
+  expect((await s.request('expandPersonalTodo', {id, body: team, actor: 1})).statusCode).toBe(404)
+  const key = randomUUID()
+  const {data: expanded} = await s.read('expandPersonalTodo', {id, body: team, key})
+  expect(expanded).toMatchObject({id, expandedTeamTaskId: id, allowedActions: []})
+  expect(expanded.progressEntries).toContainEqual(expect.objectContaining({text: 'PRIVATE_PROGRESS_SENTINEL'}))
+  expect((await s.read('expandPersonalTodo', {id, body: team, key})).data.id).toBe(id)
+  const workbench = (await s.read('workbench', {query: '?taskHome=v1'})).data.filter(card => card.taskId === id)
+  expect(workbench).toHaveLength(1)
+  expect(workbench[0]).toMatchObject({source: 'research_task', hasPrivateHistory: true})
+  expect((await s.request('personalWorkTask', {id, actor: 1})).statusCode).toBe(404)
+
+  const {data: summary} = await s.read('task', {id, actor: 1})
+  if (!('projection' in summary) || !summary.pendingInvitation) throw Error('Expected the existing invitation projection')
+  expect(summary.version).toBe(expanded.version)
+  expect(summary.allowedActions).toEqual(['decide'])
+  expect(JSON.stringify(summary)).not.toContain('PRIVATE_')
+  expect((await s.request('completeTeamTask', {id, actor: 1, body: {expectedVersion: summary.version}})).statusCode).toBe(403)
+  await s.read('invitationDecision', {
+    id: summary.pendingInvitation.id, actor: 1,
+    body: {expectedVersion: summary.pendingInvitation.version, expectedTaskVersion: summary.version, decision: 'accepted', comment: null},
+  })
+  const {data: detail} = await s.read('task', {id, actor: 1})
+  if (!('task' in detail)) throw Error('Expected the accepted lead to see the authorized task')
+  expect(detail.task).toMatchObject({id, completionMode: 'direct', status: 'ready'})
+  expect(detail.progressEntries).toEqual([])
+  expect(JSON.stringify(detail)).not.toContain('PRIVATE_')
+  expect((await s.request('researchFiles', {id: privateCollection.id, actor: 1})).statusCode).toBe(404)
+  expect((await s.request('researchFile', {id: privateFile.id, actor: 1})).statusCode).toBe(404)
+  expect((await s.read('researchFile', {id: privateFile.id})).data.file.id).toBe(privateFile.id)
+  const {data: teamCollection} = await s.read('createResearchCollection', {
+    actor: 1, body: {name: '团队合成材料', scope: 'task_scoped', taskIds: [id]},
+  })
+  expect((await s.request('researchFiles', {id: teamCollection.id})).statusCode).toBe(200)
+  expect(detail.task.allowedActions).toContain('complete')
+  expect((await s.request('completeTeamTask', {id, body: {expectedVersion: detail.task.version}})).statusCode).toBe(403)
+  const {data: started} = await s.read('start', {id, actor: 1, body: {expectedVersion: detail.task.version}})
+  expect((await s.request('submit', {
+    id, actor: 1, body: {expectedVersion: started.version, summary: '无正式版本', artifactRefs: [], sources: []},
+  })).statusCode).toBe(409)
+  const completionKey = randomUUID()
+  const completion = {expectedVersion: started.version, note: '已确认周五会面'}
+  const {data: completed} = await s.read('completeTeamTask', {id, actor: 1, body: completion, key: completionKey})
+  expect(completed).toMatchObject({id, status: 'completed', completionNote: completion.note})
+  expect((await s.read('completeTeamTask', {id, actor: 1, body: completion, key: completionKey})).data.version).toBe(completed.version)
+  expect(s.db.prepare('SELECT count(*) n FROM deliverables WHERE task_id=?').get(id)!.n).toBe(0)
+  const {data: events} = await s.read('events', {id, actor: 1})
+  expect(events).toContainEqual(expect.objectContaining({kind: 'completed', summary: completion.note}))
+  const {data: legacy} = await s.read('task', {id, actor: 1, legacy: true})
+  if (!('task' in legacy)) throw Error('Expected the old task projection')
+  expect(legacy.task.completionMode).toBeUndefined()
+  expect(legacy.task.completionNote).toBeUndefined()
+  // A live team revocation must win even when the same ID is still readable
+  // through the former personal record.
+  s.db.prepare("UPDATE task_access SET access='revoked' WHERE task_id=? AND member_id='member_A'").run(id)
+  expect((await s.request('researchFiles', {id: teamCollection.id})).statusCode).toBe(404)
+  expect((await s.request('createResearchCollection', {
+    body: {name: '私有记录不能授权新团队集合', scope: 'task_scoped', taskIds: [id]},
+  })).statusCode).toBe(404)
+  expect((await s.request('researchFile', {id: privateFile.id})).statusCode).toBe(200)
+})
+
+it('preserves exact-version formal review and rejects a direct task as a required formal upstream', {timeout: 20000}, async () => {
+  const s = await setup()
+  const {data: first} = await s.read('createPersonalTodo', {body: {title: '轻量上游'}})
+  await s.read('expandPersonalTodo', {
+    id: first.id, body: {kind: 'team', labId: 'lab_synthetic', expectedVersion: first.version, goal: '直接确认约定', completionMode: 'direct'},
+  })
+  const {data: next} = await s.read('createPersonalTodo', {body: {title: '需审阅下游'}})
+  const formal = {
+    kind: 'team', labId: 'lab_synthetic', expectedVersion: next.version, goal: '完成指定成果',
+    completionMode: 'formal', deliverable: '一个文件', acceptanceCriteria: '含两项字段',
+  }
+  expect((await s.request('expandPersonalTodo', {
+    id: next.id, body: {...formal, dependencies: [{taskId: first.id, kind: 'accepted_deliverable', requiredRevision: null}]},
+  })).statusCode).toBe(400)
+  expect((await s.read('personalWorkTask', {id: next.id})).data.version).toBe(next.version)
+  expect(s.db.prepare('SELECT count(*) n FROM tasks WHERE id=?').get(next.id)!.n).toBe(0)
+  const {data: promoted} = await s.read('expandPersonalTodo', {id: next.id, body: formal})
+  expect((await s.request('completeTeamTask', {id: next.id, body: {expectedVersion: promoted.version}})).statusCode).toBe(409)
+  const {data: started} = await s.read('start', {id: next.id, body: {expectedVersion: promoted.version}})
+  const {data: delivery} = await s.read('submit', {
+    id: next.id, body: {expectedVersion: started.version, summary: '第一版记录', artifactRefs: [], sources: []},
+  })
+  const review = {expectedVersion: delivery.version, expectedTaskVersion: started.version + 1, revision: delivery.revision, decision: 'accepted', comment: '两项字段齐全'}
+  expect((await s.request('review', {id: delivery.id, body: {...review, revision: delivery.revision + 1}})).statusCode).toBe(409)
+  expect((await s.read('review', {id: delivery.id, body: review})).data.review?.decision).toBe('accepted')
+})

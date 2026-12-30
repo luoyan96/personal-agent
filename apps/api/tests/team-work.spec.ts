@@ -76,10 +76,18 @@ it('requires acceptance, arbitrates devices, retains uncertain locks and bounds 
  const s=await setup(),{items}=await assigned(s),id=items[1].taskId,params={kind:'research',id},deviceId=randomUUID(),requestId=randomUUID();
  expect((await s.route('claimWorkExecution',{deviceId,requestId},params,1)).statusCode).toBe(403);
  await begin(s,id,1);
- const a=await s.route('claimWorkExecution',{deviceId,requestId},params,1);expect(a.statusCode,a.body).toBe(200);const e=a.json().data;
+ const version=(await s.route('task',null,{id},1)).json().data.task.version
+ expect((await s.route('claimWorkExecution',{deviceId,requestId,expectedVersion:version-1},params,1)).statusCode).toBe(409)
+ expect(s.db.prepare('SELECT count(*) n FROM work_executions WHERE task_id=?').get(id)!.n).toBe(0)
+ const a=await s.route('claimWorkExecution',{deviceId,requestId,expectedVersion:version},params,1);expect(a.statusCode,a.body).toBe(200);const e=a.json().data;
  expect((await s.route('claimWorkExecution',{deviceId,requestId},params,1)).json().data.id).toBe(e.id);
  expect((await s.route('claimWorkExecution',{deviceId:randomUUID(),requestId:randomUUID()},params,1)).statusCode).toBe(409);
  const expired={...e,heartbeatAt:'2020-01-01T00:00:00.000Z'};s.db.prepare('UPDATE work_executions SET document=? WHERE id=?').run(JSON.stringify(expired),e.id);
+ const peek=(await s.call('me/workbench?taskHome=v1',undefined,1)).json().data.find((card:any)=>card.taskId===id)
+ expect(peek).toMatchObject({homeExecution:'uncertain',homeExecutionMine:true})
+ expect(s.db.prepare('SELECT phase FROM work_executions WHERE id=?').get(e.id)!.phase).toBe('claimed')
+ const legacy=(await s.call('me/workbench',undefined,1)).json().data.find((card:any)=>card.taskId===id)
+ expect(legacy.homeExecution).toBeUndefined()
  expect((await s.route('workExecution',null,params,1)).json().data.execution.phase).toBe('uncertain');
  expect((await s.route('claimWorkExecution',{deviceId:randomUUID(),requestId:randomUUID()},params,1)).statusCode).toBe(409);
  const report={executionId:e.id,deviceId,requestId,phase:'finished'};

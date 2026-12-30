@@ -98,7 +98,7 @@ export function WorkbenchTaskInbox({
                 if (!card.taskId || card.source === "followup") return;
                 const kind = card.source === "research_task" ? "research" : "personal";
                 const canResume = resume && !card.summaryOnly &&
-                  card.allowedActions.some((action) => action === "submit" || action === "run");
+                  card.allowedActions.some((action) => action === "submit" || action === "run" || action === "complete");
                 onNavigate?.();
                 navigate((canResume ? nativeWorkbenchTaskPath : workbenchTaskPath)(card.taskId, kind));
               }}
