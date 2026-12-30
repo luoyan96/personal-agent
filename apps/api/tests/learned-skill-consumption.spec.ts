@@ -22,6 +22,39 @@ async function grant(t: Awaited<ReturnType<typeof setupAssistantProject>>) {
   return {source,evidence}
 }
 
+const workbenchTemplate = 'Incident Report Structure'
+const workbenchMethod = '核对记录与时间线'
+const workbenchChecklist = '交付前核查项'
+
+async function seedWorkbenchCoverage(t: Awaited<ReturnType<typeof setupAssistantProject>>, source: string) {
+  const templateEvidence = 'Required headings: Summary, Timeline, Impact, Response, Follow-up.'
+  const files = [
+    {id:'deck',relativePath:'teaching/slides.pdf',text:'Use a concise timeline to explain a service disruption.'},
+    {id:'template',relativePath:'templates/report.docx',text:templateEvidence},
+    {id:'checklist',relativePath:'review/checklist.md',text:'Verify action owners, due dates, and readers before delivery.'},
+  ]
+  expect((await t.call('syncLearningSource',{expectedVersion:1,name:'Private style references',removeIds:[],
+    upserts:files.map(file=>({...file,revision}))},{id:source})).status).toBe(200)
+  transaction(t.db,()=>{
+    const owner = t.s.c.actor.id, at = new Date().toISOString()
+    const skill = t.db.prepare('INSERT INTO learned_skills VALUES (?,?,?,1,1,?)')
+    const contribution = t.db.prepare('INSERT INTO learned_skill_contributions VALUES (?,?,?,0,?,0,?,?)')
+    const record = (file: typeof files[number],title: string,sourceRole: string,guidelines: string[])=>{
+      const id = randomUUID()
+      skill.run(owner,id,source,at)
+      contribution.run(owner,source,file.id,id,file.text.length,JSON.stringify({title,sourceRole,guidelines,
+        description:'Work on an incident report for service disruption.',appliesWhen:'Drafting and reviewing service-correction material.',
+        examples:[],references:[],evidence:file.text}))
+    }
+    for(let index=1;index<=14;index++) record(files[0]!,`服务故障复盘 第 ${index} 个技巧`,'instructions',['Use a concise timeline.'])
+    record(files[0]!,workbenchMethod,'instructions',['Reconcile record dates before drafting.'])
+    record(files[1]!,workbenchTemplate,'template',['Summary','Timeline','Impact','Response','Follow-up'])
+    record(files[2]!,workbenchChecklist,'checklist',['Verify action owners and due dates.'])
+    t.db.prepare("UPDATE library_learning_chunks SET status='completed',text='' WHERE owner_id=? AND source_id=?").run(owner,source)
+  })
+  return templateEvidence
+}
+
 it('semantically selects private references, cites exact provenance and removes withdrawn replies from live history',async()=>{
   const t=await setupAssistantProject({'x-acceptcat-file-delegation':'files-v1'}), calls:string[]=[]
   const baseline=await t.send('你好')
@@ -73,7 +106,19 @@ it('rejects a late private answer after revocation and does not emit a source-de
 it('binds workbench guidance to the exact claimed owner execution and blocks it when a source changes',async()=>{
   let selections=0
   const t=await setupAssistantProject({'x-acceptcat-workbench-jobs':'jobs-v1','x-acceptcat-task-files':'files-v1'},
-    {learnedGuidanceModel:async()=>{selections++;return selection(1)}}), {source,evidence}=await grant(t)
+    {learnedGuidanceModel:async(input,_signal,credential)=>{
+      selections++
+      expect(credential.apiKey).toBe('synthetic-project-only')
+      expect(input.system).toContain('Match across languages')
+      expect(input.prompt).not.toMatch(/templates\/report|teaching\/slides|Required headings:/)
+      const {candidates}=JSON.parse(input.prompt) as {candidates:{number:number;title:string;sourceRole?:string}[]}
+      expect(candidates).toHaveLength(18)
+      expect(candidates.find(item=>item.title===workbenchTemplate)).toMatchObject({sourceRole:'template'})
+      expect(candidates.slice(0,3).map(item=>item.sourceRole)).toContain('checklist')
+      return selection(...['Incident retrospective',workbenchTemplate,workbenchMethod,workbenchChecklist]
+        .map(title=>candidates.find(item=>item.title===title)!.number))
+    }}), {source,evidence}=await grant(t)
+  const templateEvidence=await seedWorkbenchCoverage(t,source)
   const text='请生成一个向团队复盘服务故障的 PPTX 文件。', sent=await t.send(text)
   const project=transaction(t.db,()=>createAssistantProject(t.s,{title:'服务故障复盘',goal:text,dueAt:null,timeZone:'Asia/Shanghai',
     authorizationEvidence:text,sourceMessageIds:[],sourceFileMessageIds:[],existingTaskIds:[],commitments:[],
@@ -88,9 +133,19 @@ it('binds workbench guidance to the exact claimed owner execution and blocks it 
   expect((await select(randomUUID())).status).toBe(403)
   const chosen=await select()
   expect(chosen.status).toBe(200)
-  expect(JSON.parse(chosen.value.data)[0].references[0].sources[0]).toMatchObject({excerpt:evidence,relativePath:'records/postmortem.md'})
+  const guidance=JSON.parse(chosen.value.data)
+  expect(guidance).toHaveLength(4)
+  expect(guidance[0].references[0].sources[0]).toMatchObject({excerpt:evidence,relativePath:'records/postmortem.md'})
+  expect(guidance[1]).toMatchObject({title:workbenchTemplate,sourceRole:'template',guidelines:['Summary','Timeline','Impact','Response','Follow-up']})
+  expect(guidance[1].references[0].sources[0]).toMatchObject({excerpt:templateEvidence,relativePath:'templates/report.docx',revision,start:0,end:templateEvidence.length})
   expect((await select()).value).toEqual(chosen.value)
   expect(selections).toBe(1)
+  const conversation = t.db.prepare('SELECT conversation_id FROM personal_work_tasks WHERE id=?').get(id)!.conversation_id
+  const setConversation = t.db.prepare('UPDATE personal_work_tasks SET conversation_id=? WHERE id=?')
+  setConversation.run(null,id)
+  expect((await select()).value.data).toBeNull()
+  expect(selections).toBe(1)
+  setConversation.run(conversation!,id)
   const run={executionId:claimed.value.data.id,...body}
   expect((await t.call('reportWorkExecution',{...run,phase:'running'},target)).status).toBe(200)
   const collection=(await t.call('createResearchCollection',{name:'Synthetic task delivery',scope:'task_scoped',taskIds:[id]})).value.data
@@ -102,11 +157,14 @@ it('binds workbench guidance to the exact claimed owner execution and blocks it 
     sources:[{kind:'note',locator:`research-library:${file.id}:v1:${file.sha256}`,label:file.filename}]},params)
   expect(result.status).toBe(200)
   expect(result.value.data.result.summary).toContain('9876abcd')
+  expect(result.value.data.result.summary).toContain(workbenchTemplate)
+  expect(result.value.data.result.summary).toContain(workbenchChecklist)
+  expect(t.db.prepare('SELECT count(*) n FROM learned_skill_uses WHERE message_id=?').get(`workbench-file:${file.id}:1`)?.n).toBe(4)
   expect((await t.call('researchFile',null,{id:file.id})).status).toBe(200)
   const skills=(await t.call('learnedSkills')).value.data
-  const skill=skills[0]
+  const skill=skills.find((item: {title:string})=>item.title==='Incident retrospective')
   expect((await t.call('setLearnedSkillEnabled',{expectedVersion:skill.version,enabled:false},{id:skill.id})).status).toBe(200)
-  expect((await t.call('syncLearningSource',{expectedVersion:1,name:'Private style references',removeIds:[],upserts:[
+  expect((await t.call('syncLearningSource',{expectedVersion:2,name:'Private style references',removeIds:[],upserts:[
     {id:'format-reference',revision:'b'.repeat(64),relativePath:'records/postmortem.md',text:'Revised checklist from a newer internal document.'},
     {id:'meeting-notes',revision:'c'.repeat(64),relativePath:'records/meeting.md',text:'Additional material for unrelated work.'},
   ]},{id:source})).status).toBe(200)
@@ -114,7 +172,7 @@ it('binds workbench guidance to the exact claimed owner execution and blocks it 
   expect(historical.result).toEqual(result.value.data.result)
   expect(historical.workbenchJob.status).toBe('awaiting_review')
   expect((await t.call('researchFile',null,{id:file.id})).status).toBe(200)
-  expect((await t.call('revokeLearningSource',{expectedVersion:2},{id:source})).status).toBe(200)
+  expect((await t.call('revokeLearningSource',{expectedVersion:3},{id:source})).status).toBe(200)
   expect((await select()).status).toBe(403)
   expect((await t.call('personalWorkTask',null,params)).value.data.result).toBeNull()
   expect((await t.call('researchFile',null,{id:file.id})).status).toBe(404)

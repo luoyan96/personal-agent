@@ -6,7 +6,7 @@ import type { ChatService } from './chat.js'
 import { transaction } from './database.js'
 import { fail } from './errors.js'
 import { callHarness, type ModelCall } from './execution-worker.js'
-import { chooseLearnedSkills, learnedConversationIsPrivate, learnedGuidance, learnedSelectionInput, readLearnedSkills, recordLearnedSkillUses, workbenchLearnedSkillUses } from './learned-skill-context.js'
+import { chooseLearnedSkills, learnedConversationIsPrivate, learnedSelectionInput, readLearnedSkills, recordLearnedSkillUses, workbenchLearnedGuidance, workbenchLearnedSkillUses } from './learned-skill-context.js'
 import { modelRoute } from './model-route.js'
 import { personalModelKey, personalModelRuntime } from './personal-models.js'
 
@@ -36,7 +36,7 @@ export async function assistantWorkbenchLearnedGuidance(db: DatabaseSync, input:
     const refs = workbenchLearnedSkillUses(db,owner,requestId)
     const skills = refs && readLearnedSkills(db,owner,refs)
     if (!skills) fail('FORBIDDEN')
-    return {data: skills.length ? JSON.stringify(learnedGuidance(skills)) : null}
+    return {data: skills.length ? workbenchLearnedGuidance(skills) : null}
   }
   const selectionText = (job: NonNullable<ReturnType<typeof assistantWorkbenchJob>>) => {
     const { instructions, acceptanceCriteria } = job
@@ -71,6 +71,6 @@ export async function assistantWorkbenchLearnedGuidance(db: DatabaseSync, input:
     if (!skills) fail('VERSION_CONFLICT')
     db.prepare('INSERT INTO learned_workbench_checks (request_id,owner_id,task_id) VALUES (?,?,?)').run(requestId,owner,taskId)
     if (chosen.refs.length) recordLearnedSkillUses(db,owner,`workbench:${requestId}`,chosen.refs)
-    return {data:skills.length ? JSON.stringify(learnedGuidance(skills)) : null}
+    return {data:skills.length ? workbenchLearnedGuidance(skills) : null}
   })
 }

@@ -19,6 +19,7 @@ export type LearnedSkillContribution = Fragment & { start: number; end: number }
 
 const chunkSize = 4_000
 const candidateLimit = 12
+export const workbenchLearnedCandidateLimit = 24
 const evidenceLimit = 8
 const termsLimit = 14
 const segmenter = new Intl.Segmenter(undefined, { granularity: 'word' })
@@ -133,7 +134,7 @@ function retrySource(db: DatabaseSync, ownerId: string, id: string, expectedVers
   if (result.changes) db.prepare('UPDATE library_learning_sources SET updated_at=? WHERE owner_id=? AND id=?').run(at,ownerId,id)
 }
 
-const catalog = `SELECT s.id,s.source_id,s.version,s.enabled,s.updated_at,c.document
+const catalog = `SELECT s.id,s.source_id,s.version,s.enabled,s.updated_at,c.document,c.file_id
   FROM learned_skills s
   JOIN library_learning_sources o ON o.owner_id=s.owner_id AND o.id=s.source_id AND o.revoked_at IS NULL
   JOIN auth_accounts a ON a.member_id=s.owner_id AND a.disabled=0
@@ -172,6 +173,22 @@ function candidateSkills(db: DatabaseSync, ownerId: string, query = '', sourceId
 
 export function listActiveLearnedSkills(db: DatabaseSync, ownerId: string, query?: string) {
   return candidateSkills(db,ownerId,query)
+}
+
+export function workbenchLearnedSkillCandidates(db: DatabaseSync, ownerId: string, query: string) {
+  const terms = queryTerms(query)
+  const score = ['0',...terms.map(() => 'min(instr(lower(document),?),1)')].join('+')
+  return db.prepare(`WITH candidates AS (${catalog} AND s.enabled=1), scored AS (
+    SELECT *, ${score} score, json_extract(document,'$.sourceRole') source_role FROM candidates
+  ), files AS (
+    SELECT *, row_number() OVER (PARTITION BY source_role,source_id,file_id ORDER BY score DESC,updated_at DESC,id) file_position
+    FROM scored
+  ), roles AS (
+    SELECT *, row_number() OVER (PARTITION BY source_role ORDER BY file_position,score DESC,updated_at DESC,id) role_position
+    FROM files
+  ) SELECT * FROM roles ORDER BY role_position,score DESC,updated_at DESC,id LIMIT ?`)
+    .all(ownerId,...terms,workbenchLearnedCandidateLimit)
+    .map(row=>({ ...summary(row),sourceRole:(JSON.parse(String(row.document)) as Fragment).sourceRole }))
 }
 
 export function learningSkillCandidates(db: DatabaseSync, ownerId: string, sourceId: string, query: string) {
@@ -221,7 +238,7 @@ export function getActiveLearnedSkill(db: DatabaseSync, ownerId: string, id: str
   if (!row) return undefined
   const skill = detail(db,ownerId,summary(row))
   return skill && catalogRow(db,ownerId,id,expectedVersion,true)
-    ? { ...skill.skillDetail, sourceExcerpts:skill.sourceExcerpts }
+    ? { ...skill.skillDetail, sourceExcerpts:skill.sourceExcerpts, sourceRole:(JSON.parse(String(row.document)) as Fragment).sourceRole }
     : undefined
 }
 
