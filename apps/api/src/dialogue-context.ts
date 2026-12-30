@@ -10,6 +10,7 @@ import { scopedMemoryReferencesCurrent, type ScopedMemoryRef } from './scoped-me
 import { isMessageRetracted } from './chat-message-actions.js'
 import { ApiError } from './errors.js'
 import { isPersonalGroupDerivedMessage } from './group-sharing-sources.js'
+import { privateLearnedSkillMessage } from './learned-skill-context.js'
 
 // Derived only from durable, currently readable messages. The owner semantic
 // classifier can select bounded candidates without a second permanent copy.
@@ -57,7 +58,7 @@ function dialogueMemorySourcesCurrent(s:ChatService,input:DialogueSelection&{per
 }
 export function readableDialogueMessage(s:ChatService,id:string,fileMessageId?:string):DialogueMessage|null{
  try{
-  if(isMessageRetracted(s,id)||isPersonalGroupDerivedMessage(s.db,id))return null
+  if(isMessageRetracted(s,id)||isPersonalGroupDerivedMessage(s.db,id)||privateLearnedSkillMessage(s.db,id))return null
   const m=s.projectedMessage(id)
   if(legacyOwnerReadFallback(m)||relationshipSourceSuppressed(s,id))return null
   // Memory management/candidate receipts must never teach a revoked, corrected,

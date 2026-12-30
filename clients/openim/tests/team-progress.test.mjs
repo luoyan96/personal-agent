@@ -426,6 +426,7 @@ async function quickCreationFixture(deferred = false, insights = false) {
   const props = {
     labId: "lab-1", actorId: "member-1", data: { nodes: [], truncated: false },
     rows: [], matchingRows: new Map(), people: new Map(), search: "",
+    view: "tree", onViewChange: (view) => { props.view = view; },
     draftMatches: () => true, filterTasks: false, onClearFilters: () => calls.push("reset"),
     onRefresh: () => calls.push("refresh"), renderToolbar: (input) => input,
   };
@@ -537,7 +538,7 @@ test("the canvas overlays signed preview nodes beside real siblings without chan
   assert.deepEqual(calls, []);
 });
 
-test("the project defaults to the allocation table and collapse keeps the same progress totals", async () => {
+test("the project opens the tree first and allows switching to allocation", async () => {
   const { props, render } = await quickCreationFixture();
   const task = row("completed-task", "plan-public", "completed");
   Object.assign(task.task, { allowedActions: [], schedule: {}, title: "事实核对" });
@@ -548,11 +549,15 @@ test("the project defaults to the allocation table and collapse keeps the same p
     { ...treeNode("completed-node", "project", "task", "事实核对"), taskId: task.task.id, draft: null },
   ] };
   const initial = render();
-  assert.ok(initial.find(node => node.type === "table" && node.props["aria-label"] === "项目分工表"));
-  assert.ok(initial.find(node => node.type === "Button" && node.props.children === "分工表").props["aria-pressed"]);
-  assert.ok(initial.some(node => node.type === "button" && node.props.children === "事实核对"));
-  assert.ok(!initial.some(node => node.type === "Button" && node.props.children === "依赖图"));
-  initial.find(node => node.props["aria-label"] === "收起 课题项目").props.onClick();
+  const views = initial.filter(node => node.type === "Button" && ["归属树", "分工表", "依赖图"].includes(node.props.children));
+  assert.deepEqual(views.map(node => node.props.children), ["归属树", "分工表"]);
+  assert.equal(views[0].props["aria-pressed"], true);
+  assert.ok(initial.some(node => node.type?.name === "TreeCanvas"));
+  views[1].props.onClick();
+  const allocation = render();
+  assert.ok(allocation.some(node => node.type === "table" && node.props["aria-label"] === "项目分工表"));
+  assert.ok(allocation.some(node => node.type === "button" && node.props.children === "事实核对"));
+  allocation.find(node => node.props["aria-label"] === "收起 课题项目").props.onClick();
   const collapsed = render();
   assert.ok(!collapsed.some(node => node.type === "button" && node.props.children === "事实核对"));
   assert.deepEqual(collapsed.find(node => node.props.className === "team-project-completed").props.children,
@@ -561,6 +566,7 @@ test("the project defaults to the allocation table and collapse keeps the same p
 
 test("the allocation time column keeps confirmed dates, estimates and draft dates distinguishable", async () => {
   const { props, render, flatten } = await quickCreationFixture();
+  props.view = "allocation";
   const task = row("scheduled-task", "plan", "ready");
   const date = value => ({ kind: "date", date: value, timezone: "Asia/Shanghai" });
   const instant = { kind: "instant", at: "2026-11-26T14:45:00+08:00" };
@@ -641,7 +647,7 @@ test("the dependency graph opens the same task and keeps the selected view and t
   assert.equal(getGraph().find(node => node.props["aria-current"]).props.title, downstream.task.title);
   assert.ok(render().find(node => node.type === "Button" && node.props.children === "依赖图").props["aria-pressed"]);
   props.parentId = "project";
-  assert.ok(render().find(node => node.type === "Button" && node.props.children === "分工表").props["aria-pressed"]);
+  assert.ok(render().find(node => node.type === "Button" && node.props.children === "依赖图").props["aria-pressed"]);
   assert.ok(!render().some(node => node.props["aria-current"]));
 });
 
@@ -671,6 +677,7 @@ test("a filtered project keeps authorized dependency summaries while excluding o
   props.rows = [upstream, anchor];
   props.matchingRows = new Map([[anchor.task.id, anchor]]);
   props.parentId = "main";
+  props.view = "allocation";
   props.filterTasks = true;
   props.data = { truncated: false, nodes: [
     treeNode("main", null, "project", "本项目"),

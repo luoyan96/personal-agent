@@ -3,7 +3,14 @@ import { createRequire } from "node:module";
 import type { LocalFolderFileKind } from "../../src/types/localFolder";
 import { localFolderFail } from "./localFolder";
 
-export type IsolatedDocumentKind = LocalFolderFileKind | "pptx" | "xlsx";
+export type IsolatedDocumentKind = LocalFolderFileKind | "pptx" | "xlsx" |
+  "learning-word" | "learning-pptx" | "learning-xlsx" | "learning-pdf";
+export type IsolatedDocumentResult = {
+  text: string;
+  pageCount?: number;
+  truncated?: boolean;
+  ocrPages?: number[];
+};
 const officeEntities = new Map([["amp", "&"], ["lt", "<"], ["gt", ">"], ["quot", '"'], ["apos", "'"]]);
 
 function officeZip(bytes: Uint8Array) {
@@ -97,9 +104,36 @@ function readWorkbenchOffice(bytes: Uint8Array, kind: "pptx" | "xlsx") {
 export async function parseLocalDocument(
   bytes: Uint8Array,
   kind: IsolatedDocumentKind,
-): Promise<{ text: string; pageCount?: number }> {
+): Promise<IsolatedDocumentResult> {
   if (bytes.byteLength > 10485760) localFolderFail("LOCAL_FOLDER_TOO_LARGE");
   if (kind === "pptx" || kind === "xlsx") return readWorkbenchOffice(bytes, kind);
+  if (kind === "learning-pptx" || kind === "learning-xlsx") return readLearningOffice(bytes, kind);
+  if (kind === "learning-word") {
+    const buffer = Buffer.from(bytes);
+    // Word 97–2003 uses CFB, even if the file has a .docx suffix.
+    if (buffer.subarray(0, 8).toString("hex") === "d0cf11e0a1b11ae1") {
+      const WordOleExtractor = require("word-extractor/lib/word-ole-extractor");
+      const BufferReader = require("word-extractor/lib/buffer-reader");
+      // The pinned extractor's OLE hook supplies the WordDocument stream.
+      // Check the clear format flags before allowing text extraction.
+      const extractor = new class extends WordOleExtractor {
+        extractWordDocument(document: unknown, stream: Buffer) {
+          if (stream.length >= 12 && (stream.readUInt16LE(10) & 0x8100))
+            localFolderFail("LOCAL_FOLDER_ENCRYPTED");
+          return super.extractWordDocument(document, stream);
+        }
+      }();
+      const reader = new BufferReader(buffer);
+      await reader.open();
+      const document = await extractor.extract(reader).finally(() => reader.close());
+      const text: string = document.getBody();
+      if (!text.trim()) localFolderFail("LOCAL_FOLDER_NO_TEXT");
+      return boundLearningText(text);
+    }
+    if (buffer.subarray(0, 4).toString("hex") !== "504b0304")
+      localFolderFail("LOCAL_FOLDER_PARSE_FAILED");
+    kind = "docx";
+  }
   if (kind === "docx") {
     const xml = readOfficeXml(officeZip(bytes), "word/document.xml");
     if (!/<w:document\b/.test(xml) || !/<\/w:document>/.test(xml))
@@ -121,7 +155,8 @@ export async function parseLocalDocument(
     if (!text.trim()) localFolderFail("LOCAL_FOLDER_NO_TEXT");
     return { text };
   }
-  if (kind !== "pdf") localFolderFail("LOCAL_FOLDER_PARSE_FAILED");
+  const learning = kind === "learning-pdf";
+  if (kind !== "pdf" && !learning) localFolderFail("LOCAL_FOLDER_PARSE_FAILED");
   // Electron 22 utility processes run Node16 but PDF.js identifies them as a
   // browser without a DOM. Use its official legacy build and a preloaded local
   // worker handler, so neither a browser Worker nor a script URL is needed.
@@ -158,6 +193,7 @@ export async function parseLocalDocument(
     document = await loading.promise;
     if (document.numPages > 200) localFolderFail("LOCAL_FOLDER_TOO_LARGE");
     let text = "";
+    const ocrPages: number[] = [];
     for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber++) {
       const page = await document.getPage(pageNumber),
         content = await page.getTextContent(),
@@ -167,12 +203,14 @@ export async function parseLocalDocument(
           )
           .join("");
       if (body.trim()) text += `### 第${pageNumber}页提取文字\n\n${body}\n\n`;
+      else if (learning) ocrPages.push(pageNumber);
+      if (learning && text.length > 24000) return { ...boundLearningText(text), pageCount: document.numPages, ocrPages };
       if (text.length > 200000 || Buffer.byteLength(JSON.stringify(text), "utf8") > 512000)
         localFolderFail("LOCAL_FOLDER_TOO_LARGE");
       await page.cleanup();
     }
-    if (!text.trim()) localFolderFail("LOCAL_FOLDER_NO_TEXT");
-    return { text, pageCount: document.numPages };
+    if (!text.trim() && !learning) localFolderFail("LOCAL_FOLDER_NO_TEXT");
+    return { text, pageCount: document.numPages, ...(ocrPages.length ? { ocrPages } : {}) };
   } catch (error) {
     if (error instanceof Error && error.message.startsWith("LOCAL_FOLDER_"))
       throw error;
@@ -187,6 +225,51 @@ export async function parseLocalDocument(
       /* process is also bounded by its parent */
     }
   }
+}
+
+function boundLearningText(text: string) {
+  const limit = 24001;
+  return text.length > limit ? { text: text.slice(0, limit), truncated: true } : { text };
+}
+
+function readLearningOffice(bytes: Uint8Array, kind: "learning-pptx" | "learning-xlsx") {
+  const zip = officeZip(bytes);
+  const isSlides = kind === "learning-pptx";
+  const pattern = isSlides ? /^ppt\/slides\/slide(\d+)\.xml$/ : /^xl\/worksheets\/sheet(\d+)\.xml$/;
+  const names = (zip.getEntries() as { entryName: string }[])
+    .map(({ entryName }) => ({ entryName, number: Number(pattern.exec(entryName)?.[1]) }))
+    .filter(({ number }) => Number.isSafeInteger(number))
+    .sort((a, b) => a.number - b.number);
+  if (!names.length) localFolderFail("LOCAL_FOLDER_PARSE_FAILED");
+  const runs = (xml: string, presentation = false) => Array.from(
+    xml.matchAll(presentation ? /<a:t(?:\s+[^>]*?)?>([^<]*)<\/a:t>/g : /<t(?:\s+[^>]*?)?>([^<]*)<\/t>/g),
+    match => decodeOfficeText(match[1]),
+  );
+  const shared = !isSlides && zip.getEntry("xl/sharedStrings.xml")
+    ? Array.from(readOfficeXml(zip, "xl/sharedStrings.xml").matchAll(/<si(?:\s+[^>]*?)?>([\s\S]*?)<\/si>/g),
+      match => runs(match[1]).join(""))
+    : [];
+  let text = "";
+  for (const { entryName, number } of names) {
+    const xml = readOfficeXml(zip, entryName);
+    const lines = isSlides
+      ? runs(xml, true)
+      : Array.from(xml.matchAll(/<row(?:\s+[^>]*?)?>([\s\S]*?)<\/row>/g), ([, row]) =>
+        Array.from(row.matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g), ([, attributes, body = ""]) => {
+          if (/<f(?:\s|>|\/>)/.test(body)) return "";
+          const type = /\bt="([^"]+)"/.exec(attributes)?.[1];
+          const value = /<v(?:\s+[^>]*?)?>([^<]*)<\/v>/.exec(body)?.[1];
+          if (type === "e") return "";
+          if (type === "s") return shared[Number(value)] ?? "";
+          if (type === "inlineStr") return runs(body).join("");
+          return value === undefined ? "" : decodeOfficeText(value);
+        }).join("\t"));
+    if (lines.some(line => line.trim()))
+      text += `### 第 ${number} ${isSlides ? "张幻灯片" : "个工作表"}\n\n${lines.join("\n")}\n\n`;
+    if (text.length > 24000) return boundLearningText(text);
+  }
+  if (!text.trim()) localFolderFail("LOCAL_FOLDER_NO_TEXT");
+  return { text };
 }
 
 // This entry runs in an isolated Electron utility process (Node16). Node test
@@ -206,7 +289,7 @@ if (port)
       if (
         !data ||
         !(data.bytes instanceof Uint8Array) ||
-        !["pdf", "docx", "pptx", "xlsx"].includes(data.kind)
+        !["pdf", "docx", "pptx", "xlsx", "learning-word", "learning-pptx", "learning-xlsx", "learning-pdf"].includes(data.kind)
       )
         localFolderFail("LOCAL_FOLDER_PARSE_FAILED");
       port.postMessage({

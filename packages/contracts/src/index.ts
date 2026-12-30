@@ -38,3 +38,4 @@ export * from './team-library.js'
 export * from "./team-work.js"
 export * from './group-sharing.js'
 export * from './outcome-archive.js'
+export * from './library-learning.js'

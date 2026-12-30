@@ -14,6 +14,7 @@ export function apply(ctx, config) {
   const sourcesTool = 'acceptcat_workbench_sources';
   const allowedTools = id => [sourcesTool, htmlJob(id) ? editTool : writingTool];
   const scopes = new Map();
+  const managedReads = new Map();
   const call = async (operation, body) => {
     const response = await fetch(config.baseURL + '/acceptcat/' + operation, {
       method:'POST', headers:{'content-type':'application/json',authorization:'Bearer '+process.env.ACCEPTCAT_DSH_TOKEN},
@@ -37,7 +38,7 @@ export function apply(ctx, config) {
         ?undefined:'该助理任务只可读取已授权的任务资料并写入指定的一份成果。';
       if(selected) return '这项工具只在服务已授权的助理工作台任务中可用。';
     });
-    const sources=scope.tools.register({name:sourcesTool,description:'读取这次助理工作台任务已授权的资料。网页修改时返回原件 HTML 源码。',
+    const sources=scope.tools.register({name:sourcesTool,description:'读取这次助理工作台任务已授权的原件和可用的写作参考。网页修改时返回原件 HTML 源码。',
       parameters:{type:'object',properties:{},additionalProperties:false},output:toolOutput,
       execute:async(_args,exec)=>JSON.stringify(await call('task-sources',{sessionId:exec.agent.session.id}))});
     const writer=scope.tools.register({name:writingTool,description:'保存本任务已检查的一份实际工作台文件。Word 只有标题和正文时传 title 与 body，仅有明确章节时传 sections。PPTX 和其他分节文件使用 sections，其中 PPTX 每节为一张幻灯片。XLSX 使用 rows。',
@@ -77,23 +78,30 @@ export function apply(ctx, config) {
     return {...assembled,tools:assembled.tools.filter(tool=>allowed.includes(tool.name))};
   });
   ctx.on('agent/pre-step', async ({agent}, next) => {
-    if(!/^acceptcat-[A-Za-z0-9_-]{1,128}$/.test(agent.session.id))return next();
-    contexts.delete(agent.session.id);
-    await feedback.get(agent.session.id);
-    scopes.delete(agent.session.id);
-    const value=await call('task-context',{sessionId:agent.session.id});
-    if(managedJob(agent.session.id)){
-      if(!value.workbenchFormat||(value.workbenchFormat==='html')!==htmlJob(agent.session.id))
+    const id=agent.session.id;
+    if(!/^acceptcat-[A-Za-z0-9_-]{1,128}$/.test(id))return next();
+    contexts.delete(id);
+    await feedback.get(id);
+    scopes.delete(id);
+    const managed=managedJob(id), read={};
+    if(managed)managedReads.set(id,read);
+    const value=await call('task-context',{sessionId:id});
+    if(managed){
+      if(managedReads.get(id)!==read||!value.workbenchFormat||(value.workbenchFormat==='html')!==htmlJob(id))
         throw Error('本轮助理工作没有服务端授权。');
-      scopes.set(agent.session.id,value.workbenchFormat);
+      scopes.set(id,value.workbenchFormat);
     }
-    if(value.content)contexts.set(agent.session.id,value.content);
+    if(value.content)contexts.set(id,value.content);
     return next();
   });
   ctx.on('session/event',(session,event)=>{
     if(!/^acceptcat-[A-Za-z0-9_-]{1,128}$/.test(session.id))return;
     if(managedJob(session.id)){
-      if(event.type==='turn/end')scopes.delete(session.id);
+      if(event.type==='turn/end'){
+        scopes.delete(session.id);
+        managedReads.delete(session.id);
+        contexts.delete(session.id);
+      }
       return;
     }
     if(event.type!=='user/message'||!['user','user-rpc'].includes(event.data?.source?.kind))return;
@@ -104,7 +112,7 @@ export function apply(ctx, config) {
     feedback.set(session.id,pending);
     void pending.finally(()=>{if(feedback.get(session.id)===pending)feedback.delete(session.id);});
   });
-  ctx.effect(()=>()=>{contexts.clear();scopes.clear();});
+  ctx.effect(()=>()=>{contexts.clear();scopes.clear();managedReads.clear();});
 }
 `;
 

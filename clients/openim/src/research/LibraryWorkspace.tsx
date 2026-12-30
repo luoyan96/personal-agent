@@ -11,6 +11,7 @@ import {
 import { useSearchParams } from "react-router-dom";
 
 import { LabStandards } from "./LabStandards";
+import { LibraryLearningPane } from "./LibraryLearningPane";
 import { LibraryIndexPage } from "./LibraryIndexPage";
 import { PersonalFilesPage } from "./PersonalFilesPage";
 import { OutcomeArchivePage } from "./OutcomeArchivePage";
@@ -23,6 +24,7 @@ import "./record-workspace.scss";
 const librarySections = [
   { key: "team", label: "团队资料", Icon: FolderOutlined },
   { key: "mine", label: "我的资料", Icon: FolderOutlined },
+  { key: "learning", label: "资料学习", Icon: ReadOutlined },
   { key: "index", label: "课题组文件索引", Icon: FileTextOutlined },
   { key: "standards", label: "课题组规范", Icon: SafetyCertificateOutlined },
   { key: "templates", label: "模板与方法", Icon: ReadOutlined },
@@ -45,11 +47,14 @@ export function LibraryWorkspace() {
   const collections = params.get("panel") === "collections" || params.has("collection");
   const outcomes = params.get("panel") === "outcomes";
   const outcomesReady = availability.supports(80);
+  const learning = params.get("panel") === "learning";
+  const learningReady = availability.supports(81);
   const active = reports
     ? "reports"
     : standards
     ? ["templates", "methods"].includes(params.get("section") || "") ? "templates" : "standards"
     : index ? "index"
+    : learning ? "learning"
     : outcomes ? "outcomes"
     : collections ? "collections"
     : mine ? "mine"
@@ -93,7 +98,9 @@ export function LibraryWorkspace() {
     );
   if (availability.supports(44) || (!availability.version && mine)) {
     const sections = availability.version
-      ? librarySections.filter(({ key }) => key !== "outcomes" || outcomesReady || outcomes)
+      ? librarySections.filter(({ key }) =>
+        (key !== "outcomes" || outcomesReady || outcomes) &&
+        (key !== "learning" || learningReady || learning))
       : librarySections.filter(({ key }) => ["team", "mine", "reports"].includes(key));
     return (
       <main className="social-workspace workspace-library library-page-shell">
@@ -133,6 +140,10 @@ export function LibraryWorkspace() {
           ) : mine ? (
             <div className="library-workspace-content">
               <PersonalFilesPage />
+            </div>
+          ) : learning ? (
+            <div className="library-workspace-content">
+              {learningReady ? <LibraryLearningPane /> : <p role="status">当前资料服务尚未支持资料学习。</p>}
             </div>
           ) : index ? (
             <div className="library-workspace-content">

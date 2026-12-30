@@ -23,6 +23,7 @@ async function fixture() {
     './workspace.scss': {}, './library-workspace.scss': {},
     './LabStandards': { LabStandards: 'Standards' },
     './LibraryIndexPage': { LibraryIndexPage: 'Index' },
+    './LibraryLearningPane': { LibraryLearningPane: 'Learning' },
     './OutcomeArchivePage': { OutcomeArchivePage: 'Archive' },
     './PersonalFilesPage': { PersonalFilesPage: 'PersonalFiles' },
     './ResearchLibrary': { ResearchLibrary: 'Legacy' },
@@ -136,6 +137,16 @@ test('personal files open before a server version is known and with a legacy ser
   f.confirm('0.40.0');
   assert(has(f.render(), 'PersonalFiles'));
   assert.equal(has(f.render(), 'Legacy'), false);
+});
+
+test('the learning entry only renders its workflow on a supporting service', async () => {
+  const f = await fixture();
+  f.confirm('0.80.0');
+  assert(!nodes(f.render()).some(node => node.props?.children === '资料学习'));
+  f.panel = 'panel=learning';
+  assert(!has(f.render(), 'Learning'));
+  f.confirm('0.81.0');
+  assert(has(f.render(), 'Learning'));
 });
 
 test('legacy collection and file links route to shared originals on modern and released servers', async () => {

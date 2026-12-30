@@ -33,7 +33,7 @@ import { PlanningHistory } from "./PlanningHistory";
 import { emptySchedule } from "./task-planning";
 import { useOwnAssistantConversation } from "./useOwnAssistantConversation";
 import { workbenchTaskPath, workbenchTaskTarget } from "./workbench-links";
-import { workbenchView, personalTaskTitle, type WorkbenchTab, type WorkbenchLayout } from "./workbench-view";
+import { workbenchView, teamProjectView, personalTaskTitle, type WorkbenchTab, type WorkbenchLayout } from "./workbench-view";
 import { PersonalTaskList, type TaskSort } from "./PersonalTaskList";
 import { PersonalTaskRecord } from "./PersonalTaskRecord";
 import { CreatePersonalWorkspace } from "./CreatePersonalWorkspace";
@@ -414,7 +414,7 @@ export function DesktopWorkbench() {
     setTaskSearchOpen(false);
     setParams(new URLSearchParams({
       view: value,
-      ...(layout === "week" ? { layout } : {}),
+      ...(value !== "team" && layout === "week" ? { layout } : {}),
       ...(value === "history" ? { returnTo: tab === "team" ? "team" : "tasks" } : {}),
     }));
   };
@@ -700,7 +700,7 @@ export function DesktopWorkbench() {
             }}
             options={[
               { label: "我的任务", value: "list" },
-              { label: "项目", value: "team" },
+              { label: "课题组项目", value: "team" },
               { label: "四象限", value: "matrix" },
               { label: "已结束", value: "completed" },
             ]}
@@ -759,6 +759,13 @@ export function DesktopWorkbench() {
               rootCreationRequested={teamRootCreation}
               onRootCreationHandled={() => setTeamRootCreation(undefined)}
               layout={layout === "week" ? "week" : "list"}
+              projectView={teamProjectView(params)}
+              onProjectViewChange={(view) => {
+                const next = new URLSearchParams(params);
+                if (view === "tree") next.delete("projectView");
+                else next.set("projectView", view);
+                setParams(next);
+              }}
               detailOpen={params.get("detail") === "1"}
               selectedTask={
                 requestedKind === "research" && requestedValid

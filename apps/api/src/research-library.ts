@@ -10,6 +10,7 @@ import {sharedCollectionAccess,teamLabId,hasLabMembership} from './lab-access.js
 import { extractAgentFile } from './agent-files.js'
 import { requireActiveAgent } from './agent-lifecycle.js'
 import { interleaveCandidates } from './retrieval-candidates.js'
+import { learnedArtifactCurrent, learnedArtifactIsDerived } from './learned-skill-context.js'
 
 type Row = Record<string, string | number | bigint | Uint8Array | null>
 export type ResearchLibraryCommand = keyof typeof researchLibraryRoutes
@@ -134,6 +135,12 @@ export class ResearchLibraryService {
     const v=this.db.prepare('SELECT * FROM research_file_versions WHERE file_id=? AND version=?').get(r.id!,version);if(!v)fail('NOT_FOUND')
     return {row:v,model:ResearchFileVersion.parse(decode(v.document))}
   }
+  private availableArtifact(id:string,version:number) {
+    return learnedArtifactCurrent(this.db,this.actor.id,id,version)
+  }
+  private automaticSource(id:string,version:number) {
+    return !learnedArtifactIsDerived(this.db,id,version)
+  }
   private fileView(r:Row):ResearchFile {const c=this.collection(String(r.collection_id),true),model=this.fileVersion(r).model;if(!this.largeOriginals&&model.byteLength>10485760)fail('NOT_FOUND');return ResearchFile.parse({...model,id:r.id,collectionId:r.collection_id,status:r.status,owned:c.owner_id===this.actor.id})}
   recentPaperMetadata(agentId: string, since: string, fileId?: string) {
     const binding = this.bindings(agentId)
@@ -149,9 +156,9 @@ export class ResearchLibraryService {
         AND (json_extract(v.document,'$.metadata.doi') IS NOT NULL OR
           (json_extract(v.document,'$.mediaType')='application/pdf' AND json_array_length(v.document,'$.metadata.authors')>0))
       ORDER BY initial.created_at DESC,f.id LIMIT 40`).all(...this.aclArgs(),JSON.stringify(binding.collectionIds),since,fileId??null,fileId??null)
-      .map(row=>{
+      .flatMap(row=>{
         const version=ResearchFileVersion.parse(decode(row.document))
-        return {id:String(row.id),createdAt:String(row.created_at),metadata:version.metadata,sha256:version.sha256}
+        return this.automaticSource(String(row.id),version.version)?[{id:String(row.id),createdAt:String(row.created_at),metadata:version.metadata,sha256:version.sha256}]:[]
       })
   }
   authorizeImport(collectionId:string,raw:z.input<typeof ResearchFileImport>){const input=ResearchFileImport.parse(raw),c=this.owned(collectionId,input.expectedCollectionVersion);if(this.db.prepare('SELECT 1 FROM feishu_library_sources WHERE collection_id=?').get(c.id!))fail('INVALID_STATE');if(input.fileId){const f=this.file(input.fileId);if(f.collection_id!==c.id)fail('NOT_FOUND');if(f.version!==input.expectedVersion)fail('VERSION_CONFLICT')}return c}
@@ -164,6 +171,7 @@ export class ResearchLibraryService {
   }
   async originalStream(id:string,version?:number,offset?:number,length?:number){
     const f=this.file(id),v=this.fileVersion(f,version)
+    if(!this.availableArtifact(id,v.model.version))fail('NOT_FOUND')
     if(!this.blobRoot)fail('SERVICE_UNAVAILABLE')
     const file=join(this.blobRoot,String(v.row.blob_key)),hash=createHash('sha256')
     try {
@@ -172,6 +180,7 @@ export class ResearchLibraryService {
       else if(offset+length!>v.model.byteLength)fail('VALIDATION_ERROR')
     } catch {fail('SERVICE_UNAVAILABLE')}
     this.file(id) // Permissions may have changed while reading the original.
+    if(!this.availableArtifact(id,v.model.version))fail('NOT_FOUND')
     return {file:v.model,stream:createReadStream(file,offset===undefined?{}:{start:offset,end:offset+length!-1})}
   }
   private agent(id:string){if(!this.db.prepare("SELECT id FROM chat_contacts WHERE id=? AND kind='personal_agent' AND owner_id=?").get(id,this.actor.id))fail('NOT_FOUND');requireActiveAgent(this.db,id)}
@@ -191,6 +200,7 @@ export class ResearchLibraryService {
       WHERE json_extract(v.document,'$.filename')=? COLLATE BINARY LIMIT 2`).all(JSON.stringify(collectionIds),filename)
     if(matches.length!==1)return undefined
     const file=matches[0]!,metadata=ResearchFileVersion.parse(decode(file.document))
+    if(!this.automaticSource(String(file.id),metadata.version))return undefined
     return {id:String(file.id),version:metadata.version,sha256:metadata.sha256}
   }
   private search(query:string,collectionIds?:string[],limit=10,overview=false){
@@ -205,7 +215,7 @@ export class ResearchLibraryService {
     const rows=this.db.prepare(sql).all(...this.aclArgs(),...(collectionIds??[]),...(overview?[]:terms.map(termParameter)),Math.min(20,limit))
     let remaining=10000
     return rows.flatMap(r=>{
-      if(remaining<=0)return []
+      if(remaining<=0||!this.automaticSource(String(r.source_id),Number(r.version)))return []
       const text=String(r.text),{start,end}=passageRange(text,overview?[]:terms,Math.min(1200,remaining))
       const v=ResearchFileVersion.parse(decode(r.document)),piece=text.slice(start,end);remaining-=piece.length
       return [{citation:{collectionId:String(r.collection_id),collectionVersion:Number(r.collection_version),sourceId:String(r.source_id),version:Number(r.version),sha256:v.sha256,pageNumber:Number(r.page_number),start,end},filename:v.filename,text:piece,pageCharacterCount:text.length,partial:start>0||end<text.length}]
@@ -256,6 +266,7 @@ export class ResearchLibraryService {
     ) SELECT id,version,page_number FROM ranked ORDER BY file_round,collection_round,collection_id,id LIMIT ?`)
       .all(...args, JSON.stringify(primary.map(row => `${row.id}:${row.page_number}`)), scanLimit + 1)
     const candidates = interleaveCandidates(primary, broad.slice(0, scanLimit), 2)
+      .filter(row=>this.automaticSource(String(row.id),Number(row.version)))
     const page = this.db.prepare('SELECT text FROM research_file_pages WHERE file_id=? AND version=? AND page_number=?')
     const excerpts = candidates.slice(offset, offset + limit).map(row => {
       const id = String(row.id), version = Number(row.version), pageNumber = Number(row.page_number)
@@ -274,6 +285,7 @@ export class ResearchLibraryService {
     for(const citation of snapshot.citations){
       if(!snapshot.collections.some(c=>c.id===citation.collectionId&&c.version===citation.collectionVersion))fail('VALIDATION_ERROR')
       const f=this.file(citation.sourceId);if(f.collection_id!==citation.collectionId||f.version!==citation.version)fail('VERSION_CONFLICT')
+      if(!this.automaticSource(citation.sourceId,citation.version))fail('NOT_FOUND')
       const v=this.fileVersion(f).model;if(v.sha256!==citation.sha256)fail('VERSION_CONFLICT')
       const p=this.db.prepare('SELECT text FROM research_file_pages WHERE file_id=? AND version=? AND page_number=?').get(f.id!,f.version!,citation.pageNumber)
       if(!p||citation.end>String(p.text).length)fail('VALIDATION_ERROR')
@@ -282,6 +294,7 @@ export class ResearchLibraryService {
   }
   content(id:string,version?:number){
     const f=this.file(id),v=this.fileVersion(f,version)
+    if(!this.availableArtifact(id,v.model.version))fail('NOT_FOUND')
     if(!this.blobRoot)fail('SERVICE_UNAVAILABLE')
     let bytes:Buffer;try{bytes=readFileSync(join(this.blobRoot,String(v.row.blob_key)))}catch{fail('SERVICE_UNAVAILABLE')}
     if(bytes.length!==v.model.byteLength||digest(bytes)!==v.model.sha256)fail('SERVICE_UNAVAILABLE')
@@ -289,6 +302,7 @@ export class ResearchLibraryService {
   }
   excerpt(id:string,version:number,pageNumber:number,start:number,end:number){
     const f=this.file(id),c=this.collection(String(f.collection_id));if(f.version!==version)fail('VERSION_CONFLICT')
+    if(!this.availableArtifact(id,version))fail('NOT_FOUND')
     const v=this.fileVersion(f).model,p=this.db.prepare('SELECT text FROM research_file_pages WHERE file_id=? AND version=? AND page_number=?').get(id,version,pageNumber)
     if(!p)fail('FILE_PAGE_UNAVAILABLE')
     const text=String(p.text);if(end<=start||end>text.length||end-start>2000)fail('VALIDATION_ERROR')
@@ -296,9 +310,11 @@ export class ResearchLibraryService {
   }
   pageSource(id: string, version: number) {
     const row = this.file(id)
+    if(!this.availableArtifact(id,version))fail('NOT_FOUND')
     return { row, metadata: this.fileVersion(row, version).model }
   }
   pageSourceText(id: string, version: number, question: string, requestedPages: number[] = []) {
+    if(!this.automaticSource(id,version))fail('NOT_FOUND')
     const { metadata } = this.pageSource(id, version)
     const terms = queryTerms(question)
     const requested = requestedPages.slice(0, 10)
@@ -373,10 +389,11 @@ export class ResearchLibraryService {
       for(const page of extraction.pages)this.db.prepare('INSERT INTO research_file_pages VALUES (?,?,?,?)').run(fileId,revision,page.pageNumber,page.text)
       this.touch(id!);result={data:this.fileView(this.file(fileId))}
     }else if(name==='researchFiles'){
-      this.collection(id!);result={data:this.db.prepare(`SELECT * FROM research_files WHERE collection_id=? AND status='available' ${this.largeOriginals?'':"AND json_extract((SELECT document FROM research_file_versions v WHERE v.file_id=research_files.id AND v.version=research_files.version),'$.byteLength')<=10485760"} ORDER BY id LIMIT ?`).all(id!,Number(req.query.limit??50)).map(f=>this.fileView(f))}
+      this.collection(id!);result={data:this.db.prepare(`SELECT * FROM research_files WHERE collection_id=? AND status='available' ${this.largeOriginals?'':"AND json_extract((SELECT document FROM research_file_versions v WHERE v.file_id=research_files.id AND v.version=research_files.version),'$.byteLength')<=10485760"} ORDER BY id LIMIT ?`).all(id!,Number(req.query.limit??50)).filter(f=>this.availableArtifact(String(f.id),Number(f.version))).map(f=>this.fileView(f))}
     }else if(name==='researchFile'){
       const f=this.file(id!),c=this.collection(String(f.collection_id)),file=this.fileView(f),pages=this.db.prepare('SELECT page_number,text FROM research_file_pages WHERE file_id=? AND version=? ORDER BY page_number').all(id!,f.version!)
-      result={data:{file,versions:this.db.prepare('SELECT document FROM research_file_versions WHERE file_id=? ORDER BY version DESC LIMIT 100').all(id!).map(v=>ResearchFileVersion.parse(decode(v.document))).filter(v=>this.largeOriginals||v.byteLength<=10485760),pages:pages.map(p=>({pageNumber:p.page_number,characterCount:String(p.text).length})),preview:pages.filter(p=>String(p.text).trim()).slice(0,3).map(p=>{const text=String(p.text);let end=Math.min(text.length,1000);if(end<text.length&&/[\uD800-\uDBFF]/.test(text[end-1]!))end--;return {citation:{collectionId:String(c.id),collectionVersion:Number(c.version),sourceId:id!,version:Number(f.version),sha256:file.sha256,pageNumber:Number(p.page_number),start:0,end},filename:file.filename,text:text.slice(0,end),pageCharacterCount:text.length,partial:end<text.length}})}}
+      if(!this.availableArtifact(id!,Number(f.version)))fail('NOT_FOUND')
+      result={data:{file,versions:this.db.prepare('SELECT document FROM research_file_versions WHERE file_id=? ORDER BY version DESC LIMIT 100').all(id!).map(v=>ResearchFileVersion.parse(decode(v.document))).filter(v=>(this.largeOriginals||v.byteLength<=10485760)&&this.availableArtifact(id!,v.version)),pages:pages.map(p=>({pageNumber:p.page_number,characterCount:String(p.text).length})),preview:pages.filter(p=>String(p.text).trim()).slice(0,3).map(p=>{const text=String(p.text);let end=Math.min(text.length,1000);if(end<text.length&&/[\uD800-\uDBFF]/.test(text[end-1]!))end--;return {citation:{collectionId:String(c.id),collectionVersion:Number(c.version),sourceId:id!,version:Number(f.version),sha256:file.sha256,pageNumber:Number(p.page_number),start:0,end},filename:file.filename,text:text.slice(0,end),pageCharacterCount:text.length,partial:end<text.length}})}}
     }else if(name==='withdrawResearchFile'){
       const f=this.file(id!);this.owned(String(f.collection_id));if(f.version!==body.expectedVersion)fail('VERSION_CONFLICT')
       this.db.prepare("UPDATE research_files SET status='withdrawn' WHERE id=?").run(id!);this.touch(String(f.collection_id));result={data:this.fileView(this.file(id!,true))}

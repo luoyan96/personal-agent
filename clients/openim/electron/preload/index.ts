@@ -104,6 +104,13 @@ const saveFileToDisk = async ({
 };
 
 const Api: IElectronAPI = {
+  ...(process.platform === "win32" ? { libraryLearning: {
+    list: () => ipcRenderer.invoke("library-learning-local-sources"),
+    pick: () => ipcRenderer.invoke("library-learning-pick-source"),
+    refresh: (id: string) => ipcRenderer.invoke("library-learning-refresh-source", id),
+    revoke: (id: string) => ipcRenderer.invoke("library-learning-revoke-source", id),
+    reveal: (sourceId: string, fileId: string) => ipcRenderer.invoke("library-learning-reveal-source-file", sourceId, fileId),
+  } } : {}),
   getFilePath: (file: File) => file instanceof File ? webUtils.getPathForFile(file) : '',
   openFeishuLibrary: (url) => ipcRenderer.invoke("open-feishu-library", url),
   openFeishuAuthorization: (url) => ipcRenderer.invoke("open-feishu-authorization", url),

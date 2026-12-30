@@ -1,5 +1,13 @@
 /** Use only when simulating a historical schema from a fully migrated fixture. */
 export const rewindTaskExecutionMigrations = `
+  DROP TABLE learned_workbench_checks;
+  DROP TABLE learned_skill_uses;
+  DROP TABLE learned_skill_contributions;
+  DROP TABLE learned_skill_categories;
+  DROP TABLE learned_skills;
+  DROP TABLE library_learning_chunks;
+  DROP TABLE library_learning_files;
+  DROP TABLE library_learning_sources;
   DROP TABLE archived_outcome_reuses;
   DROP TABLE archived_task_outcomes;
   DROP TRIGGER group_join_boundary_update;
@@ -38,7 +46,7 @@ export const rewindTaskExecutionMigrations = `
   ALTER TABLE assignments DROP COLUMN role;
   CREATE UNIQUE INDEX one_lead_commitment ON assignments(task_id) WHERE status='accepted';
   CREATE UNIQUE INDEX one_pending_invitation ON assignments(task_id) WHERE status='pending';
-  DELETE FROM schema_migrations WHERE version BETWEEN 63 AND 70;
+  DELETE FROM schema_migrations WHERE version BETWEEN 63 AND 71;
 `
 export const rewindTaskHomeMigration = rewindTaskExecutionMigrations + `
   DROP TABLE personal_task_home_plans;

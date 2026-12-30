@@ -8,6 +8,7 @@ import {fail} from './errors.js'
 import {hash} from './auth.js'
 import {followup} from './personal-followups.js'
 import {ResearchLibraryService} from './research-library.js'
+import {learnedArtifactCurrent, publishedLearnedProvenance, readLearnedSkills, recordedLearnedSkillUses, recordLearnedSkillUses, workbenchLearnedSkillUses} from './learned-skill-context.js'
 import {abortChatCall} from './continuous-chat.js'
 import {assistantProjectResultText,requestAssistantProjectRevision} from './assistant-projects.js'
 import {assistantWorkbenchJob,assistantWorkbenchJobs,blockAssistantWorkbenchJob,recordAssistantWorkbenchResult,recordManualWorkbenchResult} from './assistant-workbench.js'
@@ -105,6 +106,7 @@ function checkResultSources(s:ChatService,id:string,sources:ResultSources,format
  for(const source of sources){
   const match=/^research-library:([A-Za-z0-9_-]+):v([1-9][0-9]*):([a-f0-9]{64})$/.exec(source.locator)
   if(!match)fail('VALIDATION_ERROR')
+  if(!learnedArtifactCurrent(s.db,s.c.actor.id,match[1]!,Number(match[2])))fail('FORBIDDEN')
   const file=library.file(match[1]!),collection=library.collection(String(file.collection_id))
   if(collection.scope!=='task_scoped'||JSON.stringify(decode(collection.task_ids))!==JSON.stringify([id]))fail('FORBIDDEN')
   if(format&&collection.owner_id!==s.c.actor.id)fail('FORBIDDEN')
@@ -142,6 +144,8 @@ export function personalWork(s:ChatService,id:string):PersonalWorkTask{
   const review=doc.resultReview?.messageId===doc.deliveryId?doc.resultReview:undefined
   result={messageId:null,deliverableId:doc.deliveryId,summary:delivery.text,accepted:review?.decision==='accept',changesRequested:review?.decision==='request_changes',sources:delivery.sources,reviewComment:review?.comment??null}
  }else if(full&&resultId){try{
+  const learned=recordedLearnedSkillUses(s.db,resultId)
+  if(learned.length&&(viewer!=='owner'||!publishedLearnedProvenance(s.db,s.c.actor.id,learned)))fail('FORBIDDEN')
   const message=s.projectedMessage(resultId),projectText=viewer==='owner'?assistantProjectResultText(s,id,resultId):undefined
   const summary=projectText===undefined?message.text:projectText
   const privateTaskOutput=viewer==='owner'&&message.origin==='model'&&(turn?.outputMessageId===message.id||doc.resultMessageId===message.id)&&
@@ -558,6 +562,8 @@ export function workspaceHandle(s:ChatService,name:string,req:ChatRequest):unkno
   if(!full||row.status!=='active'||doc.personalTodo)fail('FORBIDDEN')
   const sources=(body.sources??[]) as ResultSources,edit=doc.workspaceSetup?.automaticEdit,job=edit?automaticEditJob(s,id):assistantWorkbenchJob(s,id)
   if(body.workbenchRequestId!==undefined&&(!owner||!job))fail('FORBIDDEN')
+  const learned=typeof body.workbenchRequestId==='string'?workbenchLearnedSkillUses(s.db,s.c.actor.id,body.workbenchRequestId):[]
+  if(!learned||!readLearnedSkills(s.db,s.c.actor.id,learned))fail('FORBIDDEN')
   if(edit&&body.workbenchRequestId===undefined&&job?.status!=='blocked'&&!personalWork(s,id).result?.changesRequested)fail('INVALID_STATE')
   checkResultSources(s,id,sources,job?.format)
   let contentId:string
@@ -567,6 +573,16 @@ export function workspaceHandle(s:ChatService,name:string,req:ChatRequest):unkno
     :s.message(s.conversation(String(row.conversation_id),false).id,{senderContactId:s.human().id,origin:'human',text:String(body.text),mentions:[],resources:[],actionIds:[],turnId:null}).id
    if(edit&&typeof body.workbenchRequestId==='string')edit.resultMessageId=messageId
    if(job&&!edit&&body.workbenchRequestId===undefined)recordManualWorkbenchResult(s,id,messageId)
+   if(learned.length){
+    recordLearnedSkillUses(s.db,s.c.actor.id,messageId,learned)
+    for(const source of sources){
+     const [,fileId,version]=source.locator.split(':')
+     const receipt=`workbench-file:${fileId}:${Number(version!.slice(1))}`
+     const prior=recordedLearnedSkillUses(s.db,receipt)
+     if(!prior.length)recordLearnedSkillUses(s.db,s.c.actor.id,receipt,learned)
+     else if(prior.length!==learned.length||prior.some(left=>!learned.some(right=>right.id===left.id&&right.version===left.version)))fail('VERSION_CONFLICT')
+    }
+   }
    doc.resultMessageId=messageId;doc.resultSources={messageId,sources};delete doc.deliveryId
    contentId=messageId
   }else{
