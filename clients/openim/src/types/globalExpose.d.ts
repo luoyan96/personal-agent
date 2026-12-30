@@ -14,6 +14,7 @@ export interface IElectronAPI {
   getFilePath: (file: File) => string;
   localDsh: import("./localDsh").LocalDshBridge;
   localLibrary: import("./localLibrary").LocalLibraryBridge;
+  libraryLearning?: import("./libraryLearning").LibraryLearningBridge;
   chatHistory: import("./chatHistory").ChatHistoryBridge;
   teamLibrary: import('./teamLibrary').TeamLibraryBridge;
   setMessageUnreadCount: (count: number) => Promise<void>;

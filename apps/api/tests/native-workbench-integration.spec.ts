@@ -14,6 +14,7 @@ import { readConfig } from '../src/config.js'
 import { migrate, openDatabase, seed } from '../src/database.js'
 import { provisionTestAccounts } from '../src/auth.js'
 import { createServer } from '../src/server.js'
+import { LibraryLearningWorker } from '../src/library-learning-worker.js'
 import { ScopedMemorySnapshot, TaskExecutionConfig, WorkContext, WorkbenchSetupGrant, WorkspaceSetupChatOriginal, agentWordMediaType, workbenchHtmlEditMaxBytes } from '@research-agent-platform/contracts'
 
 const cleanup: Array<() => unknown | Promise<unknown>> = []
@@ -58,7 +59,7 @@ function nativeModule(file: string, dependencies: Record<string, unknown>, timer
   return module.exports
 }
 
-async function fixture(advertiseScopedMemory = true, renderWord?: (title: string, body: string) => Buffer, bundledOffice = false, contractVersion?:string, workspaceAlias = false) {
+async function fixture(advertiseScopedMemory = true, renderWord?: (title: string, body: string) => Buffer, bundledOffice = false, contractVersion?:string, workspaceAlias = false, learnedGuidanceModel?:NonNullable<Parameters<typeof createServer>[1]>['learnedGuidanceModel']) {
   const root = mkdtempSync(path.join(tmpdir(), 'native-workbench-integration-'))
   cleanup.push(() => rmSync(root, { recursive: true, force: true }))
   let userData = root
@@ -70,14 +71,15 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
   }
   const master = path.join(root, 'synthetic-master.key')
   writeFileSync(master, randomBytes(32).toString('hex'), { mode: 0o600 })
-  const config = readConfig({ NODE_ENV: 'test', DATABASE_PATH: path.join(root, 'platform.sqlite'), BLOB_ROOT: path.join(root, 'blobs'), APP_ORIGIN: 'http://127.0.0.1:4498', LAB_CREDENTIAL_KEY_FILE: master })
+  const config = readConfig({ NODE_ENV: 'test', DATABASE_PATH: path.join(root, 'platform.sqlite'), BLOB_ROOT: path.join(root, 'blobs'), APP_ORIGIN: 'http://127.0.0.1:4498', LAB_CREDENTIAL_KEY_FILE: master,
+    ...(learnedGuidanceModel ? {B3_AI_ENABLED:'1'} : {}) })
   mkdirSync(config.blobRoot)
   const db = openDatabase(config.databasePath, true)
   cleanup.push(() => db.close())
   migrate(db); seed(db, 'test')
   const password = randomBytes(24).toString('hex')
   await provisionTestAccounts(db, 'test', ['A', 'B'].map(letter => ({ memberId: `member_${letter}`, username: `native_${letter}`, password })))
-  const app = createServer(config)
+  const app = createServer(config,{learnedGuidanceModel})
   cleanup.push(() => app.close())
   const clients: Array<{ cookie: string; csrf: string }> = []
   for (const letter of ['A', 'B']) {
@@ -236,12 +238,49 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
     events.push(event); listeners['session/event']!({ id: sessionId }, event)
     return preStep(sessionId)
   }
-  return { root, db, call, target, account, ipc, htmlSource, hooks, relay, poll, confirmLegacy, events, prompts, tools, toolGuard: (input: unknown) => toolGuard(input), rpcCalls, businessCalls, selected, preStep, assembleTools, feedback, registrations, warnings, conversation, message, work, material, sessions,
+  return { root, db, config, call, target, account, ipc, htmlSource, hooks, relay, poll, confirmLegacy, events, prompts, tools, toolGuard: (input: unknown) => toolGuard(input), rpcCalls, businessCalls, selected, preStep, assembleTools, feedback, registrations, warnings, conversation, message, work, material, sessions,
     set: (value: { route?: string; running?: boolean; valid?: boolean; actor?: number; picker?: string[]; workbenchEnabled?: boolean; permissionMode?: string }) => { if (value.route !== undefined) route = value.route; if (value.running !== undefined) running = value.running; if (value.valid !== undefined) valid = value.valid; if (value.actor !== undefined) currentActor = value.actor; if (value.picker) picker = value.picker; if (value.workbenchEnabled !== undefined) workbenchEnabled = value.workbenchEnabled; if (value.permissionMode !== undefined) permissionMode = value.permissionMode },
   }
 }
 
 const editHeaders = { 'x-acceptcat-workbench-edit': 'html-v1', 'x-acceptcat-workbench-jobs': 'jobs-v1', 'x-acceptcat-task-files': 'files-v1' }
+
+it('loads the matching learned guide before the model writes a fileless private workbench job', async()=>{
+  const response=(text:string)=>({text,failure:null,inputTokens:100,outputTokens:12,elapsedMs:1})
+  let choices=0
+  const f=await fixture(true,undefined,false,undefined,false,async()=>{choices++;return response('{"use":[1]}')})
+  const model=await f.call('me/model-configurations',{name:'Synthetic',provider:'deepseek',model:'deepseek-flash',enabled:true,apiKey:'synthetic'})
+  expect(model.statusCode,model.body).toBe(201)
+  const evidence='Begin fieldwork summaries with the location and observation period.'
+  const source=await f.call(`library-learning/sources/${randomUUID()}/sync`,{expectedVersion:0,name:'Synthetic writing guide',
+    upserts:[{id:'fieldwork',revision:'a'.repeat(64),relativePath:'fieldwork.md',text:evidence}],removeIds:[]})
+  expect(source.statusCode,source.body).toBe(200)
+  const learner=new LibraryLearningWorker(f.db,f.config,Date.now,async()=>response(JSON.stringify({skills:[{
+    title:'Fieldwork summary',description:'Outline an observation summary.',appliesWhen:'Preparing a fieldwork report.',
+    guidelines:['Give the location and period first.'],examples:[],references:[{title:'Approved opening',text:evidence}],evidence,
+  }]})))
+  expect(await learner.tick()).toBe(true)
+  const sent=await f.call(`chat/conversations/${f.conversation.id}/agent-messages`,{
+    text:'帮我做一份 Word 文档，主题为野外观察简报。请把做好的 .docx 文件发回这里。',
+  },0,delegationHeaders)
+  expect(sent.statusCode,sent.body).toBe(201)
+  const [{taskId}]=(await f.call('me/workbench-jobs?edit=files-v1')).json().data
+  f.target.taskId=taskId
+  f.set({route:'#/chat'})
+  await expect.poll(()=>f.relay.workbenchReady()).toBe(true)
+  await f.poll()
+  expect(f.prompts).toHaveLength(1)
+  const {sessionId}=f.prompts[0]
+  const context=await f.preStep(sessionId)
+  expect(context).toContain('仅供参考的资料数据')
+  expect(context).toContain(evidence)
+  expect(context).toContain('fieldwork.md')
+  expect(await f.preStep('acceptcat-unmanaged')).not.toContain(evidence)
+  const tools=JSON.parse(await f.tools.get('acceptcat_workbench_sources').execute({},{agent:{session:{id:sessionId}}}))
+  expect(tools.files).toEqual([])
+  expect(tools.learnedGuidance[0].references[0].sources[0]).toMatchObject({excerpt:evidence})
+  expect(choices).toBe(1)
+})
 
 it('requires task-page confirmation for a pending assistant job on a 0.77 service and resumes the same request',async()=>{
   const f=await fixture(true,undefined,false,'0.77.0')

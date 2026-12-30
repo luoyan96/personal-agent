@@ -17,7 +17,7 @@ export const desktopAccountIdentity = (service: string, memberId: string) =>
   createHash("sha256").update(JSON.stringify([service, memberId])).digest("hex");
 
 export async function desktopCredentials(
-  event: IpcMainInvokeEvent,
+  event?: IpcMainInvokeEvent,
 ): Promise<DesktopCredentials | null> {
   const auth = authority(event);
   const service = new URL(getResearchServiceStatus().address).origin;

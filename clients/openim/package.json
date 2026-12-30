@@ -1,6 +1,6 @@
 {
   "name": "research-wechat-openim",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "main": "dist-electron/main/bootstrap.js",
   "description": "DeepChat · 科研个人助理与课题组协作",
   "author": "blooming",
@@ -37,7 +37,7 @@
     "test:team-library": "node --test tests/team-library.test.mjs tests/team-library-connect.test.mjs tests/team-library-renderer.test.mjs tests/repository-editor.test.mjs tests/team-library-authority.test.mjs tests/library-layout.test.mjs tests/personal-files-renderer.test.mjs tests/workspace-availability.test.mjs tests/team-material-selection.test.mjs",
     "test:service": "node --test tests/research-service.test.mjs",
     "test:peer-library": "node --test tests/peer-library.test.mjs",
-    "test:local-folder": "node --test tests/local-folder.test.mjs",
+    "test:local-folder": "node --test tests/local-folder.test.mjs tests/library-learning-files.test.mjs tests/library-learning-background.test.mjs",
     "test:chat-history": "node --test tests/chat-history.test.mjs tests/history-notice.test.mjs tests/chat-transcript-cache.test.mjs tests/chat-history-navigation.test.mjs tests/chat-location-render.test.mjs tests/chat-invite-copy.test.mjs tests/research-turn-status.test.mjs",
     "test:desktop-work": "node --test tests/desktop-work.test.mjs tests/desktop-flow.test.mjs",
     "test:task-views": "node --test tests/native-workbench-handoff.test.mjs tests/task-inbox.test.mjs tests/personal-priorities.test.mjs tests/team-progress.test.mjs tests/team-tree-preview.test.mjs tests/workbench-view.test.mjs tests/task-week-schedule.test.mjs tests/task-work-page.test.mjs tests/task-delivery-command.test.mjs tests/task-result-review.test.mjs tests/research-read.test.mjs tests/service-version.test.mjs tests/record-pages.test.mjs tests/lab-standards.test.mjs tests/ppt-template.test.mjs tests/assistant-task-paper.test.mjs tests/task-chain-panel.test.mjs",
@@ -157,6 +157,7 @@
     "react-use": "^17.4.0",
     "react-virtuoso": "4.3.8",
     "uuid": "^9.0.1",
+    "word-extractor": "1.0.4",
     "zustand": "^4.3.3"
   }
 }

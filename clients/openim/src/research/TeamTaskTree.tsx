@@ -59,6 +59,7 @@ import { usePersonalOperation } from "./usePersonalOperation";
 import { teamTaskLabel } from "./workspace-labels";
 import { TeamTreeAssistPanel } from "./TeamTreeAssistPanel";
 import { teamTreeSavedLabel, type TeamTreePreview, type TeamTreeSaveResult } from "./TeamTreePreviewCard";
+import type { TeamProjectView } from "./workbench-view";
 
 const kindIcons = {
   direction: NodeIndexOutlined,
@@ -201,8 +202,6 @@ type UnclassifiedTask = {
   node?: TeamTaskNodeModel;
   row?: ResearchWorkspaceRow;
 };
-type ProjectView = "allocation" | "dependencies" | "tree";
-
 type TeamTaskTreeProps = {
   labId: string;
   actorId: string;
@@ -212,6 +211,8 @@ type TeamTaskTreeProps = {
   people: Map<string, string>;
   search: string;
   parentId?: string;
+  view: TeamProjectView;
+  onViewChange: (view: TeamProjectView) => void;
   draftMatches: (node: TeamTaskNodeModel) => boolean;
   filterTasks: boolean;
   selectedTask?: string;
@@ -236,6 +237,8 @@ export function TeamTaskTree({
   people,
   search,
   parentId,
+  view,
+  onViewChange,
   draftMatches,
   filterTasks,
   selectedTask,
@@ -267,9 +270,6 @@ export function TeamTaskTree({
   const [newUnclassifiedId, setNewUnclassifiedId] = useState<string>();
   const unclassifiedId = useId();
   const [collapse, setCollapse] = useState<{ filterKey: string; ids: Set<string> }>();
-  const [selection, setSelection] = useState<{ parentId?: string; view: ProjectView }>();
-  const view = selection?.parentId === parentId ? selection?.view ?? "allocation" : "allocation";
-  const setView = (view: ProjectView) => setSelection({ parentId, view });
   const [lastOpenedTask, setLastOpenedTask] = useState<{ parentId?: string; id: string }>();
   const highlightedTask = selectedTask ?? (lastOpenedTask?.parentId === parentId ? lastOpenedTask?.id : undefined);
   const filterKey = JSON.stringify([search, parentId, filterTasks]);
@@ -344,7 +344,7 @@ export function TeamTaskTree({
     for (const { row, node } of unclassified) countTask(row, node);
   }
   const dependencies = projectDependencies(rows, visibleIds);
-  const currentView = overlay ? "tree" : view === "dependencies" && !dependencies.edges.length ? "allocation" : view;
+  const currentView = overlay || view === "dependencies" && !dependencies.edges.length ? "tree" : view;
 
   const editing = editingId ? byId.get(editingId) : undefined;
   const placing = placingId ? byTaskId.get(placingId) : undefined;
@@ -572,10 +572,10 @@ export function TeamTaskTree({
       {data && !overlay && (
         <div className="team-project-view">
           <div className="team-project-tabs" role="group" aria-label="项目视图">
-            <Button aria-pressed={currentView === "allocation"} onClick={() => setView("allocation")}>分工表</Button>
+            <Button aria-pressed={currentView === "tree"} onClick={() => onViewChange("tree")}>归属树</Button>
+            <Button aria-pressed={currentView === "allocation"} onClick={() => onViewChange("allocation")}>分工表</Button>
             {dependencies.edges.length > 0 && <Button aria-pressed={currentView === "dependencies"}
-              onClick={() => setView("dependencies")}>依赖图</Button>}
-            <Button aria-pressed={currentView === "tree"} onClick={() => setView("tree")}>归属树</Button>
+              onClick={() => onViewChange("dependencies")}>依赖图</Button>}
             {projectInsights && projectId && <>
               <ProjectAnalysisButton key={projectId} labId={labId} projectId={projectId} onOpenTask={openTask} />
               <AssistantProgressScope kind="project" id={projectId} />

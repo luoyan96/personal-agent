@@ -22,6 +22,7 @@ import {
 import { transientReadFailure } from "./read-errors";
 import { TaskWeekSchedule, taskDate, taskDeadline, taskSchedule } from "./TaskWeekSchedule";
 import { TeamTaskTree } from "./TeamTaskTree";
+import type { TeamProjectView } from "./workbench-view";
 import { collectTeamTaskTree, teamParentOptions } from "./team-task-tree";
 import { projectDependencies, projectTaskMember } from "./team-project";
 import { TeamAssignmentBatch } from "./TeamAssignmentBatch";
@@ -39,6 +40,8 @@ export function ResearchTeamWorkbench({
   treeAvailable,
   rootCreationRequested,
   onRootCreationHandled,
+  projectView,
+  onProjectViewChange,
 }: {
   onCreate?: () => void;
   refresh?: number;
@@ -49,6 +52,8 @@ export function ResearchTeamWorkbench({
   treeAvailable: boolean;
   rootCreationRequested?: TeamTaskNodeModel["kind"];
   onRootCreationHandled: () => void;
+  projectView: TeamProjectView;
+  onProjectViewChange: (view: TeamProjectView) => void;
 }) {
   const actor = useResearchStore((s) => s.actor),
     generation = useResearchStore((s) => s.generation);
@@ -363,6 +368,8 @@ export function ResearchTeamWorkbench({
             people={people}
             search={query}
             parentId={direction}
+            view={projectView}
+            onViewChange={onProjectViewChange}
             draftMatches={(node) => filter === "all" && (stage === "all" || stage === "planned") &&
               (!projectMember || node.draft?.memberId === projectMember)}
             filterTasks={Boolean(projectMember) || stage !== "all" || filter !== "all"}

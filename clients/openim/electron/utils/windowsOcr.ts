@@ -15,49 +15,107 @@ function Await($operation, $resultType) {
   $task = $asTask.MakeGenericMethod($resultType).Invoke($null, @($operation))
   $task.GetAwaiter().GetResult()
 }
+function Write-Bytes($stream, $encoded) {
+  $writer = [Windows.Storage.Streams.DataWriter]::new($stream)
+  try {
+    $writer.WriteBytes([Convert]::FromBase64String($encoded))
+    $null = Await $writer.StoreAsync() ([uint32])
+    $writer.DetachStream() | Out-Null
+    $stream.Seek(0)
+  } finally { $writer.Dispose() }
+}
+function Read-Lines($stream, $engine) {
+  $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+  $maximum = [Windows.Media.Ocr.OcrEngine]::MaxImageDimension
+  if ($decoder.PixelWidth -gt $maximum -or $decoder.PixelHeight -gt $maximum) { throw 'OCR_IMAGE_DIMENSION' }
+  $bitmap = Await ($decoder.GetSoftwareBitmapAsync([Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8, [Windows.Graphics.Imaging.BitmapAlphaMode]::Premultiplied)) ([Windows.Graphics.Imaging.SoftwareBitmap])
+  try {
+    $result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+    $result.Lines | ForEach-Object {
+      $words = @($_.Words)
+      $minY = ($words | ForEach-Object { $_.BoundingRect.Y } | Measure-Object -Minimum).Minimum
+      $maxY = ($words | ForEach-Object { $_.BoundingRect.Y + $_.BoundingRect.Height } | Measure-Object -Maximum).Maximum
+      $minX = ($words | ForEach-Object { $_.BoundingRect.X } | Measure-Object -Minimum).Minimum
+      @{ text=$_.Text; x=$minX; y=$minY; height=($maxY-$minY) }
+    }
+  } finally { $bitmap.Dispose() }
+}
 try {
   $inputData = [Console]::In.ReadToEnd() | ConvertFrom-Json
   $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new('zh-Hans'))
   if (!$engine) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }
   if (!$engine) { throw 'OCR_LANGUAGE_UNAVAILABLE' }
   $results = @()
+  $truncated = $false
+  if ($inputData.pdf) {
+    $null = [Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType=WindowsRuntime]
+    $null = [Windows.Data.Pdf.PdfPageRenderOptions, Windows.Data.Pdf, ContentType=WindowsRuntime]
+    $asAction = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and !$_.IsGenericMethod -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction' } | Select-Object -First 1
+    $pdfStream = [Windows.Storage.Streams.InMemoryRandomAccessStream]::new()
+    try {
+      Write-Bytes $pdfStream $inputData.pdf
+      $pdf = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromStreamAsync($pdfStream)) ([Windows.Data.Pdf.PdfDocument])
+      $pages = @($inputData.pages)
+      if (!$inputData.pages) { $pages = @(1..([int]$pdf.PageCount)) }
+      $truncated = $pages.Count -gt 12
+      foreach ($number in ($pages | Select-Object -First 12)) {
+        if ($number -lt 1 -or $number -gt $pdf.PageCount) { throw 'OCR_INVALID_PAGE' }
+        $page = $pdf.GetPage([uint32]($number - 1))
+        $stream = [Windows.Storage.Streams.InMemoryRandomAccessStream]::new()
+        try {
+          $options = [Windows.Data.Pdf.PdfPageRenderOptions]::new()
+          $limit = [Math]::Min(2500, [int][Windows.Media.Ocr.OcrEngine]::MaxImageDimension)
+          $scale = $limit / [Math]::Max($page.Size.Width, $page.Size.Height)
+          $options.DestinationWidth = [uint32][Math]::Max(1, [Math]::Floor($page.Size.Width * $scale))
+          $options.DestinationHeight = [uint32][Math]::Max(1, [Math]::Floor($page.Size.Height * $scale))
+          $action = $page.RenderToStreamAsync($stream, $options)
+          $task = $asAction.Invoke($null, @($action))
+          $null = $task.GetAwaiter().GetResult()
+          $stream.Seek(0)
+          $results += ,@{ lines=@(Read-Lines $stream $engine) }
+        } finally { $stream.Dispose(); $page.Dispose() }
+      }
+    } finally { $pdfStream.Dispose() }
+  }
   foreach ($tile in $inputData.tiles) {
     $stream = [Windows.Storage.Streams.InMemoryRandomAccessStream]::new()
-    $writer = [Windows.Storage.Streams.DataWriter]::new($stream)
     try {
-      $writer.WriteBytes([Convert]::FromBase64String($tile))
-      $null = Await $writer.StoreAsync() ([uint32])
-      $writer.DetachStream() | Out-Null
-      $stream.Seek(0)
-      $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-      $bitmap = Await ($decoder.GetSoftwareBitmapAsync([Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8, [Windows.Graphics.Imaging.BitmapAlphaMode]::Premultiplied)) ([Windows.Graphics.Imaging.SoftwareBitmap])
-      try {
-        if ($bitmap.PixelWidth -gt [Windows.Media.Ocr.OcrEngine]::MaxImageDimension -or $bitmap.PixelHeight -gt [Windows.Media.Ocr.OcrEngine]::MaxImageDimension) { throw 'OCR_IMAGE_DIMENSION' }
-        $result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-        $lines = @($result.Lines | ForEach-Object {
-          $words = @($_.Words)
-          $minY = ($words | ForEach-Object { $_.BoundingRect.Y } | Measure-Object -Minimum).Minimum
-          $maxY = ($words | ForEach-Object { $_.BoundingRect.Y + $_.BoundingRect.Height } | Measure-Object -Maximum).Maximum
-          $minX = ($words | ForEach-Object { $_.BoundingRect.X } | Measure-Object -Minimum).Minimum
-          @{ text=$_.Text; x=$minX; y=$minY; height=($maxY-$minY) }
-        })
-        $results += ,@{ lines=$lines }
-      } finally { $bitmap.Dispose() }
-    } finally { $writer.Dispose(); $stream.Dispose() }
+      Write-Bytes $stream $tile
+      $results += ,@{ lines=@(Read-Lines $stream $engine) }
+    } finally { $stream.Dispose() }
   }
-  @{ ok=$true; language=$engine.RecognizerLanguage.LanguageTag; results=$results } | ConvertTo-Json -Depth 8 -Compress
+  @{ ok=$true; language=$engine.RecognizerLanguage.LanguageTag; results=$results; truncated=$truncated } | ConvertTo-Json -Depth 8 -Compress
 } catch {
-  @{ ok=$false; code=($(if ($_.Exception.Message -like '*OCR_LANGUAGE_UNAVAILABLE*') { 'OCR_LANGUAGE_UNAVAILABLE' } else { 'OCR_FAILED' })) } | ConvertTo-Json -Compress
+  @{ ok=$false; code=($(if ($_.Exception.Message -like '*OCR_LANGUAGE_UNAVAILABLE*') { 'OCR_LANGUAGE_UNAVAILABLE' } elseif ($_.Exception.Message -like '*OCR_IMAGE_DIMENSION*') { 'OCR_IMAGE_DIMENSION' } else { 'OCR_FAILED' })) } | ConvertTo-Json -Compress
   exit 1
 }
 `;
 export function runWindowsOcr(
   tiles: string[],
   signal: AbortSignal,
-): Promise<{
+): Promise<WindowsOcrResult> {
+  return recognize({ tiles }, signal);
+}
+
+type WindowsOcrResult = {
   language: string;
   results: { lines: { text: string; y: number; height: number }[] }[];
-}> {
+  truncated?: boolean;
+};
+
+export async function runLearningOcr(bytes: Buffer, format: "image" | "pdf", signal: AbortSignal, pages?: number[]) {
+  const encoded = bytes.toString("base64");
+  const result = await recognize(format === "pdf" ? { pdf: encoded, pages } : { tiles: [encoded] }, signal);
+  return {
+    text: result.results.map(({ lines }, index) => {
+      const body = lines.map(({ text }) => text).join("\n").trim();
+      return format === "pdf" && body ? `### 第 ${pages?.[index] ?? index + 1} 页 OCR\n\n${body}` : body;
+    }).filter(Boolean).join("\n\n"),
+    ...(result.truncated ? { truncated: true } : {}),
+  };
+}
+
+function recognize(input: { tiles: string[] } | { pdf: string; pages?: number[] }, signal: AbortSignal): Promise<WindowsOcrResult> {
   if (process.platform !== "win32")
     throw new Error("图片识字目前支持 Windows 10/11 桌面端。");
   if (signal.aborted) return Promise.reject(new Error("已取消识别。"));
@@ -117,12 +175,17 @@ export function runWindowsOcr(
           throw new Error(
             value.code === "OCR_LANGUAGE_UNAVAILABLE"
               ? "系统没有可用的识字语言，请在 Windows 设置中安装中文或英文语言包。"
-              : "图片识别失败，请换一张清晰的 PNG/JPG 图片重试。",
+              : value.code === "OCR_IMAGE_DIMENSION"
+              ? "图片尺寸超过 Windows 识字上限。"
+              : "pdf" in input ? "扫描 PDF 的本机识别失败。" : "图片识别失败，请换一张清晰的 PNG/JPG 图片重试。",
           );
         if (
           typeof value.language !== "string" ||
           !Array.isArray(value.results) ||
-          value.results.length !== tiles.length
+          ("tiles" in input ? value.results.length !== input.tiles.length :
+            value.results.length < 1 || value.results.length > 12) ||
+          value.results.some((item: WindowsOcrResult["results"][number]) =>
+            !Array.isArray(item?.lines) || item.lines.some((line) => typeof line?.text !== "string"))
         )
           throw new Error("识别结果格式异常。");
         finish(undefined, value);
@@ -130,6 +193,6 @@ export function runWindowsOcr(
         finish(error instanceof Error ? error : new Error("图片识别失败。"));
       }
     });
-    child.stdin.end(JSON.stringify({ tiles }));
+    child.stdin.end(JSON.stringify(input));
   });
 }

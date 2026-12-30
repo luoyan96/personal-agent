@@ -73,6 +73,7 @@ import { PERSONAL_ASSISTANT_PROMPTS } from './generated/personal-assistant-promp
 import { modelTerminalDiagnostic } from './model-diagnostics.js'
 import { modelRoute, type ModelRoute } from './model-route.js'
 import { modelJsonBody, parseModelJson } from './model-json.js'
+import { chooseLearnedSkills, learnedConversationIsPrivate, learnedGuidance, learnedGuidanceSystem, learnedSelectionInput, readLearnedSkills, recordLearnedSkillUses, type LearnedSkillRef } from './learned-skill-context.js'
 export { reconcileChat } from './chat-reconciliation.js'
 
 // Local model protocol: validated JSON, no model-side tools or business authority.
@@ -1252,8 +1253,18 @@ export class ChatWorker {
       const modelInput:ModelInput={...modelRoute(selected),system,prompt,model:external?.model??selected.model,
         maxTokens:maxOutputTokens,timeoutMs,...(directGeneration?{reasoningEffort:'off'}:{}),
         ...(treeContext&&(selected.provider==='qwen'||selected.provider==='custom')?{teamTaskPreview:true}:{})}
+      const learnedAgent = selected.source === 'personal' && group.kind !== 'group' ? s.contact(turn.agentContactId) : undefined
+      const learnedSelection = !!learnedAgent && !readEligible && !external && !consultation && !coordinateMode && !workbenchRequest && !treeContext && !todoOnly &&
+        topicMemoryTurn(input) && !input.externalAgent && !input.pageContext && !input.workTaskId && !input.context.length &&
+        !input.pendingHtmlEdit && !input.pendingFileDelegation && !input.groupPersonalQuoteId &&
+        (!input.personalFileDelegation || semanticRoute?.kind === 'chat' || !permitsFileDelegationProposal(workbenchText,workbenchText,!!input.delegationSelection)) &&
+        (!semanticRoute || semanticRoute.kind === 'chat') &&
+        (group.kind === 'personal' && group.ownerMemberId === s.c.actor.id || ownMainDirect) &&
+        learnedAgent.identity.kind === 'personal_agent' && learnedAgent.identity.ownerMemberId === s.c.actor.id && !learnedAgent.agentRuntime &&
+        learnedConversationIsPrivate(this.db,group.id,s.c.actor.id)
+        ? learnedSelectionInput(this.db,s.c.actor.id,currentTurnText(s,turn.id),{maxTokens:Math.min(3600,Math.floor((remainingOutput-1024)/2)),timeoutMs:Math.floor(timeoutMs/5)}) : undefined
       dispatched = true
-      return { kind: 'model' as const, id: turn.id, conversationId: group.id, ownerId: String(row.owner_id), fence, input,semanticRoute,readEligible,requiresTaskRead,assistantStickers,workbenchRequest,shownTeamAgentIds,todoOnly,treeContext,treeHandoff,groupContextFingerprint,groupSharing,groupSharedRefs,promptMode:todoOnly?'owner_legacy' as const:promptMode,ownerFallback:todoOnly?'todo':ownerFallback,externalEndpoint:external?.endpoint, modelInput, credential: { apiKey } }
+      return { kind: 'model' as const, id: turn.id, conversationId: group.id, ownerId: String(row.owner_id), fence, input,semanticRoute,readEligible,requiresTaskRead,assistantStickers,workbenchRequest,shownTeamAgentIds,todoOnly,treeContext,treeHandoff,groupContextFingerprint,groupSharing,groupSharedRefs,promptMode:todoOnly?'owner_legacy' as const:promptMode,ownerFallback:todoOnly?'todo':ownerFallback,externalEndpoint:external?.endpoint, modelInput, learnedSelection, credential: { apiKey } }
       } finally {
         if (routePhase) {
           this.db.prepare("UPDATE chat_turns SET request_json=json_set(request_json,'$.budget',json(?)) WHERE id=?").run(JSON.stringify(originalBudget), turn.id)
@@ -1349,12 +1360,15 @@ export class ChatWorker {
     // verified owner-read loop do not have a public text callback.
     const structuredRoute=job.semanticRoute&&ownerRouteUsesIntake(job.semanticRoute)&&
       !(job.semanticRoute.kind==='file'&&job.semanticRoute.fileUsage==='read')
-    const drafts=!structuredRoute&&!job.treeContext&&!ownerReadLoop&&!job.groupContextFingerprint&&job.input.continuous&&job.input.dailyChat&&
+    const draftAllowed=!structuredRoute&&!job.treeContext&&!ownerReadLoop&&!job.groupContextFingerprint&&job.input.continuous&&job.input.dailyChat&&
       !job.input.purpose&&!job.input.assistantMode&&!job.input.externalAgent&&!job.input.delegatedByTurnId&&
       !job.input.assistantTopicResume&&!job.input.projectExecution&&!job.input.intakeOutputLimitRecovery&&
-      !job.workbenchRequest&&!job.todoOnly?chatDraftPublisher(controller,text=>transaction(this.db,()=>
-        saveChatDelta(service(this.db,job.ownerId,this.config,job.id),job.id,job.fence,text))):undefined
+      !job.workbenchRequest&&!job.todoOnly
+    let drafts: ReturnType<typeof chatDraftPublisher> | undefined
     let result: ModelResult
+    let skillRefs: LearnedSkillRef[] = []
+    let selectionUsage: Usage | undefined
+    let selectionTokens = 0
     const liveOwnerRead = () => {
       controller.signal.throwIfAborted()
       const row=this.db.prepare('SELECT * FROM chat_turns WHERE id=?').get(job.id)!
@@ -1391,10 +1405,43 @@ export class ChatWorker {
       }),
     })
     if (job.promptMode) console.log(`CHAT_PROMPT mode=${job.promptMode} conversation=${job.conversationId} turn=${job.id}${job.ownerFallback ? ` reason=${job.ownerFallback}` : ''}`)
-    try { result = await Promise.race([job.externalEndpoint?this.externalCall({endpoint:job.externalEndpoint,model:job.modelInput.model,apiKey:job.credential.apiKey,text:job.modelInput.prompt,maxTokens:job.modelInput.maxTokens,timeoutMs:job.modelInput.timeoutMs},controller.signal):ownerReadLoop?multiRead():this.call(job.modelInput, controller.signal, job.credential,drafts?.onDelta), expired]) } catch { result = { ...interruptedRead(),text: '', failure: 'MODEL_FAILED', inputTokens: null, outputTokens: null, elapsedMs: Date.now() - started } }
+    try {
+      if (job.learnedSelection) {
+        const choice = await chooseLearnedSkills(job.learnedSelection,job.modelInput,job.credential,this.call,controller.signal)
+        if (choice.usage) selectionUsage = modelUsage(choice.usage)
+        selectionTokens = choice.usage?.inputTokens != null && choice.usage.outputTokens != null
+          ? choice.usage.inputTokens + choice.usage.outputTokens : job.learnedSelection.maxInput + job.learnedSelection.maxTokens
+        const guidance = await ownerReadTransaction(()=>{
+          const {chat}=liveOwnerRead()
+          const skills=readLearnedSkills(this.db,chat.c.actor.id,choice.refs)
+          return skills?.length ? learnedGuidance(skills) : undefined
+        })
+        const remaining = job.input.budget.maxTokens - selectionTokens
+        if (guidance?.length) {
+          const system = job.modelInput.system + '\n' + learnedGuidanceSystem
+          const base=JSON.parse(job.modelInput.prompt)
+          for(let count=guidance.length;count>0;count--){
+            const prompt = JSON.stringify({...base,learnedGuidance:guidance.slice(0,count)})
+            if (chatInputTokenBound(system,prompt) + 1024 <= remaining) {
+              skillRefs = choice.refs.slice(0,count)
+              job.modelInput.system = system
+              job.modelInput.prompt = prompt
+              break
+            }
+          }
+        }
+        job.modelInput.maxTokens = Math.min(job.modelInput.maxTokens, remaining-chatInputTokenBound(job.modelInput.system,job.modelInput.prompt))
+      }
+      if (draftAllowed && !skillRefs.length) drafts=chatDraftPublisher(controller,text=>transaction(this.db,()=>
+        saveChatDelta(service(this.db,job.ownerId,this.config,job.id),job.id,job.fence,text)))
+      const generate=job.modelInput.maxTokens<64 ? Promise.resolve<ModelResult>({text:'',failure:'OUTPUT_LIMIT',inputTokens:0,outputTokens:0,elapsedMs:0}) :
+        job.externalEndpoint?this.externalCall({endpoint:job.externalEndpoint,model:job.modelInput.model,apiKey:job.credential.apiKey,text:job.modelInput.prompt,maxTokens:job.modelInput.maxTokens,timeoutMs:job.modelInput.timeoutMs},controller.signal):
+          ownerReadLoop?multiRead():this.call(job.modelInput, controller.signal, job.credential,drafts?.onDelta)
+      result = await Promise.race([generate, expired])
+    } catch { result = { ...interruptedRead(),text: '', failure: 'MODEL_FAILED', inputTokens: null, outputTokens: null, elapsedMs: Date.now() - started } }
     finally { drafts?.close();unregister(); if (timeout) clearTimeout(timeout) }
     try { await waitForWorkerDatabase(() => transaction(this.db, () => {
-      const usage = combinedUsage(routePhase?.usage, modelUsage(result))
+      const usage = combinedUsage(routePhase?.usage, combinedUsage(selectionUsage,modelUsage(result)))
       // Actual returned usage survives cancellation even when output is fenced.
       this.db.prepare('UPDATE chat_attempts SET usage_json=? WHERE turn_id=?').run(JSON.stringify(usage), job.id)
       const diagnostic=(stage:string,errorCategory?:string)=>{
@@ -1424,6 +1471,9 @@ export class ChatWorker {
       if (job.groupContextFingerprint && hash(JSON.stringify(groupPublicContext(s,group,currentTurnText(s,turn.id)))) !== job.groupContextFingerprint) {
         turn.status='failed'; turn.failure='INPUT_CHANGED'; diagnostic('group_context_changed')
       }
+      else if (skillRefs.length && (!learnedConversationIsPrivate(this.db,group.id,s.c.actor.id)||!readLearnedSkills(this.db,s.c.actor.id,skillRefs))) {
+        turn.status='failed'; turn.failure='AUTHORITY_CHANGED'; diagnostic('learned_sources_changed')
+      }
       else if (ownerReadLoop && result.ownerReadOutcome?.status==='incomplete') {
         const reason=result.ownerReadOutcome.reason
         turn.status='failed'
@@ -1434,7 +1484,7 @@ export class ChatWorker {
       }
       else if (result.failure) { turn.status = 'failed'; turn.failure = result.failure==='OUTPUT_LIMIT'?'BUDGET_EXCEEDED':'MODEL_FAILED';diagnostic(result.failure==='OUTPUT_LIMIT'?'output_limit':'provider_error') }
       else if (result.inputTokens===null||result.outputTokens===null) { turn.status='failed';turn.failure='MODEL_FAILED';diagnostic('usage_missing') }
-      else if (result.inputTokens + result.outputTokens > job.input.budget.maxTokens || !ownerReadLoop&&result.outputTokens>job.modelInput.maxTokens || result.elapsedMs > job.modelInput.timeoutMs) { turn.status = 'failed'; turn.failure = 'BUDGET_EXCEEDED';diagnostic('usage_limit') }
+      else if (result.inputTokens + result.outputTokens + selectionTokens > job.input.budget.maxTokens || !ownerReadLoop&&result.outputTokens>job.modelInput.maxTokens || result.elapsedMs+(selectionUsage?.elapsedMs??0) > job.modelInput.timeoutMs) { turn.status = 'failed'; turn.failure = 'BUDGET_EXCEEDED';diagnostic('usage_limit') }
       else if(!ownerReadLoop&&result.finishReason==='tool-calls'){turn.status='failed';turn.failure='INVALID_MODEL_OUTPUT';diagnostic('unexpected_tool_call')}
       else {
         // Savepoint guarantees invalid output cannot leave partial plans/actions/messages.
@@ -1519,12 +1569,13 @@ export class ChatWorker {
             if(!answer.trim())throw new Error('INVALID_MODEL_OUTPUT')
             const message=s.message(group.id,{senderContactId:turn.agentContactId,origin:'model',text:answer,mentions:[],resources:[],actionIds:[],turnId:turn.id})
             turn.outputMessageId=message.id;turn.status='succeeded';turn.failure=null
-          } else if (job.input.ordinaryOwnerPrompt) {
+          } else if (job.input.ordinaryOwnerPrompt || skillRefs.length) {
             const answer = plainOwnerAnswer(s, group, turn, job.input, result.text)
             outputStage = 'persistence'
             if (answer === null) saveIntakeReply(projectClarification)
             else {
               const message = s.message(group.id, { senderContactId: turn.agentContactId, origin: 'model', text: answer, mentions: [], resources: [], actionIds: [], turnId: turn.id })
+              if (skillRefs.length) recordLearnedSkillUses(this.db,s.c.actor.id,message.id,skillRefs)
               turn.outputMessageId = message.id; turn.status = 'succeeded'; turn.failure = null
             }
           } else {
@@ -1763,7 +1814,7 @@ export class ChatWorker {
       turn.version++; turn.updatedAt = instant(); s.saveTurn(turn)
       this.db.prepare('UPDATE chat_turns SET lease_owner=NULL,lease_until=NULL WHERE id=?').run(turn.id)
       if(job.input.delegatedByTurnId)settleDelegatedAssistantTurn(s,turn.id)
-      if (turn.status === 'succeeded' && !job.externalEndpoint && !job.input.groupPersonalQuoteId && topicMemoryTurn(job.input) &&
+      if (turn.status === 'succeeded' && !skillRefs.length && !job.externalEndpoint && !job.input.groupPersonalQuoteId && topicMemoryTurn(job.input) &&
           (!job.input.ownerReadReceipts?.length || explicitDiscussionChange(currentTurnText(s, turn.id))) &&
           (!job.input.pageContext || job.input.relationshipLearningVersion !== undefined)) {
         try {

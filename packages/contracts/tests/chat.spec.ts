@@ -51,7 +51,7 @@ describe('CHAT1 dispatch and sharing boundaries', () => {
   })
   it('marks all CHAT1 endpoints implemented with the service milestone', () => {
     const chat = Object.values(routes).filter(r => r.stage === 'CHAT1')
-    expect(chat).toHaveLength(136)
+    expect(chat).toHaveLength(137)
     for (const r of chat) expect(r.implemented).toBe(true)
     for (const [route, method, path] of [
       [routes.chatTurnLive, 'GET', '/chat/turns/{id}/live'],
@@ -87,6 +87,9 @@ describe('CHAT1 dispatch and sharing boundaries', () => {
     }
     expect(routes.assistantWorkbenchChatSourceContent).toMatchObject({
       stage: 'CHAT1', access: 'session', method: 'POST', path: '/api/v1/work/tasks/{id}/workbench-setup/chat-original', idempotent: false,
+    })
+    expect(routes.assistantWorkbenchLearnedGuidance).toMatchObject({
+      stage: 'CHAT1', access: 'session', method: 'POST', path: '/api/v1/work/tasks/{id}/workbench-learned-guidance', idempotent: false,
     })
     expect(routes.assistantWorkbenchChatSourceContent.response.safeParse(new Uint8Array([120])).success).toBe(true)
   })

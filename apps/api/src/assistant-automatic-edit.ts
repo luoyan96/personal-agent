@@ -7,6 +7,7 @@ import { readAssistantChatOriginal } from './assistant-chat-originals.js'
 import { ApiError, fail } from './errors.js'
 import { ResearchLibraryService } from './research-library.js'
 import {assistantExecutionAwaitingApproval} from './assistant-workbench-authority.js'
+import { publishedLearnedProvenance, recordedLearnedSkillUses, workbenchLearnedSkillsCurrent } from './learned-skill-context.js'
 
 type Failure = NonNullable<WorkbenchJob['failure']>
 type BlockReason = Extract<Failure, 'unsupported_input' | 'missing_output' | 'invalid_output'>
@@ -36,7 +37,9 @@ export function automaticEditJob(s: ChatService, taskId: string): WorkbenchJob |
   if (row.status === 'completed' || row.status === 'cancelled') return { ...base, status: row.status }
   try {
     const { doc, edit, chat, library } = automaticEditTask(s, taskId)
-    if (row.result_id) return { ...base, status: 'awaiting_review' }
+    if (row.result_id) return publishedLearnedProvenance(s.db,s.c.actor.id,recordedLearnedSkillUses(s.db,String(row.result_id)))
+      ? {...base,status:'awaiting_review'} : {...base,status:'blocked',failure:'authority_changed'}
+    if (!workbenchLearnedSkillsCurrent(s.db,s.c.actor.id,requestId)) return {...base,status:'blocked',failure:'authority_changed'}
     const run = phase(s, taskId, requestId)
     const failure = edit.failure ?? (run === 'failed' ? 'execution_failed' : run === 'stopped' ? 'execution_stopped' : undefined)
     if (failure) return { ...base, status: 'blocked', failure }
@@ -115,6 +118,7 @@ export function notifyAutomaticEditFailure(s: ChatService, taskId: string, reque
 }
 
 export function recordAutomaticEditResult(s: ChatService, taskId: string, requestId: string, locator: string, executionNote: string) {
+  if (!workbenchLearnedSkillsCurrent(s.db,s.c.actor.id,requestId)) fail('FORBIDDEN')
   const { row, doc, setup, edit, chat, library: libraryOriginal } = automaticEditTask(s, taskId)
   if (doc.resultMessageId || setup.requestId !== requestId || (chat || libraryOriginal) && !setup.sourceImported ||
     phase(s, taskId, requestId) !== 'finished') fail('INVALID_STATE')

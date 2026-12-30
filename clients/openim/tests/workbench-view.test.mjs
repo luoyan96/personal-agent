@@ -26,7 +26,7 @@ async function load(file) {
   return module.exports;
 }
 
-const { workbenchView, personalTaskTitle } = await load(
+const { workbenchView, teamProjectView, personalTaskTitle } = await load(
   "../src/research/workbench-view.ts",
 );
 
@@ -76,6 +76,10 @@ test("a team view stays selected, and junk ids are ignored", () => {
   const team = workbenchView(new URLSearchParams("view=team&plan=plan_abc123"));
   assert.equal(team.tab, "team");
   assert.equal(team.planId, "plan_abc123");
+  assert.equal(teamProjectView(new URLSearchParams("view=team")), "tree");
+  assert.equal(teamProjectView(new URLSearchParams("view=team&projectView=allocation")), "allocation");
+  assert.equal(teamProjectView(new URLSearchParams("view=team&projectView=dependencies")), "dependencies");
+  assert.equal(teamProjectView(new URLSearchParams("view=team&projectView=unknown")), "tree");
 
   const junk = workbenchView(new URLSearchParams("view=tasks&plan=not an id"));
   assert.equal(junk.planId, undefined);
@@ -88,7 +92,7 @@ test("the task menu offers both creation paths and existing plan links still res
     "utf8",
   );
   assert.match(page, /label: "我的任务"/);
-  assert.match(page, /label: "项目"/);
+  assert.match(page, /label: "课题组项目"/);
   assert.match(page, /label: "四象限"/);
   assert.match(page, /label: "已结束"/);
   assert.doesNotMatch(page, /label: "计划记录"/);

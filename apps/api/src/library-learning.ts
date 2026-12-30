@@ -1,0 +1,275 @@
+import { createHmac } from 'node:crypto'
+import type { DatabaseSync } from 'node:sqlite'
+import {
+  LearnedSkill, LearnedSkillSummary, LearningSource, learningListLimit, type LearningSourceSync, type RequestFor,
+} from '@research-agent-platform/contracts'
+import { signingKey } from './auth.js'
+import { fail } from './errors.js'
+
+export type LibraryLearningCommand = keyof typeof import('@research-agent-platform/contracts').libraryLearningRoutes
+type Row = Record<string, unknown>
+type Page = { after?: string; limit?: number }
+type Fragment = Pick<LearnedSkill, 'title' | 'description' | 'appliesWhen' | 'guidelines' | 'examples'> & {
+  references: Omit<LearnedSkill['references'][number], 'sourceIndexes'>[]
+  evidence: string
+}
+
+export type LearnedSkillContribution = Fragment & { start: number; end: number }
+
+const chunkSize = 4_000
+const candidateLimit = 12
+const evidenceLimit = 8
+const termsLimit = 14
+const segmenter = new Intl.Segmenter(undefined, { granularity: 'word' })
+const now = () => new Date().toISOString()
+const digest = (db: DatabaseSync, text: string) => createHmac('sha256', signingKey(db)).update(text).digest('hex')
+
+function sourceRow(db: DatabaseSync, ownerId: string, id: string) {
+  return db.prepare('SELECT * FROM library_learning_sources WHERE owner_id=? AND id=?').get(ownerId,id)
+}
+
+function readSource(db: DatabaseSync, ownerId: string, id: string) {
+  const row = sourceRow(db,ownerId,id)
+  if (!row) fail('NOT_FOUND')
+  const counts = db.prepare(`WITH files AS (
+    SELECT file_id, max(status IN ('pending','learning','blocked')) pending,
+      max(status='learning') learning, max(status='blocked') blocked, max(status='failed') failed
+    FROM library_learning_chunks WHERE owner_id=? AND source_id=? GROUP BY file_id
+  )
+  SELECT count(*) files, coalesce(sum(pending),0) pending, coalesce(sum(learning),0) learning,
+    coalesce(sum(blocked),0) blocked, coalesce(sum(failed AND NOT pending),0) failed,
+    coalesce(sum(NOT (pending OR failed)),0) completed FROM files`).get(ownerId,id)!
+  const skills = db.prepare(`SELECT count(DISTINCT skill_id) n FROM learned_skill_contributions
+    WHERE owner_id=? AND source_id=?`).get(ownerId,id)!
+  const learningStatus = row.revoked_at ? 'revoked' : counts.learning ? 'learning' : counts.blocked ? 'blocked'
+    : counts.pending ? 'pending' : counts.failed ? 'failed' : 'ready'
+  return LearningSource.parse({
+    id, name: row.name, version: row.version, status: row.revoked_at ? 'revoked' : 'active', learningStatus,
+    failureReason: counts.blocked ? 'model_unavailable' : counts.failed ? 'model_failed' : null,
+    fileCount: counts.files, pendingCount: counts.pending, processedCount: counts.completed, failedCount: counts.failed,
+    skillCount: skills.n, updatedAt: row.updated_at,
+  })
+}
+
+// Contributions and queued text share the same live file row. Removing that
+// row clears both, and version fencing also invalidates already-read context.
+function removeFile(db: DatabaseSync, ownerId: string, sourceId: string, fileId: string, at: string) {
+  db.prepare(`UPDATE learned_skills SET version=version+1,updated_at=?
+    WHERE owner_id=? AND source_id=? AND id IN (
+      SELECT skill_id FROM learned_skill_contributions WHERE owner_id=? AND source_id=? AND file_id=?
+    )`).run(at,ownerId,sourceId,ownerId,sourceId,fileId)
+  return !!db.prepare('DELETE FROM library_learning_files WHERE owner_id=? AND source_id=? AND id=?')
+    .run(ownerId,sourceId,fileId).changes
+}
+
+function storeFile(db: DatabaseSync, ownerId: string, sourceId: string, file: LearningSourceSync['upserts'][number], at: string) {
+  const old = db.prepare('SELECT * FROM library_learning_files WHERE owner_id=? AND source_id=? AND id=?')
+    .get(ownerId,sourceId,file.id)
+  const textDigest = digest(db,file.text)
+  const truncated = file.truncated ? 1 : 0
+  if (old?.revision === file.revision) {
+    if (old.relative_path !== file.relativePath || old.text_digest !== textDigest || old.truncated !== truncated) fail('VERSION_CONFLICT')
+    return false
+  }
+  if (old) removeFile(db,ownerId,sourceId,file.id,at)
+  db.prepare('INSERT INTO library_learning_files VALUES (?,?,?,?,?,?,?)')
+    .run(ownerId,sourceId,file.id,file.revision,file.relativePath,textDigest,truncated)
+  const save = db.prepare("INSERT INTO library_learning_chunks VALUES (?,?,?,?,?,'pending',0,0,NULL,?)")
+  for (let start = 0; start < file.text.length;) {
+    let end = Math.min(start + chunkSize,file.text.length)
+    if (end < file.text.length) {
+      // Prefer a paragraph or line boundary without silently skipping text.
+      const paragraph = file.text.lastIndexOf('\n',end-1)
+      if (paragraph >= start+chunkSize/2) end = paragraph + 1
+      else if (/[\uD800-\uDBFF]/.test(file.text[end-1]!)) end--
+    }
+    const piece = file.text.slice(start,end)
+    if (piece.trim()) save.run(ownerId,sourceId,file.id,start,piece,at)
+    start = end
+  }
+  return true
+}
+
+function syncSource(db: DatabaseSync, ownerId: string, id: string, input: LearningSourceSync) {
+  const old = sourceRow(db,ownerId,id), at = now()
+  if (old?.revoked_at) fail('INVALID_STATE')
+  if ((old?.version ?? 0) !== input.expectedVersion) fail('VERSION_CONFLICT')
+  if (!old) db.prepare('INSERT INTO library_learning_sources VALUES (?,?,?,1,NULL,?)').run(ownerId,id,input.name,at)
+  let changed = input.name !== old?.name
+  for (const fileId of input.removeIds) changed = removeFile(db,ownerId,id,fileId,at) || changed
+  for (const file of input.upserts) changed = storeFile(db,ownerId,id,file,at) || changed
+  if (old && changed) {
+    db.prepare('UPDATE library_learning_sources SET name=?,version=version+1,updated_at=? WHERE owner_id=? AND id=?')
+      .run(input.name,at,ownerId,id)
+  }
+}
+
+function revokeSource(db: DatabaseSync, ownerId: string, id: string, expectedVersion: number) {
+  const old = sourceRow(db,ownerId,id)
+  const at = now()
+  if ((old?.version ?? 0) !== expectedVersion) fail('VERSION_CONFLICT')
+  if (!old) {
+    db.prepare("INSERT INTO library_learning_sources VALUES (?,?,'已撤销的资料',1,?,?)").run(ownerId,id,at,at)
+    return
+  }
+  if (old.revoked_at) return
+  db.prepare(`UPDATE library_learning_sources SET name='已撤销的资料',version=version+1,revoked_at=?,updated_at=?
+    WHERE owner_id=? AND id=?`).run(at,at,ownerId,id)
+  db.prepare('UPDATE learned_skills SET version=version+1,updated_at=? WHERE owner_id=? AND source_id=?').run(at,ownerId,id)
+  db.prepare('DELETE FROM library_learning_files WHERE owner_id=? AND source_id=?').run(ownerId,id)
+  db.prepare('DELETE FROM learned_skill_categories WHERE owner_id=? AND source_id=?').run(ownerId,id)
+}
+
+function retrySource(db: DatabaseSync, ownerId: string, id: string, expectedVersion: number) {
+  const old = sourceRow(db,ownerId,id)
+  if (!old) fail('NOT_FOUND')
+  if (old.revoked_at) fail('INVALID_STATE')
+  if (old.version !== expectedVersion) fail('VERSION_CONFLICT')
+  const at = now()
+  const result = db.prepare(`UPDATE library_learning_chunks SET status='pending',attempts=0,available_at=0,claim_id=NULL,updated_at=?
+    WHERE owner_id=? AND source_id=? AND status IN ('pending','blocked','failed')`).run(at,ownerId,id)
+  if (result.changes) db.prepare('UPDATE library_learning_sources SET updated_at=? WHERE owner_id=? AND id=?').run(at,ownerId,id)
+}
+
+const catalog = `SELECT s.id,s.source_id,s.version,s.enabled,s.updated_at,c.document
+  FROM learned_skills s
+  JOIN library_learning_sources o ON o.owner_id=s.owner_id AND o.id=s.source_id AND o.revoked_at IS NULL
+  JOIN auth_accounts a ON a.member_id=s.owner_id AND a.disabled=0
+  JOIN learned_skill_contributions c ON c.rowid=(
+    SELECT fragment.rowid FROM learned_skill_contributions fragment
+    WHERE fragment.owner_id=s.owner_id AND fragment.source_id=s.source_id AND fragment.skill_id=s.id
+    ORDER BY fragment.rowid DESC LIMIT 1
+  )
+  WHERE s.owner_id=?`
+
+function summary(row: Row): LearnedSkillSummary {
+  const { title,description,appliesWhen } = JSON.parse(String(row.document)) as Fragment
+  return LearnedSkillSummary.parse({
+    id:row.id, sourceId:row.source_id, version:row.version, title, description, appliesWhen,
+    enabled:row.enabled === 1, updatedAt:row.updated_at,
+  })
+}
+
+function catalogRow(db: DatabaseSync, ownerId: string, id: string, version?: number, enabled = false) {
+  return db.prepare(`${catalog} AND s.id=? AND (? IS NULL OR s.version=?) AND (?=0 OR s.enabled=1)`)
+    .get(ownerId,id,version??null,version??null,Number(enabled))
+}
+
+function queryTerms(query: string) {
+  return [...new Set([...segmenter.segment(query.slice(0,8_000).toLowerCase())]
+    .filter(part => part.isWordLike && part.segment.length > 1).map(part => part.segment))].slice(0,termsLimit)
+}
+
+function candidateSkills(db: DatabaseSync, ownerId: string, query = '', sourceId: string | null = null) {
+  const terms = queryTerms(query)
+  const score = ['0',...terms.map(() => 'min(instr(lower(document),?),1)')].join('+')
+  return db.prepare(`WITH candidate AS (${catalog} AND (? IS NULL OR s.source_id=?) AND (? IS NOT NULL OR s.enabled=1))
+    SELECT *, ${score} score FROM candidate ORDER BY score DESC,updated_at DESC,id LIMIT ?`)
+    .all(ownerId,sourceId,sourceId,sourceId,...terms,candidateLimit).map(summary)
+}
+
+export function listActiveLearnedSkills(db: DatabaseSync, ownerId: string, query?: string) {
+  return candidateSkills(db,ownerId,query)
+}
+
+export function learningSkillCandidates(db: DatabaseSync, ownerId: string, sourceId: string, query: string) {
+  return candidateSkills(db,ownerId,query,sourceId)
+}
+
+export function learnedSkillCategoryKey(db: DatabaseSync, title: string) {
+  return digest(db,title.normalize('NFKC').toLowerCase().replace(/\s+/gu,' ').trim())
+}
+
+function unique<T>(items: T[], max: number) {
+  const values = new Map(items.map(item => [JSON.stringify(item),item]))
+  return [...values.values()].slice(0,max)
+}
+
+function detail(db: DatabaseSync, ownerId: string, skill: LearnedSkillSummary) {
+  const records = db.prepare(`WITH contributors AS (
+    SELECT c.*, f.revision, f.relative_path, c.rowid recent,
+      row_number() OVER (PARTITION BY c.file_id ORDER BY c.rowid DESC) file_position
+    FROM learned_skill_contributions c
+    JOIN library_learning_files f ON f.owner_id=c.owner_id AND f.source_id=c.source_id AND f.id=c.file_id
+    WHERE c.owner_id=? AND c.source_id=? AND c.skill_id=?
+  ) SELECT * FROM contributors ORDER BY file_position,recent DESC LIMIT ?`).all(ownerId,skill.sourceId,skill.id,evidenceLimit)
+  if (!records.length) return undefined
+  const fragments = records.map(record => JSON.parse(String(record.document)) as Fragment)
+  const skillDetail = LearnedSkill.parse({
+    ...skill,
+    guidelines: unique(fragments.flatMap(fragment => fragment.guidelines),16),
+    examples: unique(fragments.flatMap(fragment => fragment.examples),8),
+    references: fragments.flatMap((fragment,index) => fragment.references.map(reference => ({
+      ...reference, sourceIndexes:[index],
+    }))).slice(0,8),
+    sources: records.map(record => ({
+      fileId:record.file_id, revision:record.revision, relativePath:record.relative_path,
+      start:record.evidence_start, end:record.evidence_end,
+    })),
+  })
+  return { skillDetail, sourceExcerpts:fragments.map(fragment => fragment.evidence) }
+}
+
+export function getActiveLearnedSkill(db: DatabaseSync, ownerId: string, id: string, expectedVersion: number) {
+  // Verify version again after assembling. Callers can use their own
+  // transaction to bind validation to dispatch or to a published artifact.
+  const row = catalogRow(db,ownerId,id,expectedVersion,true)
+  if (!row) return undefined
+  const skill = detail(db,ownerId,summary(row))
+  return skill && catalogRow(db,ownerId,id,expectedVersion,true)
+    ? { ...skill.skillDetail, sourceExcerpts:skill.sourceExcerpts }
+    : undefined
+}
+
+function readSkill(db: DatabaseSync, ownerId: string, id: string, full: boolean) {
+  const row = catalogRow(db,ownerId,id)
+  if (!row) fail('NOT_FOUND')
+  const skill = summary(row)
+  return full ? detail(db,ownerId,skill)?.skillDetail ?? fail('NOT_FOUND') : skill
+}
+
+function setEnabled(db: DatabaseSync, ownerId: string, id: string, input: RequestFor<'setLearnedSkillEnabled'>['body']) {
+  const old = catalogRow(db,ownerId,id)
+  if (!old) fail('NOT_FOUND')
+  if (old.version !== input.expectedVersion) fail('VERSION_CONFLICT')
+  if (old.enabled === Number(input.enabled)) return
+  db.prepare('UPDATE learned_skills SET enabled=?,version=version+1,updated_at=? WHERE owner_id=? AND id=?')
+    .run(Number(input.enabled),now(),ownerId,id)
+}
+
+function write(db: DatabaseSync, ownerId: string, command: string, id: string, key: string, body: unknown, mutate: () => void) {
+  const requestHash = digest(db,JSON.stringify(body))
+  const old = db.prepare('SELECT request_hash FROM idempotency_results WHERE actor_id=? AND command=? AND resource_id=? AND key=?')
+    .get(ownerId,command,id,key)
+  if (old) {
+    if (old.request_hash !== requestHash) fail('IDEMPOTENCY_CONFLICT')
+    return
+  }
+  mutate()
+  // Replay rechecks live ownership and returns current state. Never persist
+  // the submitted extract or an obsolete authorization in a retry receipt.
+  db.prepare('INSERT INTO idempotency_results VALUES (?,?,?,?,?,?,?,?)')
+    .run(ownerId,command,id,key,requestHash,'{}',200,now())
+}
+
+export function runLibraryLearning(db: DatabaseSync, ownerId: string, command: LibraryLearningCommand, input: RequestFor<LibraryLearningCommand>) {
+  const { after = '', limit = learningListLimit } = input.query as Page
+  if (command === 'learningSources') {
+    return { data:db.prepare('SELECT id FROM library_learning_sources WHERE owner_id=? AND id>? ORDER BY id LIMIT ?')
+      .all(ownerId,after,limit).map(row => readSource(db,ownerId,String(row.id))) }
+  }
+  if (command === 'learnedSkills') {
+    return { data:db.prepare(`${catalog} AND s.id>? ORDER BY s.id LIMIT ?`).all(ownerId,after,limit).map(summary) }
+  }
+  const { id } = input.params as { id: string }
+  if (command === 'learningSource') return { data:readSource(db,ownerId,id) }
+  if (command === 'learnedSkill') return { data:readSkill(db,ownerId,id,true) }
+  const key = input.headers['Idempotency-Key']!
+  write(db,ownerId,command,id,key,input.body,() => {
+    if (command === 'syncLearningSource') syncSource(db,ownerId,id,input.body as RequestFor<'syncLearningSource'>['body'])
+    else if (command === 'revokeLearningSource') revokeSource(db,ownerId,id,(input.body as RequestFor<'revokeLearningSource'>['body']).expectedVersion)
+    else if (command === 'retryLearningSource') retrySource(db,ownerId,id,(input.body as RequestFor<'retryLearningSource'>['body']).expectedVersion)
+    else setEnabled(db,ownerId,id,input.body as RequestFor<'setLearnedSkillEnabled'>['body'])
+  })
+  return { data:command === 'setLearnedSkillEnabled' ? readSkill(db,ownerId,id,false) : readSource(db,ownerId,id) }
+}

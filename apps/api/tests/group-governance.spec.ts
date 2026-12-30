@@ -14,6 +14,7 @@ import {serviceFor} from '../src/execution-worker.js'
 import {FeedbackWorker} from '../src/feedback-worker.js'
 import { currentHabit } from '../src/feedback-queue.js'
 import {ChatWorker} from '../src/chat-worker.js'
+import {LibraryLearningWorker} from '../src/library-learning-worker.js'
 import {GroupNoticeWorker,queueGroupNotice} from '../src/group-notices.js'
 import {OpenImBridge} from '../src/openim-bridge.js'
 import {conversationRulesContext} from '../src/constitution-context.js'
@@ -359,6 +360,41 @@ it('keeps personal workbench phrases in group chat without creating a private ta
   expect(s.db.prepare('SELECT count(*) n FROM personal_work_tasks').get()!.n).toBe(0)
 })
 
+it('keeps learned private writing references out of a group and another account',async()=>{
+  const t=await setup(), group=await t.create(null), agentContactId=`group_assistant_${group.id}`
+  for(const actor of [0,1])expect((await t.call('createPersonalModel',{name:'Synthetic',provider:'deepseek',
+    model:'deepseek-flash',enabled:true,apiKey:'synthetic-owner'},undefined,actor)).status).toBe(201)
+  const evidence='PRIVATE_GUIDANCE_CANARY for formatting a synthetic service retrospective.'
+  expect((await t.call('syncLearningSource',{expectedVersion:0,name:'Private references',upserts:[{
+    id:'synthetic-guide',revision:'9'.repeat(64),relativePath:'guide.md',text:evidence}],removeIds:[]},randomUUID())).status).toBe(200)
+  const learned=JSON.stringify({skills:[{title:'Private retrospective',description:'Draft a service retrospective.',
+    appliesWhen:'Writing a service retrospective.',guidelines:[evidence],examples:[],references:[],evidence}]})
+  await new LibraryLearningWorker(t.db,t.config,Date.now,async()=>({text:learned,failure:null,inputTokens:100,outputTokens:100,elapsedMs:10})).tick()
+  expect((await t.call('learnedSkills')).data).toHaveLength(1)
+  expect((await t.call('learnedSkills',null,undefined,1)).data).toEqual([])
+
+  const question='帮我写一份故障复盘。'
+  const posted=await t.call('sendChatMessage',{text:`@群助理 ${question}`,intent:'ask_agent',agentContactId,
+    mentions:[{contactId:agentContactId,start:0,end:4}],budget:{maxTokens:16000,maxSeconds:90}},group.id)
+  expect(posted.status,posted.raw).toBe(201)
+  const privateConversation=(await t.call('personalConversation',{},undefined,1)).data.conversation
+  const personal=await t.call('agentChatMessage',{text:question},privateConversation.id,1)
+  expect(personal.status,personal.raw).toBe(201)
+  let calls=0
+  const worker=new ChatWorker(t.db,t.config,async input=>{
+    calls++
+    expect(input.prompt).not.toMatch(/PRIVATE_GUIDANCE_CANARY|Private retrospective/u)
+    expect(input.system).not.toContain('Select relevant owner-private')
+    const answer='可以梳理影响范围和后续改进。'
+    return {text:calls===1?answer:JSON.stringify({kind:'reply',answer,recordWork:false}),failure:null,inputTokens:100,outputTokens:20,elapsedMs:10}
+  })
+  expect(await worker.tick()).toBe(true)
+  expect(await worker.tick()).toBe(true)
+  expect(calls).toBe(2)
+  expect((await t.call('chatTurn',null,posted.data.turn.id)).data.status).toBe('succeeded')
+  expect((await t.call('chatTurn',null,personal.data.turn.id,1)).data.status).toBe('succeeded')
+})
+
 it('learns group feedback only for its speaker and group', async () => {
   const s = await setup()
   await s.call('updateLabAiSettings',{expectedVersion:0,enabled:true,model:'deepseek-flash',apiKey:'sk-synthetic-only'},'lab_synthetic')
@@ -412,9 +448,9 @@ it('upgrades a populated 034 copy twice: retires group agents, preserves message
   const count=Number(db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table'").get()!.n)
   migrate(db);migrate(db);checkDatabase(db)
   expect(db.prepare('PRAGMA foreign_keys').get()!.foreign_keys).toBe(1);expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
-  expect(db.prepare('SELECT count(*) n FROM schema_migrations').get()!.n).toBe(70)
-  expect(Number(db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table'").get()!.n)).toBe(count+67)
-  for (const table of ['personal_research_directions', 'lab_research_directions', 'assistant_literature_batches', 'workbench_literature_batches', 'workbench_literature_refreshes', 'literature_arxiv_request_gate', 'assistant_outreach_drafts', 'android_push_devices', 'android_assistant_push_jobs', 'assistant_chat_originals', 'team_task_nodes', 'task_chains', 'task_chain_points', 'personal_task_priorities', 'personal_priority_refreshes', 'personal_priority_progress', 'personal_priority_notices', 'task_progress_entries', 'assistant_progress_reviews', 'assistant_progress_deliveries', 'personal_task_home_defaults', 'personal_task_home_plans', 'team_review_sessions', 'personal_task_classification', 'personal_task_collaboration_plans', 'deliverable_dependency_versions', 'task_working_collections', 'task_working_file_names', 'assistant_topic_deletions', 'assistant_long_memory_revisions', 'group_join_boundaries', 'group_native_message_times', 'group_dialogue_preference_sources', 'group_shared_entries', 'group_shared_versions', 'group_shared_corrections', 'group_personal_references', 'group_shared_plan_sources', 'group_derived_message_sources', 'task_communication_notes', 'assistant_progress_preferences', 'assistant_progress_scopes', 'task_explorations', 'archived_task_outcomes', 'archived_outcome_reuses']) {
+  expect(db.prepare('SELECT count(*) n FROM schema_migrations').get()!.n).toBe(71)
+  expect(Number(db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table'").get()!.n)).toBe(count+75)
+  for (const table of ['personal_research_directions', 'lab_research_directions', 'assistant_literature_batches', 'workbench_literature_batches', 'workbench_literature_refreshes', 'literature_arxiv_request_gate', 'assistant_outreach_drafts', 'android_push_devices', 'android_assistant_push_jobs', 'assistant_chat_originals', 'team_task_nodes', 'task_chains', 'task_chain_points', 'personal_task_priorities', 'personal_priority_refreshes', 'personal_priority_progress', 'personal_priority_notices', 'task_progress_entries', 'assistant_progress_reviews', 'assistant_progress_deliveries', 'personal_task_home_defaults', 'personal_task_home_plans', 'team_review_sessions', 'personal_task_classification', 'personal_task_collaboration_plans', 'deliverable_dependency_versions', 'task_working_collections', 'task_working_file_names', 'assistant_topic_deletions', 'assistant_long_memory_revisions', 'group_join_boundaries', 'group_native_message_times', 'group_dialogue_preference_sources', 'group_shared_entries', 'group_shared_versions', 'group_shared_corrections', 'group_personal_references', 'group_shared_plan_sources', 'group_derived_message_sources', 'task_communication_notes', 'assistant_progress_preferences', 'assistant_progress_scopes', 'task_explorations', 'archived_task_outcomes', 'archived_outcome_reuses', 'library_learning_sources', 'library_learning_files', 'library_learning_chunks', 'learned_skills', 'learned_skill_categories', 'learned_skill_contributions', 'learned_skill_uses', 'learned_workbench_checks']) {
     expect(db.prepare(`SELECT count(*) n FROM ${table}`).get()!.n).toBe(0)
   }
   expect(db.prepare("SELECT lab_id,document FROM chat_conversations WHERE id='old_group'").get()).toMatchObject({lab_id:null})

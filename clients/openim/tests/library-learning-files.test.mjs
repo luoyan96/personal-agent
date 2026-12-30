@@ -1,0 +1,150 @@
+import { after, test } from "node:test";
+import assert from "node:assert/strict";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createRequire } from "node:module";
+import ts from "typescript";
+
+const require = createRequire(import.meta.url);
+const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "deepchat-learning-test-"));
+after(() => fs.rm(workspace, { recursive: true, force: true }));
+const compiled = path.join(workspace, "compiled");
+await fs.mkdir(compiled);
+for (const name of ["localFolder", "localLibrary", "localFolderParser", "libraryLearningFiles", "libraryLearningSync", "windowsOcr"]) {
+  const source = await fs.readFile(new URL(`../electron/utils/${name}.ts`, import.meta.url), "utf8");
+  const output = ts.transpileModule(source, { compilerOptions: {
+    module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true,
+  } }).outputText
+    .replace(/require\((["'])(adm-zip|word-extractor\/lib\/(?:word-ole-extractor|buffer-reader)|pdfjs-dist\/(?:legacy\/)?build\/pdf(?:\.worker)?\.js)\1\)/g,
+      (_match, _quote, key) => `require(${JSON.stringify(require.resolve(key))})`)
+    .replace(/require\.resolve\((["'])pdfjs-dist\/package\.json\1\)/g,
+      () => JSON.stringify(require.resolve("pdfjs-dist/package.json")));
+  await fs.writeFile(path.join(compiled, name + ".js"), output);
+}
+
+const { authorizeLearningFolder, scanLearningFolder, extractLearningFile } = require(path.join(compiled, "libraryLearningFiles.js"));
+const { parseLocalDocument } = require(path.join(compiled, "localFolderParser.js"));
+const { planLearningChanges } = require(path.join(compiled, "libraryLearningSync.js"));
+const { runLearningOcr } = require(path.join(compiled, "windowsOcr.js"));
+const Zip = require("adm-zip");
+const signal = new AbortController().signal;
+const noOcr = async () => { throw new Error("unexpected OCR"); };
+const genericError = e => e.message;
+
+async function fixture() {
+  const run = await fs.mkdtemp(path.join(workspace, "fixture-"));
+  const root = path.join(run, "source");
+  const profile = path.join(run, "profile");
+  await fs.mkdir(root);
+  await fs.mkdir(profile);
+  return { run, root, profile, folder: await authorizeLearningFolder(root, profile, "owner", profile) };
+}
+
+function xmlArchive(entries) {
+  const zip = new Zip();
+  for (const [entry, xml] of Object.entries(entries)) zip.addFile(entry, Buffer.from(xml));
+  return zip.toBuffer();
+}
+
+test("mixed folders produce relative excerpts, never follow links or send directory paths", async () => {
+  const { root, run, profile, folder } = await fixture();
+  await fs.mkdir(path.join(root, "protocols"));
+  await fs.mkdir(path.join(run, "outside"));
+  await fs.writeFile(path.join(run, "outside", "escape.txt"), "Synthetic outside the consent boundary");
+  await fs.symlink(path.join(run, "outside"), path.join(root, "junction"), "junction");
+  await fs.link(path.join(run, "outside", "escape.txt"), path.join(root, "hardlink.txt"));
+  await fs.writeFile(path.join(root, "protocols", "仪器手册.md"), `Synthetic headings\n${root}`);
+  await fs.writeFile(path.join(root, "secrets.json"), "Synthetic secret should never be read");
+  await fs.writeFile(path.join(root, "draft.docx"), xmlArchive({
+    "word/document.xml": '<w:document><w:body><w:p><w:t>Synthetic Word method</w:t></w:p></w:body></w:document>',
+  }));
+  await fs.writeFile(path.join(root, "demo.pptx"), xmlArchive({
+    "ppt/slides/slide1.xml": "<p:sld><a:t>Synthetic slide &amp; method</a:t></p:sld>",
+  }));
+  await fs.writeFile(path.join(root, "metric.xlsx"), xmlArchive({
+    "xl/sharedStrings.xml": "<sst><si><t>Synthetic metric</t></si></sst>",
+    "xl/worksheets/sheet1.xml": '<worksheet><sheetData><row><c t="s"><v>0</v></c><c><v>42</v></c><c><f>42+1</f><v>43</v></c></row></sheetData></worksheet>',
+  }));
+  const scanned = await scanLearningFolder(folder, signal);
+  assert.deepEqual(scanned.files.map(file => file.relativePath).sort(), ["demo.pptx", "draft.docx", "metric.xlsx", "protocols/仪器手册.md"]);
+  assert.equal(scanned.skipped, 3);
+  const extracts = await Promise.all(scanned.files.map(file => extractLearningFile(folder, file, parseLocalDocument, noOcr, signal)));
+  assert(extracts.every(extract => !JSON.stringify(extract).includes(root)));
+  assert(extracts.some(extract => extract.text.includes("[本地资料目录]")));
+  assert(extracts.some(extract => extract.text.includes("Synthetic Word method")));
+  assert(extracts.some(extract => extract.text.includes("Synthetic slide & method")));
+  assert(extracts.some(extract => extract.text.includes("Synthetic metric\t42") && !extract.text.includes("43")));
+  await assert.rejects(authorizeLearningFolder(run, profile, "owner", profile), /资料子文件夹/);
+});
+
+test("updates only send changed extracts and immediately invalidate a changed unreadable file", async () => {
+  const { root, folder } = await fixture();
+  const a = path.join(root, "first.txt"), b = path.join(root, "second.txt");
+  await fs.writeFile(a, "initial synthetic note");
+  await fs.writeFile(b, "initial synthetic reference");
+  const plan = async (previous, force = false) => planLearningChanges(
+    (await scanLearningFolder(folder, signal)).files, previous,
+    file => extractLearningFile(folder, file, parseLocalDocument, noOcr, signal), genericError, signal, force,
+  );
+  const first = await plan({});
+  assert.equal(first.upserts.length, 2);
+  const idle = await plan(first.next);
+  assert.equal(idle.upserts.length, 0);
+  assert.equal(idle.removeIds.length, 0);
+  await fs.writeFile(a, "a new synthetic note");
+  await fs.writeFile(b, Buffer.from([0xff, 0xfe, 0xdd, 0x00]));
+  const edited = await plan(idle.next);
+  assert.equal(edited.upserts.length, 1);
+  assert.equal(edited.upserts[0].id, first.upserts[0].id);
+  assert.notEqual(edited.upserts[0].revision, first.upserts[0].revision);
+  assert.deepEqual(edited.removeIds, [first.upserts[1].id]);
+  assert.match(edited.next[first.upserts[1].id].reason, /UTF-8/);
+  await fs.unlink(a);
+  const deleted = await plan(edited.next);
+  assert.deepEqual(deleted.removeIds, [first.upserts[0].id]);
+  assert.equal(deleted.upserts.length, 0);
+  assert.equal(deleted.unreadable, 1);
+});
+
+test("partial batches respect UTF-8 size, then continue without duplicate uploads", async () => {
+  const files = Array.from({ length: 20 }, (_, i) => ({ id: String(i), relativePath: `${i}.txt`, stamp: "1" }));
+  const extract = async ({ id, relativePath }) => ({ id, relativePath, revision: "rev", text: "科研".repeat(12000) });
+  let previous = {};
+  let result;
+  const sent = new Set();
+  do {
+    result = await planLearningChanges(files, previous, extract, genericError, signal);
+    assert(Buffer.byteLength(JSON.stringify(result.upserts)) < 600000);
+    for (const file of result.upserts) {
+      assert(!sent.has(file.id));
+      sent.add(file.id);
+    }
+    previous = result.next;
+  } while (result.waiting);
+  assert.equal(sent.size, 20);
+});
+
+test("directory replacement cannot reuse the old authorization", async () => {
+  const { root, run, folder } = await fixture();
+  await fs.rename(root, path.join(run, "old"));
+  await fs.mkdir(root);
+  await fs.writeFile(path.join(root, "replacement.txt"), "Synthetic unexpected replacement");
+  await assert.rejects(scanLearningFolder(folder, signal), /已移动或替换/);
+});
+
+const nativeProof = process.env.DEEPCHAT_SYNTHETIC_LEARNING_PROOF;
+test("synthetic legacy DOC disguised as DOCX and an image-only PDF use local extraction", {
+  skip: !nativeProof || process.platform !== "win32",
+}, async () => {
+  const doc = await parseLocalDocument(await fs.readFile(path.join(nativeProof, "old-word.docx")), "learning-word");
+  assert.match(doc.text, /Library learning synthetic Word/);
+  const bytes = await fs.readFile(path.join(nativeProof, "synthetic-image.pdf"));
+  const parsed = await parseLocalDocument(bytes, "learning-pdf");
+  assert.equal(parsed.text, "");
+  assert.deepEqual(parsed.ocrPages, [1]);
+  const pdf = await runLearningOcr(bytes, "pdf", signal, parsed.ocrPages);
+  assert.match(pdf.text, /the baseline in your report/i);
+  const image = await runLearningOcr(await fs.readFile(path.join(nativeProof, "synthetic-image.png")), "image", signal);
+  assert.match(image.text, /the baseline in your report/i);
+});

@@ -9,6 +9,7 @@ import { isMessageRetracted, linkMessageReply } from './chat-message-actions.js'
 import { chatInputTokenBound } from './chat-model-input.js'
 import { personalWork } from './workspace.js'
 import { assistantWorkspaceResultNotice } from './assistant-workspace-setup.js'
+import { publishedLearnedProvenance, recordedLearnedSkillUses } from './learned-skill-context.js'
 import { modelAgentProfile } from './agent-roles.js'
 import { researchConversationPolicy } from './conversation-policy.js'
 import { personalModelKey, personalModelRuntime } from './personal-models.js'
@@ -222,9 +223,12 @@ export function projectMessageNotice(s:ChatService,conversationId:string,message
  const message=s.projectedMessage(messageId)
  if(message.conversationId!==conversationId)fail('NOT_FOUND')
  if(message.origin!=='service'||message.turnId)return null
+ const learned=recordedLearnedSkillUses(s.db,messageId)
+ if(learned.length&&!publishedLearnedProvenance(s.db,s.c.actor.id,learned))return null
  const row=s.db.prepare("SELECT i.resource_id,i.key,i.request_hash,p.work_task_id,p.conversation_id FROM idempotency_results i JOIN assistant_projects p ON p.id=i.resource_id AND p.owner_id=i.actor_id WHERE i.actor_id=? AND i.command='assistantProjectDecision' AND json_extract(i.response_json,'$.messageId')=?").get(s.c.actor.id,messageId)
  if(!row)return workbench?assistantWorkspaceResultNotice(s,message,workbench==='result-v2'):null
- if(row.conversation_id!==conversationId||row.request_hash!==hash(message.text??''))return null
+ const original=learned.length?s.db.prepare("SELECT json_extract(document,'$.text') text FROM chat_messages WHERE id=?").get(messageId)?.text:message.text
+ if(row.conversation_id!==conversationId||row.request_hash!==hash(String(original??'')))return null
  personalWork(s,String(row.work_task_id))
  return {projectId:String(row.resource_id),taskId:String(row.work_task_id),kind:row.key==='ready'||/^ready:\d+$/.test(String(row.key))||String(row.key).startsWith('ready:workbench:')?'result' as const:row.key==='deadline'?'update' as const:'decision' as const}
 }

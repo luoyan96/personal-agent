@@ -8,6 +8,7 @@ import { ResearchLibraryService } from './research-library.js'
 import { sendProjectDecision } from './assistant-project-actions.js'
 import { workbenchRequestedMaterials } from './assistant-workbench-intent.js'
 import {assistantExecutionAwaitingApproval} from './assistant-workbench-authority.js'
+import { publishedLearnedProvenance, recordedLearnedSkillUses, workbenchLearnedSkillsCurrent } from './learned-skill-context.js'
 
 type Row = Record<string, SQLOutputValue>
 type WorkbenchRun = Pick<WorkbenchJob,'requestId'|'sourceFiles'|'failure'> & {authorityMessageIds:string[];resultMessageId?:string;requiredSourceUnresolved?:boolean;boundAgentId?:string}
@@ -84,7 +85,13 @@ export function assistantWorkbenchJob(s:ChatService,taskId:string):WorkbenchJob|
  else if(row.status==='cancelled'){
   status='blocked';failure='authority_changed'
  }else{
-  try{checkSourceAuthority(s,row,doc)}catch{status='blocked';failure='authority_changed'}
+  try{
+   checkSourceAuthority(s,row,doc)
+   const available=run.resultMessageId
+    ? publishedLearnedProvenance(s.db,s.c.actor.id,recordedLearnedSkillUses(s.db,run.resultMessageId))
+    : workbenchLearnedSkillsCurrent(s.db,s.c.actor.id,run.requestId)
+   if(!available)fail('FORBIDDEN')
+  }catch{status='blocked';failure='authority_changed'}
   if(failure)status='blocked'
   else if(run.resultMessageId)status='awaiting_review'
   else{

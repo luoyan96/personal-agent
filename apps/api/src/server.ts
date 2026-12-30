@@ -20,6 +20,7 @@ import type { AiCommand } from './ai.js'
 import { reconcile, type ModelCall } from './execution-worker.js'
 import Fastify from 'fastify'
 import {runSkills,type SkillCommand} from './skills.js'
+import {runLibraryLearning,type LibraryLearningCommand} from './library-learning.js'
 import { ResearchLibraryService, parseResearchImport, type ResearchLibraryCommand, type LibraryRequest } from './research-library.js'
 import { ResearchUploads } from './research-uploads.js'
 import { unlink } from 'node:fs/promises'
@@ -49,6 +50,7 @@ import { isLabManager, managerInvites, createManagerInvite, revokeManagerInvite 
 import { labAiRuntime, labAiSettings, updateLabAiSettings } from './lab-ai-settings.js'
 import { extractAgentFile } from './agent-files.js'
 import { assistantWorkspaceChatSourceContent } from './assistant-workspace-setup.js'
+import { assistantWorkbenchLearnedGuidance } from './assistant-workbench-learned.js'
 import { ChatService } from './chat.js'
 import { listTaskChains, readTaskChain } from './task-chain-read.js'
 import { readAssistantTopicInspection } from './assistant-topics.js'
@@ -77,7 +79,8 @@ import { analyzeProject, assistReview } from './project-insights.js'
 import { runOutcomeArchive } from './outcome-archive.js'
 import { projectInsightStateCommands, runProjectInsightState } from './project-insight-settings.js'
 
-export function createServer(config: Config, options:{imClient?:OpenImClient;externalCall?:ExternalAgentCall;feishuTransport?:FeishuTransport;dshTransport?:DshTransport;literatureSearch?:ArxivSearch;literatureModel?:ModelCall;priorityModel?:ModelCall;teamTreeModel?:ModelCall;personalModelProbeTransport?:PersonalModelProbeTransport;projectInsightModel?:ModelCall}={}) {
+export function createServer(config: Config, options:{imClient?:OpenImClient;externalCall?:ExternalAgentCall;feishuTransport?:FeishuTransport;dshTransport?:DshTransport;literatureSearch?:ArxivSearch;literatureModel?:ModelCall;priorityModel?:ModelCall;teamTreeModel?:ModelCall;personalModelProbeTransport?:PersonalModelProbeTransport;projectInsightModel?:ModelCall;learnedGuidanceModel?:ModelCall}={}) {
+  if(options.learnedGuidanceModel&&config.mode!=='test')throw new Error('Injected learned guidance provider is test-only')
   if(options.projectInsightModel&&config.mode!=='test')throw new Error('Injected project insight provider is test-only')
   if(options.dshTransport&&config.mode!=='test')throw new Error('Injected DSH transport is test-only')
   if(options.imClient&&config.mode!=='test')throw new Error('Injected OpenIM clients are test-only')
@@ -160,7 +163,7 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
   })
   for (const [name, route] of Object.entries(routes)) {
     if (route.stage === 'B0') continue
-    app.route({ method: route.method, url: route.path.replace(/\{(\w+)\}/g, ':$1'), ...((name==='upload'||name==='agentFileMessage'||name==='importResearchFile'||name==='saveTaskWorkingFile')?{bodyLimit:14000000}:name==='putResearchUploadPart'?{bodyLimit:1500000}:name==='register'?{bodyLimit:8192}:{}), handler: async (request, reply) => {
+    app.route({ method: route.method, url: route.path.replace(/\{(\w+)\}/g, ':$1'), ...((name==='upload'||name==='agentFileMessage'||name==='importResearchFile'||name==='saveTaskWorkingFile')?{bodyLimit:14000000}:name==='syncLearningSource'?{bodyLimit:3000000}:name==='putResearchUploadPart'?{bodyLimit:1500000}:name==='register'?{bodyLimit:8192}:{}), handler: async (request, reply) => {
       if (!route.implemented && name !== 'planRequest') fail('NOT_IMPLEMENTED')
       if (route.method !== 'GET' && request.headers.origin !== config.origin) fail('FORBIDDEN')
       const token = cookieToken(request.headers.cookie)
@@ -350,6 +353,18 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         })
         return reply.type('application/octet-stream').header('Content-Disposition', 'attachment').send(bytes)
       }
+      if (name === 'assistantWorkbenchLearnedGuidance') {
+        const controller = new AbortController()
+        request.raw.once('aborted',()=>controller.abort())
+        reply.raw.once('close',()=>{if(!reply.raw.writableEnded)controller.abort()})
+        return route.response.parse(await assistantWorkbenchLearnedGuidance(connection,
+          parsed.data as RequestFor<'assistantWorkbenchLearnedGuidance'>,()=>{
+            const actor=authenticate(connection,token)
+            requireCsrf(actor,request.headers['x-csrf-token'])
+            const runtime=labAiRuntime(connection,actor.labId,config)
+            return new ChatService(new Collaboration(connection,actor,config.blobRoot,runtime,true),config)
+          },controller.signal,options.learnedGuidanceModel))
+      }
       if(name==='probeAgentConnection'){
         const input=parsed.data as RequestFor<'probeAgentConnection'>
         const authorized=()=>{const actor=authenticate(connection,token);requireCsrf(actor,request.headers['x-csrf-token']);return new ChatService(new Collaboration(connection,actor,config.blobRoot,labAiRuntime(connection,actor.labId,config)),config)}
@@ -429,6 +444,15 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
           // Message source ACLs can lazily initialize contact metadata. Keep the inspection read-only.
           connection.exec('ROLLBACK')
         }
+      }
+      if (route.stage === 'LEARNING1') {
+        const execute = () => {
+          const actor = authenticate(connection, token)
+          if (route.method !== 'GET') requireCsrf(actor, request.headers['x-csrf-token'])
+          return route.response.parse(runLibraryLearning(connection, actor.id, name as LibraryLearningCommand,
+            parsed.data as RequestFor<LibraryLearningCommand>))
+        }
+        return route.method === 'GET' ? readTransaction(connection,execute) : transaction(connection,execute)
       }
       let collaboration: Collaboration | undefined
       const execute = () => {

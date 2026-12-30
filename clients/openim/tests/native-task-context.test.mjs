@@ -214,13 +214,13 @@ test("the pinned DSH client binds the draft and original list to the exact edita
 
 test('the native task plugin denies arbitrary tools in managed jobs and only exposes the scoped writer and sources', async () => {
   const events = new Map(), registered = new Map(), requests = [], cleanup = [], masks = [];
-  let guard;
+  let guard, taskContext;
   const ctx = {
     tools: {
       guard: callback => { guard = callback; return () => {}; },
       register: definition => { registered.set(definition.name, definition); return () => {}; },
     },
-    systemPrompt: { context: () => () => {} },
+    systemPrompt: { context: value => { taskContext=value;return () => {}; } },
     inject: (_services, apply) => apply(ctx),
     effect: apply => cleanup.push(apply()),
     on: (name, callback) => events.set(name, callback),
@@ -229,7 +229,9 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     const body = JSON.parse(request.body);
     requests.push({ url, body });
     return { ok: true, json: async () => url.endsWith('task-context')
-      ? { workbenchFormat: body.sessionId.startsWith('acceptcat-job-html-') ? 'html' : 'docx' } : {} };
+      ? { workbenchFormat: body.sessionId.startsWith('acceptcat-job-html-') ? 'html' : 'docx',
+        ...(body.sessionId==='acceptcat-job-fixture'?{content:'{"learnedGuidance":[{"title":"Synthetic writing conventions"}]}'}:{}) }
+      : url.endsWith('task-sources') ? {files:[],learnedGuidance:[{title:'Synthetic writing conventions'}]} : {} };
   };
   const code = nativeTaskContextPlugin.replace(/export (const|function)/g, '$1');
   vm.runInNewContext(code + "\napply(ctx,{baseURL:'http://test'});", { ctx, fetch, process, AbortSignal, setTimeout, clearTimeout });
@@ -254,9 +256,15 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     assert.equal(guard({ agent: html, name: 'acceptcat_workbench_edit' }), undefined);
     assert.ok(guard({ agent: html, name: 'acceptcat_workbench_write' }));
     assert.ok(guard({ agent: { session: { id: 'manual-session' } }, name: 'acceptcat_workbench_write' }));
+    assert.match(taskContext.text({scope:agent}),/Synthetic writing conventions/);
+    assert.equal(taskContext.text({scope:html}),'');
     const signal = new AbortController().signal;
+    const materials = await registered.get('acceptcat_workbench_sources').execute({}, {agent,signal});
+    assert.deepEqual(JSON.parse(materials),{files:[],learnedGuidance:[{title:'Synthetic writing conventions'}]});
     await registered.get('acceptcat_workbench_write').execute({ title: 'Synthetic' }, { agent, signal });
     assert.deepEqual(requests.at(-1).body, { sessionId: agent.session.id, document: { title: 'Synthetic' } });
+    events.get('session/event')(agent.session,{type:'turn/end'});
+    assert.equal(taskContext.text({scope:agent}),'');
   } finally { cleanup.forEach(dispose => dispose?.()); }
 });
 

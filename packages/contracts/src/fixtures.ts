@@ -114,6 +114,42 @@ export const endpointExamples = Object.fromEntries(Object.entries(routes).map(([
   if (name.startsWith('save') && name.endsWith('ScopedMemory'))
     (request as { body: unknown }).body = memoryEntry
   const response = name === 'content' || name === 'researchFileContent' || name === 'assistantWorkbenchChatSourceContent' ? new Uint8Array([120]) : sample(z.toJSONSchema(route.response, { unrepresentable: 'any' }) as JsonShape)
+  if (route.stage === 'LEARNING1') {
+    const sourceId = '00000000-0000-4000-8000-000000000001'
+    const skillId = '00000000-0000-4000-8000-000000000002'
+    const file = { id:'synthetic_notes', revision:'a'.repeat(64), relativePath:'notes/replication.md', text:'Compare both replicate means before fitting.' }
+    const source = {
+      id:sourceId,name:'Synthetic records',version:1,status:'active',learningStatus:'ready',failureReason:null,
+      fileCount:1,pendingCount:0,processedCount:1,failedCount:0,skillCount:1,updatedAt:at,
+    }
+    const skill = {
+      id:skillId, sourceId, version:1, title:'Compare replicates', description:'Review sample consistency before fitting.',
+      appliesWhen:'Multiple samples measure the same condition.', enabled:true, updatedAt:at,
+    }
+    const data = response as { data: unknown }
+    const input = request as { body: unknown; params: { id?: string } }
+    if (name === 'learningSources') data.data = [source]
+    if (name === 'learningSource') data.data = source
+    if (name === 'syncLearningSource' || name === 'retryLearningSource') {
+      if (name === 'syncLearningSource') input.body = { expectedVersion:0, name:source.name, upserts:[file], removeIds:[] }
+      data.data = { ...source, learningStatus:'pending', pendingCount:1, processedCount:0, skillCount:0 }
+    }
+    if (name === 'revokeLearningSource') data.data = {
+      ...source, name:'已撤销的资料', version:2, status:'revoked', learningStatus:'revoked',
+      fileCount:0, processedCount:0, skillCount:0,
+    }
+    if (name === 'learnedSkills') data.data = [skill]
+    if (name === 'learnedSkill' || name === 'setLearnedSkillEnabled') input.params.id = skillId
+    if (name === 'learnedSkill') data.data = {
+      ...skill, guidelines:[file.text], examples:[],
+      references:[{ title:'Replicate check', text:'Look at the difference in means.', sourceIndexes:[0] }],
+      sources:[{ fileId:file.id, revision:file.revision, relativePath:file.relativePath, start:0, end:file.text.length }],
+    }
+    if (name === 'setLearnedSkillEnabled') {
+      input.body = { expectedVersion:1, enabled:false }
+      data.data = { ...skill, enabled:false, version:2 }
+    }
+  }
   if (name === 'createPersonalTodo' || name === 'updatePersonalTodo' || name === 'completePersonalTodo' || name === 'reopenPersonalTodo') {
     const { body, task } = personalTodoExamples[name]
     const todoRequest = request as { body: unknown; params: { id?: string } }

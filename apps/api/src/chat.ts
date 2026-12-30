@@ -18,12 +18,13 @@ import {hasLabMembership} from './lab-access.js'
 import {sendGroupAgents,groupMessageStatuses,addressedGroupChat} from './group-agent-message.js'
 import {skillContext,type SkillCall} from './skills.js'
 import { captureResearchSnapshot, libraryHistoryCurrent } from './research-chat-context.js'
+import { learnedConversationIsPrivate, learnedSkillSourceNote, publishedLearnedProvenance, recordedLearnedSkillUses } from './learned-skill-context.js'
 import { ResearchLibraryService } from './research-library.js'
 import type { ResearchContextSnapshot, ResearchReadReceipt, AssistantPagePromptContext } from '@research-agent-platform/contracts'
 import { randomUUID, createHmac } from 'node:crypto'
 import type { SQLOutputValue } from 'node:sqlite'
 import { z } from 'zod'
-import { Contact, Conversation, ConversationMember, ConversationViewerState, ChatMessage, ChatAction, AgentTurn, SendChatMessage, ChatResource, routes, chatRoutes, agentIntegrationRoutes, personalAssistantRoutes, assistantMemoryRoutes, assistantRelationshipMemoryRoutes, assistantTopicRoutes, workspaceRoutes } from '@research-agent-platform/contracts'
+import { Contact, Conversation, ConversationMember, ConversationViewerState, ChatMessage, ChatAction, AgentTurn, SendChatMessage, ChatResource, MODEL_REPLY_TEXT_LIMIT, Text, routes, chatRoutes, agentIntegrationRoutes, personalAssistantRoutes, assistantMemoryRoutes, assistantRelationshipMemoryRoutes, assistantTopicRoutes, workspaceRoutes } from '@research-agent-platform/contracts'
 import { assistantMemoryCommands, assistantMemoryReplay, authorizeAssistantMemory, handleAssistantMemory } from './assistant-memories.js'
 import { listRelationshipMemories, recordRelationshipCompletion, relationshipLearningVersion, relationshipMemoryReceipt, relationshipSourcesCurrent, relationshipTurn, topicPromptSourcesCurrent, updateRelationshipMemory } from './assistant-relationship-memory.js'
 import { assistantTopicCommands, assistantTopicReplay, authorizeAssistantTopic, handleAssistantTopic } from './assistant-topics.js'
@@ -459,6 +460,16 @@ export class ChatService {
     const m = ChatMessage.parse(decode(row.document)); const group = this.conversation(m.conversationId, false)
     if(group.kind==='group' && !groupMessageInScope(this.db,id,m.sequence,groupBoundary(this.db,group.id,this.c.actor.id)))fail('NOT_FOUND')
     if(isMessageRetracted(this,id))return {...m,text:'这条消息已撤回',mentions:[],resources:[],actionIds:[],turnId:null,files:undefined}
+    const learned = recordedLearnedSkillUses(this.db,id)
+    if (learned.length) {
+      const privateOwner = learnedConversationIsPrivate(this.db,group.id,this.c.actor.id)
+      const skills = privateOwner ? publishedLearnedProvenance(this.db,this.c.actor.id,learned) : undefined
+      if (!skills) return {...m,text:'这条回复所用的资料库来源已变化，可重新提问。',mentions:[],resources:[],actionIds:[],turnId:null,files:undefined}
+      if (m.text) {
+        const note = learnedSkillSourceNote(skills)
+        m.text = m.text.slice(0,(m.origin==='model'?MODEL_REPLY_TEXT_LIMIT:Text.maxLength??8000)-note.length)+note
+      }
+    }
     if(!groupDerivedMessageCurrent(this.db,id,this.c.actor.id))return {...m,text:'这条消息引用的群记录已不可读取。',mentions:[],resources:[],actionIds:[],turnId:null,files:undefined}
     if(m.origin==='service'&&m.text===personalGroupQuoteReceipt&&group.kind==='personal'){
       const quote=personalGroupQuote(this.db,id,group.id,this.c.actor.id)

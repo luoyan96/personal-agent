@@ -19,6 +19,7 @@ import {registerSkillBridge} from "./skillManage";
 import { registerZoteroBridge } from "./zoteroManage";
 import { registerLocalFolderBridge } from "./localFolderManage";
 import { registerLocalLibraryBridge } from "./localLibraryManage";
+import { registerLibraryLearningBridge } from "./libraryLearningManage";
 import { registerChatHistoryBridge } from "./chatHistoryManage";
 import { registerTeamLibraryBridge } from './teamLibraryManage';
 import { registerPeerLibraryBridge } from "./peerLibraryManage";
@@ -76,6 +77,7 @@ export const setIpcMainListener = () => {
   registerLocalDshBridge();
   registerLocalFolderBridge();
   registerLocalLibraryBridge();
+  registerLibraryLearningBridge();
   registerChatHistoryBridge();
   registerTeamLibraryBridge();
   registerPeerLibraryBridge();

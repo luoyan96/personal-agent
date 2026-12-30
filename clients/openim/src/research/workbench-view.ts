@@ -1,6 +1,12 @@
 export type WorkbenchTab = "tasks" | "team" | "history";
 export type WorkbenchFilter = "all" | "completed";
 export type WorkbenchLayout = "matrix" | "list" | "week";
+export type TeamProjectView = "tree" | "allocation" | "dependencies";
+
+export function teamProjectView(params: URLSearchParams): TeamProjectView {
+  const view = params.get("projectView");
+  return view === "allocation" || view === "dependencies" ? view : "tree";
+}
 
 export type WorkbenchView = {
   tab: WorkbenchTab;

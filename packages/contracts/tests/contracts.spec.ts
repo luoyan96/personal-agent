@@ -8,10 +8,10 @@ describe('B0 executable contract', () => {
     const example = endpointExamples[name]!
     expect(route.request.safeParse(example.request).success).toBe(true)
     expect(route.response.safeParse(example.response).success).toBe(true)
-    expect(route.implemented).toBe(['B0','B1','B2a','B2b','B3','B4a','B5b','CHAT1','IM1','SKILL1','LIBRARY1','FEISHU1','PEER1','CONTEXT1','TEAM1','INDEX1','GITLIB1','MEMORY1','TASKCHAIN1','GROUP2','ARCHIVE1'].includes(route.stage))
+    expect(route.implemented).toBe(['B0','B1','B2a','B2b','B3','B4a','B5b','CHAT1','IM1','SKILL1','LIBRARY1','FEISHU1','PEER1','CONTEXT1','TEAM1','INDEX1','GITLIB1','MEMORY1','TASKCHAIN1','GROUP2','ARCHIVE1','LEARNING1'].includes(route.stage))
     // Token issuance must never cache an IM credential in a canonical receipt.
     // Remote reconciliation and private reads are reauthorized against current state.
-    const immediateTransport=['workDevice','reportWorkExecution','verifyExecutionOutput','analyzeTeamProject','assistTeamReview','peerDevice','sendPeerSignal','imSession','imSync','imSyncConversation','connectFeishu','disconnectFeishu','previewFeishuDocument','queryFeishuLibrary','bindAndroidPushDevice','unbindAndroidPushDevice','assistantWorkbenchChatSourceContent','prepareTeamTaskHandoff']
+    const immediateTransport=['workDevice','reportWorkExecution','verifyExecutionOutput','analyzeTeamProject','assistTeamReview','peerDevice','sendPeerSignal','imSession','imSync','imSyncConversation','connectFeishu','disconnectFeishu','previewFeishuDocument','queryFeishuLibrary','bindAndroidPushDevice','unbindAndroidPushDevice','assistantWorkbenchChatSourceContent','assistantWorkbenchLearnedGuidance','prepareTeamTaskHandoff']
     if (route.method !== 'GET' && !['login', 'logout',...immediateTransport].includes(name)) expect(route.idempotent).toBe(true)
     if(immediateTransport.includes(name))expect(route.idempotent).toBe(false)
   })
