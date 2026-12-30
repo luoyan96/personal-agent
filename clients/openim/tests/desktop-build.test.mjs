@@ -137,7 +137,13 @@ test('requires the CommonJS skill importer and its YAML dependency inside the st
   f.put('standalone/dist-electron/utils/screenshotEditorHtml.js','exports.screenshotEditorHtml=()=>{}');
   f.put('standalone/dist-electron/main/teamLibraryManage.js','exports.registerTeamLibraryBridge=()=>{}');
   f.put('standalone/dist-electron/utils/teamLibrary.js','exports.TeamLibraryStore=class {}');
-  assert.equal(runtimeEntryFiles(path.join(f.workspace,'standalone')).length,11);
+  f.put('standalone/dist-electron/main/taskDshManage.js','require("../utils/taskFilePreview")');
+  const standalone=path.join(f.workspace,'standalone');
+  assert.throws(()=>runtimeEntryFiles(standalone),/taskFilePreview/);
+  f.put('standalone/dist-electron/utils/taskFilePreview.js','exports.taskFileContents=()=>{}');
+  const files=runtimeEntryFiles(standalone);
+  assert.ok(files.includes('dist-electron/main/taskDshManage.js'));
+  assert.ok(files.includes('dist-electron/utils/taskFilePreview.js'));
 });
 
 test('checks the actual archive, not just the staging directory', async t => {

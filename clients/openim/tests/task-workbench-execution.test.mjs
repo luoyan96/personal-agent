@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 import ts from "typescript";
+import * as file from "../electron/utils/taskFilePreview.ts";
 
 async function load(file, context = {}) {
   const module = { exports: {} };
@@ -117,8 +118,7 @@ test("stale versions, revoked permissions, and a different route block dispatch"
   }
 });
 
-test("previews only bounded UTF-8 text and matching raster file signatures", async () => {
-  const file = await load("task-file-preview.ts", { TextDecoder });
+test("previews only bounded UTF-8 text and matching raster file signatures", () => {
   const encode = new TextEncoder();
   for (const name of ["a.svg", "a.html", "notpng", "x.exe"]) assert.equal(file.taskFilePreviewLimit(name), 0);
   for (const [name, signature, type] of [

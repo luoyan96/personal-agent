@@ -17,7 +17,7 @@ import { authority, parseIsolatedLocalDocument } from "./localFolderManage";
 import { localLibraryPaths, personalLibraryPaths } from "../utils/localLibrary";
 import type { dshAccount } from "./localDshAccount";
 import { applyAssistantHtmlEdits, isAssistantWorkbenchFormat, literalAssistantWordDocument, readAssistantHtml, renderAssistantWorkbenchOutput, verifyAssistantWorkbenchOutput, type AssistantWorkbenchFormat } from "./assistantWorkbenchOutput";
-import { taskFileContents, taskFilePreviewLimit } from "../../src/research/task-file-preview";
+import { taskFileContents, taskFilePreviewLimit } from "../utils/taskFilePreview";
 import type {
   TaskContext,
   TaskExecutionPreview,
