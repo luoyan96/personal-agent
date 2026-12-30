@@ -452,6 +452,23 @@ export class DshTaskWorkspace {
       ? path.join(assistantDayDirectory(this.root, delegation.date), assistantTaskFolder(context.taskId))
       : selectedDirectory || path.join(this.root, "files", defaultFolder(context));
   }
+  async previewDirectory(context: TaskContext, binding?: Pick<TaskBinding, "directory">) {
+    if (binding) return realpath(binding.directory);
+    // The task directory may not exist yet. Preserve its planned suffix under
+    // the real parent so junctions and Windows short names resolve as at open.
+    const pending: string[] = [];
+    let directory = this.plannedDirectory(context);
+    for (;;) {
+      try {
+        return path.join(await realpath(directory), ...pending.reverse());
+      } catch (error) {
+        const parent = path.dirname(directory);
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT" || parent === directory) throw error;
+        pending.push(path.basename(directory));
+        directory = parent;
+      }
+    }
+  }
   private async reserveBinding(context: TaskContext, options: {
     selectedDirectory?: string;
     assistantManaged?: boolean | 'html';

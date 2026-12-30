@@ -2,7 +2,7 @@ import { randomBytes, randomUUID, createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { createRequire } from 'node:module'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { readFile, readdir, realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -58,9 +58,16 @@ function nativeModule(file: string, dependencies: Record<string, unknown>, timer
   return module.exports
 }
 
-async function fixture(advertiseScopedMemory = true, renderWord?: (title: string, body: string) => Buffer, bundledOffice = false) {
+async function fixture(advertiseScopedMemory = true, renderWord?: (title: string, body: string) => Buffer, bundledOffice = false, workspaceAlias = false) {
   const root = mkdtempSync(path.join(tmpdir(), 'native-workbench-integration-'))
   cleanup.push(() => rmSync(root, { recursive: true, force: true }))
+  let userData = root
+  if (workspaceAlias) {
+    const physical = path.join(root, 'native-user-data')
+    mkdirSync(physical)
+    userData = path.join(root, 'native-user-data-alias')
+    symlinkSync(physical, userData, 'junction')
+  }
   const master = path.join(root, 'synthetic-master.key')
   writeFileSync(master, randomBytes(32).toString('hex'), { mode: 0o600 })
   const config = readConfig({ NODE_ENV: 'test', DATABASE_PATH: path.join(root, 'platform.sqlite'), BLOB_ROOT: path.join(root, 'blobs'), APP_ORIGIN: 'http://127.0.0.1:4498', LAB_CREDENTIAL_KEY_FILE: master })
@@ -136,7 +143,7 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
     }),
   }
   const electron = {
-    app: { getPath: () => root, getAppPath: () => client }, BrowserWindow: { fromWebContents: () => ({}) }, ipcMain: { handle: (name: string, fn: any) => handlers.set(name, fn) },
+    app: { getPath: () => userData, getAppPath: () => client }, BrowserWindow: { fromWebContents: () => ({}) }, ipcMain: { handle: (name: string, fn: any) => handlers.set(name, fn) },
     dialog: { showOpenDialog: async () => ({ canceled: false, filePaths: picker }) }, shell: {},
     net: { request: () => request(body => {
       const { method, payload } = JSON.parse(body!), args = payload.args.request ?? payload.args._request; rpcCalls.push(method)
@@ -223,8 +230,8 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
 const editHeaders = { 'x-acceptcat-workbench-edit': 'html-v1', 'x-acceptcat-workbench-jobs': 'jobs-v1', 'x-acceptcat-task-files': 'files-v1' }
 const delegationHeaders = { ...editHeaders, 'x-acceptcat-file-delegation': 'files-v1' }
 
-it('previews the exact native authorization, starts on the task route and reopens the same session', async () => {
-  const f = await fixture()
+it.each([false, true])('previews the exact native authorization, starts on the task route and reopens the same session (workspace alias: %s)', async workspaceAlias => {
+  const f = await fixture(true, undefined, false, workspaceAlias)
   const taskId = f.target.taskId
   f.set({ route: '#/workbench?task=' + taskId + '&taskKind=personal' })
   const preview = await f.ipc('task-dsh-execution-preview')
@@ -251,12 +258,26 @@ it('previews the exact native authorization, starts on the task route and reopen
   f.set({ route: '#/dsh?task=' + taskId + '&taskKind=personal' })
   const reopened = await f.ipc('task-dsh-open', false)
   expect(reopened.binding.sessionId).toBe(state.binding.sessionId)
+  expect(reopened.binding.directory).toBe(preview.directory)
   expect(f.sessions.size).toBe(1)
   expect(f.prompts).toHaveLength(1)
   writeFileSync(path.join(reopened.binding.directory, 'literal.md'), '<script>throw new Error()</script>')
   expect(await f.ipc('task-dsh-output', 'literal.md')).toMatchObject({
     mediaType: 'text/plain', preview: '<script>throw new Error()</script>',
   })
+})
+
+it('requires a fresh native authorization after choosing a different physical workspace', async () => {
+  const f = await fixture()
+  const planned = await f.ipc('task-dsh-execution-preview')
+  const opened = await f.ipc('task-dsh-open', true)
+  const current = await f.ipc('task-dsh-execution-preview')
+  expect(current.directory).toBe(await realpath(f.work))
+  expect(current.directory).toBe(opened.binding.directory)
+  expect(current.fingerprint).not.toBe(planned.fingerprint)
+  await expect(f.ipc('task-dsh-execute', 'Compare methods', randomUUID(), planned)).rejects.toThrow('重新预览')
+  expect(f.businessCalls.some(call => call.url.endsWith('/claim'))).toBe(false)
+  expect(f.prompts).toHaveLength(0)
 })
 
 it('returns a team result to the same workspace with the exact original review and keeps both submitted versions', async () => {

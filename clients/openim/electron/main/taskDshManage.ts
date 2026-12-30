@@ -1275,8 +1275,8 @@ export function registerTaskDshBridge(
     const work = await nativeInputs({ ...a, context: { ...a.context } });
     const sources = (binding?.sources || []).filter(s =>
       !artifacts.some(item => s.kind === "artifact" && item.id === s.id && item.version === s.version));
-    const directory = binding?.directory ?? a.store.plannedDirectory(a.context);
     const deviceId = await localDeviceId(a.store.root);
+    const directory = await a.store.previewDirectory(a.context, binding);
     const inputs = [
       ...work.inputs.entries.map(({ title, version }) => ({ title, version })),
       ...[...artifacts, ...sources].map(({ filename, version }) => ({ title: filename, version })),
