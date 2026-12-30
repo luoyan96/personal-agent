@@ -66,38 +66,57 @@ function fourPagePdf() {
   return Buffer.from(`${text}xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.join('')}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`)
 }
 
-type FixtureImage = {
-  getSize: () => { width: number; height: number }; toBitmap: () => Buffer; toPNG: () => Buffer;
-  crop: (size: { width: number; height: number }) => FixtureImage;
-}
 class FixtureWindow {
   static fromWebContents = () => ({})
-  readonly webContents = new EventEmitter()
-  constructor(readonly options: { width: number; height: number }) {}
+  private data = ''
   async loadURL(url: string) {
     const html = Buffer.from(url.split(',', 2)[1]!, 'base64').toString()
-    const red = Number(/rgb\((\d+),245,250\)/u.exec(html)![1])
-    const painted = (width: number, height: number): FixtureImage => {
-      const pixels = Buffer.alloc(width * height * 4).fill(Buffer.from([250, 245, red, 255]))
-      return {
-        getSize: () => ({ width, height }), toBitmap: () => pixels,
-        crop: ({ width, height }: { width: number; height: number }) => painted(width, height),
-        toPNG: () => {
-          const scanlines = Buffer.alloc(height * (width * 4 + 1))
-          for (let y = 0; y < height; y++) pixels.copy(scanlines, y * (width * 4 + 1) + 1, y * width * 4, (y + 1) * width * 4)
-          const header = Buffer.alloc(13)
-          header.writeUInt32BE(width); header.writeUInt32BE(height, 4); header[8] = 8; header[9] = 6
-          const chunk = (type: string, bytes: Buffer) => {
-            const payload = Buffer.concat([Buffer.from(type), bytes]), length = Buffer.alloc(4), checksum = Buffer.alloc(4)
-            length.writeUInt32BE(bytes.length); checksum.writeUInt32BE(crc32(payload))
-            return Buffer.concat([length, payload, checksum])
-          }
-          return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', header),
-            chunk('IDAT', deflateSync(scanlines)), chunk('IEND', Buffer.alloc(0))])
-        },
+    expect(html).toContain(`content="default-src 'none'"`)
+    expect(html).not.toContain('<script')
+    this.data = /<div id="figure-data" hidden>([^<]*)<\/div>/u.exec(html)![1]!
+      .replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
+  }
+  readonly webContents = {
+    executeJavaScriptInIsolatedWorld: async (world: number, [{ code }]: [{ code: string }]) => {
+      expect(world).toBe(1001)
+      const expected: { nodes: string[]; width: number; height: number }[] = JSON.parse(this.data)
+      let index = 0
+      const makeCanvas = () => {
+        const figure = expected[index++]!
+        const drawn: string[] = []
+        const noop = () => {}
+        const context = { fillRect: noop, beginPath: noop, roundRect: noop, fill: noop, stroke: noop, moveTo: noop, lineTo: noop,
+          measureText: (text: string) => ({ width: text.length * 22 }), fillText: (text: string) => drawn.push(text) }
+        const canvas = { width: 0, height: 0,
+          getContext: (kind: string) => { expect(kind).toBe('2d'); return context },
+          toDataURL: (type: string) => {
+            expect(type).toBe('image/png')
+            expect(drawn).toEqual(figure.nodes)
+            expect(canvas.width).toBe(figure.width)
+            expect(canvas.height).toBe(figure.height)
+            const { width, height } = canvas
+            const scanlines = Buffer.alloc(height * (width * 4 + 1))
+            for (let y = 0; y < height; y++) scanlines.fill(Buffer.from([234 + index, 245, 250, 255]),
+              y * (width * 4 + 1) + 1, (y + 1) * (width * 4 + 1))
+            const header = Buffer.alloc(13)
+            header.writeUInt32BE(width); header.writeUInt32BE(height, 4); header[8] = 8; header[9] = 6
+            const chunk = (name: string, bytes: Buffer) => {
+              const payload = Buffer.concat([Buffer.from(name), bytes]), length = Buffer.alloc(4), checksum = Buffer.alloc(4)
+              length.writeUInt32BE(bytes.length); checksum.writeUInt32BE(crc32(payload))
+              return Buffer.concat([length, payload, checksum])
+            }
+            const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', header),
+              chunk('IDAT', deflateSync(scanlines)), chunk('IEND', Buffer.alloc(0))])
+            return 'data:image/png;base64,' + png.toString('base64')
+          },
+        }
+        return canvas
       }
+      return vm.runInNewContext(code, { document: {
+        getElementById: (id: string) => { expect(id).toBe('figure-data'); return { textContent: this.data } },
+        createElement: (tag: string) => { expect(tag).toBe('canvas'); return makeCanvas() },
+      } })
     }
-    this.webContents.emit('paint', null, null, painted(this.options.width, this.options.height))
   }
   destroy() {}
 }
@@ -422,14 +441,17 @@ it.skipIf(!desktopPdfInstalled || !existsSync(officeArchive))('reads the full au
     { section: '方法与结果', heading: '实验方法', goal: '写出实验方法。' },
     { section: '方法与结果', heading: '实验方法', goal: '补充执行条件。' },
     { section: '方法与结果', heading: '量化结果', goal: '记录原件能够支持的结果。' },
-    { section: '流程示意', goal: '绘制基于原件的流程。', figure: true },
+    { section: '流程示意', goal: '绘制两张有依据的示意图。' },
   ]
   await stage({ action: 'start', title, outline })
   await stage({ action: 'review' })
   for (const [index, body] of paragraphs.entries()) {
     const item = outline[index]!
     await stage({ action: 'append', part: index + 1, body: `## ${item.heading ?? item.section}\n\n${body}`,
-      ...(item.figure ? { figure: { caption: '合成流程', nodes: ['原件数据', '核对依据', '形成记录'] } } : {}) })
+      ...(index===outline.length-1 ? { figures: [
+        { caption: '合成流程', nodes: ['原件数据', '核对依据', '形成记录'] },
+        { caption: '复核流程', nodes: ['读取记录', '检查原件'] },
+      ] } : {}) })
   }
   expect(JSON.parse(await stage({ action: 'finish' }))).toEqual({ filename: title + '.docx' })
   f.events.push({ type: 'turn/start', seq: 1, data: { turn: 1 } },
@@ -448,7 +470,16 @@ it.skipIf(!desktopPdfInstalled || !existsSync(officeArchive))('reads the full au
   const xml = docx.readAsText('word/document.xml')
   const text = [...xml.matchAll(/<w:t[^>]*>(.*?)<\/w:t>/gu)].map(([, paragraph]) => paragraph)
   expect(text.slice(0, 11)).toEqual([title, '摘要', paragraphs[0], '方法与结果', '实验方法', paragraphs[1], paragraphs[2], '量化结果', paragraphs[3], '流程示意', paragraphs[4]])
-  expect(docx.getEntries().some((entry: {entryName: string}) => entry.entryName.startsWith('word/media/'))).toBe(true)
+  expect(docx.getEntries().filter((entry: {entryName: string}) => entry.entryName.startsWith('word/media/') && !entry.entryName.endsWith('/'))).toHaveLength(2)
+  const relationships = docx.readAsText('word/_rels/document.xml.rels')
+  for (const [index, caption, height] of [[1, '合成流程', 250], [2, '复核流程', 166]] as const) {
+    const png = docx.readFile(`word/media/assistant-figure-${index}.png`)
+    expect(png.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a')
+    expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([880, height])
+    expect(relationships).toContain(`Target="media/assistant-figure-${index}.png"`)
+    expect(xml.indexOf(`r:embed="rIdAssistantFigure${index}"`)).toBeGreaterThan(xml.indexOf('流程示意'))
+    expect(xml).toContain(`图${index}　${caption}（工作台生成的结构示意）`)
+  }
   const message = (await f.call(`${conversation}/messages/${completed.result.messageId}/details`)).json().data
   expect(message.replyTo.messageId).toBe(sent.json().data.message.id)
 }, 15000)

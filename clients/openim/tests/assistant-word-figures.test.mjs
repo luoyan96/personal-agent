@@ -68,6 +68,14 @@ app.whenReady().then(async () => {
     const x = Math.round(48 * size.width / 880), y = Math.round(36 * size.width / 880);
     assert.deepEqual([...bitmap.subarray((y * size.width + x) * 4, (y * size.width + x) * 4 + 3)], [250, 245, 231 + number * 3]);
   }
+  const single = await renderAssistantWorkbenchOutput('docx', {
+    title: '单图', body: '核对其中的步骤。', figures: [{ caption: '两步核对', nodes: ['读取', '确认'] }],
+  }, __dirname);
+  const singleZip = new AdmZip(single);
+  assert.equal(singleZip.getEntries().filter(entry => /word\\/media\\/.+\\.png$/u.test(entry.entryName)).length, 1);
+  const singleImage = nativeImage.createFromBuffer(singleZip.readFile('word/media/assistant-figure-1.png'));
+  assert.deepEqual(singleImage.getSize(), { width: 880, height: 166 });
+  assert.match(singleZip.readAsText('word/document.xml'), /两步核对（工作台生成的结构示意）/);
   for (const figure of [
     { caption: 'file:///outside', nodes: ['a', 'b'] },
     { caption: '图示', nodes: ['a', 'b'], sectionIndex: 3 },
