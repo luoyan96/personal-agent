@@ -442,7 +442,7 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     await advancePdf();
     await writePdfWord({ wordDraft: { action: 'review' } });
     await advancePdf();
-    assert.match(taskContext.text({ scope: pdf }), /还需写 16 段.*共剩 19985 字.*1249 字以内/);
+    assert.match(taskContext.text({ scope: pdf }), /剩余 16 段.*19985 字.*不超过 1249 字/);
     for (const [index, entry] of merged.entries()) {
       await append(index + 1, `${entry.goal} Evidence from source page ${index + 1}.`);
       await advancePdf();
@@ -468,7 +468,8 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     let auditCalls=0;
     reviewOverride=({draft})=>{
       auditCalls++;
-      if(auditCalls===1)return {status:'revise',issues:affected.map(part=>({part,area:'evidence',correction:'Issue for part '+part}))};
+      if(auditCalls===1)return {status:'revise',issues:[...affected.map(part=>({part,area:'evidence',correction:'Issue for part '+part})),
+        {part:1,area:'structure',correction:'Extra change for part 1'}]};
       if(auditCalls===2){
         assert.deepEqual(draft.document.sections.map(({body},index)=>body.startsWith('Revised')?index+1:0).filter(Boolean),affected);
         return {status:'revise',issues:[{part:2,area:'evidence',correction:'Second review issue'}]};
@@ -479,6 +480,7 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     const firstBatch=JSON.parse(await finalize());
     assert.deepEqual(firstBatch.nextParts,[1,2]);
     assert.deepEqual(firstBatch.issues.map(({part})=>part),[1,2]);
+    assert.deepEqual(firstBatch.issues[0].findings.map(({area})=>area),['evidence','structure']);
     assert.doesNotMatch(JSON.stringify(firstBatch),/Issue for part 9/);
     const change=part=>({part,patches:[{oldText:'Initial',newText:'Revised'}]});
     const revise=(...parts)=>writePdfWord({wordDraft:{action:'revise',changes:parts.map(change)}});
