@@ -54,7 +54,8 @@ test('loopback relay rejects browser-origin, wrong and non-ASCII tokens, restric
 });
 
 test('the installed workbench extension fills only its bound Word original through the shared renderer', async t => {
-  const home = realpathSync(mkdtempSync(path.join(tmpdir(), 'dsh-word-workbench-')));
+  // The Windows runner's temporary directory can contain an 8.3 alias.
+  const home = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'dsh-word-workbench-')));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const compile = await esbuild.build({ entryPoints: [path.join(client, 'electron/main/workbenchWordTemplate.ts')],
     bundle: true, platform: 'node', format: 'cjs', write: false, external: ['electron', './localDshRuntime', 'adm-zip', 'saxes'] });
