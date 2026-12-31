@@ -2342,8 +2342,9 @@ export function registerTaskDshBridge(
           throw Error('成果要求已变化。');
         await verifyAssistantDirectory(a, current);
       }, wordDelegation, reviewedDraft);
-      return { filename: name, ...(reviewedDraft ? { review: { passes: binding.assistantWordReview!.entries.length,
-        revisedParts: binding.assistantWordReview!.entries.at(-1)!.changedParts, sections: (value as {sections: unknown[]}).sections.length } } : {}) };
+      const reviewEntries = reviewedDraft ? binding.assistantWordReview?.entries : undefined;
+      return { filename: name, ...(reviewEntries ? { review: { attempts: reviewEntries.length,
+        revisedParts: [...new Set(reviewEntries.flatMap(entry => entry.changedParts))], sections: (value as {sections: unknown[]}).sections.length } } : {}) };
     },
   };
 }

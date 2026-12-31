@@ -128,9 +128,8 @@ export function conflictingAssistantWordFigures(parts: ReturnType<typeof assista
   const issues: AssistantWordReviewIssue[] = [];
   for (const { part, figures } of parts) {
     for (const { caption, nodes } of figures) {
-      const number = /^(?:(?:附?图|插图)\s*|fig(?:ure)?(?:\.\s*|\s+))(\d+(?:[.\-‐‑–]\d+)*(?:[a-z](?![a-z]))?)/iu.exec(caption.normalize('NFKC').replace(/^[\[(【]\s*/u, ''))?.[1];
-      if (!number) continue;
-      const key = number.toLowerCase().replace(/[‐‑–]/gu, '-').replace(/(^|[.\-])0+(?=\d)/gu, '$1');
+      const key = assistantWordFigureNumber(caption);
+      if (key === undefined) continue;
       const canonical = JSON.stringify(nodes.map(node => node.normalize('NFKC').replace(/\s+/gu, '').toLowerCase()));
       const first = numbers.get(key);
       if (!first) numbers.set(key, { part, caption, nodes: canonical });
@@ -139,4 +138,15 @@ export function conflictingAssistantWordFigures(parts: ReturnType<typeof assista
     }
   }
   return issues;
+}
+
+export function assistantWordFigureNumber(caption: string) {
+  const text = caption.normalize('NFKC').replace(/^[\[(【]\s*/u, '');
+  const decimal = /^(?:(?:附?图|插图)\s*|fig(?:ure)?(?:\.\s*|\s+))(\d+(?:[.\-‐‑–]\d+)*(?:[a-z](?![a-z]))?)/iu.exec(text)?.[1];
+  if (decimal) return decimal.toLowerCase().replace(/[‐‑–]/gu, '-').replace(/(^|[.\-])0+(?=\d)/gu, '$1');
+  const chinese = /^(?:附?图|插图)\s*([零〇一二两三四五六七八九]?十[一二三四五六七八九]?|[零〇一二两三四五六七八九])(?=$|[\s:、.,，)\]】])/u.exec(text)?.[1];
+  if (!chinese) return;
+  const digit = (value: string) => '零一二三四五六七八九'.indexOf(value === '〇' ? '零' : value === '两' ? '二' : value);
+  const [tens, ones] = chinese.split('十');
+  return String(ones === undefined ? digit(tens) : (tens ? digit(tens) : 1) * 10 + (ones ? digit(ones) : 0));
 }
