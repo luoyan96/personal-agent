@@ -197,6 +197,7 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
   const sessions = new Map<string, string>(), events: any[] = [], rpcCalls: string[] = [], businessCalls: any[] = [], selected: string[] = [], timers: ReturnType<typeof setInterval>[] = []
   const prompts: any[] = []
   let route = `#/dsh?task=${task.id}&taskKind=personal`, running = false, valid = true, currentActor = 0
+  const faults: { url: string; status: number }[] = []
   let permissionMode = 'workspace-write'
   const work = path.join(root, 'work'); mkdirSync(work)
   const material = path.join(root, 'selected-material.txt'); writeFileSync(material, 'VERIFIED MATERIAL CONTENT')
@@ -218,6 +219,12 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
     identity: 'synthetic-authenticated-account', lease: 'synthetic-lease', csrf: clients[0]!.csrf,
     valid: async () => { if (!valid) throw Error('account expired') },
     request: (url: string, method = 'GET') => request(async (body, headers) => {
+      const queuedFault = faults[0];
+      if (queuedFault && method === 'GET' && queuedFault.url === url) {
+        faults.shift()
+        businessCalls.push({ url, method, headers, status: queuedFault.status })
+        return { status: queuedFault.status, body: '{}' }
+      }
       const response = await app.inject({ method: method as any, url, headers: { ...headers, cookie: clients[currentActor]!.cookie, origin: config.origin }, ...(body ? { payload: JSON.parse(body) } : {}) })
       businessCalls.push({ url, method, headers, body: body ? JSON.parse(body) : undefined, status: response.statusCode })
       if(contractVersion&&url==='/api/v1/health/ready'){
@@ -333,7 +340,7 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
     events.push(event); listeners['session/event']!({ id: sessionId }, event)
     return preStep(sessionId)
   }
-  return { root, db, config, call, target, account, ipc, htmlSource, hooks, relay, poll, confirmLegacy, events, prompts, tools, toolGuard: (input: unknown) => toolGuard(input), rpcCalls, businessCalls, selected, preStep, assembleTools, feedback, registrations, warnings, conversation, message, work, material, sessions,
+  return { root, db, config, call, target, account, ipc, htmlSource, hooks, relay, poll, confirmLegacy, events, prompts, tools, toolGuard: (input: unknown) => toolGuard(input), rpcCalls, businessCalls, selected, preStep, assembleTools, feedback, registrations, warnings, conversation, message, work, material, sessions, faults,
     set: (value: { route?: string; running?: boolean; valid?: boolean; actor?: number; picker?: string[]; workbenchEnabled?: boolean; permissionMode?: string }) => { if (value.route !== undefined) route = value.route; if (value.running !== undefined) running = value.running; if (value.valid !== undefined) valid = value.valid; if (value.actor !== undefined) currentActor = value.actor; if (value.picker) picker = value.picker; if (value.workbenchEnabled !== undefined) workbenchEnabled = value.workbenchEnabled; if (value.permissionMode !== undefined) permissionMode = value.permissionMode },
   }
 }
@@ -530,6 +537,19 @@ it.skipIf(!desktopPdfInstalled || !existsSync(officeArchive))('reads the full au
   await stage({ action: 'review' })
   for (const [index, body] of paragraphs.entries()) {
     const item = outline[index]!
+    if (index === 2) {
+      const url = `/api/v1/${taskPath}`
+      const businessStart = f.businessCalls.length, rpcStart = f.rpcCalls.length
+      f.faults.push({ url, status: 503 })
+      expect(await f.preStep(sessionId)).toContain('当前第 3 段')
+      expect(f.businessCalls.slice(businessStart).map(({url,status}) => [url,status])).toEqual([[url,503],[url,200]])
+      expect(f.rpcCalls.slice(rpcStart)).not.toContain('session/projections')
+      const authStart = f.businessCalls.length
+      f.faults.push({ url, status: 403 })
+      await expect(f.preStep(sessionId)).rejects.toMatchObject({ status: 403 })
+      expect(f.businessCalls.slice(authStart).map(({status})=>status)).toEqual([403])
+      expect(f.toolGuard({ agent: exec.agent, name: 'acceptcat_workbench_write' })).toBeTruthy()
+    }
     await stage({ action: 'append', part: index + 1, body: `## ${item.heading ?? item.section}\n\n${index === 3 ? body.replace('记录号四', '记录号七') : body}`,
       ...(index===outline.length-1 ? { figures: [
         { caption: '图7　合成流程', nodes: ['原件数据', '核对依据', '形成记录'] },

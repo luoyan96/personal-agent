@@ -214,7 +214,7 @@ test("the pinned DSH client binds the draft and original list to the exact edita
 
 test('the native task plugin denies arbitrary tools in managed jobs and only exposes the scoped writer and sources', async () => {
   const events = new Map(), registered = new Map(), requests = [], cleanup = [], masks = [], roots = [];
-  let guard, taskContext, workflowContext, reviewCalls=0;
+  let guard, taskContext, workflowContext, reviewCalls=0, timeoutContextOnce=false;
   const ctx = {
     tools: {
       guard: callback => { guard = callback; return () => {}; },
@@ -228,6 +228,10 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
   const fetch = async (url, request) => {
     const body = JSON.parse(request.body);
     requests.push({ url, body });
+    if(timeoutContextOnce && url.endsWith('task-context') && body.stagedWordContinuation){
+      timeoutContextOnce=false;
+      throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+    }
     return { ok: true, json: async () => url.endsWith('task-context')
       ? { workbenchFormat: body.sessionId.startsWith('acceptcat-job-html-') ? 'html' : 'docx',
         ...(body.sessionId==='acceptcat-job-pdf-fixture'?{stagedWord:true,content:'Synthetic scoped guidance'}:{}),
@@ -361,7 +365,13 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     await assert.rejects(append(1, '## Summary:'), /只有重复标题/);
     const surprise = { caption: 'Figure 1: Overview', nodes: ['Start', 'Observe'] };
     await append(1, '## Summary:\n\nVerified result.', { figure: surprise });
+    timeoutContextOnce=true;
+    const firstContextRequest=requests.length;
     await advancePdf();
+    assert.match(taskContext.text({scope:pdf}), /当前第 2 段/);
+    assert.deepEqual(requests.slice(firstContextRequest).map(({url,body})=>[url,body.stagedWordContinuation]),[
+      ['http://test/acceptcat/task-context',true], ['http://test/acceptcat/task-context',true],
+    ]);
     const measurements = ['Intake', 'Trial', 'Record'].map(caption => ({ caption, nodes: ['Start', caption === 'Intake' ? 'Observe' : caption] }));
     await append(2, '**Measurement**\nRun each trial three times.', { figures: measurements });
     await advancePdf();
