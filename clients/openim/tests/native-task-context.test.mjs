@@ -869,6 +869,42 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     await advancePdf();
     await finalize();
     assert.deepEqual(requests.at(-1).body.document.figures,[{caption:matchingCaption,nodes:matching.nodes,sectionIndex:1}]);
+
+    await beginOutline([
+      {section:'Prior result',goal:'Summarize the prior result.',figureCount:1},
+      {section:'Procedure',goal:'Explain the procedure with an appropriate diagram.',figureCount:2},
+      {section:'Conclusion',goal:'Summarize the verified procedure.',figureCount:0},
+    ]);
+    await append(1,'先交付之前的结果。',{figures:[{caption:'图3 前一阶段',nodes:['读取','确认']}]});
+    await advancePdf();
+    const localBody='比较条件见图3。具体核验流程见下图4。';
+    const localFigure={caption:'图4 核验流程',nodes:['输入','登记结果']};
+    await assert.rejects(append(2,localBody,{figuresComplete:true}),/仍缺 图 4/);
+    await assert.rejects(append(2,undefined,{figuresComplete:true}),/请提供本段正文/);
+    assert.match(await append(2,localBody,{figures:[localFigure]}), /还缺 1 张图示（含预估）.*figuresComplete/);
+    await advancePdf();
+    assert.doesNotMatch(taskContext.text({scope:pdf}), /"reuse":"4"/);
+    await assert.rejects(append(2,undefined,{figures:[{caption:localFigure.caption,reuse:'4'}]}), /图 4 已在第 2 段.*figuresComplete/);
+    assert.match(await append(2,undefined,{figuresComplete:true}), /已暂存第 2 段/);
+    await advancePdf();
+    await append(3,'依据核验记录给出结论。');
+    await advancePdf();
+    reviewOverride=({draft})=>{
+      assert.equal(draft.document.sections[1].body,localBody);
+      assert.deepEqual(draft.document.figures.map(({caption})=>caption),['图3 前一阶段',localFigure.caption]);
+      return {status:'pass'};
+    };
+    await finalize();
+
+    await beginOutline([{section:'Inspection',goal:'Explain visible results.',figureCount:0}]);
+    await assert.rejects(append(1,'先说明检查程序，再见下图。',{figuresComplete:true}),/仍缺 下图/);
+    await append(1,'先说明检查程序，再见下图。',{figures:[{caption:'检查流程',gap:'原件没有提供可核验的节点。'}],figuresComplete:true});
+    await advancePdf();
+    reviewOverride=({draft})=>{
+      assert.match(draft.document.sections[0].body,/图示待补/);
+      return {status:'pass'};
+    };
+    await finalize();
   } finally { cleanup.forEach(dispose => dispose?.()); }
 });
 
