@@ -1019,6 +1019,34 @@ export function registerTaskDshBridge(
       [JSON.stringify([location.role, location.source, location.page, location.text]), location])).values()]
       .map((location, index) => ({ id: `E${index + 1}`, ...location }));
   }
+  function targetedWordReviewContext(
+    repair: AssistantWordReviewRepair,
+    parts: ReturnType<typeof assistantWordReviewParts>,
+    sourceLocations: ReturnType<typeof assistantWordEvidenceLocations>,
+    coverageEvidence: ReturnType<typeof assistantWordCoverageEvidence>,
+    templateHeadingEvidence: ReturnType<typeof assistantWordTemplateTitles>,
+  ) {
+    const coverage = coverageEvidence.filter(({ id }) => repair.keys.coverage.includes(id));
+    const headings = repair.keys.templateHeadings.length ? templateHeadingEvidence : undefined;
+    const targets = JSON.stringify({ previous: repair.previous, diagnostics: repair.diagnostics, coverage, headings });
+    const sourceIds = new Set(targets.match(/\bE\d+\b/gu) ?? []);
+    const partIds = new Set([...targets.matchAll(/\bP(\d+)\.\d+\b/gu)].map(match => Number(match[1])));
+    // Keep each complete original page and every evidence ID already selected by the
+    // repair. Exact snippets within those pages stay usable as verbatim citations.
+    const originalLocations = sourceLocations.filter(({ role }) => role === 'original');
+    const sources = sourceLocations.filter(location => location.role !== 'original' || sourceIds.has(location.id) ||
+      !originalLocations.some(other => other.source === location.source && other.page === location.page &&
+        other.text.length > location.text.length && other.text.includes(location.text)));
+    // Full draft bodies are always available. Positional indexes are useful for all
+    // coverage repairs and for other parts already referenced by the repair.
+    return {
+      parts: parts.map(part => ({ ...part, locations: coverage.length || partIds.has(part.part)
+        ? assistantWordSubstantiveLocations(part) : undefined })),
+      sourceLocations: sources.map(({ text, ...location }) => ({ ...location, excerpt: text })),
+      coverageEvidence: coverage.length ? coverage : undefined,
+      templateHeadingEvidence: headings,
+    };
+  }
   const reviewFlights = new Set<string>();
   const reviewRepairs = new Map<string, { binding: string; repair: AssistantWordReviewRepair }>();
   async function reviewAssistantWord(sessionId: string, draft: unknown, signal: AbortSignal, requestedObjections?: unknown) {
@@ -1080,10 +1108,13 @@ export function registerTaskDshBridge(
       const repairBinding = digestContext({ account: a.c.account.identity, taskId: scope.target.taskId, requestId: scope.requestId,
         draft: hash, parts: input.parts, objections, evidence: evidenceDigest, model: a.c.account.metadata.model, protocol: a.c.account.metadata.protocol });
       const cachedRepair = reviewRepairs.get(sessionId);
-      reviewRepairs.delete(sessionId);
       const repair = retry && cachedRepair?.binding === repairBinding ? cachedRepair.repair : undefined;
+      if (!repair) reviewRepairs.delete(sessionId);
       const reviewFormatRetry = retry ? { failure: previousAttempt.failure, fields: repair?.diagnostics ?? previousAttempt.diagnostics,
         ...(repair ? { patchKeys: repair.keys, previousPatch: repair.previous } : {}),
+        ...(repair && previousAttempt.diagnostics?.some(({ field, problem }) =>
+          !repair.diagnostics.some(original => original.field === field && original.problem === problem))
+          ? { previousReplyDiagnostics: previousAttempt.diagnostics } : {}),
       } : undefined;
       const sourceLocations = assistantWordEvidenceLocations(evidence);
       const isTemplate = (file: object) => 'sourceRole' in file && file.sourceRole === 'template';
@@ -1095,22 +1126,27 @@ export function registerTaskDshBridge(
       const reviewContext = { instructions: evidence.instructions, acceptance: evidence.acceptance, coverageEvidence,
         ...(reviewObjections.length ? { reviewObjections } : {}) };
       const previousTemplateHeadings = last?.report?.templateHeadings;
-      const userText = JSON.stringify({ ...evidence, title: input.document.title,
+      const task = { title: input.document.title, reviewFormatRetry,
+        ...(reviewObjections.length ? { reviewObjections } : {}) };
+      const userText = JSON.stringify(repair ? {
+        ...task, instructions: evidence.instructions, acceptance: evidence.acceptance,
+        ...targetedWordReviewContext(repair, parts, sourceLocations, coverageEvidence, templateHeadingEvidence),
+      } : { ...evidence, ...task,
         parts: parts.map(part => ({ ...part, locations: assistantWordSubstantiveLocations(part) })),
         sourceLocations: sourceLocations.map(({ text, ...location }) => ({ ...location, excerpt: text.slice(0, 260) })),
         templateHeadingEvidence, previousTemplateHeadings, coverageEvidence,
-        previousReview: last?.report?.issues, reviewFormatRetry,
-        ...(reviewObjections.length ? { reviewObjections } : {}) });
+        previousReview: last?.report?.issues });
       const { metadata } = a.c.account;
       const anthropic = metadata.protocol === 'anthropic-messages';
+      const objectionParts = !repair || repair.keys.fields.includes('objectionDecisions') ? objections.map(({ part }) => part) : [];
       const system = assistantWordReviewResponsePrompt(coverageEvidence, reviewFormatRetry?.fields, parts.map(({ part }) => part),
-        repair?.keys, objections.map(({ part }) => part));
+        repair?.keys, objectionParts);
       const reportInput = anthropic
         ? { system, messages: [{ role: 'user', content: userText }], thinking: { type: 'disabled' } }
         : { messages: [{ role: 'system', content: system }, { role: 'user', content: userText }] };
       const model = metadata.model;
       let report: AssistantWordReviewRecord['report'];
-      let nextRepair: AssistantWordReviewRepair | undefined;
+      let nextRepair = repair;
       let failure: AssistantWordReviewFailure | undefined = 'input_size';
       let diagnostics: AssistantWordReviewDiagnostic[] = [{ field: 'request', problem: 'input_limit', expected: 480_000, received: Buffer.byteLength(userText) }];
       if (Buffer.byteLength(userText) <= 480_000) {
@@ -1129,6 +1165,9 @@ export function registerTaskDshBridge(
           const reply = assistantWordReviewReply(response, anthropic);
           if ('text' in reply) {
             const reviewText = repair ? applyAssistantWordReviewRepair(reply.text, repair) : reply.text;
+            // A merged reply replaces the earlier repair state, including when its
+            // newly discovered diagnostics require a full report.
+            nextRepair = undefined;
             report = parseAssistantWordReview(reviewText, parts, sourceLocations, templateHeadingEvidence, previousTemplateHeadings, reviewContext);
             failure = undefined;
             diagnostics = [];
@@ -1144,7 +1183,7 @@ export function registerTaskDshBridge(
           } else if (error instanceof AssistantWordReviewValidationError) {
             failure = error.failure;
             diagnostics = error.diagnostics;
-            nextRepair = error.reviewRepair;
+            nextRepair = error.reviewRepair ?? nextRepair;
           }
         }
         finally { clearTimeout(timer); signal.removeEventListener('abort', abort); }
@@ -1174,11 +1213,12 @@ export function registerTaskDshBridge(
         const blocked = failure === 'input_size' || entries.length + 1 >= assistantWordReviewMaxRequests ||
           roundAttempts + 1 >= assistantWordReviewMaxAttemptsPerRound;
         if (nextRepair && !blocked) {
-          if (reviewRepairs.size >= 16) reviewRepairs.delete(reviewRepairs.keys().next().value!);
+          if (!reviewRepairs.has(sessionId) && reviewRepairs.size >= 16) reviewRepairs.delete(reviewRepairs.keys().next().value!);
           reviewRepairs.set(sessionId, { binding: repairBinding, repair: nextRepair });
-        }
+        } else reviewRepairs.delete(sessionId);
         return { status: blocked ? 'blocked' : 'unavailable', failure, diagnostics };
       }
+      reviewRepairs.delete(sessionId);
       if (result === 'pass') return { status: 'pass', reviewedParts: parts.length };
       const issues = report!.issues;
       if (!assistantWordReviewMayRevise(revisions, issues, changedParts))

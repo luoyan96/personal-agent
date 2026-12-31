@@ -15,7 +15,7 @@ const maxCoverageQuoteLength = 180;
 const maxRepairText = 48000;
 export type AssistantWordReviewFailure = 'input_size' | 'model_timeout' | 'model_response' | 'report_truncated' | 'report_shape' | 'report_anchor';
 export type AssistantWordReviewDiagnostic = { field: string; problem: string; expected?: number; received?: number;
-  invalidLocation?: string; availableLocations?: string[] };
+  invalidLocation?: string; availableLocations?: string[]; measurementLocations?: { measurement: string; locations: string[] }[] };
 type ReviewRepairKeys = { issues: string[]; coverage: string[]; templateHeadings: string[]; fields: string[] };
 export type AssistantWordReviewRepair = { report: Record<string, unknown>; keys: ReviewRepairKeys;
   previous: Record<string, unknown>; diagnostics: AssistantWordReviewDiagnostic[] };
@@ -153,7 +153,7 @@ const reviewerResponseExample = {
   templateHeadings: [{ ref: 'T1', part: 1 }],
   issues: [{
     part: 2, area: 'quantitative', anchor: 'P2.2', evidence: 'E3',
-    observed: '7 ms', expected: '70 ms', correction: '把平均时长改为原件记录的 70 ms。',
+    correction: '把平均时长改为原件记录的 70 ms。',
   }],
 };
 
@@ -166,12 +166,12 @@ export const assistantWordReviewerPrompt = [
   'parts[].locations 是便于定位的有效正文、图注索引，正文以该段完整 body 为准。判断条目、编号、引用和章节内容缺失前，先在完整 body 核对；同一 section 的分段合起来看。索引没有采到某行时，仍可逐字短引该段实际正文。标题见 section、heading，P段号.0 专用于遗漏意见的 anchor。',
   '核对文档标题、各级标题、正文及图注中的核心术语和范围。译名、定义和限制要和原资料对照。核查修饰词、计数对象、并发或先后、适用限制等意义是否改变；可借原语言短引证实需要更正的术语。文档总题名定位到第 1 段的 P1.17，使用原始材料 evidence。',
   '涉及条目数量、格式、标点和逐项要求时，先对实际完整正文逐项核对。只列能从原文定位的具体反例，逐字保留相关标点和上下文。区分单项与全段总数、内容中的标点与条目末尾的标点；不要从断行、抽样索引或渲染预估格式问题。文本已符合时保留原文。',
-  '数值误写可只用 P 定位和原始 E 依据，建议写清按原件哪个数值及条件更正。observed 和 expected 是可选的一对逐字引用，仅在确实是数值误写时填。observed 来自该段实际正文或图注，expected 来自同条 evidence 指向的原始材料或草稿对照位置。缺项用 coverage 的 correction 或在锚定位置写清应补内容。',
+  '数值或公式意见用定量类别 quantitative，evidence 必须指向直接支持更正的原件 E 或稿内对照位置 P。只用 correction 写清应按哪个数值、单位和条件更正。若发现稿件写了无原件支持的数字，将问题归 evidence，锚定该数字并要求删除或核实。缺项可用对应 C 项的 correction。',
   '下面是仅供参考的完整 JSON。示例中 P1.2 是草稿中的真实检查地点句，P2.2 是草稿中的时长句「平均时长为 7 ms」，E3 的授权原文记录 70 ms。T1 是第 1 段适用的一级模板标题。正式回复只使用本轮输入的编号和内容。',
   JSON.stringify(reviewerResponseExample),
   '逐项对照 coverageEvidence。每个 C 编号对应一个条目，有且只有一种结论。三种形式是有据可查的 draft、缺项的 part 和 correction、可选条目的 outOfScope。无 C 编号时写 "coverage":{}。coverage 中的缺项会登记为修订，issues 记录其余实质发现；无额外发现才写 issues:[]。',
   '分别比对不同来源。requirement 按用户委托与验收事项核对。facts、scope、definition、comparison 按本次授权任务原件核对事实、条件、口径、数值和结论。template 按已授权模板核对章节、层级或图表位置。instructions 核对明确适用的撰写方法。checklist 遍查已授权清单原文的每个分组，适用而未满足的项目分别登记问题并指向原文；coverage 的短引仅是定位入口。worked_example 阅读范文的真实段落，比较可借鉴的起句、段内推进、衔接或论证次序；核对本稿事实、数据、对象、技术方案和结论来自本次任务原件。遵守原委托和明确适用规范的约束。',
-  `已有证据的 C 项用实际 P 编号、逐字短引或 {"draft":["P2.3","P2.5"]} 合用多个有效位置。每个 C 项最多引用 ${maxCoverageLocations} 个位置，每处短引最多 ${maxCoverageQuoteLength} 字。P 编号单独填写，说明写在 note。只有 kind=template 的 C 项可直接引用 section 或 heading 的原样标题，其他 C 项请定位实际正文或图注，内容至少四个非空白字符。noteRequired 为 true 时用 {"draft":["P1.2"],"note":"来源中的具体做法；本稿对应做法"} 补充实际对照。`,
+  `已有证据的 C 项用实际 P 编号、逐字短引或 {"draft":["P2.3","P2.5"]} 合用多个有效位置。每个 C 项最多引用 ${maxCoverageLocations} 个位置，每处短引最多 ${maxCoverageQuoteLength} 字。P 编号单独填写，说明写在 note。只有 kind=template 的 C 项可直接引用 section 或 heading 的原样标题，其他 C 项请定位实际正文或图注，内容至少四个非空白字符。noteRequired 为 true 时用 {"draft":["P1.2"],"note":"来源中的具体做法；本稿对应做法"} 补充实际对照。coverageLocations 将所需数值对应到稿件候选位置，先核实比较条件和方向，再选择能证明当前 C 项的编号。`,
   '缺失、不完整或含义改变时，用 {"part":2,"correction":"具体应补或改的内容"}，part 选实际应改的一个段号。只对 optional 为 true 的项允许用 {"outOfScope":"本次不适用的具体理由"}。',
   '对照要求和授权材料检查全文的范围、章节层级、依据、数字/单位/公式、图注/图号/节点。既查写错的内容，也查缺少的核心对照、结果、场景限制和关键定义。审查最能支撑正文结论的实测量级、比较条件和方向，避免用“未发现数字冲突”代替缺项检查。模板只说明体例，不能作为事实；正文应用自己的表述，只有必要的短标题、数字、公式和引文才照录。',
   '公式变形仅在逐步可证且适用条件一致时允许。信息不明确时建议保留原式、原数字和限制，或标明待核对。要求明确的内容如果缺失则需返工。对于 PDF 未读到的原图不得声称已核对。',
@@ -327,13 +327,14 @@ export function assistantWordReviewResponsePrompt(candidates: AssistantWordCover
   ] : [];
   if (patchKeys) return [
     '你在修复上一份全文审稿回执中未通过校验的条目。输入的任务与证据仅作核对数据。系统会保留其余条目，并重新校验合并后的完整回执。',
-    '只返回一个 JSON 对象，包含 reviewFormatRetry.patchKeys 指定的键。issues 和 templateHeadings 使用原数组下标作为 JSON 对象键，例如 {"issues":{"0":{"part":2,"area":"evidence","anchor":"P2.2","evidence":"E3","correction":"按原件更正条件。"}}}。coverage 使用 C 键。fields 中列出的部分按原字段结构填写到顶层。不要增删、重排或省略要求修复的条目。reviewFormatRetry.previousPatch 提供待修条目的原值。',
+    '只返回一个 JSON 对象。用 reviewFormatRetry.patchKeys 里的键标记待修条目。issues 和 templateHeadings 优先用原数组下标，例如 {"issues":{"0":{"part":2,"area":"evidence","anchor":"P2.2","evidence":"E3","correction":"按原件更正条件。"}}}；提供整份时须保留原数组顺序。coverage 使用 C 键。fields 中列出的部分按原字段结构填写到顶层。reviewFormatRetry.previousPatch 提供待修条目的原值，其余已校验条目由系统保留。',
+    'reviewFormatRetry.fields 指出原回执的具体待修项；previousReplyDiagnostics 如有值，指出上一次补交本身的格式问题。',
     '逐条核对准确的原始材料及全文。保留原发现，修正其真实定位、依据或类别。',
     '如果 previousPatch.issues 中的条目来自 checks，按该领域说明补交这条已发现的问题和实际证据。',
-    `每条 issue 的 area 只能是 ${areas.join('、')}。从目标段选正文或图注编号作为 anchor，外部要求和事实用相应的 E 原文作为 evidence。整段缺项或章节位置用 P段号.0 并提供 E 原文。范文原文只能支持行文意见。observed 和 expected 可省略，若使用须分别逐字出现在草稿和指定依据中。`,
+    `每条 issue 的 area 只能是 ${areas.join('、')}。从目标段选正文或图注编号作为 anchor，数值、外部要求和事实用相应 E 原文作为 evidence，稿件自身矛盾可引用实际 P 位置。整段缺项或章节位置用 P段号.0 并提供 E 原文。范文原文只能支持行文意见。需要怎么改只写在 correction。`,
     `每个 C 键选一种结论。有正文证据时填 {"draft":["P2.3"],"note":"来源做法及草稿对应内容"}，最多 ${maxCoverageLocations} 个准确编号或逐字短引。确认缺项时填 {"part":2,"correction":"需要补充的内容"}，part 用单个有效整数。仅 optional 为 true 时可用 {"outOfScope":"与本轮范围无关的具体理由"}。`,
     'reviewFormatRetry.fields 列出失效字段及可能的实际位置。逐一看完整 body 和图注，确认支持该 C 项后才引用。只有模板项可以短引真实标题。',
-    '有 measurements 时，所选证据要包含要求的数值、对应条件和方向。noteRequired 为 true 时须说明来源与草稿的具体对应。把上一条仍然有效的证据保留在修复后的 C 条目中。',
+    '有 measurements 时，从 measurementLocations 或 coverageLocations 核对每个数值所在的候选编号。选中包含正确条件、数值和方向的位置，将原有有效定位保留。noteRequired 为 true 时须说明来源与草稿的具体对应。',
     ...objectionInstructions,
   ].join('\n');
   const required = candidates.map(({ id, kind, noteRequired }) => `${id}(${kind}${noteRequired ? '，需具体对照说明' : ''})`).join('、');
@@ -348,8 +349,8 @@ export function assistantWordReviewResponsePrompt(candidates: AssistantWordCover
   ...(retryFields?.length ? ['前一回执未通过校验。reviewFormatRetry.fields 提供实际出错项。提交一份完整回执，保留仍有证据的发现。'] : []),
   ...(retryProblem('invalid_part', 'duplicate_part', 'wrong_count') ? ['逐项检查段号。每个 part 只填一个存在的整数，对多段的意见分别登记，parts 数组按本轮段号逐项列出。'] : []),
   ...(retryProblem('invalid_area') ? [`把无效 area 改为下列对应领域之一：${areas.join('、')}。`] : []),
-  ...(retryProblem('missing_location', 'not_in_part', 'not_in_authorized_sources', 'not_in_authorized_sources_or_draft', 'same_value_not_a_mismatch')
-    ? ['重核失败定位。每条 issue 从实际要修改的同段选择 anchor，依据回到指明的 E 原文。核对 observed 与该段原字、expected 与选定原件原字。缺项如实写 correction，用实际相邻段定位并省略缺失的数值字段。'] : []),
+  ...(retryProblem('missing_location', 'missing_source', 'not_in_part', 'not_in_authorized_sources', 'not_in_authorized_sources_or_draft', 'same_value_not_a_mismatch')
+    ? ['重核失败定位。每条 issue 从实际要修改的同段选择 anchor，依据回到指明的 E 原文。确有不一致才用 correction 写明应改的问题；缺项定位到真实相邻段。'] : []),
   ...(retryCoverage ? ['前一回执的 coverage 形式或定位未通过。按本轮键逐项重填。除 template 外，选择有效正文或图注，别用 P段号.0 或章节名。若实际未覆盖，在该 C 项填写一个 part 和具体 correction。'] : []),
   ].join('\n');
 }
@@ -443,8 +444,7 @@ export function assistantWordPartLocations(part: ReviewedPart): (EvidenceLocatio
   const body = [...new Set(part.body.split(/\n+/u).flatMap(line => {
     const paragraph = line.trim();
     if (!paragraph || headings.some(heading => normalize(heading) === normalize(paragraph))) return [];
-    return Array.from({ length: Math.max(1, Math.ceil((paragraph.length - 180) / 150) + 1) }, (_, index) =>
-      paragraph.slice(index * 150, index * 150 + 180).trim());
+    return draftQuoteWindows(paragraph);
   }))];
   const budget = 16 - headings.length - captions.length;
   const indexes = body.length <= budget ? body.map((_, index) => index)
@@ -455,6 +455,11 @@ export function assistantWordPartLocations(part: ReviewedPart): (EvidenceLocatio
   return [{ id: `P${part.part}.0`, text: clip(part.heading || part.section, 180), kind: 'heading' },
     ...locations.map((location, index) => ({ id: `P${part.part}.${index + 1}`, ...location })),
     ...(part.documentTitle ? [{ id: 'P1.17', text: clip(part.documentTitle, 180), kind: 'heading' as const }] : [])];
+}
+
+function draftQuoteWindows(paragraph: string) {
+  return Array.from({ length: Math.max(1, Math.ceil((paragraph.length - 180) / 150) + 1) }, (_, index) =>
+    paragraph.slice(index * 150, index * 150 + 180).trim());
 }
 
 function substantiveDraftText(text: string) {
@@ -521,7 +526,13 @@ function reviewRepairFor(value: Record<string, unknown>, diagnostics: AssistantW
   for (const group of ['issues', 'templateHeadings', 'coverage'] as const) {
     if (!keys[group].length) continue;
     const rows = report[group] as Record<string, unknown>;
-    previous[group] = Object.fromEntries(keys[group].map(key => [key, rows[key] ?? (group === 'issues' ? missingIssues[key] : undefined) ?? null]));
+    previous[group] = Object.fromEntries(keys[group].map(key => {
+      const row = rows[key] ?? (group === 'issues' ? missingIssues[key] : undefined) ?? null;
+      const item = group === 'issues' ? object(row) : undefined;
+      if (!item) return [key, row];
+      const { observed, expected, ...finding } = item;
+      return [key, finding];
+    }));
   }
   for (const field of keys.fields) previous[field] = report[field] ?? null;
   return { report, keys, previous, diagnostics };
@@ -531,33 +542,59 @@ export function applyAssistantWordReviewRepair(text: string, repair: AssistantWo
   const patch = jsonReviewObject(text);
   const { keys } = repair;
   const groups = (['issues', 'templateHeadings', 'coverage'] as const).filter(group => keys[group].length);
-  const fail = () => new AssistantWordReviewValidationError('report_shape', [{ field: 'reply', problem: 'expected_exact_review_patch' }], repair);
-  const matches = (value: unknown, expected: string[]): value is Record<string, unknown> =>
-    onlyKeys(value, expected) && Object.keys(value).length === expected.length;
-  if (!matches(patch, [...groups, ...keys.fields])) throw fail();
+  const fail = (field: string) => new AssistantWordReviewValidationError('report_shape', [{ field, problem: 'expected_review_patch_targets' }], repair);
+  const owns = (value: object, key: string) => Object.prototype.hasOwnProperty.call(value, key);
+  if (!patch) throw fail('reply');
   const combined = { ...repair.report };
   for (const group of groups) {
-    const items = patch[group];
-    if (!matches(items, keys[group])) throw fail();
-    if (group === 'coverage') combined.coverage = { ...object(combined.coverage), ...items };
+    const submitted = patch[group], original = combined[group];
+    const rows = object(submitted) ?? (Array.isArray(submitted) && group === 'coverage'
+      ? Object.fromEntries(submitted.flatMap(row => {
+        const ref = clip(object(row)?.ref, 16).toUpperCase();
+        return ref ? [[ref, row]] : [];
+      })) : undefined);
+    const items = rows ?? (Array.isArray(submitted) && Array.isArray(original) &&
+      submitted.length === Math.max(original.length, ...keys[group].map(key => Number(key) + 1))
+      ? Object.fromEntries(submitted.entries()) : group === 'issues' && Array.isArray(submitted) && Array.isArray(original)
+        ? indexedIssueUpdates(submitted, original, keys.issues) : undefined);
+    if (!items || keys[group].some(key => !owns(items, key))) throw fail(group);
+    const updated = Object.fromEntries(keys[group].map(key => [key, items[key]]));
+    if (group === 'coverage') combined.coverage = { ...object(original), ...updated };
     else {
-      const original = combined[group];
-      if (!Array.isArray(original)) throw fail();
-      combined[group] = [...original.map((row, index) => Object.prototype.hasOwnProperty.call(items, String(index)) ? items[index] : row),
-        ...keys[group].filter(key => Number(key) >= original.length).map(key => items[key])];
+      if (!Array.isArray(original)) throw fail(group);
+      combined[group] = [...original.map((row, index) => owns(updated, String(index)) ? updated[index] : row),
+        ...keys[group].filter(key => Number(key) >= original.length).map(key => updated[key])];
     }
   }
   for (const field of keys.fields) {
+    if (!owns(patch, field)) throw fail(field);
     if (field === 'checks') {
       const failed = repair.diagnostics.filter(({ field, problem }) => field.startsWith('checks.') && problem === 'expected_note')
         .map(({ field }) => field.slice('checks.'.length));
       const submitted = object(patch.checks);
-      if (!submitted || failed.some(key => !Object.prototype.hasOwnProperty.call(submitted, key))) throw fail();
+      if (!submitted || failed.some(key => !owns(submitted, key))) throw fail(field);
       combined.checks = { ...object(combined.checks), ...Object.fromEntries(failed.map(key => [key, submitted[key]])) };
     } else combined[field] = patch[field];
   }
   // The caller parses the entire merged report with the same draft and authorized evidence.
   return JSON.stringify(combined);
+}
+
+function indexedIssueUpdates(submitted: unknown[], original: unknown[], targets: string[]) {
+  const updates: Record<string, unknown> = {};
+  const earlier = original.map((row, index) => ({ row: object(row), index: String(index) }));
+  const submittedPart = (value: unknown) => clip(String(value ?? ''), 12).replace(/^P/iu, '');
+  for (const item of submitted) {
+    const row = object(item), part = submittedPart(row?.part), anchor = normalize(clip(row?.anchor, 180));
+    const samePart = earlier.filter(value => part && submittedPart(value.row?.part) === part);
+    const sameAnchor = earlier.filter(value => anchor && normalize(clip(value.row?.anchor, 180)) === anchor);
+    const both = sameAnchor.filter(value => samePart.includes(value));
+    const candidates = both.length ? both : sameAnchor.length ? sameAnchor : samePart;
+    const index = candidates.length === 1 ? candidates[0]!.index : undefined;
+    if (index === undefined || !targets.includes(index) || Object.prototype.hasOwnProperty.call(updates, index)) return;
+    updates[index] = item;
+  }
+  return updates;
 }
 
 function issueArea(value: unknown): Area | undefined {
@@ -614,8 +651,30 @@ function proofContainsMeasurement(text: string, measurement: string, kind: Assis
     .some(match => Number(match[1]) / 100 === target);
 }
 
+type CoverageLocation = { id: string; text: string; part: number; kind: 'body' | 'figure_caption' };
+type CoverageLocations = Record<string, { measurement: string; locations: CoverageLocation[] }[]>;
+export function assistantWordCoverageLocations(candidates: readonly AssistantWordCoverageEvidence[], parts: readonly ReviewedPart[]): CoverageLocations {
+  if (!candidates.some(candidate => candidate.measurements?.length)) return {};
+  const locations = parts.flatMap(part => {
+    const indexed = assistantWordSubstantiveLocations(part)
+      .flatMap(({ id, text, kind }) => kind === 'heading' ? [] : [{ id, text, kind, part: part.part }]);
+    const indexedText = new Set(indexed.map(({ text }) => text));
+    const support = part.body.split(/\n+/u).flatMap(draftQuoteWindows)
+      .filter(text => substantiveDraftText(text) && normalize(text) !== normalize(part.heading) && normalize(text) !== normalize(part.section) &&
+        !indexedText.has(text) && candidates.some(({ measurements, kind }) => measurements?.some(value => proofContainsMeasurement(text, value, kind))));
+    const additional: CoverageLocation[] = [...new Set(support)].slice(0, 82)
+      .map((text, index) => ({ id: `P${part.part}.${18 + index}`, text, part: part.part, kind: 'body' }));
+    return [...indexed, ...additional];
+  });
+  return Object.fromEntries(candidates.flatMap(({ id, kind, measurements }) => measurements?.length
+    ? [[id, measurements.map(measurement => ({
+      measurement, locations: locations.filter(({ text }) => proofContainsMeasurement(text, measurement, kind)).slice(0, 6),
+    }))] as const] : []));
+}
+
 function reviewCoverage(value: unknown, candidates: AssistantWordCoverageEvidence[], parts: ReviewedPart[],
-  shape: AssistantWordReviewDiagnostic[], anchors: AssistantWordReviewDiagnostic[], issues: AssistantWordReviewIssue[]) {
+  shape: AssistantWordReviewDiagnostic[], anchors: AssistantWordReviewDiagnostic[], issues: AssistantWordReviewIssue[],
+  coverageLocations: ReturnType<typeof assistantWordCoverageLocations>) {
   if (!candidates.length) return [];
   const entries = new Map<string, Record<string, unknown>>();
   if (Array.isArray(value)) for (const entry of value) {
@@ -630,6 +689,12 @@ function reviewCoverage(value: unknown, candidates: AssistantWordCoverageEvidenc
   }
   const draftLocations = new Map(parts.flatMap(part => assistantWordPartLocations(part).map(({ id, text }) => [id, text] as const)));
   const substantiveLocations = new Map(parts.map(part => [part.part, assistantWordSubstantiveLocations(part)]));
+  for (const groups of Object.values(coverageLocations)) for (const { locations } of groups) for (const location of locations) {
+    if (!draftLocations.has(location.id)) {
+      draftLocations.set(location.id, location.text);
+      substantiveLocations.get(location.part)?.push(location);
+    }
+  }
   const proof: CoverageProof[] = [];
   for (const candidate of candidates) {
     const { id, kind, source, excerpt, measurements } = candidate, field = `coverage.${id}`;
@@ -664,6 +729,9 @@ function reviewCoverage(value: unknown, candidates: AssistantWordCoverageEvidenc
     if (candidate.noteRequired && normalize(note).length < 8) { shape.push({ field: `${field}.note`, problem: 'expected_source_comparison' }); continue; }
     if (checkSignalsUnresolvedFix(note)) { shape.push({ field, problem: 'unresolved_finding_requires_correction' }); continue; }
     const validated: { ref: string; text: string; part: number }[] = [];
+    const measurementHints = (values: readonly string[]) => (coverageLocations[id] ?? [])
+      .filter(({ measurement }) => values.includes(measurement))
+      .map(({ measurement, locations }) => ({ measurement, locations: locations.map(({ id }) => id) }));
     for (const input of refs) {
       const ref = typeof input === 'string' ? input.trim() : '';
       const id = /^P(\d{1,2})\.(\d{1,2})(?=$|[\s:：、)）])/iu.exec(ref);
@@ -678,27 +746,31 @@ function reviewCoverage(value: unknown, candidates: AssistantWordCoverageEvidenc
       if (!target || !draft ||
         kind !== 'template' && (!substantiveDraftText(draft) ||
           locationId && !substantiveLocations.get(target.part)?.some(({ id }) => id === locationId))) {
-        const availableLocations = (substantiveLocations.get(section) ?? []).slice(0, 6).map(({ id }) => id);
+        const measurementLocations = measurementHints(measurements ?? []);
+        const numericLocations = [...new Set(measurementLocations.flatMap(({ locations }) => locations))];
+        const availableLocations = numericLocations.length ? numericLocations : (substantiveLocations.get(section) ?? []).slice(0, 6).map(({ id }) => id);
         anchors.push({ field: `${field}.draft`, problem: 'not_in_substantive_draft',
           ...(locationId ? { invalidLocation: locationId } : {}),
+          ...(numericLocations.length ? { measurementLocations } : {}),
           ...(availableLocations.length ? { availableLocations } : {}) });
       } else validated.push({ ref: locationId ?? ref, text: draft, part: target.part });
     }
     if (!validated.length || validated.length !== refs.length) continue;
     const missingValues = measurements?.filter(measurement => !validated.some(location => proofContainsMeasurement(location.text, measurement, kind)));
     if (missingValues?.length) {
-      if (missingValues.every(measurement => parts.some(value => proofContainsMeasurement(value.body, measurement, kind)))) {
-        const availableLocations = [...substantiveLocations.values()].flat()
-          .filter(location => missingValues.some(measurement => proofContainsMeasurement(location.text, measurement, kind)))
-          .slice(0, 6).map(({ id }) => id);
+      const missingInDraft = missingValues.filter(measurement => !parts.some(value =>
+        [value.body, ...value.figures.map(figure => figure.caption)].some(text => proofContainsMeasurement(text, measurement, kind))));
+      if (!missingInDraft.length) {
+        const measurementLocations = measurementHints(missingValues);
+        const availableLocations = [...new Set(measurementLocations.flatMap(({ locations }) => locations))];
         anchors.push({ field: `${field}.draft`, problem: 'comparison_values_not_at_proof_location',
-          ...(availableLocations.length ? { availableLocations } : {}) });
+          ...(availableLocations.length ? { availableLocations, measurementLocations } : {}) });
         continue;
       }
       const part = validated[0]!.part;
       const subject = kind === 'definition' ? '该定义，保留公式、适用条件及单位' : '该实测对照，保留比较对象、条件、方向和单位';
       issues.push({ area, part, anchor: parts[part - 1]!.heading, anchorRef: `P${part}.0`, evidence: excerpt, evidenceRef: source,
-        correction: `根据原件补回${subject}。当前稿未充分体现这些原值：${missingValues.join('、')}。` });
+        correction: `根据原件补回${subject}。当前稿未充分体现这些原值：${missingInDraft.join('、')}。` });
       proof.push({ ref: id, draft: validated.map(location => location.ref), disposition: 'missing' });
     } else proof.push({ ref: id, draft: validated.map(location => location.ref), disposition: 'covered', ...(note ? { note } : {}) });
   }
@@ -793,6 +865,8 @@ export function parseAssistantWordReview(text: string, parts: ReviewedPart[], ev
   previousHeadings: TemplateHeading[] = [], context?: ReviewContext) {
   const value = jsonReviewObject(text);
   if (!value) throw new AssistantWordReviewValidationError('report_shape', [{ field: 'reply', problem: 'invalid_json_object' }]);
+  const coverageCandidates = context?.coverageEvidence ?? [];
+  const coverageLocations = assistantWordCoverageLocations(coverageCandidates, parts);
   const shape: AssistantWordReviewDiagnostic[] = [], anchors: AssistantWordReviewDiagnostic[] = [];
   const partId = (input: unknown) => {
     const id = typeof input === 'string' && /^P?\d{1,2}$/iu.test(input.trim()) ? Number(input.trim().replace(/^P/iu, '')) : input;
@@ -891,7 +965,7 @@ export function parseAssistantWordReview(text: string, parts: ReviewedPart[], ev
       ...(source?.source ? { evidenceSource: `${source.source}${source.page === undefined ? '' : ` · ${source.page}`}` } : {}),
       ...(observed && expected ? { observed, expected } : {}) });
   }
-  const coverage = reviewCoverage(value.coverage ?? receivedChecks?.coverage, context?.coverageEvidence ?? [], parts, shape, anchors, issues);
+  const coverage = reviewCoverage(value.coverage ?? receivedChecks?.coverage, coverageCandidates, parts, shape, anchors, issues, coverageLocations);
   for (const item of previousHeadings) {
     if (!templateHeadings.some(entry => entry.ref === item.ref) && templates.some(entry => entry.id === item.ref && entry.level === 1 && entry.title === item.title))
       templateHeadings.push(item);
