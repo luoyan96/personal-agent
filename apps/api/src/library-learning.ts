@@ -208,11 +208,14 @@ export function listActiveLearnedSkills(db: DatabaseSync, ownerId: string, query
   return candidateSkills(db,ownerId,query)
 }
 
-export function workbenchLearnedSkillCandidates(db: DatabaseSync, ownerId: string, query: string) {
+export function workbenchLearnedSkillCandidates(db: DatabaseSync, ownerId: string, query: string, observedSources?: string[]) {
   const terms = queryTerms(query)
   const searchable = "lower(json_extract(document,'$.title') || ' ' || json_extract(document,'$.description') || ' ' || json_extract(document,'$.appliesWhen'))"
   const score = ['0',...terms.map(() => `min(instr(${searchable},?),1)`)].join('+')
-  return db.prepare(`WITH candidates AS (${catalog} AND s.enabled=1), scored AS (
+  const observedOnly = observedSources ? ` AND s.source_id IN (SELECT value FROM json_each(?))
+    AND json_type(c.document,'$.observed') IS NOT NULL
+    AND json_extract(c.document,'$.sourceRole') IN ('checklist','worked_example')` : ''
+  return db.prepare(`WITH candidates AS (${catalog} AND s.enabled=1${observedOnly}), scored AS (
     SELECT *, ${score} score, json_extract(document,'$.sourceRole') source_role,
       json_type(document,'$.observed') IS NOT NULL observed FROM candidates
   ), files AS (
@@ -227,7 +230,7 @@ export function workbenchLearnedSkillCandidates(db: DatabaseSync, ownerId: strin
       AND c.skill_id=roles.id AND c.file_id<>roles.file_id) single_file
     FROM roles JOIN library_learning_files f ON f.owner_id=? AND f.source_id=roles.source_id AND f.id=roles.file_id
     ORDER BY role_position,score DESC,roles.updated_at DESC,roles.id LIMIT ?`)
-    .all(ownerId,...terms,ownerId,workbenchLearnedCandidateLimit)
+    .all(ownerId,...(observedSources ? [JSON.stringify(observedSources)] : []),...terms,ownerId,workbenchLearnedCandidateLimit)
     .map(row=>{
       const {sourceRole,guidelines,observed} = JSON.parse(String(row.document)) as Fragment
       return { ...summary(row),sourceRole,sourceRoles:learnedSourceRoles.filter(role => String(row.source_roles??'').split(',').includes(role)),
