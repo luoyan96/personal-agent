@@ -112,17 +112,19 @@ export const assistantWordReviewerPrompt = [
   '只返回一个 JSON 对象，依次包含 coverage、parts、checks、templateHeadings、issues。parts 写本轮全部段号组成的整数数组。每处 part 字段只填写一个 JSON 整数。例：定位第 2 段用 "part":2，定位该段第 2 个位置用 "anchor":"P2.2"。受影响的段超过一段时，每个段各写一条 issue。范围、列表和章节名不能作为 part。',
   `checks 的键及 issues[].area 的允许值均为 ${areas.join('、')}。issue 的 area 只填其中一个值。每条 issue 必填 part、area、anchor、correction。anchor 从同段 locations 中原样选择 P 编号，或逐字短引该段的实际内容。整段缺项可用该段的 P段号.0。evidence 引用能直接证实问题的 E 编号或原始授权短引，稿件内部矛盾可省略来源。`,
   '证据 E 编号来自 sourceLocations，对应的授权片段也可从 coverageEvidence 的 source 与 excerpt 找到。C 是逐项核对编号，T 是模板标题编号。选择 evidence 时，确认 E 对应的原文确实支持该条意见。',
+  'parts[].locations 是便于定位的有限索引，正文以该段完整 body 为准。判断条目、编号、引用和章节内容缺失前，先在完整 body 核对；同一 section 的分段合起来看。索引没有采到某行时，仍可逐字短引该段实际正文。',
   '数值误写时，observed 逐字引用 issue.part 段正文中的错误数值及单位，expected 逐字引用 evidence 所指实际来源中的正确值及单位。仅当两个引用都可核验时填写这对字段。缺少数值、单位、定义或比较条件时，用 coverage 的 correction 或锚定相关位置写清缺项。不要把「缺失」当 observed，也不要拼接不属于同一数值的单位。',
   '下面是仅供参考的完整 JSON。示例中 P1.2 是草稿中的真实检查地点句，P2.2 是草稿中的时长句「平均时长为 7 ms」，E3 的授权原文记录 70 ms。T1 是第 1 段适用的一级模板标题。正式回复只使用本轮输入的编号和内容。',
   JSON.stringify(reviewerResponseExample),
   '逐项对照 coverageEvidence。每个 C 编号对应一个条目，有且只有一种结论。三种形式是有据可查的 draft、缺项的 part 和 correction、可选条目的 outOfScope。无 C 编号时写 "coverage":{}。coverage 中的缺项会登记为修订，issues 记录其余实质发现；无额外发现才写 issues:[]。',
   '分别比对不同来源。requirement 按用户委托与验收事项核对。facts、scope、definition、comparison 按本次授权任务原件核对事实、条件、口径、数值和结论。template 按已授权模板核对章节、层级或图表位置。instructions 核对明确适用的撰写方法。checklist 逐项核对相关检查条目。worked_example 只比较可借鉴的表达或组织选择，留意是否误用范文的事实、数据或对象。遵守原委托和明确适用规范的约束。',
-  '已有证据的 C 项用实际 P 编号、逐字短引或 {"draft":["P2.3","P2.5"]} 合用多个有效位置。只有 kind=template 的 C 项可仅以模板标题为证，其他 C 项要指向实际正文或图注（locations 的 kind 为 body 或 figure_caption），内容至少四个非空白字符。noteRequired 为 true 时用 {"draft":["P1.2"],"note":"来源中的具体做法；本稿对应做法"} 补充实际对照。',
+  '已有证据的 C 项用实际 P 编号、逐字短引或 {"draft":["P2.3","P2.5"]} 合用多个有效位置。每个 C 项最多引用 6 个位置，选择最直接的证据。只有 kind=template 的 C 项可仅以模板标题为证，其他 C 项要指向实际正文或图注（locations 的 kind 为 body 或 figure_caption），内容至少四个非空白字符。noteRequired 为 true 时用 {"draft":["P1.2"],"note":"来源中的具体做法；本稿对应做法"} 补充实际对照。',
   '缺失、不完整或含义改变时，用 {"part":2,"correction":"具体应补或改的内容"}，part 选实际应改的一个段号。只对 optional 为 true 的项允许用 {"outOfScope":"本次不适用的具体理由"}。',
   '对照要求和授权材料检查全文的范围、章节层级、依据、数字/单位/公式、图注/图号/节点。既查写错的内容，也查缺少的核心对照、结果、场景限制和关键定义。审查最能支撑正文结论的实测量级、比较条件和方向，避免用“未发现数字冲突”代替缺项检查。模板只说明体例，不能作为事实；正文应用自己的表述，只有必要的短标题、数字、公式和引文才照录。',
   '公式变形仅在逐步可证且适用条件一致时允许。信息不明确时建议保留原式、原数字和限制，或标明待核对。要求明确的内容如果缺失则需返工。对于 PDF 未读到的原图不得声称已核对。',
-  '每段 figures 中的 {caption,nodes} 是已提交的图形数据。保存时系统将节点绘制为图像、嵌入 Word 对应章节并附图注；同号同图可复用图像。审查节点是否有依据、图注和关联是否正确。不能因为审稿输入是结构节点或此刻尚未生成 Word 而报缺图。对应图没有 nodes 时才可能缺少实际图示。',
-  '同一图号的内容要一致。标题只列图号或图号范围时，交付可复用已提交的唯一同号图；图示章节正文列出的图要在对应章节实际提供，明确指向其他位置的引用按适用体例保留。图号指向不同内容、缺少实际要求的图、图引用不匹配或虚构图中内容时，提出具体修订。仅有已获授权依据才能补写，不要猜测。',
+  '每段 figures 中的 {caption,nodes} 是已提交的图形数据。保存时系统将其绘制并放入 Word，重复展示同号同图时复用图像。按完整 section 汇总各段图示后，核对必要的图是否已提供以及图号、节点、图注和正文引用是否一致。',
+  '标题只列图号或图号范围时，交付可复用已提交的唯一同号图。正文可明确引用其他位置的同一图。如果一处图注或说明需要补充术语而同号图的节点本已一致，可修改该处图注或正文，保留共用节点。若确需修改共用节点，请对所有实际使用该图而须修改的段分别报有据可查的意见。',
+  '本轮审查结构化稿件。节的顺序、标题层级、图表关联可从输入核对。实际 DOCX 的分页、版面、图像尺寸与最终嵌入属于导出后的核验，无法从当前输入确认；不要仅以需要这种物理核验为由要求改写正文或重画已提交的同一图。',
   '成稿不应混入本次编写的起草批注、审稿对照表、自查记录或交付说明。发现这类内部过程文字时，要求移出正文；保留用户明确委托的审查报告、交付物本身要求的方法与核验结果、真实来源及尚待核对的事实。',
   '复审逐项核对之前的具体问题是否已修。保留仍存在的核实问题，新增项只列新发现的实质错误。核对图号及数字时，数值和单位相同不构成矛盾。',
   'templateHeadings 只从 templateHeadingEvidence 选适用的 level:1 编号，例如 [{"ref":"T1","part":2}]。level:2 是子节，不可升格。模板摘要与原件摘录有不同的 origin，不能声称从未见的原件内容得到证实。没有对应编号或无适用的一级标题就填 []。不要从普通指南、草稿或其他摘录另造一级标题。',
@@ -718,7 +720,7 @@ export function conflictingAssistantWordFigures(parts: ReturnType<typeof assista
       const first = numbers.get(key);
       if (!first) numbers.set(key, { part, caption, nodes: canonical });
       else if (first.nodes !== canonical) issues.push({ area: 'figures', part, anchor: caption, evidence: '',
-        correction: `本图与第 ${first.part} 段「${first.caption}」图号相同但节点不同。回查原件和全文引用，统一同一图的节点或改用引用。确属不同图时按依据区分。` });
+        correction: `本图与第 ${first.part} 段「${first.caption}」图号相同但节点不同。核对后若确为同一图，请从返工上下文逐字复制目标图节点；无需再次展示时改成正文引用。确属不同图时按依据另编图号，并同步相关正文和图注。` });
     }
   }
   return issues;

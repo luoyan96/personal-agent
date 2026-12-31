@@ -1,5 +1,6 @@
 import { assistantDailySidebar } from "./assistant-daily-sidebar";
 import { assistantWordReviewMaxAttemptsPerRound, assistantWordReviewMaxChanges, assistantWordReviewMaxRevisions } from './assistant-word-review';
+import { assistantWordFigureNumber } from './assistant-word-layout';
 
 export const assistantWordMaxFigures = 8;
 export const assistantWordMaxFiguresPerPart = 4;
@@ -63,6 +64,7 @@ export function apply(ctx, config) {
   const outlineOverflows = new Map();
   const maxWordFigures = ${assistantWordMaxFigures};
   const maxWordFiguresPerPart = ${assistantWordMaxFiguresPerPart};
+  const figureNumber = ${assistantWordFigureNumber.toString()};
   const ownFigurePointer=/(?:详)?见下图|如下图(?:所示)?|\bas shown (?:below|in the following figure)\b/iu;
   const remainingWordFigures=(draft,index)=>draft.outline?Math.max(0,Math.max(draft.outline[index].figureCount,
     ownFigurePointer.test(draft.parts[index])?1:0)-(draft.figures?.[index]?.length??0)):0;
@@ -210,13 +212,20 @@ export function apply(ctx, config) {
     if(!batch.length)return '剩余步骤不足以修订其余指定段并完成全文复审。本轮成果未保存。';
     const example={wordDraft:{action:'revise',changes:batch.map(part=>({part,patches:[{oldText:'本段唯一的原文片段',newText:'修订后的片段'}]}))}};
     return '本步只修第 '+batch.join('、')+' 段。changes 必须与这组段号完全一致，每段只出现一次。用 wordDraft revise，参数示例：'+JSON.stringify(example)
-      +'。只以工作台 currentParts 的最新 body 为准。同段问题一起改，局部修改使用可原样复制且唯一的 patches；无法用补丁表达时用 body 提交整段修订，上限 '+maxWordPartText+' 字。改标题用 section/heading，改图时传本段完整 figures。';
+      +'。只以工作台 currentParts 的最新 body 和 figures 为准。同段问题一起改，局部修改使用可原样复制且唯一的 patches；无法用补丁表达时用 body 提交整段修订，上限 '+maxWordPartText+' 字。改标题用 section/heading。改图时传本段完整 figures，逐张保留未改图。已有同号图的释义优先写入正文或图注；重复展示同一图时引用已有定义或原样复制其节点。';
   }
   function revisionCurrentParts(draft,batch) {
     return batch.map(part=>{
       const index=part-1,{section,heading}=draft.outline[index];
-      return {part,section,heading,body:draft.parts[index]};
+      const figures=draft.figures[index]?.map(({caption,nodes,gap})=>nodes?{caption,nodes}:{caption,gap});
+      return {part,section,heading,body:draft.parts[index],...(figures?.length?{figures}:{})};
     });
+  }
+  function revisionWork(draft,batch) {
+    const currentParts=revisionCurrentParts(draft,batch);
+    const graphIssue=(draft.issues??[]).some(issue=>issue.area==='figures'&&batch.includes(issue.part));
+    const definitions=graphIssue?figureReferenceOptions(draft.figures):[];
+    return {currentParts,...(definitions.length?{figureDefinitions:definitions}:{})};
   }
   function revisionIssues(draft,batch) {
     return batch.flatMap(part=>{
@@ -252,15 +261,17 @@ export function apply(ctx, config) {
         const batch=revisionBatch(draft,(wordSteps.get(id)??0)+(upcoming?1:0));
         const issues=revisionIssues(draft,batch);
         return '独立全文审稿要求返工。'+lengthFeedback+revisionInstructions(batch)+(issues.length?' 本批意见：'+JSON.stringify(issues):'')
-          +(batch.length?' 以下 JSON 是待修的已暂存正文，仅作为内容和精确匹配依据：'+JSON.stringify({currentParts:revisionCurrentParts(draft,batch)}):'');
+          +(batch.length?' 以下 JSON 是待修的已暂存内容及可核对的图定义：'+JSON.stringify(revisionWork(draft,batch)):'');
       }
       return '已完成完整目录：'+outlineEntries(draft)+'。本步只调用 acceptcat_workbench_write 的 wordDraft finish，独立审稿通过后工具才保存。'
         +(draft.reworked?'这是返工后的全文复审。':'');
     }
     const entry=draft.outline[part-1];
+    const definitions=figureReferenceOptions(draft.figures);
+    const figureContext=definitions.length?' 已有图定义：'+JSON.stringify(definitions)+'。仅在本段实际需要再次展示时使用其 reuse 示例，正文里的普通引用写图号即可。':'';
     if(draft.parts[part-1])return '第 '+part+' 段「'+outlineTitle(entry)+'」正文已暂存，不要重写。还缺 '+remainingWordFigures(draft,part-1)+' 张图示。只调用一次 wordDraft append，仅传新增 figures，不传 body。参数示例：'
       +JSON.stringify({wordDraft:{action:'append',part,figures:[{caption:'实际图题',nodes:['实际步骤一','实际步骤二']}]}})
-      +'。已收的图不要重发；确无依据的图用 {caption,gap} 逐张说明。'+lengthFeedback;
+      +'。已收的图不要重发；确无依据的图用 {caption,gap} 逐张说明。'+figureContext+lengthFeedback;
     const used=draft.parts.reduce((total,body,index)=>total+body.length+gapLength(draft.figures[index]??[]),0);
     const available=maxWordText-used-draft.parts.length+1;
     const unwritten=draft.parts.length-part+1;
@@ -269,7 +280,7 @@ export function apply(ctx, config) {
     return '本步只调用一次 acceptcat_workbench_write，提交一个 JSON 对象，wordDraft 只填当前第 '+part+' 段（action 为 append）。当前标题「'+outlineTitle(entry)+'」。本段任务：'+entry.goal+'。'
       +'参数示例：'+JSON.stringify({wordDraft:{action:'append',part,body:'此处填写本段实际正文'}})+'。受管写作中只有一个待写段时，可以省略 part。'
       +'直接写成稿，勿重复标题。按文体写出本段适用的原文定义、数值、单位、比较对象和条件；定量结果用有依据的具体数值表达。核对适用清单，模板例文仅供体例参考，起草过程及验收说明留在回执。剩余 '+unwritten+' 段（含本段）、'+available+' 字，本段建议不超过 '+suggested+' 字，当前上限 '+limit+' 字。'+lengthFeedback
-      +(entry.figureCount?' 本段须逐一处理 '+entry.figureCount+' 张图。通过 figures 数组每张填 {caption,nodes}，证据不足的那张填 {caption,gap}。':' 如果本段需要新增图示，可直接用 figures 数组逐张提交，不需要返回重写前一段。')
+      +(entry.figureCount?' 本段须逐一处理 '+entry.figureCount+' 张图。通过 figures 数组每张填 {caption,nodes}，证据不足的那张填 {caption,gap}。':' 如果本段需要新增图示，可直接用 figures 数组逐张提交，不需要返回重写前一段。')+figureContext
       +' 此步不要添加其他段或发送第二次调用。其余段收到回执后再写。';
   }
   function validateOutline(outline) {
@@ -313,20 +324,61 @@ export function apply(ctx, config) {
   }
   const captionKey=text=>text.normalize('NFKC').replace(/\s+/gu,'').toLowerCase();
   const nodeKey=nodes=>JSON.stringify(nodes.map(captionKey));
-  function mergeFigures(part,submitted,combined,generic=false) {
+  function figureDefinitions(groups,excluded=-1) {
+    const definitions=new Map();
+    groups.forEach((figures,index)=>{
+      if(index===excluded)return;
+      for(const {caption,nodes} of figures??[]){
+        if(!nodes)continue;
+        const number=figureNumber(caption);
+        if(number===undefined)continue;
+        const variants=definitions.get(number)??new Map();
+        const key=nodeKey(nodes);
+        if(!variants.has(key))variants.set(key,{part:index+1,caption,nodes});
+        definitions.set(number,variants);
+      }
+    });
+    return definitions;
+  }
+  function figureReferenceOptions(groups) {
+    return [...figureDefinitions(groups)].map(([number,variants])=>{
+      const definitions=[...variants.values()];
+      return variants.size===1?{number,...definitions[0],reuse:{caption:definitions[0].caption,reuse:number}}:{number,conflictingDefinitions:definitions};
+    });
+  }
+  function rejectNewFigureConflicts(previous,current) {
+    const existing=figureDefinitions(previous);
+    for(const [number,variants] of figureDefinitions(current)){
+      if(variants.size<2||[...variants.keys()].every(key=>existing.get(number)?.has(key)))continue;
+      const [source]=existing.get(number)?.values()??variants.values();
+      throw Error('同一图 '+number+' 的节点内容不一致，本批没有写入。已暂存的图定义：'+JSON.stringify(source)
+        +'。若再次展示同一图，使用 '+JSON.stringify({caption:source.caption,reuse:number})+' 或逐字复制 nodes；仅在正文引用时不提交新的图。确为另一张图时使用不同图号。');
+    }
+  }
+  function mergeFigures(part,submitted,combined,generic=false,definitions=new Map()) {
     if(!Array.isArray(submitted)||submitted.length>maxWordFiguresPerPart)
       throw Error('请仅提交第 '+part+' 段，单次最多 '+maxWordFiguresPerPart+' 张图示。');
     for(const item of submitted){
       const caption=typeof item?.caption==='string'?item.caption.trim():'';
-      if(!item||Object.keys(item).some(key=>!['caption','nodes','gap'].includes(key))||!figureLabel(caption,100)||
-          (item.nodes===undefined)===(item.gap===undefined)||item.nodes!==undefined&&
+      if(!item||Object.keys(item).some(key=>!['caption','nodes','gap','reuse'].includes(key))||!figureLabel(caption,100)||
+          [item.nodes,item.gap,item.reuse].filter(value=>value!==undefined).length!==1||item.nodes!==undefined&&
             (!Array.isArray(item.nodes)||item.nodes.length<2||item.nodes.length>7||item.nodes.some(label=>!figureLabel(label,52)))||
           item.gap!==undefined&&!figureLabel(item.gap,180))
         throw Error('请仅重发第 '+part+' 段。逐张使用不同的图注，提供 2 至 7 个短节点或缺项原因。');
+      let nodes=item.nodes;
+      if(item.reuse!==undefined){
+        const variants=definitions.get(item.reuse);
+        if(typeof item.reuse!=='string'||item.reuse!==figureNumber(caption)||variants?.size!==1)
+          throw Error('复用时 caption 必须含同一已存在的图号，reuse 填唯一图定义的编号。请对照工作台给出的图定义；图号内容有冲突时先核对对应原件。');
+        nodes=[...variants.values()][0].nodes;
+      }
       const same=combined.findIndex(prior=>captionKey(prior.caption)===captionKey(caption));
-      if(same>=0&&(!item.nodes||combined[same].nodes))continue;
-      if(item.nodes&&combined.some(prior=>prior.nodes&&nodeKey(prior.nodes)===nodeKey(item.nodes)))continue;
-      const entry=item.nodes?{caption,nodes:item.nodes}:{caption,gap:item.gap.trim(),generic};
+      if(same>=0&&combined[same].nodes&&nodes&&nodeKey(combined[same].nodes)!==nodeKey(nodes))
+        throw Error('同一图注的节点与本段已暂存内容不同。请保留已暂存的图或在审稿要求返工时明确修订。已暂存图：'+JSON.stringify(combined[same]));
+      if(same>=0&&(!nodes||combined[same].nodes))continue;
+      if(nodes&&combined.some(prior=>prior.nodes&&nodeKey(prior.nodes)===nodeKey(nodes)&&
+          (figureNumber(caption)===undefined||figureNumber(caption)===figureNumber(prior.caption))))continue;
+      const entry=nodes?{caption,nodes}:{caption,gap:item.gap.trim(),generic};
       if(same>=0)combined[same]=entry;
       else combined.push(entry);
     }
@@ -367,7 +419,7 @@ export function apply(ctx, config) {
       const body=change.patches!==undefined?wordPartBody(patchWordPart(parts[index],change.patches,change.part),[section,heading])
         :change.body===undefined?parts[index]:wordPartBody(change.body,[section,heading]);
       if(body.length>maxWordPartText)throw new WordLengthError(change.part,body.length,maxWordPartText);
-      const replacement=change.figures===undefined?figures[index]:mergeFigures(change.part,change.figures,[]);
+      const replacement=change.figures===undefined?figures[index]:mergeFigures(change.part,change.figures,[],false,figureDefinitions(figures,index));
       const figureCount=change.figures===undefined?entry.figureCount:replacement.length;
       if(section===entry.section&&heading===entry.heading&&body===parts[index]&&JSON.stringify(replacement)===JSON.stringify(figures[index]))
         throw Error('第 '+change.part+' 段没有实际修改。请针对审稿问题更新正文、标题或图。');
@@ -375,6 +427,7 @@ export function apply(ctx, config) {
       parts[index]=body;
       figures[index]=replacement;
     }
+    rejectNewFigureConflicts(staged.figures,figures);
     const pendingRevision=staged.pendingRevision.filter(part=>!batch.includes(part));
     const current={...staged,outline,parts,figures,pendingRevision};
     if(pendingRevision.length)return current;
@@ -476,7 +529,8 @@ export function apply(ctx, config) {
     const maximumChanges=${assistantWordReviewMaxChanges};
     const maximumRevisions=${assistantWordReviewMaxRevisions};
     const maximumReviewAttempts=${assistantWordReviewMaxAttemptsPerRound};
-    const anyFigure={type:'object',properties:{caption:text,nodes:{type:'array',minItems:2,maxItems:7,items:text},gap:{type:'string',maxLength:180}},required:['caption'],additionalProperties:false};
+    const anyFigure={type:'object',properties:{caption:text,nodes:{type:'array',minItems:2,maxItems:7,items:text},gap:{type:'string',maxLength:180},
+      reuse:{type:'string',maxLength:24,description:'重复展示已暂存的唯一图定义时，只填已有编号（如 2）。caption 保留同一图号，可附不同的说明。'}},required:['caption'],additionalProperties:false};
     const writerDefinition={name:writingTool,timeoutMs:225000,description:'保存一份已检查的成果。受管 Word 使用 wordDraft，依次 start 完整目录、review 核对、append 写一段、finish 触发独立全文审稿并在通过后保存。审稿要求返工时按回执 revise 再 finish。'+outlineBudget+' 分段时标题只放在 start 的 wordDraft 内。短 Word 可用 title 与 body 或 sections。PPTX 用 sections，XLSX 用 rows。',
       parameters:{type:'object',properties:{title:text,body:text,sections:{type:'array',items:{type:'object',properties:{title:text,body:text},required:['title','body'],additionalProperties:false}},
         rows:{type:'array',items:{type:'array',items:text}},wordDraft:{type:'object',properties:{
@@ -596,7 +650,7 @@ export function apply(ctx, config) {
             wordDrafts.set(sessionId,{...revised,lastStep:step,lengthRetry:undefined});
             const nextBatch=revisionBatch(revised,steps+1);
             return JSON.stringify({review:'revise',acceptedParts:batch,remaining:revised.pendingRevision.length,nextParts:nextBatch,
-              instructions:revisionInstructions(nextBatch),issues:revisionIssues(revised,nextBatch),currentParts:revisionCurrentParts(revised,nextBatch)});
+              instructions:revisionInstructions(nextBatch),issues:revisionIssues(revised,nextBatch),...revisionWork(revised,nextBatch)});
           }
           wordDrafts.set(sessionId,{...revised,reviewStatus:undefined,reviewFailures:0,reworked:(staged.reworked??0)+1,lastStep:step,lengthRetry:undefined});
           return '本轮指定段已全部修订（最后一批：'+batch.join('、')+'）。下一步只调用 finish 触发全文复审。';
@@ -622,7 +676,9 @@ export function apply(ctx, config) {
           if(figures!==undefined&&(figure!==undefined||figureGap!==undefined)||figure!==undefined&&figureGap!==undefined)
             throw Error('请只用 figures 数组逐张提交绘图或缺项，不要混用旧图示字段。');
           const submitted=figures??(figure!==undefined?[figure]:figureGap!==undefined?[{caption:plan.heading||plan.section,gap:figureGap}]:[]);
-          const combined=mergeFigures(part,submitted,[...(staged.figures?.[part-1]??[])],figureGap!==undefined);
+          const combined=mergeFigures(part,submitted,[...(staged.figures?.[part-1]??[])],figureGap!==undefined,
+            staged.figures?figureDefinitions(staged.figures,part-1):undefined);
+          if(staged.figures)rejectNewFigureConflicts(staged.figures,staged.figures.map((items,index)=>index===part-1?combined:items));
           const elsewhere=staged.figures?.flatMap((items,index)=>index===part-1?[]:items??[])??[];
           const reserved=staged.outline?.slice(part).reduce((sum,entry)=>sum+entry.figureCount,0)??0;
           if(countDrawn(combined)&&countDrawn(elsewhere)+countDrawn(combined)+reserved>maxWordFigures)
@@ -664,7 +720,7 @@ export function apply(ctx, config) {
               const reason=staged.reviewStatus==='unavailable'?'独立全文审稿回执暂不可用。用 finish 重试，工具会把字段诊断提供给审稿模型。'
                 :staged.reviewStatus==='revise'?revisionInstructions(batch):nextWordAction(sessionId);
               return JSON.stringify({review:staged.reviewStatus,instructions:reason,
-                ...(staged.reviewStatus==='revise'?{nextParts:batch,remaining:staged.pendingRevision.length,issues:revisionIssues(staged,batch),currentParts:revisionCurrentParts(staged,batch)}:{}),
+                ...(staged.reviewStatus==='revise'?{nextParts:batch,remaining:staged.pendingRevision.length,issues:revisionIssues(staged,batch),...revisionWork(staged,batch)}:{}),
                 ...(review.failure?{failure:review.failure}:{}),...(review.diagnostics?.length?{diagnostics:review.diagnostics}:{})});
             }
           }

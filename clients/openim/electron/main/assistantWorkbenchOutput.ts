@@ -222,7 +222,7 @@ function wordFigureLayout(figures: Figure[]) {
       return { ...figure, imageIndex };
     }
     const diagrams = variants.get(number) ?? new Map<string, { variant: number; imageIndex: number }>();
-    const nodes = JSON.stringify(figure.nodes);
+    const nodes = JSON.stringify(figure.nodes.map(assistantWordHeadingKey));
     const image = diagrams.get(nodes) ?? { variant: diagrams.size + 1, imageIndex: images.push(figure) - 1 };
     diagrams.set(nodes, image);
     variants.set(number, diagrams);
