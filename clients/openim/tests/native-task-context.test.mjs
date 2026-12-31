@@ -479,6 +479,7 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     };
     const firstBatch=JSON.parse(await finalize());
     assert.deepEqual(firstBatch.nextParts,[1,2]);
+    assert.deepEqual(firstBatch.currentParts.map(({part,body})=>[part,body]),[[1,'Initial content 1'],[2,'Initial content 2']]);
     assert.deepEqual(firstBatch.issues.map(({part})=>part),[1,2]);
     assert.deepEqual(firstBatch.issues[0].findings.map(({area})=>area),['evidence','structure']);
     assert.doesNotMatch(JSON.stringify(firstBatch),/Issue for part 9/);
@@ -487,9 +488,13 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     await advancePdf();
     assert.match(taskContext.text({scope:pdf}),/本步只修第 1、2 段/);
     assert.doesNotMatch(taskContext.text({scope:pdf}),/Issue for part 9/);
+    assert.match(taskContext.text({scope:pdf}),/"body":"Initial content 2"/);
+    assert.doesNotMatch(taskContext.text({scope:pdf}),/"body":"Initial content 9"/);
     await assert.rejects(revise(1,1),/本步只修第 1、2 段/);
     await assert.rejects(revise(1,9),/本步只修第 1、2 段/);
-    assert.deepEqual(JSON.parse(await revise(1,2)).nextParts,[3,4]);
+    const followingBatch=JSON.parse(await revise(1,2));
+    assert.deepEqual(followingBatch.nextParts,[3,4]);
+    assert.deepEqual(followingBatch.currentParts.map(({part,body})=>[part,body]),[[3,'Initial content 3'],[4,'Initial content 4']]);
     await advancePdf();
     await assert.rejects(finalize(),/本步只修第 3、4 段/);
     assert.equal(auditCalls,1);
@@ -499,9 +504,26 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     await advancePdf();
     assert.match(await revise(9),/指定段已全部修订/);
     await advancePdf();
-    assert.deepEqual(JSON.parse(await finalize()).nextParts,[2]);
+    const secondReview=JSON.parse(await finalize());
+    assert.deepEqual(secondReview.nextParts,[2]);
+    assert.deepEqual(secondReview.currentParts.map(({part,body})=>[part,body]),[[2,'Revised content 2']]);
     await advancePdf();
-    await writePdfWord({wordDraft:{action:'revise',changes:[{part:2,patches:[{oldText:'Revised',newText:'Verified'}]}]}});
+    const secondRound=taskContext.text({scope:pdf});
+    assert.match(secondRound,/"currentParts":\[\{"part":2,.*?"body":"Revised content 2"\}\]/);
+    assert.doesNotMatch(secondRound,/"body":"Initial content 2"/);
+    const stale=JSON.parse(await revise(2));
+    assert.equal(stale.status,'patch_conflict');
+    assert.equal(stale.reason,'not_found');
+    assert.equal(stale.currentPart.body,'Revised content 2');
+    assert.deepEqual(stale.acceptedParts,[]);
+    assert.match(stale.instructions,/可改用 body 交整段成稿，或从中原样选取唯一片段/);
+    await advancePdf();
+    const repeated=JSON.parse(await writePdfWord({wordDraft:{action:'revise',changes:[{part:2,patches:[{oldText:'e',newText:'E'}]}]}}));
+    assert.equal(repeated.reason,'not_unique');
+    assert.equal(repeated.currentPart.body,'Revised content 2');
+    assert.deepEqual(repeated.acceptedParts,[]);
+    await advancePdf();
+    await writePdfWord({wordDraft:{action:'revise',changes:[{part:2,body:'Verified content 2'}]}});
     await advancePdf();
     await finalize();
     assert.equal(auditCalls,3);
@@ -516,6 +538,16 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     assert.equal(JSON.parse(await finalize()).review,'blocked');
     await advancePdf();
     await assert.rejects(finalize(),/本轮全文审稿仍有未解决问题或重试预算已用完/);
+
+    await restartPdf();
+    await writePdfWord({wordDraft:{action:'start',title,outline:[
+      {section:'Summary',goal:'引用图1、图2和图3说明查证结果。'},
+      {section:'Evidence',heading:'Schematic',goal:'使用可证实的节点绘制图1、图2、图3；参考图4。'},
+    ]}});
+    await advancePdf();
+    const diagramPlan=taskContext.text({scope:pdf});
+    assert.match(diagramPlan,/核对完整目录：1 Summary；2 Evidence › Schematic（图示 3 张）/);
+    assert.match(diagramPlan,/模板保全一级 section 及所属小节.*含自拟图和体例要求的图/);
   } finally { cleanup.forEach(dispose => dispose?.()); }
 });
 
