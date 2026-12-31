@@ -28,5 +28,10 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: pnpm
+      - name: Verify Guangzhou release packaging and retention offline
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
+        run: |
+          python3 -B -m unittest discover -s deploy/ecs -p 'test_*release*.py' -v
+          python3 -B deploy/ecs/site-release-retention.test.py
       - run: pnpm install --frozen-lockfile
       - run: pnpm run ci
