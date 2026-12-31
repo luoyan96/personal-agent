@@ -992,7 +992,7 @@ export function registerTaskDshBridge(
         previousReview: last?.report?.issues, reviewFormatRetry });
       const { metadata } = a.c.account;
       const anthropic = metadata.protocol === 'anthropic-messages';
-      const system = assistantWordReviewResponsePrompt(coverageEvidence, reviewFormatRetry?.fields);
+      const system = assistantWordReviewResponsePrompt(coverageEvidence, reviewFormatRetry?.fields, parts.map(({ part }) => part));
       const reportInput = anthropic
         ? { system, messages: [{ role: 'user', content: userText }], thinking: { type: 'disabled' } }
         : { messages: [{ role: 'system', content: system }, { role: 'user', content: userText }] };
