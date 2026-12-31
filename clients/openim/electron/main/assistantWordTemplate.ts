@@ -437,8 +437,9 @@ export function addAssistantWordTemplateImages(template: TemplateDocument, image
   const types = template.xml.get(typePart)!;
   const typesRoot = xmlTree(types);
   const typePrefix = typesRoot.name.includes(':') ? typesRoot.name.split(':')[0] + ':' : '';
-  if (!typesRoot.children.some(node => node.attributes.Extension?.toLowerCase() === 'png')) template.xml.set(typePart,
-    appendToPart(types, `<${typePrefix}Default Extension="png" ContentType="image/png"/>`));
+  const pngType = typesRoot.children.find(node => node.attributes.Extension?.toLowerCase() === 'png');
+  if (pngType && pngType.attributes.ContentType !== 'image/png') throw Error(templateError);
+  if (!pngType) template.xml.set(typePart, appendToPart(types, `<${typePrefix}Default Extension="png" ContentType="image/png"/>`));
   return result;
 }
 
@@ -451,7 +452,9 @@ export function writeAssistantWordTemplate(template: TemplateDocument, title: st
     return index + 1 === drafts.length ? content + layout.properties : appendSection(content, layout);
   }).join('');
   const prefix = template.main.slice(0, template.root.open - 1) + (template.root.attributes['xmlns:m'] ? '' : ` xmlns:m="${mathNs}"`);
-  const main = prefix + template.main.slice(template.root.open - 1, template.body.open) + body + template.main.slice(template.body.end - '</w:body>'.length);
+  const main = template.body.open === template.body.end
+    ? prefix + template.main.slice(template.root.open - 1, template.body.open - 2) + `>${body}</w:body>` + template.main.slice(template.body.end)
+    : prefix + template.main.slice(template.root.open - 1, template.body.open) + body + template.main.slice(template.body.end - '</w:body>'.length);
   const validated = xmlTree(main);
   if (descendants(validated, 'w:sectPr').length !== template.sections.filter(section => section.properties).length) throw Error(templateError);
   template.xml.set(mainPart, main);
