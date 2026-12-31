@@ -102,6 +102,31 @@ export function apply(ctx, config) {
       skill?.sourceRole==='template'&&Array.isArray(skill.guidelines)?skill.guidelines.slice(0,8).flatMap((line,rule)=>
         typeof line==='string'&&line.trim()?[{id:'T'+(index+1)+'.'+(rule+1),skill:index+1,guideline:rule+1}]:[]):[]);
   }
+  function templateOutlineCandidates(materials) {
+    const primary=Array.isArray(materials.learnedGuidance)?materials.learnedGuidance.find(skill=>skill?.sourceRole==='template'):null;
+    const reference=primary?.references?.[0];
+    if(typeof reference?.summary!=='string'||!Array.isArray(reference.sources))return [];
+    const excerpts=reference.sources.filter(source=>typeof source?.excerpt==='string'&&
+      (source.sourceRole===undefined||source.sourceRole==='template'));
+    if(!excerpts.length)return [];
+    const rows=reference.summary.trim().replace(/^[「『“]+|[」』”]+$/gu,'')
+      .replace(/^一级(?:标题|章节|栏目)\s*[:：]\s*/u,'').replace(/[。；;]+$/u,'').split(/[→⇒]/u).map(row=>row.trim());
+    if(rows.length<2||rows.length>maxOutlineParts||rows.some(row=>!row||row.length>160||/[\r\n。；!?！？]/u.test(row)))return [];
+    const children=new Set(excerpts.flatMap(({excerpt})=>excerpt.split(/\r?\n/u).flatMap(row=>{
+      const child=/^\s{0,3}#{2,6}\s+(.+?)(?:\s+#+)?$/u.exec(row);
+      return child?[headingKey(child[1]).toLowerCase()]:[];
+    })));
+    return rows.filter(row=>!/^\s*(?:#{2,6}\s|\d+(?:\.\d+)+\b|子节|二级)/u.test(row)&&!children.has(headingKey(row).toLowerCase()));
+  }
+  function templateOutlineCheck(id,outline) {
+    const candidates=wordTemplates.get(id)?.candidates??[];
+    if(!candidates.length)return '';
+    const sections=outline&&outlineSections(outline);
+    const missing=sections?candidates.filter(title=>!sections.has(headingKey(title).toLowerCase())):candidates;
+    if(!missing.length)return '';
+    return (outline?' 模板候选中尚未列为一级 section 的标题：':' 模板摘要中的候选标题（按原顺序）：')+JSON.stringify(missing)
+      +'。逐项对照用户范围和模板原摘录。确认属于本次整稿的独立组成部分时，各自列为一级 section；局部方法、从属小节仍留在所属部分。';
+  }
   function revisionBatch(draft,step) {
     const pending=draft.pendingRevision??[];
     // Keep one step for the re-review/save call and one for the final reply.
@@ -137,12 +162,12 @@ export function apply(ctx, config) {
     if(!draft||previous){
       return '本步只调用 acceptcat_workbench_write。用 wordDraft start 传标题和完整 outline。'+outlineBudget
         +(previous?' 上次提交 '+previous.count+' 段，保留已列一级章节：'+[...previous.sections.values()].join('、')+'。':'')
-        +'每段填 section、可选 heading、goal 和 figureCount。按模板保全章节层级后，再为每段填写实际拟绘的图数，包括你在 goal 自拟绘制或因模板体例安排的图。仅引用图号填 0。单段最多 '+maxWordFiguresPerPart+' 张，全文最多 '+maxWordFigures+' 张。本步不写正文。';
+        +templateOutlineCheck(id)+'每段填 section、可选 heading、goal 和 figureCount。按模板保全章节层级后，再为每段填写实际拟绘的图数，包括你在 goal 自拟绘制或因模板体例安排的图。仅引用图号填 0。单段最多 '+maxWordFiguresPerPart+' 张，全文最多 '+maxWordFigures+' 张。本步不写正文。';
     }
     if(!draft.reviewed){
-      const rules=wordTemplates.get(id)??[];
+      const rules=wordTemplates.get(id)?.rules??[];
       return '本步核对完整目录：'+outlineEntries(draft)+'。先按用户范围和模板保全一级 section 及所属小节。再逐段校对 figureCount 是否等于 goal 中本段准备绘制的图数，含自拟图和体例要求的图；仅引用不计。发现缺项或图数不符用 start 修正；确认后只提交 {"wordDraft":{"action":"review"}}。'
-        +(rules.length?' 对照资料工具结果中的规则编号 '+rules.map(rule=>rule.id).join('、')+'。':'');
+        +templateOutlineCheck(id,draft.outline)+(rules.length?' 对照资料工具结果中的规则编号 '+rules.map(rule=>rule.id).join('、')+'。':'');
     }
     const part=nextWordPart(draft);
     if(!part){
@@ -360,9 +385,9 @@ export function apply(ctx, config) {
         const materials=await call('task-sources',{sessionId});
         if(stagedWordJobs.has(sessionId)&&!readWordSources.has(sessionId)){
           readWordSources.set(sessionId,managedReads.get(sessionId));
-          wordTemplates.set(sessionId,templateLines(materials));
+          wordTemplates.set(sessionId,{rules:templateLines(materials),candidates:templateOutlineCandidates(materials)});
         }
-        const rules=wordTemplates.get(sessionId);
+        const rules=wordTemplates.get(sessionId)?.rules;
         return JSON.stringify(rules?.length?{...materials,templateRuleIds:rules.map(({id,skill,guideline})=>({id,skill,guideline}))}:materials);
       }});
     const maximumChanges=${assistantWordReviewMaxChanges};
@@ -390,6 +415,8 @@ export function apply(ctx, config) {
         const staged=wordDrafts.get(sessionId);
         const required=stagedWordJobs.has(sessionId);
         if(required&&!readWordSources.has(sessionId))throw Error('先用 acceptcat_workbench_sources 读取授权资料。');
+        if(required&&draft?.action==='start'&&staged?.reviewStatus==='revise')
+          throw Error('返工须沿用已确认目录，不能重新 start。'+nextWordAction(sessionId));
         if(required&&!draft)throw Error('本次受管 Word 写作需先用 wordDraft start 建立完整目录，再逐段提交。');
         const save=async value=>{
           const receipt=await call('task-output',{sessionId,document:value},exec.signal);

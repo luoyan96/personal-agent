@@ -237,7 +237,9 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
         ...(body.sessionId==='acceptcat-job-pdf-fixture'?{stagedWord:true,content:'Synthetic scoped guidance'}:{}),
         ...(body.sessionId==='acceptcat-job-fixture'?{content:'{"learnedGuidance":[{"title":"Synthetic writing conventions"}]}'}:{}) }
       : url.endsWith('task-sources') ? {files:[],learnedGuidance:body.sessionId==='acceptcat-job-pdf-fixture'
-        ? [{title:'Synthetic template',sourceRole:'template',guidelines:['将“Summary”和“Evidence”分别列为两个独立部分。', '用准确单位。']}]
+        ? [{title:'Synthetic template',sourceRole:'template',guidelines:['将“Summary”和“Evidence”分别列为两个独立部分。', '用准确单位。'],
+          references:[{summary:'「Summary → Measurement → Evidence → Sign-off。」',
+            sources:[{sourceRole:'template',excerpt:'# Summary\n# Evidence\n## Measurement'}]}]}]
         : [{title:'Synthetic writing conventions'}]} : url.endsWith('task-review')
         ? reviewOverride ? reviewOverride(body) : ++reviewCalls===1
           ? {status:'revise',issues:[{part:3,area:'quantitative',anchor:'7 ms',evidence:'70 ms',correction:'Use the source value.'}]}
@@ -325,6 +327,7 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     const advancePdf = () => events.get('agent/pre-step')({ agent: pdf }, async () => {});
     await advancePdf();
     assert.match(taskContext.text({ scope: pdf }), /完整 outline/);
+    assert.match(taskContext.text({ scope: pdf }), /候选标题（按原顺序）：\["Summary","Evidence","Sign-off"\]/);
     await assert.rejects(writePdfWord({ title: 'Synthetic', body: 'One-shot PDF output' }), /先用 wordDraft start/);
     const title = 'Synthetic structured report';
     const outline = [
@@ -339,6 +342,7 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     await assert.rejects(writePdfWord({ wordDraft: { action: 'review' } }), /每步只执行一次/);
     await advancePdf();
     assert.match(taskContext.text({ scope: pdf }), /核对完整目录.*Summary.*Evidence.*Flow.*Missing evidence/);
+    assert.match(taskContext.text({ scope: pdf }), /尚未列为一级 section 的标题：\["Sign-off"\]/);
     assert.match(taskContext.text({ scope: pdf }), /Flow（图示 2 张）/);
     assert.doesNotMatch(taskContext.text({ scope: pdf }), /2\.2 Measurement（图示/);
     assert.doesNotMatch(taskContext.text({ scope: pdf }), /用准确单位/);
@@ -400,7 +404,10 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     const {sectionIndex,start,end,figures}=reviewDraft.parts[2];
     assert.equal(reviewDraft.document.sections[sectionIndex-1].body.slice(start,end),'The measured duration was 7 ms on page 3.');
     assert.deepEqual(figures,[]);
+    await assert.rejects(writePdfWord({wordDraft:{action:'start'}}),/不能重新 start.*本步只修第 3 段.*"action":"revise","changes":\[\{"part":3/);
     await advancePdf();
+    await assert.rejects(writePdfWord({wordDraft:{action:'start',title,outline:[{section:'Other',goal:'Replace the draft.'}]}}),
+      /不能重新 start.*本步只修第 3 段/);
     await assert.rejects(finalize(),/独立全文审稿要求返工/);
     await assert.rejects(writePdfWord({wordDraft:{action:'revise',changes:[{part:4,body:'Out of scope'}]}}),/本步只修第 3 段/);
     await writePdfWord({wordDraft:{action:'revise',changes:[{part:3,body:'The measured duration was 70 ms on page 3.'}]}});
