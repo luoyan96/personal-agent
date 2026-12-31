@@ -9,7 +9,7 @@ import { isMessageRetracted } from './chat-message-actions.js'
 import { assistantChatOriginal, assistantEditChatUploads, assistantEditNamesFile, isRecentAssistantChatMessage, readAssistantChatOriginal } from './assistant-chat-originals.js'
 import { assistantDeliveredOriginal, assistantWorkspaceResultNotice, assistantWorkspaceTextCurrent, precedingOwnerMessage, reviewedChatUpload, type AssistantWorkspaceSetup } from './assistant-workspace-setup.js'
 import { assistantHtmlEditCancelled, assistantHtmlEditSelection, assistantWorkspaceNamesLibraryOriginal, assistantWorkspaceOriginalName,
-  delegationFormatName, delegationOutputFilename, personalFileDelegationRequest, workbenchRequestedMaterials } from './assistant-workbench-intent.js'
+  delegationFormatName, delegationOutputFilename, delegationPdfPages, personalFileDelegationRequest, workbenchRequestedMaterials } from './assistant-workbench-intent.js'
 import { pageNumbersFromQuestion } from './agent-files.js'
 import { planningModelRuntime } from './planning-model.js'
 import { ResearchLibraryService } from './research-library.js'
@@ -89,6 +89,21 @@ function latestDelivery(s: ChatService, message: ChatMessage, agentId: string, n
 
 function allowableInputFormat(filename: string) {
   return delegationFormatName(filename.split('.').at(-1) ?? '')
+}
+
+function fileTaskTitle(instruction: string, format: WorkbenchJob['format'], output?: string, original?: string) {
+  if (output) return output.slice(0, 72)
+  const clauses = instruction.split(/[，,。！!？?；;\n]/u).map(clause =>
+    clause.replace(/^(?:(?:请|麻烦(?:你)?|帮我|替我|给我|能不能|可以)\s*)+/u, '').trim())
+  for (const clause of clauses) {
+    const request = clause.match(/^(?:(?:根据|参考|依据|基于)[^\n]{1,36}?)?(撰写|起草|编写|改写(?:成)?|写(?:成)?)\s*(?:一份|一篇|一个|一封)?\s*(.+)$/u)
+    if (!request || /^(?:[“「《".]|好后?|完后?|后|Word\b|(?:文件|文档)$)/iu.test(request[2]!)) continue
+    const subject = request[2]!.split(/(?:并|然后|之后|写好后|完成后)(?=.{0,25}(?:交回|发给我|发回|导出|保存|交付|Word|PPT|Excel|PDF|TeX))/iu, 1)[0]!.trim()
+    if (subject) return `${request[1] === '写' || request[1] === '写成' ? '撰写' : request[1]}${subject}`.slice(0, 72)
+  }
+  const summary = clauses.find(clause => clause && clause !== original &&
+    !/^(?:根据|依据|参考|基于|写好|写完|完成后|不要|不得|勿|仅限)/u.test(clause))
+  return summary?.slice(0, 72) || `制作 ${format === 'docx' ? 'Word' : format.toUpperCase()} 文件`
 }
 
 export function assistantFileDelegationChat(s: ChatService, message: ChatMessage, agentId: string,
@@ -217,8 +232,10 @@ export function assistantFileDelegationChat(s: ChatService, message: ChatMessage
   if (!format) return ask('你想收到 Word、PPT、Excel、PDF 还是 TeX 文件？')
   const outputFilename = delegationOutputFilename(choice && pending?.awaitingFilename && fileAnswer ? `文件名用“${fileAnswer}”` : originalText, format)
   if (outputFilename === null) return ask(`请给我一个不带路径、以 .${format} 结尾的文件名。`, true)
-  const chatPageNumbers = input.selectedPages ?? pageNumbersFromQuestion(originalText)
-  if (sourceFormat === 'docx' && chatPageNumbers.length) return say('我能读取这份 Word 的正文，但无法按排版页码定位。请告诉我要改的段落标题或开头。')
+  const chatPageNumbers = sourceFormat === 'pdf' ? delegationPdfPages(originalText, input.selectedPages) : undefined
+  if (sourceFormat === 'docx' && (input.selectedPages ?? pageNumbersFromQuestion(originalText)).length)
+    return say('我能读取这份 Word 的正文，但无法按排版页码定位。请告诉我要改的段落标题或开头。')
+  if (chatPageNumbers === null) return say('请把要读取的 PDF 页码写清楚，例如第 2 至 4 页。请连同这次任务要求一起发来。')
   const originalSize = chatOriginal?.byteLength ?? selectedPrior?.byteLength ?? libraryOriginal?.byteLength ?? 0
   if (format === 'html' && originalSize > workbenchHtmlEditMaxBytes)
     return ask('这份网页超过了自动修改的大小限制。请发较小的 HTML 文件，或先把要修改的部分单独保存。')
@@ -241,15 +258,14 @@ export function assistantFileDelegationChat(s: ChatService, message: ChatMessage
   const context = reusableText ? `\n\n仅供参照的原对话内容：\n${textContext.text}` : ''
   const goal = `${criteria}${context}`
   if (goal.length > 8000) return ask('这次要求和引用内容合在一起超过了可处理长度。请发来一份较短的材料，或明确要用的范围。')
-  const title = (outputFilename ?? (filename ? `处理 ${filename}` : originalText.split(/[。！!？?；;\n]/u, 1)[0]!
-    .replace(/^(?:(?:请|麻烦(?:你)?|帮我|替我|给我|能不能|可以)\s*)+/u, ''))).trim().slice(0, 72) || `${format.toUpperCase()} 文件`
+  const title = fileTaskTitle(originalText, format, outputFilename, filename)
   const setup: AssistantWorkspaceSetup = {
     kind: 'document', requestId: randomUUID(),
     ...(chatOriginal ? { chatOriginal: { messageId: chatOriginal.messageId, sha256: chatOriginal.sha256, ...(sourceFormat === 'html' ? { html: true } : {}) } } : {}),
     ...(selectedPrior ? { original: selectedPrior } : libraryGrant ? { original: { ...libraryGrant, messageId: requestMessage.id } } : {}),
     automaticEdit: { authorityMessageIds: authority, delegation: { format,
       ...(outputFilename ? { outputFilename } : {}), ...(reusableText ? { contextMessageIds: [textContext.id] } : {}),
-      ...(chatPageNumbers.length ? { chatPageNumbers } : {}) } },
+      ...(chatPageNumbers ? { chatPageNumbers } : {}) } },
   }
   const intake = begin()
   const task = createActiveAssistantWork(s, { title, goal, contactIds: [agentId], agentContactId: agentId },

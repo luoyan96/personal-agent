@@ -31,8 +31,24 @@ function DelegateCard({ receipt }: { receipt: Extract<PersonalAssistantReceipt, 
 
 export function WorkTaskReceipt({ taskId, poll = true }: { taskId: string; poll?: boolean }) {
   const navigate = useNavigate();
+  const { scope } = usePersonalOperation(true, `work-receipt:${taskId}`);
   const read = useResearchRead(() => researchApi("personalWorkTask", { params: { id: taskId } }), `work-receipt:${taskId}`, true, { poll: poll ? undefined : false });
-  const task = read.data?.data;
+  const task = read.data?.data.id === taskId ? read.data.data : undefined;
+  const job = task?.workbenchJob;
+  const requestId = job?.requestId, jobStatus = job?.status;
+  const authorizationRequired = job?.authorizationRequired, failure = job?.failure;
+  const [claimed, setClaimed] = useState<{ scope: string; requestId: string }>();
+  const sameClaim = claimed?.scope === scope && claimed.requestId === requestId;
+  useLayoutEffect(() => {
+    setClaimed(previous => {
+      if (authorizationRequired || failure || (jobStatus && jobStatus !== "running" && jobStatus !== "pending_device")) return undefined;
+      const same = previous?.scope === scope && (requestId === undefined || previous.requestId === requestId);
+      if (requestId && jobStatus === "running") return same ? previous : { scope, requestId };
+      return same ? previous : undefined;
+    });
+  }, [scope, requestId, jobStatus, authorizationRequired, failure]);
+  const jobLabel = job && (sameClaim && jobStatus === "pending_device" && !authorizationRequired && !failure
+    ? "等待工作台回传进度或文件" : workbenchJobLabel(job));
   const awaitingMember = task?.participants.some(person => person.status === "invited");
   const hasHumanCollaborator = task?.participants.some(person =>
     person.kind === "human" && person.contactId !== task.owner.contactId,
@@ -40,7 +56,7 @@ export function WorkTaskReceipt({ taskId, poll = true }: { taskId: string; poll?
   const status = task && ({ proposed: "待你确认安排", ready: awaitingMember ? "等待成员参与" : task.personalTodo ? "待完成" : "准备开始", running: "正在处理", blocked: "需要处理的问题", awaiting_review: "结果已准备，待你确认", completed: task.personalTodo ? "已完成" : "已验收完成", cancelled: "已取消" }[task.status]);
   return <div className="space-y-2 rounded-md border border-gray-200 bg-gray-50 p-3 text-sm">
     <strong>{task?.title || "协作任务安排"}</strong>
-    <p className="text-xs text-gray-500">{read.error || (task?.workbenchJob ? workbenchJobLabel(task.workbenchJob) : status) || "正在读取任务安排…"}</p>
+    <p className="text-xs text-gray-500">{read.error || jobLabel || status || "正在读取任务安排…"}</p>
     {task?.status === "proposed" && hasHumanCollaborator && <p className="text-xs text-gray-500">查看目标和成员，确认后建立协作群。受邀成员自行决定是否参与。</p>}
     <Button size="small" onClick={() => navigate(workbenchTaskPath(taskId))}>查看任务安排</Button>
     {task && !task.summaryOnly && !task.personalTodo && <NativeWorkbenchTaskButton target={{ taskId, kind: "personal" }} />}

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { constants, promises as fs, type Stats } from "node:fs";
 import path from "node:path";
-import { excludedLocalName, localFolderLimits } from "./localFolder";
+import { excludedLocalName, learningPdfByteLimit, localFolderLimits } from "./localFolder";
 import { insideRoot, resolveInRoot } from "./localLibrary";
 import type { IsolatedDocumentKind, IsolatedDocumentResult } from "./localFolderParser";
 
@@ -23,6 +23,7 @@ const legacyExtensions = new Set([".xls", ".ppt", ".rtf"]);
 type LearningFileKind = "text" | "image" | "legacy" | IsolatedDocumentKind;
 
 const idFor = (value: string) => createHash("sha256").update(value).digest("hex");
+export const learningExtractionVersion = 6;
 const rootStamp = (info: Stats) => `${info.dev}:${info.ino}:${info.birthtimeMs}`;
 const fileStamp = (info: Stats) =>
   `${rootStamp(info)}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`;
@@ -174,10 +175,17 @@ export async function extractLearningFile(
   ocr: Ocr,
   signal: AbortSignal,
 ): Promise<LearningExcerpt> {
+  const bytes = await readLearningBytes(folder, file, signal);
+  return extractLearningBytes(folder, file, bytes, parse, ocr, signal);
+}
+
+async function readLearningBytes(folder: LearningFolder, file: LearningFile, signal: AbortSignal) {
   if (file.kind === "legacy") throw new Error("请将这份旧式 Office 资料另存为 DOCX、PPTX 或 XLSX。");
   if (!file.size) throw new Error("文件为空。");
-  if (file.size > (file.kind === "text" ? localFolderLimits.textBytes : localFolderLimits.pdfBytes))
-    throw new Error("文件超过本机提取大小上限。");
+  const byteLimit = file.kind === "learning-pdf" ? learningPdfByteLimit
+    : file.kind === "text" ? localFolderLimits.textBytes : localFolderLimits.pdfBytes;
+  if (file.size > byteLimit)
+    throw new Error(`文件超过本机提取大小上限（${byteLimit / 1024 / 1024} MiB）。`);
   const absolute = resolveInRoot(folder.root, file.relativePath);
   const verify = (info: Stats) => verifyFileStamp(info, file);
   verify(await verifiedPath(folder, absolute));
@@ -200,6 +208,13 @@ export async function extractLearningFile(
   }
   verify(await verifiedPath(folder, absolute));
   signal.throwIfAborted();
+  return bytes;
+}
+
+async function extractLearningBytes(
+  folder: LearningFolder, file: LearningFile, bytes: Buffer, parse: Parse, ocr: Ocr, signal: AbortSignal,
+): Promise<LearningExcerpt> {
+  if (file.kind === "legacy") throw new Error("请将这份旧式 Office 资料另存为 DOCX、PPTX 或 XLSX。");
   let extracted;
   if (file.kind === "text") {
     try {
@@ -214,14 +229,16 @@ export async function extractLearningFile(
     extracted = await parse(bytes, file.kind, signal);
     if (extracted.ocrPages?.length) {
       const scanned = await ocr(bytes, "pdf", signal, extracted.ocrPages);
+      const pages = extracted.pages && scanned.pages
+        ? [...extracted.pages, ...scanned.pages].sort((a, b) => a.page - b.page)
+        : undefined;
       extracted = {
-        text: [scanned.text, extracted.text].filter(Boolean).join("\n\n"),
+        text: (pages?.map(page => page.text) ?? [scanned.text, extracted.text]).filter(Boolean).join("\n\n"),
         truncated: extracted.truncated || scanned.truncated || !scanned.text.trim(),
       };
     }
   }
-  verify(await verifiedPath(folder, absolute));
-  signal.throwIfAborted();
+  await verifyLearningFiles(folder, [file], signal);
   const text = extracted.text.replace(/\r\n?/g, "\n")
     .replace(/[\x00-\x08\x0b\x0e-\x1f]/g, "")
     .split(folder.root).join("[本地资料目录]")
@@ -231,7 +248,36 @@ export async function extractLearningFile(
   const truncated = extracted.truncated || text.length > learningFolderLimits.textChars;
   const excerpt = text.slice(0, learningFolderLimits.textChars).replace(/[\ud800-\udbff]$/, "");
   return {
-    id: file.id, relativePath: file.relativePath, revision: idFor(JSON.stringify([excerpt, Boolean(truncated)])),
+    id: file.id, relativePath: file.relativePath,
+    revision: idFor(JSON.stringify([learningExtractionVersion, excerpt, Boolean(truncated)])),
     text: excerpt, ...(truncated ? { truncated } : {}),
   };
+}
+
+/** A learning revision identifies extracted text. The enrolled file stamp also
+ * binds the original package, including layout and images outside that text. */
+export async function readLearningOriginal(
+  folder: LearningFolder,
+  checkpoint: { relativePath: string; revision: string; stamp: string },
+  parse: Parse,
+  ocr: Ocr,
+  signal: AbortSignal,
+  validatedExtracts?: Map<string, LearningExcerpt>,
+) {
+  const { relativePath, revision, stamp } = checkpoint;
+  const kind = fileKind(relativePath);
+  if (!kind) throw new Error("学习资料格式不可用。");
+  const info = await verifiedPath(folder, resolveInRoot(folder.root, relativePath));
+  const file = { id: idFor(relativePath), relativePath, kind, stamp, size: info.size };
+  verifyFileStamp(info, file);
+  const bytes = await readLearningBytes(folder, file, signal);
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  const key = JSON.stringify([folder.root, relativePath, revision, sha256]);
+  const extracted = validatedExtracts?.get(key) ?? await extractLearningBytes(folder, file, bytes, parse, ocr, signal);
+  if (extracted.revision !== revision) throw new Error("学习资料的提取修订已变化。");
+  if (validatedExtracts && !validatedExtracts.has(key)) {
+    if (validatedExtracts.size >= 24) validatedExtracts.delete(validatedExtracts.keys().next().value!);
+    validatedExtracts.set(key, extracted);
+  }
+  return { ...extracted, bytes, sha256 };
 }

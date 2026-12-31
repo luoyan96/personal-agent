@@ -98,7 +98,11 @@ async function fixture() {
     const selected = grant.value.data.source ?? grant.value.data.chatSource
     await ok('updateAssistantWorkbenchSetup', { action: 'ready', requestId, deviceId, claimToken: grant.value.data.claimToken,
       ...(selected ? { sourceSha256: selected.sha256 } : {}) }, { id }, 200, setupQuery)
+    const beforeClaim = Date.now()
     const execution = await ok('claimWorkExecution', { requestId, deviceId }, { kind: 'personal', id })
+    const issuedAt = Date.parse(execution.deadlineAt) - (work.workbenchJob.format === 'docx' ? 12 : 3) * 60_000
+    expect(issuedAt).toBeGreaterThanOrEqual(beforeClaim)
+    expect(issuedAt).toBeLessThanOrEqual(Date.now())
     return { deviceId, requestId, executionId: execution.id }
   }
   return { db, ok, call, own, oldReply, topic, chat, withdraw, delegate, task, jobs, claim, execute, prepareDelivery, submitFile }
@@ -139,6 +143,27 @@ it('stops pending device execution after the source of a selected reply is withd
   expect((await s.claim(id, requestId, deviceId)).status).toBe(403)
   expect((await s.call('claimWorkExecution', { requestId, deviceId }, { kind: 'personal', id })).status).toBe(403)
   expect(blocked.result).toBeNull()
+})
+
+it('gives an authorized Word delegation twelve minutes and keeps heartbeat, device and source checks', async () => {
+  const s = await fixture()
+  const sent = await s.chat('把上面的内容整理成一份 Word 文件发我。',s.oldReply.outputMessageId)
+  const id = sent.turn.assistantReceipt.taskId, work = await s.task(id), target = { kind: 'personal', id }
+  expect(work.workbenchJob.format).toBe('docx')
+  const receipt = await s.execute(id,work)
+  const claim = {deviceId:receipt.deviceId,requestId:receipt.requestId}
+  const original = await s.ok('claimWorkExecution',claim,target)
+  expect(original.id).toBe(receipt.executionId)
+  expect((await s.call('claimWorkExecution',{...claim,deviceId:randomUUID()},target)).status).toBe(403)
+  const running = {...receipt,phase:'running'}
+  expect((await s.ok('reportWorkExecution',running,target)).deadlineAt).toBe(original.deadlineAt)
+  s.db.prepare("UPDATE work_executions SET document=json_set(document,'$.heartbeatAt',?) WHERE id=?")
+    .run(new Date(Date.now()-31_000).toISOString(),receipt.executionId)
+  expect((await s.ok('workExecution',null,target)).execution).toMatchObject({phase:'uncertain',deadlineAt:original.deadlineAt})
+  expect((await s.ok('reportWorkExecution',running,target)).deadlineAt).toBe(original.deadlineAt)
+  await s.withdraw()
+  expect((await s.call('reportWorkExecution',running,target)).status).toBe(403)
+  expect((await s.ok('reportWorkExecution',{...receipt,phase:'stopped'},target)).phase).toBe('stopped')
 })
 
 it.each(['running', 'finished'] as const)('rejects a late delivery after withdrawal of the selected reply source (previous phase=%s)', async phase => {

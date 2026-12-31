@@ -1,23 +1,31 @@
-import { createHmac } from 'node:crypto'
+import { createHmac, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import {
   LearnedSkill, LearnedSkillSummary, LearningSource, learningListLimit, type LearningSourceSync, type RequestFor,
 } from '@research-agent-platform/contracts'
 import { signingKey } from './auth.js'
 import { fail } from './errors.js'
+import { extractedFileEvidence } from './library-learning-evidence.js'
 
 export type LibraryLearningCommand = keyof typeof import('@research-agent-platform/contracts').libraryLearningRoutes
 type Row = Record<string, unknown>
 type Page = { after?: string; limit?: number }
+export const learnedSourceRoles = ['template','instructions','checklist','worked_example'] as const
+export type LearnedSourceRole = typeof learnedSourceRoles[number]
+export const learningMethodVersion = 4
 type Fragment = Pick<LearnedSkill, 'title' | 'description' | 'appliesWhen' | 'guidelines' | 'examples'> & {
   references: Omit<LearnedSkill['references'][number], 'sourceIndexes'>[]
   evidence: string
+  sourceRole?: LearnedSourceRole
+  writingSystem?: string
+  observed?: ReturnType<typeof extractedFileEvidence>['evidence'][number]
 }
 
 export type LearnedSkillContribution = Fragment & { start: number; end: number }
 
 const chunkSize = 4_000
 const candidateLimit = 12
+export const workbenchLearnedCandidateLimit = 24
 const evidenceLimit = 8
 const termsLimit = 14
 const segmenter = new Intl.Segmenter(undefined, { granularity: 'word' })
@@ -33,12 +41,12 @@ function readSource(db: DatabaseSync, ownerId: string, id: string) {
   if (!row) fail('NOT_FOUND')
   const counts = db.prepare(`WITH files AS (
     SELECT file_id, max(status IN ('pending','learning','blocked')) pending,
-      max(status='learning') learning, max(status='blocked') blocked, max(status='failed') failed
+      max(status='learning' AND available_at>?) learning, max(status='blocked') blocked, max(status='failed') failed
     FROM library_learning_chunks WHERE owner_id=? AND source_id=? GROUP BY file_id
   )
   SELECT count(*) files, coalesce(sum(pending),0) pending, coalesce(sum(learning),0) learning,
     coalesce(sum(blocked),0) blocked, coalesce(sum(failed AND NOT pending),0) failed,
-    coalesce(sum(NOT (pending OR failed)),0) completed FROM files`).get(ownerId,id)!
+    coalesce(sum(NOT (pending OR failed)),0) completed FROM files`).get(Date.now(),ownerId,id)!
   const skills = db.prepare(`SELECT count(DISTINCT skill_id) n FROM learned_skill_contributions
     WHERE owner_id=? AND source_id=?`).get(ownerId,id)!
   const learningStatus = row.revoked_at ? 'revoked' : counts.learning ? 'learning' : counts.blocked ? 'blocked'
@@ -74,18 +82,43 @@ function storeFile(db: DatabaseSync, ownerId: string, sourceId: string, file: Le
   if (old) removeFile(db,ownerId,sourceId,file.id,at)
   db.prepare('INSERT INTO library_learning_files VALUES (?,?,?,?,?,?,?)')
     .run(ownerId,sourceId,file.id,file.revision,file.relativePath,textDigest,truncated)
+  const {queueText,evidence} = extractedFileEvidence(file.relativePath,file.text)
   const save = db.prepare("INSERT INTO library_learning_chunks VALUES (?,?,?,?,?,'pending',0,0,NULL,?)")
-  for (let start = 0; start < file.text.length;) {
-    let end = Math.min(start + chunkSize,file.text.length)
-    if (end < file.text.length) {
+  const chunks: { start:number; end:number }[] = []
+  for (let start = 0; start < queueText.length;) {
+    let end = Math.min(start + chunkSize,queueText.length)
+    if (end < queueText.length) {
       // Prefer a paragraph or line boundary without silently skipping text.
-      const paragraph = file.text.lastIndexOf('\n',end-1)
+      const paragraph = queueText.lastIndexOf('\n',end-1)
       if (paragraph >= start+chunkSize/2) end = paragraph + 1
-      else if (/[\uD800-\uDBFF]/.test(file.text[end-1]!)) end--
+      else if (/[\uD800-\uDBFF]/.test(queueText[end-1]!)) end--
     }
-    const piece = file.text.slice(start,end)
-    if (piece.trim()) save.run(ownerId,sourceId,file.id,start,piece,at)
+    const piece = queueText.slice(start,end)
+    if (piece.trim()) {
+      save.run(ownerId,sourceId,file.id,start,piece,at)
+      chunks.push({start,end})
+    }
     start = end
+  }
+  for (const observed of evidence) {
+    const anchor = observed.quotes[0]!
+    const chunk = chunks.find(item=>anchor.start>=item.start && anchor.start<item.end)
+    if (!chunk) continue
+    const category = digest(db,JSON.stringify(['observed-file-evidence-v1',file.id,observed.role]))
+    const existing = db.prepare('SELECT skill_id FROM learned_skill_categories WHERE owner_id=? AND source_id=? AND category_key=?')
+      .get(ownerId,sourceId,category)
+    const id = existing ? String(existing.skill_id) : randomUUID()
+    if (!existing) {
+      db.prepare('INSERT INTO learned_skills VALUES (?,?,?,1,1,?)').run(ownerId,id,sourceId,at)
+      db.prepare('INSERT INTO learned_skill_categories VALUES (?,?,?,?)').run(ownerId,sourceId,category,id)
+    }
+    const document: Fragment = {
+      title:observed.title,description:observed.selectionDescription,
+      appliesWhen:observed.selectionDescription,guidelines:observed.wordSectionHeaders ?? [observed.summary],examples:[],
+      references:[{title:observed.title,text:observed.summary}],evidence:anchor.excerpt,sourceRole:observed.role,observed,
+    }
+    db.prepare('INSERT INTO learned_skill_contributions VALUES (?,?,?,?,?,?,?,?)')
+      .run(ownerId,sourceId,file.id,chunk.start,id,anchor.start,anchor.end,JSON.stringify(document))
   }
   return true
 }
@@ -127,18 +160,20 @@ function retrySource(db: DatabaseSync, ownerId: string, id: string, expectedVers
   if (old.version !== expectedVersion) fail('VERSION_CONFLICT')
   const at = now()
   const result = db.prepare(`UPDATE library_learning_chunks SET status='pending',attempts=0,available_at=0,claim_id=NULL,updated_at=?
-    WHERE owner_id=? AND source_id=? AND status IN ('pending','blocked','failed')`).run(at,ownerId,id)
+    WHERE owner_id=? AND source_id=? AND (status IN ('pending','blocked','failed') OR (status='learning' AND available_at<=?))`)
+    .run(at,ownerId,id,Date.now())
   if (result.changes) db.prepare('UPDATE library_learning_sources SET updated_at=? WHERE owner_id=? AND id=?').run(at,ownerId,id)
 }
 
-const catalog = `SELECT s.id,s.source_id,s.version,s.enabled,s.updated_at,c.document
+const catalog = `SELECT s.id,s.source_id,s.version,s.enabled,s.updated_at,c.document,c.file_id,c.rowid primary_record
   FROM learned_skills s
   JOIN library_learning_sources o ON o.owner_id=s.owner_id AND o.id=s.source_id AND o.revoked_at IS NULL
   JOIN auth_accounts a ON a.member_id=s.owner_id AND a.disabled=0
   JOIN learned_skill_contributions c ON c.rowid=(
     SELECT fragment.rowid FROM learned_skill_contributions fragment
     WHERE fragment.owner_id=s.owner_id AND fragment.source_id=s.source_id AND fragment.skill_id=s.id
-    ORDER BY fragment.rowid DESC LIMIT 1
+    ORDER BY CASE json_extract(fragment.document,'$.sourceRole') WHEN 'template' THEN 0 WHEN 'worked_example' THEN 2 ELSE 1 END,
+      CASE WHEN json_extract(fragment.document,'$.sourceRole')='template' THEN fragment.rowid ELSE -fragment.rowid END LIMIT 1
   )
   WHERE s.owner_id=?`
 
@@ -163,21 +198,56 @@ function queryTerms(query: string) {
 function candidateSkills(db: DatabaseSync, ownerId: string, query = '', sourceId: string | null = null) {
   const terms = queryTerms(query)
   const score = ['0',...terms.map(() => 'min(instr(lower(document),?),1)')].join('+')
-  return db.prepare(`WITH candidate AS (${catalog} AND (? IS NULL OR s.source_id=?) AND (? IS NOT NULL OR s.enabled=1))
+  return db.prepare(`WITH candidate AS (${catalog} AND ((? IS NULL AND s.enabled=1) OR
+      (s.source_id=? AND json_extract(c.document,'$.methodVersion')=?)))
     SELECT *, ${score} score FROM candidate ORDER BY score DESC,updated_at DESC,id LIMIT ?`)
-    .all(ownerId,sourceId,sourceId,sourceId,...terms,candidateLimit).map(summary)
+    .all(ownerId,sourceId,sourceId,learningMethodVersion,...terms,candidateLimit).map(summary)
 }
 
 export function listActiveLearnedSkills(db: DatabaseSync, ownerId: string, query?: string) {
   return candidateSkills(db,ownerId,query)
 }
 
+export function workbenchLearnedSkillCandidates(db: DatabaseSync, ownerId: string, query: string, observedSources?: string[]) {
+  const terms = queryTerms(query)
+  const searchable = "lower(json_extract(document,'$.title') || ' ' || json_extract(document,'$.description') || ' ' || json_extract(document,'$.appliesWhen'))"
+  const score = ['0',...terms.map(() => `min(instr(${searchable},?),1)`)].join('+')
+  const observedOnly = observedSources ? ` AND s.source_id IN (SELECT value FROM json_each(?))
+    AND json_type(c.document,'$.observed') IS NOT NULL
+    AND json_extract(c.document,'$.sourceRole') IN ('checklist','worked_example')` : ''
+  return db.prepare(`WITH candidates AS (${catalog} AND s.enabled=1${observedOnly}), scored AS (
+    SELECT *, ${score} score, json_extract(document,'$.sourceRole') source_role,
+      json_type(document,'$.observed') IS NOT NULL observed FROM candidates
+  ), files AS (
+    SELECT *, row_number() OVER (PARTITION BY source_role,source_id,file_id ORDER BY observed DESC,score DESC,updated_at DESC,id) file_position
+    FROM scored
+  ), roles AS (
+    SELECT *, row_number() OVER (PARTITION BY source_role ORDER BY file_position,observed DESC,score DESC,updated_at DESC,id) role_position
+    FROM files
+  ) SELECT roles.*, f.revision, (SELECT group_concat(DISTINCT json_extract(c.document,'$.sourceRole'))
+    FROM learned_skill_contributions c WHERE c.owner_id=f.owner_id AND c.source_id=roles.source_id AND c.skill_id=roles.id) source_roles,
+    NOT EXISTS (SELECT 1 FROM learned_skill_contributions c WHERE c.owner_id=f.owner_id AND c.source_id=roles.source_id
+      AND c.skill_id=roles.id AND c.file_id<>roles.file_id) single_file
+    FROM roles JOIN library_learning_files f ON f.owner_id=? AND f.source_id=roles.source_id AND f.id=roles.file_id
+    ORDER BY role_position,score DESC,roles.updated_at DESC,roles.id LIMIT ?`)
+    .all(ownerId,...(observedSources ? [JSON.stringify(observedSources)] : []),...terms,ownerId,workbenchLearnedCandidateLimit)
+    .map(row=>{
+      const {sourceRole,guidelines,observed} = JSON.parse(String(row.document)) as Fragment
+      return { ...summary(row),sourceRole,sourceRoles:learnedSourceRoles.filter(role => String(row.source_roles??'').split(',').includes(role)),
+        observed:!!observed,wordStructure:!!observed?.wordSectionHeaders, fileOrigin:JSON.stringify([row.source_id,row.file_id,row.revision]),
+        observedPreview:observed && !observed.wordSectionHeaders ? observed.quotes.slice(0,2).map(quote=>quote.excerpt) : undefined,
+        templateOrigin:sourceRole==='template' ? JSON.stringify([row.source_id,row.file_id,row.revision]) : undefined,
+        templateGuidelines:sourceRole==='template' ? guidelines.slice(0,4) : undefined, singleFile:row.single_file===1 }
+    })
+}
+
 export function learningSkillCandidates(db: DatabaseSync, ownerId: string, sourceId: string, query: string) {
   return candidateSkills(db,ownerId,query,sourceId)
 }
 
-export function learnedSkillCategoryKey(db: DatabaseSync, title: string) {
-  return digest(db,title.normalize('NFKC').toLowerCase().replace(/\s+/gu,' ').trim())
+export function learnedSkillCategoryKey(db: DatabaseSync, title: string, methodVersion?: number) {
+  const normalized = title.normalize('NFKC').toLowerCase().replace(/\s+/gu,' ').trim()
+  return digest(db,methodVersion ? `${methodVersion}\n${normalized}` : normalized)
 }
 
 function unique<T>(items: T[], max: number) {
@@ -185,29 +255,41 @@ function unique<T>(items: T[], max: number) {
   return [...values.values()].slice(0,max)
 }
 
-function detail(db: DatabaseSync, ownerId: string, skill: LearnedSkillSummary) {
+function detail(db: DatabaseSync, ownerId: string, skill: LearnedSkillSummary, primaryRecord: number) {
   const records = db.prepare(`WITH contributors AS (
-    SELECT c.*, f.revision, f.relative_path, c.rowid recent,
+    SELECT c.*, f.revision, f.relative_path, c.rowid recent, json_extract(c.document,'$.sourceRole') role,
       row_number() OVER (PARTITION BY c.file_id ORDER BY c.rowid DESC) file_position
     FROM learned_skill_contributions c
     JOIN library_learning_files f ON f.owner_id=c.owner_id AND f.source_id=c.source_id AND f.id=c.file_id
     WHERE c.owner_id=? AND c.source_id=? AND c.skill_id=?
-  ) SELECT * FROM contributors ORDER BY file_position,recent DESC LIMIT ?`).all(ownerId,skill.sourceId,skill.id,evidenceLimit)
+  ), coverage AS (
+    SELECT *, row_number() OVER (PARTITION BY role ORDER BY file_position,recent DESC) role_position FROM contributors
+  ) SELECT * FROM coverage ORDER BY recent<>?,role_position>1,
+    CASE role WHEN 'template' THEN 0 WHEN 'worked_example' THEN 2 ELSE 1 END,file_position,recent DESC LIMIT ?`)
+    .all(ownerId,skill.sourceId,skill.id,primaryRecord,evidenceLimit)
   if (!records.length) return undefined
   const fragments = records.map(record => JSON.parse(String(record.document)) as Fragment)
+  const primary = fragments[0]!
+  const sharesWritingSystem = (fragment: Fragment) => !primary.writingSystem || fragment.writingSystem === primary.writingSystem
+  const compatible = fragments.filter(sharesWritingSystem)
+  const methods = compatible.filter(fragment => fragment.sourceRole !== 'worked_example')
+  const anchored = records.flatMap((record,index)=>{
+    const fragment = fragments[index]!
+    const quotes = fragment.observed?.quotes ?? [{start:Number(record.evidence_start),end:Number(record.evidence_end),excerpt:fragment.evidence}]
+    return quotes.map(({start,end,excerpt})=>({index,source:{fileId:record.file_id,revision:record.revision,relativePath:record.relative_path,start,end},
+      excerpt,role:fragment.sourceRole}))
+  }).slice(0,evidenceLimit)
   const skillDetail = LearnedSkill.parse({
     ...skill,
-    guidelines: unique(fragments.flatMap(fragment => fragment.guidelines),16),
-    examples: unique(fragments.flatMap(fragment => fragment.examples),8),
-    references: fragments.flatMap((fragment,index) => fragment.references.map(reference => ({
-      ...reference, sourceIndexes:[index],
-    }))).slice(0,8),
-    sources: records.map(record => ({
-      fileId:record.file_id, revision:record.revision, relativePath:record.relative_path,
-      start:record.evidence_start, end:record.evidence_end,
-    })),
+    guidelines: unique((methods.length ? methods : compatible).flatMap(fragment => fragment.guidelines),16),
+    examples: unique(compatible.flatMap(fragment => fragment.examples),8),
+    references: fragments.flatMap((fragment,index) => !sharesWritingSystem(fragment) ? [] : fragment.references.map(reference => ({
+      ...reference, sourceIndexes:anchored.flatMap((item,anchor)=>item.index===index ? [anchor] : []),
+    })).filter(reference=>reference.sourceIndexes.length)).slice(0,8),
+    sources: anchored.map(item=>item.source),
   })
-  return { skillDetail, sourceExcerpts:fragments.map(fragment => fragment.evidence) }
+  return { skillDetail, sourceExcerpts:anchored.map(item=>item.excerpt), sourceRoles:anchored.map(item=>item.role),
+    observed:primary.observed }
 }
 
 export function getActiveLearnedSkill(db: DatabaseSync, ownerId: string, id: string, expectedVersion: number) {
@@ -215,9 +297,10 @@ export function getActiveLearnedSkill(db: DatabaseSync, ownerId: string, id: str
   // transaction to bind validation to dispatch or to a published artifact.
   const row = catalogRow(db,ownerId,id,expectedVersion,true)
   if (!row) return undefined
-  const skill = detail(db,ownerId,summary(row))
+  const skill = detail(db,ownerId,summary(row),Number(row.primary_record))
   return skill && catalogRow(db,ownerId,id,expectedVersion,true)
-    ? { ...skill.skillDetail, sourceExcerpts:skill.sourceExcerpts }
+    ? { ...skill.skillDetail, sourceExcerpts:skill.sourceExcerpts, sourceRoles:skill.sourceRoles,
+      sourceRole:(JSON.parse(String(row.document)) as Fragment).sourceRole, observed:skill.observed }
     : undefined
 }
 
@@ -225,7 +308,7 @@ function readSkill(db: DatabaseSync, ownerId: string, id: string, full: boolean)
   const row = catalogRow(db,ownerId,id)
   if (!row) fail('NOT_FOUND')
   const skill = summary(row)
-  return full ? detail(db,ownerId,skill)?.skillDetail ?? fail('NOT_FOUND') : skill
+  return full ? detail(db,ownerId,skill,Number(row.primary_record))?.skillDetail ?? fail('NOT_FOUND') : skill
 }
 
 function setEnabled(db: DatabaseSync, ownerId: string, id: string, input: RequestFor<'setLearnedSkillEnabled'>['body']) {

@@ -1,17 +1,26 @@
 import { inflateRawSync } from "node:zlib";
 import { createRequire } from "node:module";
 import type { LocalFolderFileKind } from "../../src/types/localFolder";
-import { localFolderFail } from "./localFolder";
+import { learningPdfByteLimit, localFolderFail, localFolderLimits } from "./localFolder";
 
 export type IsolatedDocumentKind = LocalFolderFileKind | "pptx" | "xlsx" |
-  "learning-word" | "learning-pptx" | "learning-xlsx" | "learning-pdf";
+  "learning-word" | "learning-pptx" | "learning-xlsx" | "learning-pdf" | "workbench-pdf";
+export const workbenchPdfTextLimit = 48000;
 export type IsolatedDocumentResult = {
   text: string;
   pageCount?: number;
   truncated?: boolean;
   ocrPages?: number[];
+  pages?: { page: number; text: string }[];
 };
 const officeEntities = new Map([["amp", "&"], ["lt", "<"], ["gt", ">"], ["quot", '"'], ["apos", "'"]]);
+const wordSectionHeaderMarker = "@deepchat-word-section-headers-v1";
+
+function sanitizeWordLearningText(text: string) {
+  // This reserved prefix is added by the parser after reading the package.
+  return text.replace(/[\x00-\x08\x0b\x0e-\x1f]/gu, "")
+    .replace(/^([^\S\r\n]*)@deepchat-word-section-headers-v1(?=\s|$)/gmu, "$1＠deepchat-word-section-headers-v1");
+}
 
 function officeZip(bytes: Uint8Array) {
   const AdmZip = require("adm-zip");
@@ -104,8 +113,10 @@ function readWorkbenchOffice(bytes: Uint8Array, kind: "pptx" | "xlsx") {
 export async function parseLocalDocument(
   bytes: Uint8Array,
   kind: IsolatedDocumentKind,
+  pdfPages?: number[],
 ): Promise<IsolatedDocumentResult> {
-  if (bytes.byteLength > 10485760) localFolderFail("LOCAL_FOLDER_TOO_LARGE");
+  const limit = kind === "learning-pdf" ? learningPdfByteLimit : localFolderLimits.pdfBytes;
+  if (bytes.byteLength > limit) localFolderFail("LOCAL_FOLDER_TOO_LARGE");
   if (kind === "pptx" || kind === "xlsx") return readWorkbenchOffice(bytes, kind);
   if (kind === "learning-pptx" || kind === "learning-xlsx") return readLearningOffice(bytes, kind);
   if (kind === "learning-word") {
@@ -126,37 +137,27 @@ export async function parseLocalDocument(
       const reader = new BufferReader(buffer);
       await reader.open();
       const document = await extractor.extract(reader).finally(() => reader.close());
-      const text: string = document.getBody();
+      const options = { filterUnicode: false, includeFooters: false };
+      const header: string = document.getHeaders(options), body: string = document.getBody(options);
+      const text = [header, body].filter(value => value.trim()).join("\n\n");
       if (!text.trim()) localFolderFail("LOCAL_FOLDER_NO_TEXT");
-      return boundLearningText(text);
+      return boundLearningText(sanitizeWordLearningText(text));
     }
     if (buffer.subarray(0, 4).toString("hex") !== "504b0304")
       localFolderFail("LOCAL_FOLDER_PARSE_FAILED");
-    kind = "docx";
   }
-  if (kind === "docx") {
-    const xml = readOfficeXml(officeZip(bytes), "word/document.xml");
+  if (kind === "docx" || kind === "learning-word") {
+    const zip = officeZip(bytes);
+    const xml = readOfficeXml(zip, "word/document.xml");
     if (!/<w:document\b/.test(xml) || !/<\/w:document>/.test(xml))
       localFolderFail("LOCAL_FOLDER_PARSE_FAILED");
-    const body = xml.replace(/<w:(del|moveFrom|drawing|pict|object)(?:\s[^>]*?)?>[\s\S]*?<\/w:\1\s*>/g, "");
-    let text = "";
-    for (const match of body.matchAll(
-      /<w:t\b[^>]*>([\s\S]*?)<\/w:t>|<w:tab\b[^>]*\/>|<\/w:p>/g,
-    )) {
-      text +=
-        match[1] !== undefined
-          ? decodeOfficeText(match[1])
-          : match[0].startsWith("<w:tab")
-          ? "\t"
-          : "\n";
-      if (text.length > 200000 || Buffer.byteLength(JSON.stringify(text), "utf8") > 512000)
-        localFolderFail("LOCAL_FOLDER_TOO_LARGE");
-    }
+    const text = kind === "learning-word" ? readWordSections(zip, xml) : readWordText(xml);
     if (!text.trim()) localFolderFail("LOCAL_FOLDER_NO_TEXT");
-    return { text };
+    return kind === "learning-word" ? boundLearningText(text) : { text };
   }
   const learning = kind === "learning-pdf";
-  if (kind !== "pdf" && !learning) localFolderFail("LOCAL_FOLDER_PARSE_FAILED");
+  const workbench = kind === "workbench-pdf";
+  if (kind !== "pdf" && !learning && !workbench) localFolderFail("LOCAL_FOLDER_PARSE_FAILED");
   // Electron 22 utility processes run Node16 but PDF.js identifies them as a
   // browser without a DOM. Use its official legacy build and a preloaded local
   // worker handler, so neither a browser Worker nor a script URL is needed.
@@ -192,9 +193,16 @@ export async function parseLocalDocument(
     });
     document = await loading.promise;
     if (document.numPages > 200) localFolderFail("LOCAL_FOLDER_TOO_LARGE");
+    const requested = workbench && pdfPages?.length ? pdfPages : undefined;
+    if (requested && (requested.length > 200 || new Set(requested).size !== requested.length ||
+        requested.some(page => !Number.isInteger(page) || page < 1 || page > document.numPages)))
+      localFolderFail("LOCAL_FOLDER_PARSE_FAILED");
+    const pageNumbers = requested ?? Array.from({ length: document.numPages }, (_, index) => index + 1);
     let text = "";
+    let extractedLength = 0;
     const ocrPages: number[] = [];
-    for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber++) {
+    const pages: NonNullable<IsolatedDocumentResult["pages"]> = [];
+    for (const pageNumber of pageNumbers) {
       const page = await document.getPage(pageNumber),
         content = await page.getTextContent(),
         body = content.items
@@ -202,15 +210,31 @@ export async function parseLocalDocument(
             typeof item.str === "string" ? item.str + (item.hasEOL ? "\n" : " ") : "",
           )
           .join("");
-      if (body.trim()) text += `### 第${pageNumber}页提取文字\n\n${body}\n\n`;
+      if (workbench) {
+        await page.cleanup();
+        const extracted = body.trim();
+        extractedLength += extracted.length;
+        if (extractedLength > workbenchPdfTextLimit) localFolderFail("LOCAL_FOLDER_TOO_LARGE");
+        pages.push({ page: pageNumber, text: extracted });
+        continue;
+      }
+      if (body.trim()) {
+        const pageText = `### 第${pageNumber}页提取文字\n\n${learning ? body.trim() : body}`;
+        if (learning) pages.push({ page: pageNumber, text: pageText.slice(0, 24001) });
+        text += `${pageText}\n\n`;
+      }
       else if (learning) ocrPages.push(pageNumber);
-      if (learning && text.length > 24000) return { ...boundLearningText(text), pageCount: document.numPages, ocrPages };
+      await page.cleanup();
+      if (learning && text.length > 24000) return { ...boundLearningText(text), pageCount: document.numPages, ocrPages, pages };
       if (text.length > 200000 || Buffer.byteLength(JSON.stringify(text), "utf8") > 512000)
         localFolderFail("LOCAL_FOLDER_TOO_LARGE");
-      await page.cleanup();
+    }
+    if (workbench) {
+      if (!extractedLength) localFolderFail("LOCAL_FOLDER_NO_TEXT");
+      return { text: "", pages, pageCount: document.numPages };
     }
     if (!text.trim() && !learning) localFolderFail("LOCAL_FOLDER_NO_TEXT");
-    return { text, pageCount: document.numPages, ...(ocrPages.length ? { ocrPages } : {}) };
+    return { text, pageCount: document.numPages, ...(learning ? { ocrPages, pages } : {}) };
   } catch (error) {
     if (error instanceof Error && error.message.startsWith("LOCAL_FOLDER_"))
       throw error;
@@ -225,6 +249,70 @@ export async function parseLocalDocument(
       /* process is also bounded by its parent */
     }
   }
+}
+
+function readWordText(xml: string) {
+  const body = xml.replace(/<w:(del|moveFrom|drawing|pict|object)(?:\s[^>]*?)?>[\s\S]*?<\/w:\1\s*>/g, "");
+  let text = "";
+  for (const match of body.matchAll(/<w:t\b[^>]*>([\s\S]*?)<\/w:t>|<w:tab\b[^>]*\/>|<\/w:p>/g)) {
+    text += match[1] !== undefined ? decodeOfficeText(match[1]) : match[0].startsWith("<w:tab") ? "\t" : "\n";
+    if (text.length > 200000) localFolderFail("LOCAL_FOLDER_TOO_LARGE");
+  }
+  if (Buffer.byteLength(JSON.stringify(text), "utf8") > 512000) localFolderFail("LOCAL_FOLDER_TOO_LARGE");
+  return text;
+}
+
+function readWordSections(zip: ReturnType<typeof officeZip>, xml: string) {
+  const relsPath = "word/_rels/document.xml.rels";
+  const fallback = () => sanitizeWordLearningText(readWordText(xml));
+  if (!zip.getEntry(relsPath)) return fallback();
+  const attributes = (tag: string) => Object.fromEntries(Array.from(tag.matchAll(/\s([\w:]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g),
+    ([, name, doubleQuoted, singleQuoted]) => [name, doubleQuoted ?? singleQuoted]));
+  const headers = new Map<string, string>();
+  for (const [tag] of readOfficeXml(zip, relsPath).matchAll(/<Relationship\b[^>]*>/g)) {
+    const link = attributes(tag);
+    const filename = /^(?:\/word\/)?(header[\w.-]*\.xml)$/.exec(link.Target ?? "")?.[1];
+    if (link.Id && link.Type?.endsWith("/header") && (!link.TargetMode || link.TargetMode === "Internal") && filename)
+      headers.set(link.Id, `word/${filename}`);
+  }
+  if (!headers.size) return fallback();
+  const included = new Set<string>();
+  const sectionHeaders: string[] = [];
+  const sections = Array.from(xml.matchAll(/<w:sectPr\b[^>]*>[\s\S]*?<\/w:sectPr>/g));
+  const bodyStart = xml.search(/<w:body\b/u);
+  let checked = bodyStart >= 0 && sections.length >= 3 && sections.length <= 8 && !/<w:sectPrChange\b/u.test(xml) &&
+    sections.every((section, index) => section.index > bodyStart &&
+      (index === sections.length - 1 ? /^\s*<\/w:body>/u : /^\s*<\/w:pPr>/u).test(xml.slice(section.index + section[0].length)));
+  let text = "", from = 0;
+  for (const section of sections) {
+    const properties = section[0];
+    const references = Array.from(properties.matchAll(/<w:headerReference\b[^>]*>/g), ([tag]) => attributes(tag));
+    const type = properties.match(/<w:type\b[^>]*>/u)?.[0];
+    if (references.length !== 1 || references[0]["w:type"] !== "default" ||
+        (type && attributes(type)["w:val"] !== "nextPage") || /<w:titlePg\b/u.test(properties)) checked = false;
+    for (const reference of references) {
+      const entry = headers.get(reference["r:id"]);
+      if (!entry || included.has(entry) || !zip.getEntry(entry)) continue;
+      included.add(entry);
+      const headerXml = readOfficeXml(zip, entry);
+      const header = readWordText(headerXml).trim();
+      if (header) text += `${header}\n`;
+      if (checked && header.length >= 2 && header.length <= 80 &&
+          /^[\p{L}\p{N}][\p{L}\p{N}\p{M} .()（）·、&:：‐‑–—-]*$/u.test(header) &&
+          /\p{L}/u.test(header) && !/[.:：]$/u.test(header) &&
+          !/<w:(?:fldSimple|instrText|fldChar|drawing|pict|object|sdt|tbl|hyperlink|br|tab|del|moveFrom)\b/u.test(headerXml)) {
+        sectionHeaders.push(header);
+      }
+    }
+    text += `${readWordText(xml.slice(from, section.index)).trim()}\n\n`;
+    if (text.length > 24000) return sanitizeWordLearningText(text);
+    from = section.index + section[0].length;
+  }
+  const combined = sanitizeWordLearningText(text + readWordText(xml.slice(from)));
+  if (!checked || sections.length !== sectionHeaders.length || sectionHeaders.join(" → ").length > 450 ||
+      new Set(sectionHeaders.map(title => title.normalize("NFKC").replace(/\s+/gu, "").toLowerCase())).size !== sections.length) return combined;
+  const marker = `${wordSectionHeaderMarker} ${JSON.stringify(sectionHeaders)}\n`;
+  return marker.length + combined.length <= 24000 ? marker + combined : combined;
 }
 
 function boundLearningText(text: string) {
@@ -289,12 +377,13 @@ if (port)
       if (
         !data ||
         !(data.bytes instanceof Uint8Array) ||
-        !["pdf", "docx", "pptx", "xlsx", "learning-word", "learning-pptx", "learning-xlsx", "learning-pdf"].includes(data.kind)
+        !["pdf", "docx", "pptx", "xlsx", "learning-word", "learning-pptx", "learning-xlsx", "learning-pdf", "workbench-pdf"].includes(data.kind) ||
+        (data.pdfPages !== undefined && (data.kind !== "workbench-pdf" || !Array.isArray(data.pdfPages)))
       )
         localFolderFail("LOCAL_FOLDER_PARSE_FAILED");
       port.postMessage({
         ok: true,
-        ...(await parseLocalDocument(data.bytes, data.kind)),
+        ...(await parseLocalDocument(data.bytes, data.kind, data.pdfPages)),
       });
     } catch (error) {
       const code =

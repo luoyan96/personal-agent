@@ -208,6 +208,7 @@ export const assistantWorkbenchProjectSystem = PERSONAL_ASSISTANT_PROMPTS.workbe
 type DelegationFormat = WorkbenchArtifactFormat | 'html'
 const fileType = /(?<![\w.])(?:word|docx|pptx?|powerpoint|xlsx|excel|pdf|latex|tex|html?)(?!\w)|网页|幻灯片|演示文稿|工作簿/iu
 const outputAction = /保存|另存|下载|转(?:成|为)|导出|合成|排成|放进|写进|整理(?:到|进)|发(?:我|给我)|(?:给我|交(?:回|给我))\s*(?:一个|一份|一版)?|\b(?:save|download|write|send|turn|export|convert|generate|produce|create|make|deliver)\b/iu
+const sendGeneratedFile = /(?:把|将)\s*(?:写好|做好|生成好|生成|制作好|制作)?(?:的)?\s*(\.?docx|word|\.?pptx|ppt|powerpoint|\.?xlsx|excel|\.?pdf|\.?tex|latex)\s*(?:文件|文档|成品)?\s*(?:发给我|发回(?:来|这里)|交给我|交回(?:来|这里))/giu
 const sourceReference = /(?:这|那|该|刚(?:才)?(?:发|给|上传)?的|上(?:面|一轮)的?)\s*(?:[这那]?[份个篇张]|两份|两个|几份)?\s*(?:原件|附件|文件|文档|稿子|文章|稿件|网页|表格|论文|材料|资料)|\b(?:this|that|the attached|these)\s+(?:document|draft|file|files|attachment|paper)\b/iu
 const priorReference = /上一版|(?:你)?刚才[^，。！？!\n]{0,18}(?:一版|那版|版本|结果|文件)|(?:接着|继续|再|仍用)(?:在)?\s*(?:刚才|上一(?:次|轮)|之前|上次|上面|原来)|(?:上一(?:次|轮)|刚才|上次|前面|之前|上面|以上)(?:那|这|的|发的|写的|生成的|你写的|你刚写的){0,3}\s*(?:一版|份|个|一份|的)?\s*(?:内容|文本|文字|回答|回复|成果|结果|方案|稿件|正文|提纲|总结|报告|文档|文件|版本)|(?:把|将)\s*(?:上面|以上|刚才(?:那份|的)?|前面的|它)(?=\s|存|导|转|排|整理|改|做|写|制作)|\b(?:previous|last|your)\s+(?:answer|reply|version|output|draft|result)\b/iu
 const jointWork = /(?:邀请|指派|分派|交给|分别让|安排).{0,24}(?:同事|学生|老师|组员|成员|团队|课题组)|让[^，。！？!\n]{1,24}(?:一起|共同|分别)(?:修改|编辑|审阅|写|整理|准备|完成)|(?:建|拉|创建|发到|发给|同步到|发布到|共享到).{0,12}(?:群聊|工作群|课题组群|团队群|给组里|同事|学生|老师|组员|成员)|\b(?:assign|share|send|publish)\b.{0,24}\b(?:to|with)\b.{0,15}\b(?:team|group|colleagues|students)\b/iu
@@ -251,6 +252,68 @@ export function delegationFormatName(text: string): DelegationFormat | undefined
     .find(([, pattern]) => new RegExp(`^(?:${pattern.source})(?:文件|文档|格式)?$`, 'iu').test(name))?.[0]
 }
 
+const pdfPageNumber = '[0-9零〇一二两三四五六七八九十百]+'
+const pdfPageRange = '[-–—~～至到]'
+const chinesePdfPages = new RegExp(`(?:第\\s*)?${pdfPageNumber}(?:\\s*页?\\s*(?:${pdfPageRange}|[、,和及])\\s*(?:第\\s*)?${pdfPageNumber})*\\s*页`, 'gu')
+const englishPdfPages = /\b(?:pages?|pp?\.)\s*\d+(?:\s*(?:[-–—~]|to\b|through\b|,|\band\b)\s*(?:pages?\s+)?\d+)*/giu
+
+function pdfPageValue(value: string) {
+  if (/^\d+$/u.test(value)) return Number(value)
+  const digits: Record<string, number> = { 零:0, 〇:0, 一:1, 二:2, 两:2, 三:3, 四:4, 五:5, 六:6, 七:7, 八:8, 九:9 }
+  if (!/^(?:(?:[一二两])?百(?:零?[一二两三四五六七八九])?|[一二两三四五六七八九])?(?:十[一二两三四五六七八九]?)?$/u.test(value)) return NaN
+  let total = 0, last = 0
+  for (const character of value) {
+    if (character === '十' || character === '百') {
+      total += (last || 1) * (character === '十' ? 10 : 100)
+      last = 0
+    } else last = digits[character] ?? 0
+  }
+  return total + last
+}
+
+/** Whole input is allowed only in the absence of an input-page constraint. */
+export function delegationPdfPages(instructions: string, selected: number[] = []): number[] | null {
+  const normalized = instructions.normalize('NFKC').replace(/[“「"](第\s*[^”」"\r\n]{1,24}页)[”」"]/gu, '$1')
+  const text = unquotedOwnerText(normalized)
+  const inputDirection = /(?:限定|读|看|用|引用|分析|截取|提取|抽取|根据|依据|参照|参考|从|PDF\s*(?:的|中))[^，。；;\n]{0,15}$/iu
+  const outputLength = /(?:撰写|起草|写|做成|整理成|生成|排成|输出(?:为|成)?|制作)(?:一份|一个)?\s*$/u
+  const unresolved = /(?:第\s*[^\s，。；;\n]{1,18}\s*页|(?:最前|最后|靠前|靠后|倒数|开头|结尾|前|后|开篇|末|尾|首页|封面)[^，。；;\n]{0,8}(?:页|几)|(?:奇数|偶数|单数|双数|摘要|目录|正文|附录|扫描|插图|空白)页|页码(?:范围)?|\b(?:pages?|pp?\.|pgs?\.)\s*(?:\d|first|last|about|from|selected)|\b(?:first|last|next|previous|remaining|following|selected)\s+(?:\d+\s+)?pages?\b|\b(?:read|use|review|extract)\s+(?:only\s+)?\d+\s+pages?\b|\b\d+(?:st|nd|rd|th)\s+page\b)/iu
+  const excluded = /(?:排除|跳过|略过|除(?:了|去)|不(?:读|用|要读|要用|含|包括)|别(?:读|看|用)|\b(?:except|exclude|omit|skip|not)\b)[^，。；;\n]{0,16}(?:第[^页\r\n]*页|[0-9零〇一二两三四五六七八九十百]+\s*页|\bpages?\b)/iu
+  if (excluded.test(text) || /(?:页|\b\d+)\s*(?:或(?:者)?|\bor\b)\s*(?:第|pages?\s+|\d)/iu.test(text)) return null
+  const pages = new Set<number>()
+  const matches: { start: number; end: number }[] = []
+  for (const [regexp, english] of [[chinesePdfPages, false], [englishPdfPages, true]] as const) {
+    for (const match of text.matchAll(regexp)) {
+      const prefix = text.slice(Math.max(0, match.index - 25), match.index)
+      const unmarked = !english && !match[0].startsWith('第')
+      if (unmarked && (!inputDirection.test(prefix) || outputLength.test(prefix))) continue
+      if (!english && /(?:最[前后]|倒数(?:第)?|最末|前|后)\s*$/u.test(prefix)) return null
+      const suffix = text.slice(match.index + match[0].length)
+      if (/^\s*(?:以[前后上下外]|之[前后]|开始|起(?=\s*(?:$|[。！，,；;]|读|看|到|至|往后))|为止|onwards?\b|and\s+(?:above|below|later|earlier)\b)/iu.test(suffix)) return null
+      const ids = [...match[0].matchAll(new RegExp(english ? '\\d+' : pdfPageNumber, 'gu'))]
+      if (unmarked && ids.length === 1) return null
+      let previous: number | undefined, previousEnd = 0
+      for (const segment of ids) {
+        const page = pdfPageValue(segment[0])
+        if (!Number.isInteger(page) || page < 1 || page > 200) return null
+        const separator = match[0].slice(previousEnd, segment.index)
+        if (previous !== undefined && /[-–—~～至到]|\b(?:to|through)\b/iu.test(separator)) {
+          if (page < previous) return null
+          for (let index = previous + 1; index < page; index++) pages.add(index)
+        }
+        pages.add(page)
+        previous = page
+        previousEnd = segment.index + segment[0].length
+      }
+      matches.push({ start: match.index, end: match.index + match[0].length })
+    }
+  }
+  const remaining = matches.sort((a,b)=>b.start-a.start).reduce((value,match)=>value.slice(0,match.start)+' '+value.slice(match.end),text)
+  if (unresolved.test(remaining) || /(?:至|到|[-–—~～]|\b(?:to|through)\b)\s*(?:最后|末尾|结尾|下一页|下页|the end|last(?: page)?)/iu.test(remaining)) return null
+  if (selected.some(page => !Number.isInteger(page) || page < 1 || page > 200) || selected.length && [...pages].some(page => !selected.includes(page))) return null
+  return pages.size ? [...pages] : [...new Set(selected)]
+}
+
 export function delegationOutputFilename(text: string, format: DelegationFormat) {
   const extension = format === 'html' ? 'html?' : format
   const aName = new RegExp(`^(?:[“「《"\x60]([^“”「」《》"\x60<>:/\\\\|?*\x00-\x1f]{1,174}\\.${extension})[”」》"\x60]|([^\\s，。！？；、<>:"/\\\\|?*]{1,174}\\.${extension}))(?![\\w.])`, 'iu')
@@ -276,6 +339,10 @@ export function personalFileDelegationRequest(text: string) {
   let format: DelegationFormat | null | undefined = workbenchArtifactRequest(text)?.format
   const name = nameDirective.exec(owner)
   const beforeName = name ? owner.slice(0, name.index) : owner
+  if (format === undefined && creation.test(beforeName)) {
+    const requested = new Set([...beforeName.matchAll(sendGeneratedFile)].map(match => delegationFormatName(match[1]!)))
+    if (requested.size) format = requested.size === 1 ? [...requested][0] : null
+  }
   const outputPart = /(?:转(?:成|为)|导出(?:为|成)?|convert\s+.+?\s+(?:to|as)\s+)/iu.exec(beforeName) ?? outputAction.exec(beforeName)
   const namedFormats = name ? [...owner.slice(name.index).matchAll(editSourceTypes)].map(match => delegationFormatName(match[1]!)) : []
   // An output filename can disambiguate "做成文件". A named original appears

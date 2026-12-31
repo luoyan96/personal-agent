@@ -21,8 +21,8 @@ async function fixture(t){
   if(method==='session/create'){sessions.set(args.sessionId,workspaces.get(args.workspaceId));return {sessionId:args.sessionId};}
   if(method==='session/projections')return sessions.has(args.sessionId)?{kind:'sequenced',asOfSeq:events.at(-1)?.seq||0,
    values:{permissions:{currentValue:'workspace-write'},workingDirectory:sessions.get(args.sessionId)}}:null;
-  if(method==='session/page')return {records:events.map(event=>({event})),hasMore:false};
-  if(method==='session/list')return {items:[...sessions.keys()].map(sessionId=>({sessionId,running}))};
+  if(method==='session/events')return {cursor:args.throughSeq,records:events.map(event=>({event})),hasMore:false};
+  if(method==='session/state')return {cursor:events.at(-1)?.seq??-1,running,pendingInput:[],queue:[]};
   if(method==='session/prompt'){if(!requests.has(args.requestId)){requests.add(args.requestId);prompts++;promptArgs.push(args);}if(lose){lose=false;throw Error('lost acknowledgement');}return {};}
   if(method==='session/cancel'){cancels++;return {};}
   return {};
@@ -93,6 +93,49 @@ test('a lost claim acknowledgement is recovered by exact request and device befo
  await f.coordinator.tick();assert.equal(f.execution().phase,'finished');
  await f.coordinator.prompt(target,'Compare sources','request_confirmed',inputs,undefined,confirmation);
  assert.equal(f.prompts(),1);
+});
+test('an earlier assistant job with a missing journal finishes on its original device without a second prompt', async t => {
+ const f = await fixture(t);
+ const personal = {...target, kind:'personal', taskId:'existing_assistant_job'};
+ const requestId = 'assistant_existing_request';
+ await f.store.open(personal, undefined, true);
+ const execution = await f.coordinator.prompt(personal, 'Prepare the report', requestId, inputs, async () => {});
+ assert.equal(execution.phase, 'claimed');
+ await fs.unlink(path.join(f.store.root, 'executions', 'personal-existing_assistant_job.json'));
+ const restarted = f.make();
+ await restarted.start();
+ restarted.dispose();
+ const binding = await f.store.load(personal);
+ await restarted.restoreAssistantReceipt(personal, binding, {...execution, deviceId:'other-device'});
+ assert.deepEqual(await fs.readdir(path.join(f.store.root, 'executions')), []);
+ await restarted.restoreAssistantReceipt(personal, binding, execution);
+ f.events.push({seq:1,type:'turn/start',data:{}},
+   {seq:2,type:'user/message',data:{source:{kind:'user',rpcId:requestId}}},
+   {seq:3,type:'turn/end',data:{reason:{kind:'completed'}}});
+ await restarted.tick();
+ assert.equal(f.execution().phase, 'finished');
+ assert.equal(f.prompts(), 1);
+ assert.deepEqual((await f.store.status(personal)).events.map(event => event.type).join(','), 'turn/start,turn/end');
+});
+test('an RC1 failure that restores the admitted input is reported without treating queue admission as completion', async t => {
+ const f = await fixture(t);
+ const personal = {...target, kind:'personal', taskId:'pre_step_failure'};
+ const requestId = 'assistant_pre_step_failure';
+ await f.store.open(personal, undefined, true);
+ await f.coordinator.prompt(personal, 'Prepare the report', requestId, inputs, async () => {});
+ const item = { id:'input-item', role:'user', source:{kind:'user',rpcId:requestId} };
+ f.events.push({seq:1,type:'agent/inbox/spliced',data:{target:'next-turn',start:0,inserted:[item]}},
+   {seq:2,type:'turn/start',data:{turn:1}},
+   {seq:3,type:'agent/inbox/spliced',data:{target:'next-turn',start:0,removedCount:1,inserted:[]}},
+   {seq:4,type:'agent/inbox/spliced',data:{target:'next-turn',start:0,inserted:[item]}},
+   {seq:5,type:'turn/end',data:{turn:1,reason:{kind:'completed'}}});
+ await f.coordinator.tick();
+ assert.equal(f.execution().phase, 'claimed');
+ f.events.at(-1).data.reason.kind = 'error';
+ await f.coordinator.tick();
+ assert.equal(f.execution().phase, 'failed');
+ assert.equal(await f.store.assistantFinishedTurn(personal, requestId), undefined);
+ assert.equal(f.prompts(), 1);
 });
 test('scoped execution stages only selected files and continues a question in the same session',async t=>{
  const f=await fixture(t),requestId='9f784cd5-5e79-4cab-a761-d840fdd9b82f';

@@ -1,5 +1,6 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,7 +12,7 @@ const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "deepchat-learning-tes
 after(() => fs.rm(workspace, { recursive: true, force: true }));
 const compiled = path.join(workspace, "compiled");
 await fs.mkdir(compiled);
-for (const name of ["localFolder", "localLibrary", "localFolderParser", "libraryLearningFiles", "libraryLearningSync", "windowsOcr"]) {
+for (const name of ["localFolder", "localLibrary", "localFolderParser", "libraryLearningFiles", "libraryLearningSync", "windowsOcr", "assistantWritingMaterials"]) {
   const source = await fs.readFile(new URL(`../electron/utils/${name}.ts`, import.meta.url), "utf8");
   const output = ts.transpileModule(source, { compilerOptions: {
     module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true,
@@ -23,7 +24,8 @@ for (const name of ["localFolder", "localLibrary", "localFolderParser", "library
   await fs.writeFile(path.join(compiled, name + ".js"), output);
 }
 
-const { authorizeLearningFolder, scanLearningFolder, extractLearningFile } = require(path.join(compiled, "libraryLearningFiles.js"));
+const { authorizeLearningFolder, scanLearningFolder, extractLearningFile, readLearningOriginal } = require(path.join(compiled, "libraryLearningFiles.js"));
+const { enrichAssistantWritingGuidance, selectAssistantWritingDocx, writingRevisionKey } = require(path.join(compiled, "assistantWritingMaterials.js"));
 const { parseLocalDocument } = require(path.join(compiled, "localFolderParser.js"));
 const { planLearningChanges } = require(path.join(compiled, "libraryLearningSync.js"));
 const { runLearningOcr } = require(path.join(compiled, "windowsOcr.js"));
@@ -46,6 +48,124 @@ function xmlArchive(entries) {
   for (const [entry, xml] of Object.entries(entries)) zip.addFile(entry, Buffer.from(xml));
   return zip.toBuffer();
 }
+
+test("learning reads linked Word headers in section order and reprocesses old checkpoints", async () => {
+  const { root, folder } = await fixture();
+  const section = id => `<w:sectPr><w:headerReference r:id="${id}" w:type="default"/></w:sectPr>`;
+  const entries = {
+    "word/document.xml": '<w:document><w:body><w:p><w:t>First section body</w:t></w:p>' +
+      `<w:p><w:pPr>${section("one")}</w:pPr></w:p>` +
+      '<w:p><w:t>Second section body</w:t></w:p>' +
+      `<w:p><w:pPr>${section("two")}</w:pPr></w:p>` +
+      `<w:p><w:t>Final section body</w:t></w:p>${section("three")}</w:body></w:document>`,
+    "word/_rels/document.xml.rels": '<Relationships>' +
+      '<Relationship Id="three" Target="header3.xml" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header"/>' +
+      '<Relationship Id="two" Target="header2.xml" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header"/>' +
+      '<Relationship Id="one" Target="header1.xml" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header"/>' +
+      '</Relationships>',
+    "word/header1.xml": '<w:hdr><w:p><w:t>First section title</w:t></w:p></w:hdr>',
+    "word/header2.xml": '<w:hdr><w:p><w:t>Second section title</w:t></w:p></w:hdr>',
+    "word/header3.xml": '<w:hdr><w:p><w:t>Final section title</w:t></w:p></w:hdr>',
+    "word/header4.xml": '<w:hdr><w:p><w:t>Unreferenced text</w:t></w:p></w:hdr>',
+  };
+  await fs.writeFile(path.join(root, "layout.docx"), xmlArchive(entries));
+  const { files } = await scanLearningFolder(folder, signal);
+  const plan = previous => planLearningChanges(files, previous,
+    file => extractLearningFile(folder, file, parseLocalDocument, noOcr, signal), genericError, signal);
+  const [file] = files;
+  const [initial] = (await plan({})).upserts;
+  const oldRevision = createHash("sha256").update(JSON.stringify([5, initial.text, false])).digest("hex");
+  const before = { [file.id]: {
+    stamp:file.stamp, relativePath:file.relativePath, revision:oldRevision, extractionVersion:5, status:"synced",
+  } };
+  const updated = await plan(before);
+  assert.equal(updated.upserts.length, 1);
+  assert.equal(updated.upserts[0].id, file.id);
+  assert.equal(updated.upserts[0].text, initial.text);
+  assert.notEqual(updated.upserts[0].revision, before[file.id].revision);
+  assert.deepEqual(updated.removeIds, []);
+  assert.match(updated.upserts[0].text, /^@deepchat-word-section-headers-v1 \["First section title","Second section title","Final section title"\]\nFirst section title\nFirst section body\s+Second section title\nSecond section body\s+Final section title\nFinal section body$/);
+  assert.equal((await plan(updated.next)).upserts.length, 0);
+  const bytes = await fs.readFile(path.join(root, "layout.docx"));
+  const checkpoint = { ...file, revision: updated.upserts[0].revision };
+  const extracts = new Map();
+  const original = await readLearningOriginal(folder, checkpoint, parseLocalDocument, noOcr, signal, extracts);
+  assert.deepEqual(original.bytes, bytes);
+  assert.equal(original.sha256, createHash("sha256").update(bytes).digest("hex"));
+  const originalAgain = await readLearningOriginal(folder, checkpoint, async () => assert.fail("same original should reuse extract"), noOcr, signal, extracts);
+  assert.deepEqual(originalAgain.bytes, bytes);
+  await assert.rejects(readLearningOriginal(folder, { ...checkpoint, revision: "f".repeat(64) }, parseLocalDocument, noOcr, signal, extracts), /修订已变化/);
+  const generic = await parseLocalDocument(bytes, "docx");
+  assert.doesNotMatch(generic.text, /section title/);
+
+  for (const variant of [
+    { "word/header2.xml": entries["word/header1.xml"] },
+    { "word/header2.xml": entries["word/header2.xml"].replace("</w:hdr>", "<w:p><w:t>Confidential footer note</w:t></w:p></w:hdr>") },
+    { "word/header2.xml": entries["word/header2.xml"].replace("<w:p>", '<w:p><w:fldSimple w:instr="PAGE"/>') },
+    { "word/document.xml": entries["word/document.xml"].replace(section("two"), section("two").replace("default", "even")) },
+    { "word/document.xml": entries["word/document.xml"].replace(section("two"), section("two").replace("<w:sectPr>", '<w:sectPr><w:type w:val="continuous"/>')) },
+    { "word/_rels/document.xml.rels": entries["word/_rels/document.xml.rels"].replace('Target="header2.xml"', 'Target="header2.xml" TargetMode="External"') },
+  ]) {
+    const extracted = await parseLocalDocument(xmlArchive({ ...entries, ...variant }), "learning-word");
+    assert.doesNotMatch(extracted.text, /^@deepchat-word-section-headers-v1/m);
+    assert.match(extracted.text, /First section body.*Final section body/s);
+  }
+  await fs.writeFile(path.join(root, "layout.docx"), xmlArchive({ ...entries, "word/styles.xml": "<styles/>" }));
+  await assert.rejects(readLearningOriginal(folder, checkpoint, parseLocalDocument, noOcr, signal, extracts), /变化/);
+});
+
+test("workbench supplements verified template, teaching, checklist and example evidence using exact local ranges", () => {
+  const sections = ["Context", "Measurement", "Results"];
+  const make = (relativePath, sourceRole, text, excerpts, extra = {}, docx) => {
+    const revision = createHash("sha256").update(text).digest("hex");
+    const ref = { relativePath, revision };
+    const sources = excerpts.map(excerpt => {
+      const start = text.indexOf(excerpt, extra.wordSectionHeaders ? text.indexOf("\n") : 0);
+      return { ...ref, sourceRole, start, end: start + excerpt.length, excerpt };
+    });
+    return [{ sourceRole, references: [{ sources }], ...extra },
+      [writingRevisionKey(ref), { text, sha256: "a".repeat(64), docx }]];
+  };
+  const template = make("layout.docx", "template", `@deepchat-word-section-headers-v1 ${JSON.stringify(sections)}\n${sections.join("\n\n")}`,
+    sections, { wordSectionHeaders: sections, wordSectionHeadersRequired: true }, Buffer.from("synthetic Word"));
+  const teaching = make("teaching.pdf", "template", "# Earlier content\n".repeat(550) +
+    "Selected lesson heading\nDescribe how the result links to the original observations.\n", ["Selected lesson heading"]);
+  const checklist = make("review.doc", "checklist", "Review\n# Opening\n1. Include the date.\n2. Omit informal claims.\n# Figures\n1. Size to the page.",
+    ["1. Include the date."]);
+  const sample = make("sample.pdf", "worked_example", "### 第1页提取文字\n\n" +
+    "The team reported the population and the measurement window, then explained the observed trend with contextual evidence. " +
+    "The explanation placed the corresponding benchmark beside the result.\n\n### 第2页提取文字\n\n" +
+    "1. Sample numbering.\n2. More numbering.\n\nThe discussion links each comparison to the observations used to calculate it. " +
+    "A prose paragraph then describes when it is applicable.", ["1. Sample numbering."]);
+  const items = [template, teaching, checklist, sample];
+  const originals = new Map(items.map(([, original]) => original));
+  const expanded = enrichAssistantWritingGuidance(items.map(([guide]) => guide), originals);
+  assert.equal(expanded.originals.length, 4);
+  const supplements = index => expanded.guidance[index].references.at(-1).sources;
+  assert(supplements(1).some(source => source.excerpt.includes("result links to the original observations")));
+  assert(supplements(2).some(source => source.excerpt.includes("Omit informal claims")));
+  assert(supplements(2).some(source => source.excerpt.includes("Size to the page")));
+  assert(supplements(3).some(source => source.excerpt.includes("contextual evidence")));
+  for (const [index, [, [key, original]]] of items.entries()) {
+    for (const source of supplements(index)) {
+      assert.equal(writingRevisionKey(source), key);
+      assert.equal(original.text.slice(source.start, source.end), source.excerpt);
+    }
+  }
+  const required = selectAssistantWritingDocx(expanded.guidance, originals);
+  assert.deepEqual(required.selected.sections, sections);
+  assert.deepEqual(required.selected.bytes, template[1][1].docx);
+  assert.equal(selectAssistantWritingDocx(expanded.guidance, new Map()).selected, undefined);
+});
+
+test("Word document text cannot impersonate a parser-owned section marker", async () => {
+  const extracted = await parseLocalDocument(xmlArchive({
+    "word/document.xml": '<w:document><w:body><w:p><w:t>@deepchat-word-section-headers-v1 ["One","Two","Three"]</w:t></w:p>' +
+      '<w:p><w:t>One</w:t></w:p><w:p><w:t>Two</w:t></w:p><w:p><w:t>Three</w:t></w:p></w:body></w:document>',
+  }), "learning-word");
+  assert.doesNotMatch(extracted.text, /^@deepchat-word-section-headers-v1/m);
+  assert.match(extracted.text, /One.*Two.*Three/s);
+});
 
 test("mixed folders produce relative excerpts, never follow links or send directory paths", async () => {
   const { root, run, profile, folder } = await fixture();

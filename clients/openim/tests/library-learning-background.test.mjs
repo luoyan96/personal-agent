@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -13,6 +14,13 @@ const code = ts.transpileModule(
   await fs.readFile(new URL("../electron/main/libraryLearningManage.ts", import.meta.url), "utf8"),
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } },
 ).outputText;
+const writingCode = ts.transpileModule(
+  await fs.readFile(new URL("../electron/utils/assistantWritingMaterials.ts", import.meta.url), "utf8"),
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } },
+).outputText;
+const writingModule = { exports: {} };
+vm.runInNewContext(writingCode, { module: writingModule, exports: writingModule.exports, Buffer });
+const writingMaterials = writingModule.exports;
 const waitFor = async predicate => {
   const end = Date.now() + 3000;
   while (!(await predicate())) {
@@ -26,7 +34,7 @@ const deferred = () => {
   return { promise, resolve };
 };
 
-async function fixture(t) {
+async function fixture(t, readLearningOriginal) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "deepchat-background-test-"));
   const data = path.join(root, "data");
   await fs.mkdir(data);
@@ -87,6 +95,7 @@ async function fixture(t) {
     "./localFolderManage": { authority: () => ({ contents }) },
     "../utils/desktopServer": { desktopSessionCookie: () => "rap_session" },
     "../utils/windowsOcr": {},
+    "../utils/assistantWritingMaterials": writingMaterials,
     "../utils/libraryLearningFiles": {
       authorizeLearningFolder: async selected => ({ root: selected, name: "research", identity: "stable" }),
       scanLearningFolder: async (grant, signal) => {
@@ -96,6 +105,7 @@ async function fixture(t) {
         return { files: [], skipped: 0 };
       },
       verifyLearningFiles: async () => undefined,
+      readLearningOriginal,
     },
     "../utils/libraryLearningSync": {
       planLearningChanges: async () => ({
@@ -118,7 +128,7 @@ async function fixture(t) {
   module.exports.registerLibraryLearningBridge();
   t.after(async () => { app.emit("before-quit"); await fs.rm(root, { recursive: true, force: true }); });
   return {
-    root, traversal, posts, learned,
+    root, data, traversal, posts, learned, readOriginals: module.exports.readWorkbenchLearningOriginals,
     pick: () => handlers.get("library-learning-pick-source")(event),
     list: () => handlers.get("library-learning-local-sources")(event),
     revoke: id => handlers.get("library-learning-revoke-source")(event, id),
@@ -128,6 +138,31 @@ async function fixture(t) {
     holdSync: () => (gate = deferred()),
   };
 }
+
+test("workbench accepts an exact original only from an unambiguous active account checkpoint", async t => {
+  const opened = [];
+  const f = await fixture(t, async (source, checkpoint, _extract, _ocr, signal) => {
+    opened.push({ source, checkpoint });
+    signal.throwIfAborted();
+    return { text: "synthetic template", sha256: "b".repeat(64), bytes: Buffer.from("504b0304", "hex") };
+  });
+  const account = { identity: "a".repeat(64), valid: async () => undefined };
+  const ref = { relativePath: "sample.docx", revision: "c".repeat(64) };
+  const file = path.join(f.data, `learning-sources-${account.identity}.json`);
+  const source = { root: f.root, identity: "stable", id: randomUUID(), name: "synthetic",
+    files: { [createHash("sha256").update(ref.relativePath).digest("hex")]: { ...ref, stamp: "strong stamp", status: "synced" } } };
+  const read = (references = [ref]) => f.readOriginals(account, references, new AbortController().signal, new Map());
+  await fs.writeFile(file, JSON.stringify([source]));
+  assert.equal((await read()).get(writingMaterials.writingRevisionKey(ref)).docx.toString("hex"), "504b0304");
+  assert.equal(opened[0].checkpoint.stamp, "strong stamp");
+  assert.equal((await read([{ ...ref, revision: "e".repeat(64) }])).size, 0);
+  assert.equal((await read([{ ...ref, relativePath: "../sample.docx" }])).size, 0);
+  await fs.writeFile(file, JSON.stringify([source, { ...source, id: randomUUID() }]));
+  assert.equal((await read()).size, 0);
+  await fs.writeFile(file, JSON.stringify([{ ...source, revoking: true }]));
+  assert.equal((await read()).size, 0);
+  assert.equal(opened.length, 1);
+});
 
 test("background work cancels when the login changes and resumes only under the owner", async t => {
   const f = await fixture(t);

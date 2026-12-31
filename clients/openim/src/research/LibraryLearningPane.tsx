@@ -89,8 +89,8 @@ function LearningContent({ generation }: { generation: number }) {
     content: (
       <div>
         <p>保持 Windows 客户端登录时，DeepChat 会定期读取所选目录及子目录中支持的文件。每个目录最多 200 份资料。</p>
-        <p>文字摘录与文件相对路径会同步至当前 DeepChat 服务，并使用你的个人模型归类和整理方法，可能产生模型用量。原件和本地目录位置留在这台电脑。</p>
-        <p>每份资料最多同步 24,000 个字符。扫描 PDF 最多用 Windows 识别前 12 个无文字层的页面，识别结果可能需要核对。</p>
+        <p>文字摘录与文件相对路径会同步至当前 DeepChat 服务。归类使用你的个人模型，模型会读取摘录和文件名，可能产生用量。原件和本地目录位置留在这台电脑。</p>
+        <p>每份资料最多同步 24,000 个字符。Windows 会分批识别 PDF 中最多 24 个无文字层的页面，资料学习支持最大 20 MiB 的 PDF。识别结果可能需要核对。</p>
         <p>生成的 Skill 默认可供本人助理自动选用。可停用某个 Skill，也可撤回整个目录的授权。</p>
       </div>
     ),
@@ -137,6 +137,8 @@ function LearningContent({ generation }: { generation: number }) {
         const learned = source.remote;
         const activeSkills = skills.filter(skill => skill.sourceId === id);
         const revoking = device?.status === "revoking";
+        const overdue = learned?.learningStatus === "pending" && Date.now() - Date.parse(learned.updatedAt) > 90_000;
+        const retryable = learned && !revoking && (learned.failureReason !== null || overdue);
         return (
           <section className="library-learning-source" key={id} aria-label={device?.name || learned?.name}>
             <div className="library-learning-source-heading">
@@ -149,7 +151,7 @@ function LearningContent({ generation }: { generation: number }) {
               </div>
               <Space wrap>
                 {device && !revoking && <Button disabled={!!busy} onClick={() => void run(id, () => native!.refresh(id))}>刷新文件</Button>}
-                {learned && !revoking && (learned.learningStatus === "blocked" || learned.learningStatus === "failed") &&
+                {retryable &&
                   <Button disabled={!!busy} onClick={() => void run(id, () => researchApi("retryLearningSource", {
                     params: { id }, body: { expectedVersion: learned.version },
                   }))}>重试学习</Button>}
@@ -157,10 +159,13 @@ function LearningContent({ generation }: { generation: number }) {
               </Space>
             </div>
             {device?.message && <p role="status">{device.message}</p>}
-            {learned?.failureReason === "model_unavailable" && !revoking && <p role="status">请核对个人模型设置后重试。</p>}
-            {learned?.failureReason === "model_failed" && !revoking && <p role="status">模型调用或输出处理失败，可重试学习。</p>}
+            {learned?.failureReason === "model_unavailable" && !revoking && <p role="status">后台无法使用当前个人模型。核对设置后可重试。</p>}
+            {!!learned?.failedCount && !revoking && <p role="status">{learned.failedCount} 份资料的文字已同步，后台学习未通过模型调用或原文核验。可重试这些摘录。</p>}
+            {overdue && !revoking && <p role="status">后台学习暂未更新进度。可重试当前版本的待处理摘录。</p>}
             {learned && !revoking && <p className="library-learning-muted">
-              {learned.fileCount} 份已同步资料 · {learned.processedCount} 份已处理 · {learned.skillCount} 个 Skill · {new Date(learned.updatedAt).toLocaleString()}
+              {learned.fileCount} 份已同步资料 · {learned.processedCount} 份已处理 · {learned.pendingCount} 份处理中
+              {learned.failedCount > 0 && ` · ${learned.failedCount} 份处理失败`}
+              {` · ${learned.skillCount} 个 Skill · ${new Date(learned.updatedAt).toLocaleString()}`}
             </p>}
             {learned?.learningStatus === "ready" && learned.processedCount > 0 && !learned.skillCount && !revoking &&
               <p className="library-learning-muted">已处理的资料暂未整理出可复用的方法。</p>}

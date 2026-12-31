@@ -2,9 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { createServer, request } from 'node:http';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 import { buildLocalDshRuntime } from '../../../integrations/deepseek-harness/desktop/build.mjs';
 
@@ -49,6 +51,91 @@ test('loopback relay rejects browser-origin, wrong and non-ASCII tokens, restric
   const response = await call(); assert.equal(response.status, 200); assert.equal(await response.text(), 'data: synthetic\n\n');
   valid = false; assert.equal((await call()).status, 401); assert.equal(calls, 1);
   await relay.close(); await assert.rejects(call());
+});
+
+test('the installed workbench extension fills only its bound Word original through the shared renderer', async t => {
+  // The Windows runner's temporary directory can contain an 8.3 alias.
+  const home = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'dsh-word-workbench-')));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const compile = await esbuild.build({ entryPoints: [path.join(client, 'electron/main/workbenchWordTemplate.ts')],
+    bundle: true, platform: 'node', format: 'cjs', write: false, external: ['electron', './localDshRuntime', 'adm-zip', 'saxes'] });
+  const service = { exports: {} };
+  vm.runInNewContext(compile.outputFiles[0].text, {
+    module: service, exports: service.exports, Buffer, TextDecoder,
+    require: name => name === './localDshRuntime' ? runtime.exports : name === 'electron' ? {} : require(name),
+  });
+  let valid = true;
+  const relay = await createDshRelay({ metadata: { protocol: 'openai-completions' },
+    valid: async () => { if (!valid) throw Error('signed out'); },
+    request: () => { throw Error('Model requests are outside this test'); },
+  }, { workbenchWordTemplate: (original, document) => service.exports.runWorkbenchWordTemplate(home, original, document) });
+  t.after(relay.close);
+  const priorToken = process.env.ACCEPTCAT_DSH_TOKEN;
+  process.env.ACCEPTCAT_DSH_TOKEN = relay.secret;
+  t.after(() => {
+    if (priorToken === undefined) delete process.env.ACCEPTCAT_DSH_TOKEN;
+    else process.env.ACCEPTCAT_DSH_TOKEN = priorToken;
+  });
+  await runtime.exports.prepareAccountProfile(home, { baseURL: relay.baseURL, protocol: 'openai-completions', model: 'fixture', maxTokens: 8000 });
+  const plugin = await import(pathToFileURL(path.join(home, 'acceptcat-task-context', 'index.mjs')).href);
+  assert.equal(plugin.name, 'acceptcat-task-context');
+  const directory = path.join(home, 'fixture', 'work');
+  const originalName = '项目模板.docx';
+  const originalPath = path.join(home, 'fixture', 'original', originalName);
+  const workingCopy = path.join(directory, originalName);
+  mkdirSync(directory, { recursive: true });
+  mkdirSync(path.dirname(originalPath), { recursive: true });
+  const AdmZip = require('adm-zip');
+  const original = new AdmZip();
+  const word = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+  const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  const pkg = 'http://schemas.openxmlformats.org/package/2006/relationships';
+  const part = (name, xml) => original.addFile(name, Buffer.from(xml));
+  part('[Content_Types].xml', '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>');
+  part('_rels/.rels', `<Relationships xmlns="${pkg}"><Relationship Id="rDoc" Type="${rel}/officeDocument" Target="word/document.xml"/></Relationships>`);
+  part('word/_rels/document.xml.rels', `<Relationships xmlns="${pkg}"><Relationship Id="rHeader" Type="${rel}/header" Target="header1.xml"/></Relationships>`);
+  part('word/header1.xml', `<w:hdr xmlns:w="${word}"><w:p><w:r><w:t>模板页眉</w:t></w:r></w:p></w:hdr>`);
+  part('word/document.xml', `<w:document xmlns:w="${word}" xmlns:r="${rel}"><w:body><w:p><w:r><w:t>旧示例XXXX</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rHeader"/><w:pgSz w:w="17000" w:h="24000"/><w:pgMar w:left="1810" w:right="1200"/></w:sectPr></w:body></w:document>`);
+  const originalBytes = original.toBuffer();
+  const workBytes = Buffer.from('An existing working copy must stay byte-for-byte intact.');
+  writeFileSync(originalPath, originalBytes);
+  writeFileSync(workingCopy, workBytes);
+  const item = { id: 'fixture', directory, path: workingCopy, originalName, originalPath,
+    app: 'word', originalBytes: originalBytes.length, originalSha: createHash('sha256').update(originalBytes).digest('hex') };
+  let tool, assemble;
+  const scope = {
+    get: () => ({ current: async sessionId => {
+      if (sessionId === 'unbound') return null;
+      return { ...item, sessionId, app: sessionId === 'slides' ? 'ppt' : 'word' };
+    } }),
+    on: (event, handler) => { if (event === 'system-prompt/assemble') assemble = handler; },
+    effect: callback => callback(), tools: { register: definition => { tool = definition; } },
+  };
+  plugin.apply({ inject: (names, callback) => { if (names.includes('researchFileWorkspace')) callback(scope); }, on() {}, effect() {} }, { baseURL: relay.baseURL });
+  const guidance = sessionId => assemble({}, { scope: { session: { id: sessionId } } }, async () => ({ sections: [] }));
+  assert.match((await guidance('document')).sections[0].text, /research_word_fill_template/);
+  for (const id of ['unbound', 'slides', 'acceptcat-job-managed']) assert.deepEqual((await guidance(id)).sections, []);
+  const exec = (args, id = 'document') => tool.execute(args, { agent: { session: { id } }, signal: new AbortController().signal });
+  assert.deepEqual(JSON.parse(await exec({ operation: 'inspect' })), { sections: [{ header: '模板页眉' }] });
+  for (const id of ['unbound', 'slides', 'acceptcat-job-managed']) await assert.rejects(exec({ operation: 'inspect' }, id), /无法核验/);
+  const document = { title: '新成果', sections: [{ title: '摘要', body: '这里是经核对的新正文。' }] };
+  const result = JSON.parse(await exec({ operation: 'fill', document }));
+  assert.equal(result.saved, true);
+  assert.equal(path.dirname(result.path), directory);
+  const filled = new AdmZip(readFileSync(result.path));
+  assert.match(filled.readAsText('word/document.xml'), /w:left="1810"/);
+  assert.match(filled.readAsText('word/document.xml'), /这里是经核对的新正文/);
+  assert.doesNotMatch(filled.readAsText('word/document.xml'), /旧示例/);
+  assert.match(filled.readAsText('word/header1.xml'), /模板页眉/);
+  assert.deepEqual(readFileSync(originalPath), originalBytes);
+  assert.deepEqual(readFileSync(workingCopy), workBytes);
+  await assert.rejects(exec({ operation: 'fill', document: { ...document, sections: [] } }), /有效成果内容/);
+  valid = false;
+  await assert.rejects(exec({ operation: 'fill', document }), /模板服务暂不可用/);
+  valid = true;
+  writeFileSync(originalPath, Buffer.alloc(originalBytes.length));
+  await assert.rejects(exec({ operation: 'fill', document }), /无法核验/);
+  assert.deepEqual(readdirSync(directory).sort(), [originalName, result.name].sort());
 });
 
 test('embedded workbench overrides the official DSH brand slots and supplies a real welcome label', async t => {

@@ -18,6 +18,10 @@ const bundled = await esbuild.build({ entryPoints: [path.join(client, 'electron/
   external: ['electron', './localDshRuntime', '@research-agent-platform/research-skills/import', 'adm-zip', 'pdfjs-dist/*', 'web-streams-polyfill/dist/ponyfill.js'],
   plugins: [{ name: 'isolated-window-authority', setup(build) {
     build.onLoad({filter:/teamLibraryManage\.ts$/},()=>({contents:'export const teamLibraryContext=e=>globalThis.teamLibraryFixture(e);',loader:'js'}));
+    build.onLoad({ filter: /desktopAccount\.ts$/ }, () => ({
+      contents: "export const desktopAccountIdentity=(_service,id)=>id; export const desktopCredentials=async()=>null;",
+      loader: 'js',
+    }));
     build.onLoad({ filter: /localFolderManage\.ts$/ }, () => ({
       contents: "export const authority=e=>({contents:e.sender}); export { parseLocalDocument as parseIsolatedLocalDocument } from '../utils/localFolderParser';",
       resolveDir: path.join(client, 'electron', 'main'), loader: 'js',
@@ -41,6 +45,7 @@ async function fixture(t, library, kind = "research", {
   let fileDeliverySupported=true;
   let deliveryMode=false, collectionVersion=1, canSubmit=true, loseSubmit=false, conflictUpload=false, duringCollection=()=>{};
   let job, setup, knownChatSource, execution, workDirectory, permission = 'workspace-write';
+  let workbenchReady = true;
   const setupRequests = [], createdSessions = [];
   const events = [], prompts = [], blocked = [], uploaded = [], ticks = [];
   const selectedSessions = [], composerFiles = [];
@@ -67,8 +72,9 @@ async function fixture(t, library, kind = "research", {
       if(method==='session/projections')value=sessionId===args.sessionId||nativeHistory.has(args.sessionId)?{kind:'sequenced',asOfSeq:(nativeHistory.get(args.sessionId)??events).at(-1)?.seq || 0,values:{permissions:{currentValue:permission},workingDirectory:workDirectory}}:null;
       if(method==='workspace/create'){workDirectory=args.path;value={workspace:{workspaceId:'local'}};}
       if(method==='session/create'){sessionId=args.sessionId;createdSessions.push(sessionId);value={sessionId};}
-      if(method==='session/page')value={records:(nativeHistory.get(args.address.sessionId)??events).filter(event=>event.seq<=args.throughSeq).map(event=>({event})),hasMore:false};
-      if(method==='session/list')value={items:[{sessionId,running}]};
+      if(method==='session/events')value={cursor:args.throughSeq,records:(nativeHistory.get(args.address.sessionId)??events)
+        .filter(event=>event.seq<=args.throughSeq&&(args.beforeSeq===undefined||event.seq<args.beforeSeq)).map(event=>({event})),hasMore:false};
+      if(method==='session/state')value={cursor:(nativeHistory.get(args.sessionId)??events).at(-1)?.seq??-1,running,pendingInput:[],queue:[]};
       if(method==='session/prompt'){prompts.push(args);running=true;}
       return{result:{ok:true,value}};
     })},
@@ -142,7 +148,7 @@ async function fixture(t, library, kind = "research", {
     if(url.endsWith('/collections/collection/files')){if(conflictUpload){conflictUpload=false;collectionVersion++;throw Object.assign(Error('collection changed'),{code:'VERSION_CONFLICT'});}uploads++;uploaded.push(body);collectionVersion++;return{data:{id:'file',version:1,sha256:body?.contentBase64?createHash('sha256').update(Buffer.from(body.contentBase64,'base64')).digest('hex'):'a'.repeat(64),extraction:'original_only'}};}
     return{data:{}};
   },scopedMemory?{'x-acceptcat-scoped-memory':'files-v1'}:{},rejectsSetupProtocol(url)?400:200)};
-  const connection={account,session:{},origin:'http://127.0.0.1:1',workbenchReady:true};
+  const connection={account,session:{},origin:'http://127.0.0.1:1',get workbenchReady(){return workbenchReady;}};
   const hooks = mod.exports.registerTaskDshBridge(async()=>{
     if(downloadOnly)throw Error('Model not configured');
     return connection;
@@ -157,14 +163,15 @@ async function fixture(t, library, kind = "research", {
     downloadSizes,selectedSessions,composerFiles,nativeHistory,fileResults,
     conversationFile:(kind,session,seq,action,confirm=account.valid)=>hooks.conversationFile(event,connection,kind,session,seq,action,confirm),
     worker:{
-    grant:value=>job={...value}, permission:value=>permission=value, workDirectory:()=>workDirectory,
+    grant:value=>job={...value}, permission:value=>permission=value, ready:value=>{workbenchReady=value;}, workDirectory:()=>workDirectory,
     setup:value=>{setup={...value};if(value.chatSource)knownChatSource=value.chatSource;}, setupRequests, createdSessions,
     pass:(id='member_A')=>invoke('local-dsh-run-pending-assistant-workbench-jobs',id),
     save:doc=>hooks.taskOutput(sessionId,doc), sources:()=>hooks.taskSources(sessionId),
     tick:async()=>{ticks.forEach(fn=>fn());const end=Date.now()+3000;while(execution?.phase!=='finished'&&Date.now()<end)await new Promise(resolve=>setTimeout(resolve,10));},
     prompts, blocked, uploaded,
     finish:(requestId)=>{events.push({type:'turn/start',seq:1,data:{turn:1}},{type:'user/message',seq:2,data:{source:{kind:'user',rpcId:requestId}}},
-      {type:'turn/end',seq:3,data:{turn:1,reason:{kind:'completed'}}});running=false;},
+      {type:'user/message',seq:3,data:{source:{kind:'runtime-context'}}},
+      {type:'turn/end',seq:4,data:{turn:1,reason:{kind:'completed'}}});running=false;},
   },set:values=>{if('fileDeliverySupported'in values)fileDeliverySupported=values.fileDeliverySupported;if('conflictUpload'in values)conflictUpload=values.conflictUpload;if('duringCollection'in values)duringCollection=values.duringCollection;if('canSubmit'in values)canSubmit=values.canSubmit;if('loseSubmit'in values)loseSubmit=values.loseSubmit;if('original'in values)original=values.original;if('hash'in values)hash=values.hash;if('picker'in values)picker=values.picker;if('valid'in values)valid=values.valid;if('owned'in values)owned=values.owned;if('scope'in values)scope=values.scope;if('running'in values)running=values.running;if('duringPicker'in values)duringPicker=values.duringPicker;if('duringDownload'in values)duringDownload=values.duringDownload;if('newerOriginal'in values)newerOriginal=values.newerOriginal;}};
 }
 test('free-workspace transfer confirms selected files and a pasted excerpt through the actual desktop IPC',async t=>{
@@ -921,6 +928,11 @@ test(`canonical personal job queues once on the correct account and delivers onl
   f.set({hash:'#/chat'});
   await worker.pass('member_B');
   assert.equal(worker.prompts.length,0);
+  worker.ready(false);
+  await worker.pass();
+  assert.equal(worker.prompts.length,0);
+  assert.deepEqual(worker.setupRequests,[]);
+  worker.ready(true);
   await Promise.all([worker.pass(),worker.pass()]);
   assert.equal(worker.prompts.length,1);
   assert.equal(worker.prompts[0].requestId,assistantGrant.requestId);

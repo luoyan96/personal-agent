@@ -6,7 +6,8 @@ import type { ChatService } from './chat.js'
 import { transaction } from './database.js'
 import { fail } from './errors.js'
 import { callHarness, type ModelCall } from './execution-worker.js'
-import { chooseLearnedSkills, learnedConversationIsPrivate, learnedGuidance, learnedSelectionInput, readLearnedSkills, recordLearnedSkillUses, workbenchLearnedSkillUses } from './learned-skill-context.js'
+import { assessObservedWorkbenchSources, chooseLearnedSkills, learnedConversationIsPrivate, learnedSelectionInput, readLearnedSkills, recordLearnedSkillUses, workbenchLearnedGuidance, workbenchLearnedSkillUses } from './learned-skill-context.js'
+import { workbenchLearnedSkillCandidates } from './library-learning.js'
 import { modelRoute } from './model-route.js'
 import { personalModelKey, personalModelRuntime } from './personal-models.js'
 
@@ -35,8 +36,13 @@ export async function assistantWorkbenchLearnedGuidance(db: DatabaseSync, input:
     if (completed.owner_id!==owner || completed.task_id!==taskId) fail('FORBIDDEN')
     const refs = workbenchLearnedSkillUses(db,owner,requestId)
     const skills = refs && readLearnedSkills(db,owner,refs)
-    if (!skills) fail('FORBIDDEN')
-    return {data: skills.length ? JSON.stringify(learnedGuidance(skills)) : null}
+    if (!refs || !skills) fail('FORBIDDEN')
+    return {data: skills.length ? workbenchLearnedGuidance(skills,refs.find(ref=>ref.snapshot.wordSectionHeadersRequired)?.id) : null}
+  }
+  const selectionText = (job: NonNullable<ReturnType<typeof assistantWorkbenchJob>>) => {
+    const { instructions, acceptanceCriteria } = job
+    const request = instructions.length <= 2100 ? instructions : `${instructions.slice(0, 1250)}\n…\n${instructions.slice(-850)}`
+    return [`交付格式 ${job.format}`, request, acceptanceCriteria.slice(0, 590), job.chatSource?.filename ?? ''].join('\n')
   }
   const prepared = transaction(db,()=>{
     const {s,job,owner,version,shared} = session()
@@ -46,24 +52,67 @@ export async function assistantWorkbenchLearnedGuidance(db: DatabaseSync, input:
     const runtime = personalModelRuntime(db,s.c.actor,s.config)
     if (runtime.source!=='personal' || !runtime.enabled) return {existing:{data:null}}
     const request = `${job.instructions}\n${job.acceptanceCriteria}\n${job.format}`
-    const selection = learnedSelectionInput(db,owner,request,{maxTokens:5500,timeoutMs:6000})
+    const currentRequest = selectionText(job)
+    const selection = learnedSelectionInput(db,owner,currentRequest,{maxTokens:20000,timeoutMs:9000,workbench:true})
     if (!selection) return {existing:{data:null}}
-    return {owner,version,request,runtime,selection,credential:{apiKey:personalModelKey(db,s.c.actor,s.config)}}
+    return {owner,version,request,currentRequest,runtime,selection,credential:{apiKey:personalModelKey(db,s.c.actor,s.config)}}
   })
   if ('existing' in prepared) return prepared.existing!
   const route = { ...modelRoute(prepared.runtime), model:prepared.runtime.model, system:prepared.selection.system, prompt:prepared.selection.prompt,
     maxTokens:prepared.selection.maxTokens, timeoutMs:prepared.selection.timeoutMs }
-  const chosen = await chooseLearnedSkills(prepared.selection,route,prepared.credential,call,signal)
-  return transaction(db,()=>{
+  const verify = () => {
     const {s,owner,job,version,shared} = session()
     if (shared || owner!==prepared.owner || version!==prepared.version || `${job.instructions}\n${job.acceptanceCriteria}\n${job.format}`!==prepared.request ||
         personalModelRuntime(db,s.c.actor,s.config).fingerprint!==prepared.runtime.fingerprint) fail('VERSION_CONFLICT')
-    const existing = decision(owner)
+    return owner
+  }
+  const first = await chooseLearnedSkills(prepared.selection,route,prepared.credential,call,signal)
+  const firstDecision = transaction(db,()=>decision(verify()))
+  if (firstDecision) return firstDecision
+  const chosen = first.available ? first : await chooseLearnedSkills(prepared.selection,route,prepared.credential,call,signal)
+  const review = transaction(db,()=>{
+    const owner = verify(), existing = decision(owner)
     if (existing) return existing
+    if (!chosen.available) fail('MODEL_UNAVAILABLE')
     const skills = readLearnedSkills(db,owner,chosen.refs)
     if (!skills) fail('VERSION_CONFLICT')
+    const sources = [...new Set(skills.map(skill=>skill.sourceId))]
+    const candidates = sources.length && chosen.deliveryScope!=='partial'
+      ? workbenchLearnedSkillCandidates(db,owner,prepared.currentRequest,sources) : []
+    return {candidates}
+  })
+  if ('data' in review) return review
+  const {candidates} = review
+  let refs = chosen.refs
+  if (candidates.length) {
+    let supplements = await assessObservedWorkbenchSources(prepared.currentRequest,candidates,route,prepared.credential,call,signal)
+    if (!supplements) {
+      const completed = transaction(db,()=>{
+        const owner = verify(), existing = decision(owner)
+        if (!existing && !readLearnedSkills(db,owner,[...refs,...candidates])) fail('VERSION_CONFLICT')
+        return existing
+      })
+      if (completed) return completed
+      supplements = await assessObservedWorkbenchSources(prepared.currentRequest,candidates,route,prepared.credential,call,signal,true)
+    }
+    if (!supplements) return transaction(db,()=>{
+      const owner = verify(), existing = decision(owner)
+      if (existing) return existing
+      if (!readLearnedSkills(db,owner,[...refs,...candidates])) fail('VERSION_CONFLICT')
+      fail('MODEL_UNAVAILABLE')
+    })
+    const assessed = new Set(candidates.map(candidate=>candidate.id))
+    const maxRefs = prepared.selection.maxSelections+2
+    refs = [...refs.filter(ref=>!assessed.has(ref.id)).slice(0,maxRefs-supplements.length),...supplements]
+  }
+  return transaction(db,()=>{
+    const owner = verify(), existing = decision(owner)
+    if (existing) return existing
+    if (candidates.length && !readLearnedSkills(db,owner,candidates)) fail('VERSION_CONFLICT')
+    const skills = readLearnedSkills(db,owner,refs)
+    if (!skills) fail('VERSION_CONFLICT')
     db.prepare('INSERT INTO learned_workbench_checks (request_id,owner_id,task_id) VALUES (?,?,?)').run(requestId,owner,taskId)
-    if (chosen.refs.length) recordLearnedSkillUses(db,owner,`workbench:${requestId}`,chosen.refs)
-    return {data:skills.length ? JSON.stringify(learnedGuidance(skills)) : null}
+    if (refs.length) recordLearnedSkillUses(db,owner,`workbench:${requestId}`,refs,chosen.requiredWordStructure)
+    return {data:skills.length ? workbenchLearnedGuidance(skills,chosen.requiredWordStructure) : null}
   })
 }

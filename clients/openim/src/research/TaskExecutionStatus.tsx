@@ -14,7 +14,7 @@ const labels:Record<Action,string> = {
   renew:'续期授权', answer:'回答并继续', retry:'重试未完成步骤',
 };
 
-export function TaskExecutionStatus({target}: {target:TaskTarget}){
+export function TaskExecutionStatus({target,failure}: {target:TaskTarget; failure?: { title:string; description:string }}){
   const online=useBrowserOnline();
   const read=useResearchRead(
     signal=>researchApi('workExecution',{params:{kind:target.kind,id:target.taskId},signal}),
@@ -82,7 +82,7 @@ export function TaskExecutionStatus({target}: {target:TaskTarget}){
       {" · "}上次回执 <time dateTime={e.heartbeatAt}>{new Date(e.heartbeatAt).toLocaleString()}</time>
     </p>}
     {e?.phase==='uncertain'&&<p>请在原设备打开本任务，核对工作台会话、文件及原请求。</p>}
-    {e?.phase==='failed'&&<p>请到工作台查看失败位置和已生成的文件。</p>}
+    {e?.phase==='failed'&&<p>{failure?.description ?? '请到工作台查看失败位置和已生成的文件。'}</p>}
     {e?.expiresAt && <p>
       授权{expired?"已到期":"截止"} <time dateTime={e.expiresAt}>{new Date(e.expiresAt).toLocaleString()}</time>
       {expiring&&!expired&&canRenew&&"，可在此续期"}

@@ -3,13 +3,18 @@ import { open, readFile } from "node:fs/promises";
 import path from "node:path";
 import { BrowserWindow } from "electron";
 import { researchPlugin } from "../utils/dshPlugin";
-const { workbenchHtmlEditMaxBytes } = require('./localDshRuntime') as typeof import('../../../../integrations/deepseek-harness/desktop/local-runtime');
+import { isWordMathInlineSymbol, wordMath } from './assistantWordMath';
+import { addAssistantWordTemplateImages, assistantWordTemplateLayout, readAssistantWordTemplate, writeAssistantWordTemplate,
+  type AssistantWordTemplateDraft } from './assistantWordTemplate';
+const { assistantWordFigureNumber, assistantWordGalleryNumbers, assistantWordHeadingKey,
+  assistantWordMaxFigures, workbenchHtmlEditMaxBytes } = require('./localDshRuntime') as typeof import('../../../../integrations/deepseek-harness/desktop/local-runtime');
 
 const officeParts = {
   pptx: "ppt/presentation.xml",
   docx: "word/document.xml",
   xlsx: "xl/workbook.xml",
 } as const;
+const wordTextLimit = 20000;
 
 export type AssistantWorkbenchFormat = keyof typeof officeParts | "pdf" | "tex" | "html";
 
@@ -85,8 +90,11 @@ export async function verifyAssistantWorkbenchOutput(file: string, format: Assis
   }
 }
 
-type Section = { title: string; body: string };
-type Document = { title: string; body?: string; sections?: Section[]; rows?: string[][] };
+type Section = { title: string; body: string; group?: string };
+type Figure = { caption: string; nodes: string[]; sectionIndex: number };
+type Document = { title: string; body?: string; sections?: Section[]; rows?: string[][]; figures?: unknown };
+type WordOutputOptions = { templateSections?: readonly string[]; templateHeaders?: readonly string[]; validateFigureSections?: boolean;
+  templateDocx?: Buffer; templateDocxSections?: readonly string[] };
 type OfficeExporters = {
   makeDocx: (doc: { title: string; sections: { heading: string; body: string }[] }) => Buffer;
   makePptx: (doc: { title: string; slides: (Section & { layout: string })[] }) => Buffer;
@@ -156,22 +164,627 @@ async function officeExporters(home: string) {
   return await import(`data:text/javascript;base64,${bytes.toString('base64')}`) as OfficeExporters;
 }
 
-function wordDocument(document: Document, exporters: OfficeExporters) {
-  const paragraph = (style: string, line: string) =>
-    `<w:p><w:pPr><w:pStyle w:val="${style}"/></w:pPr><w:r><w:t xml:space="preserve">${markup(line)}</w:t></w:r></w:p>`;
-  const paragraphs = (style: string, value: string) => value.split(/\r\n?|\n/u).map(line => paragraph(style, line)).join('');
-  const contents = paragraphs('Title', document.title) + (document.body !== undefined
-    ? paragraphs('BodyText', document.body)
-    : document.sections!.map(section => paragraphs('Heading1', section.title) + paragraphs('BodyText', section.body)).join(''));
+function wordFigures(value: unknown, sectionCount: number): Figure[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > assistantWordMaxFigures)
+    throw Error(`Word 最多可插入 ${assistantWordMaxFigures} 张结构示意图。`);
+  const label = (text: unknown, limit: number): text is string => typeof text === 'string' && Boolean(text.trim()) &&
+    text.length <= limit && !/[\p{Cc}\p{Surrogate}\ufffe\uffff]|<\s*[!?/]?[a-z][^>]*>|\b(?:https?|ftp|file|data):|(?:^|\s)(?:[\\/]|[a-z]:[\\/])/iu.test(text);
+  let previous = 0;
+  return value.map(figure => {
+    if (!figure || typeof figure !== 'object' || Array.isArray(figure) ||
+        Object.keys(figure).some(key => !['caption', 'nodes', 'sectionIndex'].includes(key)) ||
+        !label(figure.caption, 100) || !Array.isArray(figure.nodes) || figure.nodes.length < 2 ||
+        figure.nodes.length > 7 || !figure.nodes.every((node: unknown) => label(node, 52)))
+      throw Error('请用图题和 2 至 7 个短文字节点描述示意图。');
+    const section = figure.sectionIndex === undefined ? sectionCount : figure.sectionIndex;
+    if (!Number.isInteger(section) || section < previous || section > sectionCount ||
+        (figure.sectionIndex !== undefined && section < 1))
+      throw Error('示意图须按正文顺序关联存在的章节。');
+    previous = section;
+    return { caption: figure.caption.trim(), nodes: figure.nodes.map((node: string) => node.trim()), sectionIndex: section };
+  });
+}
+
+type WordDiagram = { reference: string; xml: string };
+const wordFigureReferences = /(?:(?:附?[图圖]|插[图圖])\s*|\bfig(?:ure)?(?:\.\s*|\s+))\d+(?:[.\-‐‑–]\d+)*(?:[a-z](?![a-z]))?|(?:附?[图圖]|插[图圖])\s*[零〇一二两兩三四五六七八九十]+(?=$|[\s:、.,，。;；)\]】]|所示|中)/giu;
+function wordBodyWithDiagrams(blocks: WordBlock[], diagrams: WordDiagram[] = [], gallery = false) {
+  if (!diagrams.length) return blocks.map(block => block.xml).join('');
+  const locations = new Map<string, number>();
+  let lastContent = 0;
+  blocks.forEach(({ text }, index) => {
+    if (text !== undefined && !text.trim()) return;
+    lastContent = index;
+    for (const match of (text ?? '').normalize('NFKC').matchAll(wordFigureReferences)) {
+      const number = assistantWordFigureNumber(match[0]);
+      if (number !== undefined && !locations.has(number)) locations.set(number, index);
+    }
+  });
+  const anchored = new Map<number, string>();
+  for (const diagram of diagrams) {
+    const index = gallery ? lastContent : locations.get(diagram.reference) ?? lastContent;
+    anchored.set(index, (anchored.get(index) ?? '') + diagram.xml);
+  }
+  return blocks.map(({ xml, text }, index) => {
+    const figure = anchored.get(index);
+    if (!figure) return xml;
+    // A short reference paragraph can travel with its drawing. A long
+    // paragraph may span pages, so only keep the drawing and caption together.
+    const linked = text && text.length <= 160 ? wordKeepNext(xml) : xml;
+    return linked + figure;
+  }).join('');
+}
+
+function wordFigureLayout(figures: Figure[]) {
+  const variants = new Map<string, Map<string, { variant: number; imageIndex: number }>>();
+  const images: Figure[] = [];
+  const placements = figures.map(figure => {
+    const number = assistantWordFigureNumber(figure.caption);
+    if (number === undefined) {
+      const imageIndex = images.push(figure) - 1;
+      return { ...figure, imageIndex };
+    }
+    const diagrams = variants.get(number) ?? new Map<string, { variant: number; imageIndex: number }>();
+    const nodes = JSON.stringify(figure.nodes.map(assistantWordHeadingKey));
+    const image = diagrams.get(nodes) ?? { variant: diagrams.size + 1, imageIndex: images.push(figure) - 1 };
+    diagrams.set(nodes, image);
+    variants.set(number, diagrams);
+    return { ...figure, reference: number, ...image };
+  });
+  let next = 1;
+  const labeled = placements.map(figure => {
+    if ('reference' in figure && figure.reference !== undefined) {
+      const caption = variants.get(figure.reference)!.size === 1 ? figure.caption : `${figure.caption}（同号不同示意，第${figure.variant}幅）`;
+      return { ...figure, reference: figure.reference, caption };
+    }
+    while (variants.has(String(next))) next++;
+    const reference = String(next++);
+    return { ...figure, reference, caption: `图${reference}　${figure.caption}` };
+  });
+  return { figures: labeled, images };
+}
+
+type LabeledWordFigure = ReturnType<typeof wordFigureLayout>['figures'][number];
+
+function wordFigurePlacements(figures: LabeledWordFigure[], original: Figure[], sections: Section[] = [], check = false) {
+  const bySection = new Map<number, LabeledWordFigure[]>();
+  const explicit = new Map<string, Map<number, LabeledWordFigure>>();
+  figures.forEach((figure, index) => {
+    const local = bySection.get(figure.sectionIndex) ?? [];
+    local.push(figure);
+    bySection.set(figure.sectionIndex, local);
+    if (assistantWordFigureNumber(original[index].caption) !== figure.reference) return;
+    const equivalents = explicit.get(figure.reference) ?? new Map<number, LabeledWordFigure>();
+    if (!equivalents.has(figure.imageIndex)) equivalents.set(figure.imageIndex, figure);
+    explicit.set(figure.reference, equivalents);
+  });
+  const galleries = new Set<number>();
+  if (!check) return { bySection, galleries };
+  for (const [index, section] of sections.entries()) {
+    const references = assistantWordGalleryNumbers(section.title, assistantWordMaxFigures);
+    if (!references) continue;
+    if (!references.length) throw Error(`章节「${section.title}」的图号范围无效或超出可插入的图数。`);
+    const position = index + 1;
+    const local = bySection.get(position) ?? [];
+    const placements = references.flatMap(reference => {
+      const matches = local.filter(figure => figure.reference === reference);
+      if (matches.length) return matches;
+      const candidates = explicit.get(reference);
+      if (candidates?.size !== 1) throw Error(`章节「${section.title}」未找到可唯一对应的图 ${reference}。`);
+      const [source] = candidates.values();
+      return [{ ...source, sectionIndex: position }];
+    });
+    bySection.set(position, [...placements, ...local.filter(figure => !references.includes(figure.reference))]);
+    galleries.add(position);
+  }
+  return { bySection, galleries };
+}
+
+const wordFigureWidth = 880;
+const wordFigureHeight = (count: number) => 20 + 62 * count + 22 * (count - 1);
+// The renderer reads escaped JSON from an inert DOM element. This fixed code
+// never interpolates labels, file paths, or URLs into executable JavaScript.
+const drawWordFigures = String.raw`JSON.parse(document.getElementById('figure-data').textContent).map(({ nodes, width, height, monochrome }, index) => {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+  context.fillStyle = '#fff';
+  context.fillRect(0, 0, width, height);
+  const centre = width / 2;
+  context.font = '600 22px "Microsoft YaHei UI", "Noto Sans CJK SC", system-ui, sans-serif';
+  context.textAlign = 'center';
+  context.textBaseline = 'middle';
+  nodes.forEach((node, row) => {
+    const top = 10 + row * 84;
+    context.beginPath();
+    context.roundRect(25, top + 1, width - 50, 60, 8);
+    context.fillStyle = monochrome ? '#fff' : 'rgb(' + (234 + index * 3) + ',245,250)';
+    context.fill();
+    context.strokeStyle = monochrome ? '#000' : '#39738f';
+    context.lineWidth = 2;
+    context.stroke();
+    const lines = [''];
+    for (const character of node) {
+      const last = lines.length - 1;
+      if (lines.length === 2 || context.measureText(lines[last] + character).width <= width - 90) lines[last] += character;
+      else lines.push(character);
+    }
+    context.fillStyle = monochrome ? '#000' : '#142a3c';
+    lines.forEach((text, line) => context.fillText(text, centre, top + 31 + (line - (lines.length - 1) / 2) * 26, width - 90));
+    if (row === nodes.length - 1) return;
+    const gap = top + 62;
+    context.fillStyle = monochrome ? '#000' : '#39738f';
+    context.fillRect(centre - 1.5, gap, 3, 13);
+    context.beginPath();
+    context.moveTo(centre - 6, gap + 12);
+    context.lineTo(centre + 6, gap + 12);
+    context.lineTo(centre, gap + 20);
+    context.fill();
+  });
+  return canvas.toDataURL('image/png');
+})`;
+
+async function renderWordFigures(figures: Figure[], monochrome = false) {
+  if (!figures.length) return [];
+  const stage = new BrowserWindow({ show: false,
+    webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false, backgroundThrottling: false } });
+  const inputs = figures.map(({ nodes }) => ({ nodes, width: wordFigureWidth, height: wordFigureHeight(nodes.length), monochrome }));
+  const html = `<!doctype html><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'"><div id="figure-data" hidden>${markup(JSON.stringify(inputs))}</div>`;
+  const error = '工作台未能生成完整的示意图。';
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const render = async () => {
+      await stage.loadURL(`data:text/html;base64,${Buffer.from(html).toString('base64')}`);
+      return stage.webContents.executeJavaScriptInIsolatedWorld(1001, [{ code: drawWordFigures }]);
+    };
+    const deadline = new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(Error(error)), 10000); });
+    const values: unknown = await Promise.race([render(), deadline]);
+    if (!Array.isArray(values) || values.length !== inputs.length) throw Error(error);
+    const pngPrefix = 'data:image/png;base64,';
+    return values.map((value, index) => {
+      if (typeof value !== 'string' || !value.startsWith(pngPrefix) || value.length > 3 * 1024 * 1024) throw Error(error);
+      const png = Buffer.from(value.slice(pngPrefix.length), 'base64');
+      const { width, height } = inputs[index];
+      if (png.length < 1024 || png.length > 2 * 1024 * 1024 || png.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a' ||
+          png.readUInt32BE(16) !== width || png.readUInt32BE(20) !== height) throw Error(error);
+      return { png, ratio: height / width };
+    });
+  } catch { throw Error(error); }
+  finally { clearTimeout(timeout); stage.destroy(); }
+}
+
+function inlineFigure(pngName: string, relationship: string, number: number, caption: string, ratio: number, cx = 5181600, notes: string[] = []) {
+  const cy = Math.round(cx * ratio);
+  return [
+    '<w:p><w:pPr><w:keepLines/><w:spacing w:before="160" w:after="180" w:line="240" w:lineRule="auto"/><w:jc w:val="center"/></w:pPr><w:r><w:drawing>',
+    '<wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"',
+    ' xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"',
+    ' xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"',
+    ' xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" distT="0" distB="0" distL="0" distR="0">',
+    `<wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="${number}" name="Figure ${number}" descr="${caption}"/>`,
+    `<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic>`,
+    `<pic:nvPicPr><pic:cNvPr id="0" name="${pngName}"/><pic:cNvPicPr/></pic:nvPicPr>`,
+    `<pic:blipFill><a:blip r:embed="${relationship}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>`,
+    `<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm>`,
+    '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic>',
+    '</wp:inline></w:drawing></w:r><w:r><w:br/></w:r>',
+    `<w:r><w:rPr><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr><w:t xml:space="preserve">${caption}</w:t></w:r>`,
+    ...notes.map(note => `<w:r><w:br/></w:r>${wordInlineRuns(note)}`), '</w:p>',
+  ].join('');
+}
+
+function wordTextRun(text: string, bold = false) {
+  return `<w:r>${bold ? '<w:rPr><w:b/></w:rPr>' : ''}<w:t xml:space="preserve">${markup(text)}</w:t></w:r>`;
+}
+
+function wordParagraph(style: string, line: string, keepNext = false, runs = wordTextRun(line)) {
+  return `<w:p><w:pPr><w:pStyle w:val="${style}"/>${keepNext ? '<w:keepNext/>' : ''}</w:pPr>${runs}</w:p>`;
+}
+
+function wordKeepNext(xml: string) {
+  if (xml.includes('<w:keepNext/>')) return xml;
+  return xml.replace(/^(<w:p><w:pPr>(?:<w:pStyle [^>]+\/>)?)/u, '$1<w:keepNext/>');
+}
+
+function wordInlineRuns(line: string, bold = false) {
+  const delimiters = /(?<code>`+)[^`]*\k<code>|\\\((?<parenthesized>.+?)\\\)|(?<![\\$])\$(?![\s$])(?<dollars>[^$]+?)(?<![\s\\])\$(?![$\d])|(?<![\\a-zA-Z:])(?<bare>\\(?<command>[a-zA-Z]+)(?:[_^](?:\{[^{}\r\n]+\}|\\[a-zA-Z]+|[\p{L}\p{N}])){0,2})(?![a-zA-Z\\/])/gu;
+  const argumentsAt = /^(?:[ \t]*(?:\{[^{}\r\n]+\}|\\[a-zA-Z]+|[\p{L}\p{N}]))/u;
+  let offset = 0, result = '';
+  for (const match of line.matchAll(delimiters)) {
+    if (match.index < offset) continue;
+    const { parenthesized, dollars, bare, command } = match.groups!;
+    let source = parenthesized ?? dollars ?? (isWordMathInlineSymbol(command) ? bare : undefined);
+    if (bare && command && !source && bare === '\\' + command) {
+      const count = /^[dt]?frac$/u.test(command) ? 2 :
+        /^(?:bar|overline|widehat|hat|vec|dot|ddot|widetilde|tilde)$/u.test(command) ? 1 : 0;
+      const start = match.index + bare.length;
+      let end = start;
+      for (let argument = 0; argument < count; argument++) {
+        const value = argumentsAt.exec(line.slice(end))?.[0];
+        if (!value) { end = start; break; }
+        end += value.length;
+      }
+      if (end > start) source = line.slice(match.index, end);
+    }
+    if (!source) continue;
+    const equation = wordMath(source, markup);
+    if (!equation) continue;
+    if (match.index > offset) result += wordTextRun(line.slice(offset, match.index), bold);
+    result += equation;
+    offset = match.index + (bare ? source.length : match[0].length);
+  }
+  return result + (offset < line.length || !result ? wordTextRun(line.slice(offset), bold) : '');
+}
+
+function pipeTableRow(line: string): string[] | undefined {
+  const text = line.trim();
+  const cells: string[] = [];
+  let cell = '';
+  for (let i = text.startsWith('|') ? 1 : 0; i < text.length; i++) {
+    const character = text[i], next = text[i + 1];
+    if (character === '\\' && (next === '|' || next === '\\')) {
+      cell += next === '|' ? '|' : '\\\\';
+      i++;
+    } else if (character === '|') {
+      cells.push(cell.trim());
+      if (i === text.length - 1) return cells;
+      cell = '';
+    } else cell += character;
+  }
+  cells.push(cell.trim());
+  if (cells.length >= 2) return cells;
+}
+
+function wordTable(rows: string[][]) {
+  const width = Math.floor(9000 / rows[0].length);
+  const borders = ['top', 'left', 'bottom', 'right', 'insideH', 'insideV'].map(side =>
+    `<w:${side} w:val="single" w:sz="4" w:color="B7C9D8"/>`).join('');
+  const grid = rows[0].map(() => `<w:gridCol w:w="${width}"/>`).join('');
+  const contents = rows.map((row, index) => {
+    const header = index === 0;
+    const cells = row.map(cell => `<w:tc><w:tcPr><w:tcW w:w="${width}" w:type="dxa"/>${header ? '<w:shd w:fill="EAF1F7"/>' : ''}</w:tcPr>` +
+      `<w:p><w:pPr>${header ? '<w:keepNext/><w:keepLines/>' : ''}<w:spacing w:before="80" w:after="80" w:line="270" w:lineRule="auto"/>` +
+      `</w:pPr>${wordInlineRuns(cell, header)}</w:p></w:tc>`).join('');
+    return `<w:tr>${header ? '<w:trPr><w:cantSplit/><w:tblHeader/></w:trPr>' : ''}${cells}</w:tr>`;
+  }).join('');
+  return `<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/><w:tblBorders>${borders}</w:tblBorders>` +
+    `<w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid>${grid}</w:tblGrid>${contents}</w:tbl>`;
+}
+
+function wordTableAt(lines: string[], index: number) {
+  const header = pipeTableRow(lines[index]);
+  if (!header || header.length < 2) return;
+  const divider = pipeTableRow(lines[index + 1] ?? '');
+  const markdown = divider?.length === header.length && divider.every(cell => /^:?-{3,}:?$/u.test(cell));
+  const framed = (line: string) => line.startsWith('|') && line.endsWith('|');
+  if (!markdown && (lines[index - 1]?.trim() || !framed(lines[index].trim()))) return;
+  const rows = [header];
+  let end = index + (markdown ? 2 : 1);
+  for (; end < lines.length && lines[end].trim(); end++) {
+    if (!markdown && !framed(lines[end].trim())) break;
+    const row = pipeTableRow(lines[end]);
+    if (!row || row.length !== header.length) {
+      if (!markdown || row) return;
+      break;
+    }
+    rows.push(row);
+  }
+  if (rows.length < (markdown ? 2 : 3) || (!markdown && lines[end]?.trim())) return;
+  return { end, xml: wordTable(rows) };
+}
+
+type WordBlock = { xml: string; text?: string; heading?: boolean; headingText?: string };
+
+function keepWordSectionLabels(blocks: WordBlock[]) {
+  let following = blocks.length;
+  for (let index = blocks.length - 1; index >= 0; index--) {
+    const block = blocks[index];
+    const label = block.text?.trim();
+    if (label === '') continue;
+    const next = blocks[following];
+    // Short unmarked labels remain body text, but travel with the material they introduce.
+    const plainLabel = label && /^[\p{L}\p{N}][\p{L}\p{N}\p{M} \t()（）/\-–—&、]{0,39}[:：]?$/u.test(label) &&
+      (next?.text === undefined || next.text.trim().length > label.length + 12);
+    if (next && (block.heading || plainLabel && !next.heading)) {
+      for (let linked = index; linked < following; linked++) blocks[linked].xml = wordKeepNext(blocks[linked].xml);
+    }
+    following = index;
+  }
+  return blocks;
+}
+
+function wordSectionBlocks(text: string, parentLevel: number): WordBlock[] {
+  const lines = text.split(/\r\n?|\n/u);
+  const contents: WordBlock[] = [];
+  const plain = (line: string) => ({ xml: wordParagraph('BodyText', line) });
+  let literalFence: string | undefined;
+  for (let i = 0; i < lines.length;) {
+    const line = lines[i], trimmed = line.trim();
+    const fence = /^(?:`{3,}|~{3,})/u.exec(trimmed)?.[0];
+    if (literalFence || fence) {
+      if (literalFence && trimmed === fence && fence.startsWith(literalFence)) literalFence = undefined;
+      else literalFence ??= fence;
+      contents.push(plain(line));
+      i++;
+      continue;
+    }
+    const display = /^(\$\$|\\\[)/u.exec(trimmed)?.[0];
+    if (display) {
+      const closing = display === '$$' ? '$$' : '\\]';
+      const first = trimmed.slice(display.length);
+      let end = i;
+      while (end < lines.length && !(end === i ? first : lines[end].trim()).endsWith(closing)) end++;
+      if (end < lines.length) {
+        const expression = [first, ...lines.slice(i + 1, end + 1)].join('\n').trimEnd().slice(0, -closing.length);
+        const equation = wordMath(expression, markup);
+        if (equation) {
+          contents.push({ xml: `<w:p><w:pPr><w:pStyle w:val="BodyText"/><w:keepLines/><w:jc w:val="center"/></w:pPr>` +
+            `<m:oMathPara><m:oMathParaPr><m:jc m:val="centerGroup"/></m:oMathParaPr>${equation}</m:oMathPara></w:p>` });
+          i = end + 1;
+          continue;
+        }
+      }
+      contents.push(...lines.slice(i, end + 1).map(plain));
+      i = end + 1;
+      continue;
+    }
+    const table = wordTableAt(lines, i);
+    if (table) {
+      contents.push({ xml: table.xml });
+      i = table.end;
+      continue;
+    }
+    const heading = /^(#{1,6})[ \t]+(.+)$/u.exec(trimmed);
+    if (heading) {
+      const level = Math.max(parentLevel + 1, heading[1].length);
+      contents.push({ xml: wordParagraph(`Heading${level}`, heading[2], true), heading: true, headingText: heading[2] });
+    } else contents.push({ xml: wordParagraph('BodyText', line, false, wordInlineRuns(line)), text: line });
+    i++;
+  }
+  return keepWordSectionLabels(contents);
+}
+
+function wordTemplateSectionStarts(sections: Section[], template: readonly string[]) {
+  const groups = sections.flatMap(({ group, title }, index) => {
+    const prior = sections[index - 1];
+    const name = assistantWordHeadingKey(group ?? title);
+    return prior && group && name === assistantWordHeadingKey(prior.group ?? '') ? [] : [{ name, index }];
+  });
+  const expected = template.map(assistantWordHeadingKey);
+  const actual = groups.filter(({ name }) => expected.includes(name));
+  if (actual.length !== expected.length || actual.some(({ name }, index) => name !== expected[index]))
+    throw Error('Word 一级组成部分与已确认的模板顺序不一致。');
+  return new Set(groups.flatMap(({ name, index }, position) => index > 0 &&
+    (expected.includes(name) || expected.includes(groups[position - 1].name)) ? [index] : []));
+}
+
+function endWordSection(contents: string, properties: string) {
+  const paragraph = contents.lastIndexOf('<w:p>');
+  if (paragraph < contents.lastIndexOf('</w:tbl>') || paragraph < 0)
+    return contents + `<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/>${properties}</w:pPr></w:p>`;
+  const endProperties = contents.indexOf('</w:pPr>', paragraph);
+  if (endProperties < 0) throw Error('Word 分节位置无法核验。');
+  return contents.slice(0, endProperties) + properties + contents.slice(endProperties);
+}
+
+function writeWordSectionHeaders(zip: {
+  readAsText: (entry: string) => string;
+  addFile: (entry: string, value: Buffer) => void;
+  updateFile: (entry: string, value: Buffer) => void;
+}, titles: readonly string[]) {
+  const relPart = 'word/_rels/document.xml.rels', typesPart = '[Content_Types].xml';
+  const relationships = zip.readAsText(relPart), types = zip.readAsText(typesPart);
+  if (!relationships.includes('</Relationships>') || !types.includes('</Types>'))
+    throw Error('Word 页眉关系无法核验。');
+  const refs = new Map<string, string>();
+  const relationNs = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  let links = '', overrides = '';
+  for (const title of new Set(titles)) {
+    const number = refs.size + 1, file = `header-assistant-${number}.xml`, id = `rIdAssistantHeader${number}`;
+    const text = title ? `<w:p><w:pPr><w:jc w:val="center"/></w:pPr>${wordTextRun(title, true)}</w:p>` : '<w:p/>';
+    zip.addFile(`word/${file}`, Buffer.from(
+      `<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">${text}</w:hdr>`));
+    links += `<Relationship Id="${id}" Type="${relationNs}/header" Target="${file}"/>`;
+    overrides += `<Override PartName="/word/${file}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>`;
+    refs.set(title, `<w:headerReference xmlns:r="${relationNs}" w:type="default" r:id="${id}"/>`);
+  }
+  zip.updateFile(relPart, Buffer.from(relationships.replace('</Relationships>', links + '</Relationships>')));
+  zip.updateFile(typesPart, Buffer.from(types.replace('</Types>', overrides + '</Types>')));
+  return refs;
+}
+
+async function wordOriginalTemplate(document: Document, options: WordOutputOptions) {
+  const template = readAssistantWordTemplate(options.templateDocx!);
+  const sections = document.sections ?? [{ title: document.title, body: document.body! }];
+  const layout = assistantWordTemplateLayout(template, sections, options.templateDocxSections);
+  const submitted = wordFigures(document.figures, document.sections?.length ?? 0);
+  const { figures, images } = wordFigureLayout(submitted);
+  const { bySection, galleries } = wordFigurePlacements(figures, submitted, document.sections, options.validateFigureSections);
+  const rendered = addAssistantWordTemplateImages(template, await renderWordFigures(images, true));
+  const drafts: AssistantWordTemplateDraft[][] = template.sections.map(() => []);
+  let drawing = Math.max(0, ...[...template.xml.entries()].filter(([name]) => /^word\/(?:header|footer)\d+\.xml$/u.test(name))
+    .flatMap(([, xml]) => [...xml.matchAll(/<wp:docPr\b[^>]*\bid="(\d+)"/gu)].map(match => Number(match[1]))));
+  for (const [index, section] of sections.entries()) {
+    const target = layout.targets[index];
+    const physical = template.sections[target];
+    const position = document.sections ? index + 1 : 0;
+    const local = bySection.get(position) ?? [];
+    const figurePage = Boolean(local.length && physical.figureSlot);
+    let text = section.body;
+    const firstLines = text.trimStart().split(/\r\n?|\n/u);
+    const leading = new Set([section.title, section.group, layout.titles[target], document.title].filter(Boolean).map(assistantWordHeadingKey));
+    while (firstLines.length > 1 && leading.has(assistantWordHeadingKey(firstLines[0].replace(/^#{1,6}\s+/u, '')))) firstLines.shift();
+    if (document.sections) text = firstLines.join('\n').trim();
+    const literal = document.body !== undefined;
+    const blocks = literal ? text.split(/\r\n?|\n/u).map(line => ({ text: line, xml: wordParagraph('BodyText', line) })) :
+      wordSectionBlocks(text, section.group && section.group !== section.title ? 2 : 1);
+    const gallery = figurePage ? wordGalleryContents(blocks, local, layout.titles[target]) : undefined;
+    const diagram = local.map((figure, index) => {
+      const { file, id, ratio } = rendered[figure.imageIndex];
+      const notes = gallery?.notes.get(index);
+      const width = physical.width * 635, height = physical.height * 635;
+      const available = height * 0.8 - (notes?.length ?? 0) * 260000;
+      const cx = Math.floor(Math.min(width, available / ratio, 5181600));
+      if (cx <= 0) throw Error('Word 原始模板没有可用于插图的版面。');
+      return { reference: figure.reference, xml: inlineFigure(file, id, ++drawing, markup(figure.caption), ratio, cx, notes) };
+    });
+    const contents = gallery ? gallery.blocks.map(block => block.xml).join('') + diagram.map(item => item.xml).join('') :
+      wordBodyWithDiagrams(blocks, diagram, galleries.has(position));
+    if (diagram.some(item => !contents.includes(item.xml))) throw Error('Word 附图未能写入原始模板中的对应章节。');
+    drafts[target].push({ title: section.title, group: section.group, contents, figurePage, literalBody: literal });
+  }
+  return writeAssistantWordTemplate(template, document.title, drafts);
+}
+
+function wordGalleryContents(blocks: WordBlock[], figures: LabeledWordFigure[], sectionTitle: string) {
+  const referenceAt = new Map<string, number>();
+  figures.forEach(({ reference }, index) => { if (!referenceAt.has(reference)) referenceAt.set(reference, index); });
+  const labelKey = (line: string) => {
+    const clean = line.trim().normalize('NFKC').replace(/[。.:：]+$/u, '');
+    const reference = [...clean.matchAll(wordFigureReferences)][0];
+    return reference?.index === 0
+      ? assistantWordFigureNumber(reference[0]) + ':' + assistantWordHeadingKey(clean.slice(reference[0].length).replace(/^[\s:、.-]+/u, ''))
+      : assistantWordHeadingKey(clean);
+  };
+  const captions = new Set(figures.map(figure => labelKey(figure.caption)));
+  const notes = new Map<number, string[]>();
+  const prose = blocks.filter(block => {
+    const line = block.headingText ?? block.text;
+    if (line === undefined) return true;
+    const clean = line.trim().normalize('NFKC');
+    if (!clean || captions.has(labelKey(clean))) return false;
+    const label = clean.replace(/[。.:：]+$/u, '');
+    const declaration = assistantWordGalleryNumbers(label);
+    if (declaration?.length && declaration.every(number => referenceAt.has(number))) return false;
+    const matches = [...clean.matchAll(wordFigureReferences)].map(match => assistantWordFigureNumber(match[0]));
+    if (!matches.length || matches.some(number => number === undefined || !referenceAt.has(number))) return true;
+    const mentions = clean.replace(wordFigureReferences, '§');
+    const normalizedTitle = sectionTitle.normalize('NFKC');
+    const withNoSectionPrefix = normalizedTitle && mentions.startsWith(normalizedTitle) ? mentions.slice(normalizedTitle.length).trim() : mentions;
+    const nonempty = withNoSectionPrefix.split(/[，,。;；]+/u).map(part => part.trim().replace(/[.!。！:：]+$/u, '')).filter(Boolean);
+    if (nonempty.length && nonempty.every(part =>
+      /^(?:(?:见|请见|参见|详见|请参阅|参阅|如)\s*)?§(?:\s*所示)?$/u.test(part) ||
+      /^(?:(?:采用|使用|沿用|同)\s*[\p{Script=Han}]{0,12})§$/u.test(part) ||
+      /^(?:(?:please\s+)?(?:see|refer\s+to)\s+(?:the\s+(?:original\s+)?)?)?§(?:\s+(?:above|below|as shown))?$/iu.test(part))) return false;
+    const index = referenceAt.get(matches[0]!)!;
+    const context = notes.get(index) ?? [];
+    // A short description travels with its drawing. Longer prose can flow normally.
+    if (!block.heading && context.length < 2 && clean.length <= 160) {
+      notes.set(index, [...context, line]);
+      return false;
+    }
+    return true;
+  });
+  return { blocks: prose, notes };
+}
+
+async function wordDocument(document: Document, exporters: OfficeExporters, options: WordOutputOptions) {
+  const paragraphs = (style: string, value: string) => value.split(/\r\n?|\n/u).map(line => wordParagraph(style, line, true)).join('');
   // Reuse the verified exporter's package, styles, and page setup. Supply the
   // actual paragraphs here because its section format always inserts numbers.
   const AdmZip = require("adm-zip");
   const zip = new AdmZip(exporters.makeDocx({ title: document.title, sections: [] }));
   const part = officeParts.docx;
-  const body = /<w:body>[\s\S]*?(?=<w:sectPr>)/u;
+  const body = /<w:body>[\s\S]*?(<w:sectPr>[\s\S]*?<\/w:sectPr>)<\/w:body>/u;
   const main: string = zip.readAsText(part);
-  if (!body.test(main)) throw Error('科研插件的 Word 文档结构无法核验。');
-  zip.updateFile(part, Buffer.from(main.replace(body, () => '<w:body>' + contents)));
+  const properties = body.exec(main)?.[1];
+  if (!properties) throw Error('科研插件的 Word 文档结构无法核验。');
+  const physical = options.templateHeaders?.length && document.sections ? options.templateHeaders : undefined;
+  const sections = physical ?? options.templateSections;
+  const starts = sections?.length && document.sections ? wordTemplateSectionStarts(document.sections, sections) : new Set<number>();
+  const headerTitles = new Map(physical?.map(title => [assistantWordHeadingKey(title), title]));
+  const headerAt = (index: number) => {
+    const section = document.sections?.[index];
+    return section ? headerTitles.get(assistantWordHeadingKey(section.group ?? section.title)) ?? '' : '';
+  };
+  const headers = physical && writeWordSectionHeaders(zip, [0, ...starts].map(headerAt));
+  const sectionProperties = (index: number) => properties.replace('<w:sectPr>', () =>
+    '<w:sectPr>' + (headers ? headers.get(headerAt(index)) ?? '' : '') + (starts.size ? '<w:type w:val="nextPage"/>' : ''));
+  const submittedFigures = wordFigures(document.figures, document.sections?.length ?? 0);
+  const { figures, images: imageFigures } = wordFigureLayout(submittedFigures);
+  const { bySection, galleries } = wordFigurePlacements(figures, submittedFigures, document.sections, options.validateFigureSections);
+  const images = await renderWordFigures(imageFigures);
+  const stylesPart = 'word/styles.xml';
+  const styles: string = zip.readAsText(stylesPart);
+  const existingHead = /<w:style w:type="paragraph" w:styleId="Heading1">[\s\S]*?<\/w:style>/u;
+  if (!existingHead.test(styles)) throw Error('Word 章节样式无法核验。');
+  const headings = [30, 26, 24, 22, 22, 22].map((size, index) => {
+    const level = index + 1;
+    return `<w:style w:type="paragraph" w:styleId="Heading${level}"><w:name w:val="heading ${level}"/><w:basedOn w:val="Normal"/><w:next w:val="BodyText"/><w:qFormat/>` +
+      `<w:pPr><w:keepNext/><w:keepLines/><w:spacing w:before="${index ? 140 : 260}" w:after="${index ? 90 : 140}" w:line="280" w:lineRule="auto"/><w:outlineLvl w:val="${index}"/></w:pPr>` +
+      `<w:rPr><w:b/><w:color w:val="${index ? '233D58' : '24569B'}"/><w:sz w:val="${size}"/><w:szCs w:val="${size}"/></w:rPr></w:style>`;
+  }).join('');
+  zip.updateFile(stylesPart, Buffer.from(styles.replace(existingHead, headings)));
+  const diagrams = new Map<number, WordDiagram[]>();
+  if (figures.length) {
+    const relPart = 'word/_rels/document.xml.rels';
+    const typesPart = '[Content_Types].xml';
+    const relationships: string = zip.readAsText(relPart), types: string = zip.readAsText(typesPart);
+    if (!relationships.includes('</Relationships>') || !types.includes('</Types>')) throw Error('Word 图片关系无法核验。');
+    let imageLinks = '';
+    const media = images.map(({ png, ratio }, index) => {
+      const number = index + 1, id = `rIdAssistantFigure${number}`, file = `assistant-figure-${number}.png`;
+      zip.addFile(`word/media/${file}`, png);
+      imageLinks += `<Relationship Id="${id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/${file}"/>`;
+      return { id, file, ratio };
+    });
+    let drawing = 0;
+    for (const [position, placements] of bySection) {
+      diagrams.set(position, placements.map(figure => {
+        const { file, id, ratio } = media[figure.imageIndex];
+        return { reference: figure.reference, xml: inlineFigure(file, id, ++drawing, markup(figure.caption), ratio) };
+      }));
+    }
+    zip.updateFile(relPart, Buffer.from(relationships.replace('</Relationships>', imageLinks + '</Relationships>')));
+    if (!types.includes('Extension="png"')) zip.updateFile(typesPart,
+      Buffer.from(types.replace('</Types>', '<Default Extension="png" ContentType="image/png"/></Types>')));
+  }
+  let previousGroup: string | undefined;
+  let propertiesAtEnd = sectionProperties(0);
+  const structured = figures.length > 0 || (document.sections?.length ?? 0) > 1 || document.sections?.some(section => section.group);
+  let contents = paragraphs('Title', document.title);
+  if (document.body !== undefined) {
+    contents += wordBodyWithDiagrams(document.body.split(/\r\n?|\n/u).map(text => ({ text, xml: wordParagraph('BodyText', text) })), diagrams.get(0));
+  } else {
+    for (const [index, section] of document.sections!.entries()) {
+      if (starts.has(index)) {
+        contents = endWordSection(contents, propertiesAtEnd);
+        propertiesAtEnd = sectionProperties(index);
+      }
+      const group = section.group?.trim();
+      const first = index === 0, documentTitle = document.title.trim(), sectionTitle = section.title.trim();
+      const header = headers && headerAt(index);
+      const heading = group && group !== previousGroup && (!first || group !== documentTitle) && !header ? paragraphs('Heading1', group) : '';
+      previousGroup = group;
+      const title = group === sectionTitle || !group && header || structured && first && sectionTitle === documentTitle
+        ? '' : paragraphs(group ? 'Heading2' : 'Heading1', section.title);
+      let text = section.body;
+      if (structured && first) {
+        const [line, ...later] = text.trimStart().split(/\r\n?|\n/u);
+        if (line.trim() === documentTitle && later.join('\n').trim()) text = later.join('\n');
+      }
+      if (starts.size) text = text.replace(/^(?:[^\S\r\n]*\r?\n)+|(?:\r?\n[^\S\r\n]*)+$/gu, '');
+      const blocks = wordSectionBlocks(text, group && group !== sectionTitle ? 2 : 1);
+      if (heading || title) {
+        for (const block of blocks) {
+          if (block.text?.trim() !== '') break;
+          block.xml = wordKeepNext(block.xml);
+        }
+      }
+      const expected = diagrams.get(index + 1);
+      const bodyText = wordBodyWithDiagrams(blocks, expected, galleries.has(index + 1));
+      if (expected && expected.some(diagram => !bodyText.includes(diagram.xml))) throw Error('Word 附图未能写入对应章节。');
+      contents += heading + title + bodyText;
+    }
+  }
+  const withMath = main.replace('<w:document ', '<w:document xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" ');
+  const output = withMath.replace(body, () => `<w:body>${contents}${propertiesAtEnd}</w:body>`);
+  if ([...output.matchAll(/<w:sectPr>/gu)].length !== starts.size + 1)
+    throw Error('Word 分节未能完整写入。');
+  if (headers && [...output.matchAll(/<w:headerReference\b/gu)].length !== starts.size + 1)
+    throw Error('Word 节页眉未能完整写入。');
+  zip.updateFile(part, Buffer.from(output));
   return zip.toBuffer() as Buffer;
 }
 
@@ -207,7 +820,8 @@ async function printPdf(title: string, sections: Section[]) {
   } finally { stage.destroy(); }
 }
 
-export async function renderAssistantWorkbenchOutput(format: Exclude<AssistantWorkbenchFormat, 'html'>, value: unknown, home: string) {
+export async function renderAssistantWorkbenchOutput(format: Exclude<AssistantWorkbenchFormat, 'html'>, value: unknown, home: string,
+  options: WordOutputOptions = {}) {
   const document = value as Document | undefined;
   const text = (part: unknown, max: number) => typeof part === 'string' && part.trim().length > 0 && part.length <= max;
   if (!document || !text(document.title, 200)) throw Error('请提供有效的成果标题。');
@@ -218,18 +832,30 @@ export async function renderAssistantWorkbenchOutput(format: Exclude<AssistantWo
       throw Error('请提供最多 100 行 26 列的文本表格。');
     return spreadsheet(rows, (await officeExporters(home)).zipEntries);
   }
+  const wordText = (part: unknown, max: number) => text(part, max) &&
+    !/[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff\p{Surrogate}]/u.test(part as string);
+  if (format === 'docx' && !wordText(document.title, 200)) throw Error('Word 标题包含无法保存的字符。');
   if (format === 'docx' && document.body !== undefined) {
-    if (!text(document.body, 8000) || document.sections !== undefined) throw Error('请提供有效的 Word 正文，或单独提交自带标题的章节。');
-    return wordDocument(document, await officeExporters(home));
+    if (!wordText(document.body, wordTextLimit) || document.sections !== undefined) throw Error('请提供有效的 Word 正文，或单独提交自带标题的章节。');
+    if (options.templateDocx !== undefined) return wordOriginalTemplate(document, options);
+    return wordDocument(document, await officeExporters(home), options);
   }
   const sections = document.sections;
   if (!Array.isArray(sections) || !sections.length || sections.length > 30 ||
-    sections.some(section => !section || !text(section.title, 200) || !text(section.body, format === 'pptx' ? 550 : 8000)))
+    sections.some(section => !section || !text(section.title, 200) || !text(section.body,
+      format === 'pptx' ? 550 : format === 'docx' ? wordTextLimit : 8000)))
     throw Error('请提供每节有标题和正文的有效成果内容。');
   if (format === 'pdf') return printPdf(document.title, sections);
   if (format === 'tex') return typeset(document.title, sections);
+  if (format === 'docx') {
+    if (sections.some(section => !wordText(section.title, 200) || !wordText(section.body, wordTextLimit) ||
+        (section.group !== undefined && !wordText(section.group, 200))) ||
+        sections.reduce((length, section) => length + section.body.length, 0) > wordTextLimit)
+      throw Error('Word 成果正文最多 20000 字，且必须可以完整写入。');
+    if (options.templateDocx !== undefined) return wordOriginalTemplate(document, options);
+    return wordDocument(document, await officeExporters(home), options);
+  }
   const exporters = await officeExporters(home);
-  if (format === 'docx') return wordDocument(document, exporters);
   return exporters.makePptx({ title: document.title,
     slides: sections.map((section, index) => ({ ...section, layout: index === 0 && section.body.length < 160 ? 'cover' : 'bullets' })) });
 }

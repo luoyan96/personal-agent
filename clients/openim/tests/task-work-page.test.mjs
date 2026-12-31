@@ -75,12 +75,18 @@ async function loadTaskWorkDependencies(ts, vm, dependencies) {
   dependencies["./TaskDeliveryDownload"] = { TaskDeliveryDownload: "TaskDeliveryDownload" };
   dependencies["@ant-design/icons"] = new Proxy({}, { get: (_, key) => String(key) });
   dependencies["./workbench-links"] = { nativeWorkbenchTaskPath: (id, kind) => `/dsh?task=${id}&taskKind=${kind}` };
-  for (const [name, file] of [["./task-work-state", "task-work-state.ts"], ["./TaskWorkSections", "TaskWorkSections.tsx"], ["./TeamTaskVersionComparison", "TeamTaskVersionComparison.tsx"], ["./task-workbench-route", "task-workbench-route.ts"]]) {
+  for (const [name, file] of [
+    ["./task-work-state", "task-work-state.ts"],
+    ["./TaskWorkSections", "TaskWorkSections.tsx"],
+    ["./TeamTaskVersionComparison", "TeamTaskVersionComparison.tsx"],
+    ["./task-workbench-route", "task-workbench-route.ts"],
+    ["./task-status-read", "task-status-read.ts"],
+  ]) {
     const module = { exports: {} };
     const source = await read("../src/research/" + file);
     vm.runInNewContext(ts.transpileModule(source, {
       compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
-    }).outputText, { module, exports: module.exports, URLSearchParams, require: name => dependencies[name] });
+    }).outputText, { module, exports: module.exports, Error, URLSearchParams, require: name => dependencies[name] });
     dependencies[name] = module.exports;
   }
 }
@@ -470,10 +476,6 @@ async function statusHost(readStatus) {
   const ts = (await import("typescript")).default;
   const vm = await import("node:vm");
   const compile = source => ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } }).outputText;
-  const statusModule = { exports: {} };
-  vm.runInNewContext(compile(await read("../src/research/task-status-read.ts")), {
-    module: statusModule, exports: statusModule.exports, Error, URLSearchParams,
-  });
   const slots = [], effects = [], timers = [];
   let cursor = 0, reads = 0;
   const location = { hash: "#/workbench?view=tasks&task=synthetic_task&taskKind=research" };
@@ -504,7 +506,6 @@ async function statusHost(readStatus) {
     "./useResearchRead": { useResearchRead: (_read, key) => ({ data: key.startsWith("work-page:") ? { task: { id: "synthetic_task", title: "Synthetic task", status: "completed", allowedActions: [] }, artifacts: [], deliverables: [] } : undefined, refresh: async () => {} }) },
     "./task-dsh-events": { taskEventRows: () => [] },
     "./workspace-labels": workspaceLabels,
-    "./task-status-read": statusModule.exports,
   };
   await loadTaskWorkDependencies(ts, vm, dependencies);
   const module = { exports: {} };
@@ -520,7 +521,7 @@ async function statusHost(readStatus) {
     while (effects.length) effects.shift()();
     return tree;
   };
-  return { render, location, timers, get reads() { return reads; }, helper: statusModule.exports };
+  return { render, location, timers, get reads() { return reads; }, helper: dependencies["./task-status-read"] };
 }
 function nodes(node) {
   if (Array.isArray(node)) return node.flatMap(nodes);

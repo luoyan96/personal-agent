@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { readFile, readdir, realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { crc32, deflateSync } from 'node:zlib'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import vm from 'node:vm'
 import ts from 'typescript'
@@ -28,12 +29,17 @@ const nativeRuntime: any = { WorkContext, ScopedMemorySnapshot, TaskExecutionCon
   ...await loadDesktop('task-file-preview.ts'),
   ...await loadDesktop('device-identity.ts'),
   ...await loadDesktop('native-task-context-plugin.ts'),
+  ...await loadDesktop('assistant-word-review.ts'),
+  ...await loadDesktop('assistant-word-layout.ts'),
   ...await loadDesktop('assistant-document-composer.ts'),
   ...await import(pathToFileURL(path.join(repo, 'packages/research-core/src/personal-preferences.ts')).href),
 }
 const require = createRequire(path.join(client, 'electron/main/taskDshManage.ts'))
 const AdmZip = createRequire(import.meta.url)('adm-zip')
 const officeArchive = path.join(client, 'tools/plugins/dsh-research-workbench-0.7.2-deepchat-cordis.tgz')
+const desktopPdfInstalled = (() => {
+  try { return Boolean(require.resolve('pdfjs-dist/build/pdf.js')) } catch { return false }
+})()
 
 function wordDocument(title: string, body: string) {
   const zip = new AdmZip()
@@ -41,6 +47,80 @@ function wordDocument(title: string, body: string) {
   zip.addFile('_rels/.rels', Buffer.from('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'))
   zip.addFile('word/document.xml', Buffer.from('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>' + title + '</w:t></w:r></w:p><w:p><w:r><w:t>' + body + '</w:t></w:r></w:p></w:body></w:document>'))
   return zip.toBuffer() as Buffer
+}
+
+function fourPagePdf() {
+  const objects = ['<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [4 0 R 6 0 R 8 0 R 10 0 R] /Count 4 >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>']
+  for (let page = 1; page <= 4; page++) {
+    const stream = `BT /F1 12 Tf 40 740 Td (Synthetic experiment record ${page}) Tj ET`
+    objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${page * 2 + 3} 0 R >>`,
+      `<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`)
+  }
+  let text = '%PDF-1.4\n'
+  const offsets = objects.map((object, index) => {
+    const offset = Buffer.byteLength(text)
+    text += `${index + 1} 0 obj\n${object}\nendobj\n`
+    return String(offset).padStart(10, '0') + ' 00000 n \n'
+  })
+  const xref = Buffer.byteLength(text)
+  return Buffer.from(`${text}xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.join('')}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`)
+}
+
+class FixtureWindow {
+  static fromWebContents = () => ({})
+  private data = ''
+  async loadURL(url: string) {
+    const html = Buffer.from(url.split(',', 2)[1]!, 'base64').toString()
+    expect(html).toContain(`content="default-src 'none'"`)
+    expect(html).not.toContain('<script')
+    this.data = /<div id="figure-data" hidden>([^<]*)<\/div>/u.exec(html)![1]!
+      .replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
+  }
+  readonly webContents = {
+    executeJavaScriptInIsolatedWorld: async (world: number, [{ code }]: [{ code: string }]) => {
+      expect(world).toBe(1001)
+      const expected: { nodes: string[]; width: number; height: number }[] = JSON.parse(this.data)
+      let index = 0
+      const makeCanvas = () => {
+        const figure = expected[index++]!
+        const drawn: string[] = []
+        const noop = () => {}
+        const context = { fillRect: noop, beginPath: noop, roundRect: noop, fill: noop, stroke: noop, moveTo: noop, lineTo: noop,
+          measureText: (text: string) => ({ width: text.length * 22 }), fillText: (text: string) => drawn.push(text) }
+        const canvas = { width: 0, height: 0,
+          getContext: (kind: string) => { expect(kind).toBe('2d'); return context },
+          toDataURL: (type: string) => {
+            expect(type).toBe('image/png')
+            expect(drawn).toEqual(figure.nodes)
+            expect(canvas.width).toBe(figure.width)
+            expect(canvas.height).toBe(figure.height)
+            const { width, height } = canvas
+            const scanlines = Buffer.alloc(height * (width * 4 + 1))
+            for (let y = 0; y < height; y++) scanlines.fill(Buffer.from([234 + index, 245, 250, 255]),
+              y * (width * 4 + 1) + 1, (y + 1) * (width * 4 + 1))
+            const header = Buffer.alloc(13)
+            header.writeUInt32BE(width); header.writeUInt32BE(height, 4); header[8] = 8; header[9] = 6
+            const chunk = (name: string, bytes: Buffer) => {
+              const payload = Buffer.concat([Buffer.from(name), bytes]), length = Buffer.alloc(4), checksum = Buffer.alloc(4)
+              length.writeUInt32BE(bytes.length); checksum.writeUInt32BE(crc32(payload))
+              return Buffer.concat([length, payload, checksum])
+            }
+            const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', header),
+              chunk('IDAT', deflateSync(scanlines)), chunk('IEND', Buffer.alloc(0))])
+            return 'data:image/png;base64,' + png.toString('base64')
+          },
+        }
+        return canvas
+      }
+      return vm.runInNewContext(code, { document: {
+        getElementById: (id: string) => { expect(id).toBe('figure-data'); return { textContent: this.data } },
+        createElement: (tag: string) => { expect(tag).toBe('canvas'); return makeCanvas() },
+      } })
+    }
+  }
+  destroy() {}
 }
 
 // Exercise actual main-process handlers without loading Electron or installing
@@ -52,14 +132,14 @@ function nativeModule(file: string, dependencies: Record<string, unknown>, timer
     compilerOptions: { module: ts.ModuleKind.Node16, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
   }).outputText
   vm.runInNewContext(source, {
-    module, exports: module.exports, process, Buffer, TextEncoder, TextDecoder, URL, URLSearchParams, AbortSignal, setTimeout, clearTimeout,
+    module, exports: module.exports, process, Buffer, ReadableStream, TextEncoder, TextDecoder, URL, URLSearchParams, AbortSignal, AbortController, setTimeout, clearTimeout,
     setInterval: (fn: () => void, ms: number) => { const timer = setInterval(fn, ms); timers.push(timer); return timer }, clearInterval,
     require: (name: string) => name in dependencies ? dependencies[name] : require(name),
   }, { importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER })
   return module.exports
 }
 
-async function fixture(advertiseScopedMemory = true, renderWord?: (title: string, body: string) => Buffer, bundledOffice = false, contractVersion?:string, workspaceAlias = false, learnedGuidanceModel?:NonNullable<Parameters<typeof createServer>[1]>['learnedGuidanceModel']) {
+async function fixture(advertiseScopedMemory = true, renderWord?: (title: string, body: string) => Buffer, bundledOffice = false, contractVersion?:string, workspaceAlias = false, learnedGuidanceModel?:NonNullable<Parameters<typeof createServer>[1]>['learnedGuidanceModel'], dshTransport?:NonNullable<Parameters<typeof createServer>[1]>['dshTransport']) {
   const root = mkdtempSync(path.join(tmpdir(), 'native-workbench-integration-'))
   cleanup.push(() => rmSync(root, { recursive: true, force: true }))
   let userData = root
@@ -72,14 +152,14 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
   const master = path.join(root, 'synthetic-master.key')
   writeFileSync(master, randomBytes(32).toString('hex'), { mode: 0o600 })
   const config = readConfig({ NODE_ENV: 'test', DATABASE_PATH: path.join(root, 'platform.sqlite'), BLOB_ROOT: path.join(root, 'blobs'), APP_ORIGIN: 'http://127.0.0.1:4498', LAB_CREDENTIAL_KEY_FILE: master,
-    ...(learnedGuidanceModel ? {B3_AI_ENABLED:'1'} : {}) })
+    ...(learnedGuidanceModel || dshTransport ? {B3_AI_ENABLED:'1'} : {}) })
   mkdirSync(config.blobRoot)
   const db = openDatabase(config.databasePath, true)
   cleanup.push(() => db.close())
   migrate(db); seed(db, 'test')
   const password = randomBytes(24).toString('hex')
   await provisionTestAccounts(db, 'test', ['A', 'B'].map(letter => ({ memberId: `member_${letter}`, username: `native_${letter}`, password })))
-  const app = createServer(config,{learnedGuidanceModel})
+  const app = createServer(config,{learnedGuidanceModel,dshTransport})
   cleanup.push(() => app.close())
   const clients: Array<{ cookie: string; csrf: string }> = []
   for (const letter of ['A', 'B']) {
@@ -118,6 +198,7 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
   const sessions = new Map<string, string>(), events: any[] = [], rpcCalls: string[] = [], businessCalls: any[] = [], selected: string[] = [], timers: ReturnType<typeof setInterval>[] = []
   const prompts: any[] = []
   let route = `#/dsh?task=${task.id}&taskKind=personal`, running = false, valid = true, currentActor = 0
+  const faults: { url: string; status: number }[] = []
   let permissionMode = 'workspace-write'
   const work = path.join(root, 'work'); mkdirSync(work)
   const material = path.join(root, 'selected-material.txt'); writeFileSync(material, 'VERIFIED MATERIAL CONTENT')
@@ -136,9 +217,15 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
   const account = {
     metadata: { memberId: 'member_A', protocol: 'openai-completions', enabled: true, provider: 'deepseek',
       fingerprint: 'synthetic-model-configuration', model: 'deepseek-v4-flash' },
-    identity: 'synthetic-authenticated-account', lease: 'synthetic-lease', csrf: clients[0]!.csrf,
+    identity: 'a'.repeat(64), lease: 'synthetic-lease', csrf: clients[0]!.csrf,
     valid: async () => { if (!valid) throw Error('account expired') },
     request: (url: string, method = 'GET') => request(async (body, headers) => {
+      const queuedFault = faults[0];
+      if (queuedFault && method === 'GET' && queuedFault.url === url) {
+        faults.shift()
+        businessCalls.push({ url, method, headers, status: queuedFault.status })
+        return { status: queuedFault.status, body: '{}' }
+      }
       const response = await app.inject({ method: method as any, url, headers: { ...headers, cookie: clients[currentActor]!.cookie, origin: config.origin }, ...(body ? { payload: JSON.parse(body) } : {}) })
       businessCalls.push({ url, method, headers, body: body ? JSON.parse(body) : undefined, status: response.statusCode })
       if(contractVersion&&url==='/api/v1/health/ready'){
@@ -151,23 +238,32 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
     }),
   }
   const electron = {
-    app: { getPath: () => userData, getAppPath: () => client }, BrowserWindow: { fromWebContents: () => ({}) }, ipcMain: { handle: (name: string, fn: any) => handlers.set(name, fn) },
+    app: { getPath: () => userData, getAppPath: () => client }, BrowserWindow: FixtureWindow, ipcMain: { handle: (name: string, fn: any) => handlers.set(name, fn) },
     dialog: { showOpenDialog: async () => ({ canceled: false, filePaths: picker }) }, shell: {},
     net: { request: () => request(body => {
       const { method, payload } = JSON.parse(body!), args = payload.args.request ?? payload.args._request; rpcCalls.push(method)
+      const lookup = method === 'session/state' ? args.sessionId : method === 'session/events' ? args.address.sessionId : undefined
+      if (lookup !== undefined && !sessions.has(lookup)) {
+        return { status: 200, body: JSON.stringify({ result: { ok: false, error: { code: 'session/not-found', message: 'Session not found' } } }) }
+      }
       let value: any = {}
       if (method === 'models/catalog') value = {
         default: { provider: 'deepseek-official', model: account.metadata.model },
         routableProviders: ['deepseek-official'],
         groups: [{ id: 'deepseek-official', models: [{ id: account.metadata.model, name: 'Synthetic test model' }] }],
       }
-      if (method === 'session/selectModel') value = { selected: { provider: args.provider, model: args.model } }
+      if (method === 'session/selectModel') value = { selected: { provider: args.provider, model: args.model, reasoningEffort: args.reasoningEffort } }
       if (method === 'workspace/create') value = { workspace: { workspaceId: args.path, title: path.basename(args.path) } }
       if (method === 'session/create') { sessions.set(args.sessionId, args.workspaceId); value = { sessionId: args.sessionId } }
       if (method === 'session/projections') value = sessions.has(args.sessionId) ? { kind: 'sequenced', asOfSeq: Math.max(0, ...events.map(event => event.seq)), values: { permissions: { currentValue: permissionMode }, workingDirectory: sessions.get(args.sessionId) } } : null
-      if (method === 'session/page') value = { records: events.filter(event => event.seq <= args.throughSeq).slice(-args.maxMessages).map(event => ({ event })), hasMore: false }
+      if (method === 'session/state') value = { cursor: Math.max(0, ...events.map(event => event.seq)), active: sessions.has(args.sessionId), running, queue: [], pendingInput: [] }
+      if (method === 'session/events') {
+        const through = args.throughSeq ?? Math.max(0, ...events.map(event => event.seq))
+        const records = events.filter(event => event.seq <= through && (args.beforeSeq === undefined || event.seq < args.beforeSeq))
+        value = { cursor: through, records: records.slice(-args.maxMessages).map(event => ({ type: 'event', event })), hasMore: records.length > args.maxMessages }
+      }
       if (method === 'session/list') value = { items: [...sessions.keys()].map(sessionId => ({ sessionId, running })) }
-      if (method === 'session/prompt') { prompts.push(args); running = true }
+      if (method === 'session/prompt') { prompts.push(args); running = true; value = { accepted: true } }
       return { status: 200, body: JSON.stringify({ result: { ok: true, value } }) }
     }) },
   }
@@ -181,14 +277,25 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
   }
   const output = nativeModule('assistantWorkbenchOutput.ts', {
     electron, './localDshRuntime': nativeRuntime, 'adm-zip': AdmZip,
+    '../../../../integrations/deepseek-harness/desktop/assistant-word-layout': nativeRuntime,
+    './assistantWordMath': nativeModule('assistantWordMath.ts', {}),
+    './assistantWordTemplate': nativeModule('assistantWordTemplate.ts', { 'adm-zip': AdmZip }),
     '../utils/dshPlugin': { researchPlugin: officePlugin },
   })
-  const localParser = renderWord && nativeModule('../utils/localFolderParser.ts', {
-    'adm-zip': AdmZip, './localFolder': { localFolderFail: (code: string) => { throw Error(code) } },
+  const localParser = (renderWord || bundledOffice) && nativeModule('../utils/localFolderParser.ts', {
+    'adm-zip': AdmZip, './localFolder': { localFolderLimits: { pdfBytes: 10 * 1048576 }, localFolderFail: (code: string) => { throw Error(code) } },
+  })
+  const writingMaterials = nativeModule('../utils/assistantWritingMaterials.ts', {})
+  const learning = nativeModule('libraryLearningManage.ts', {
+    electron, './desktopAccount': {}, './localFolderManage': {}, '../utils/desktopServer': {}, '../utils/windowsOcr': {},
+    '../utils/libraryLearningFiles': {}, '../utils/libraryLearningSync': {}, '../utils/assistantWritingMaterials': writingMaterials,
   })
   const bridge = nativeModule('taskDshManage.ts', {
     electron, './localDshRuntime': nativeRuntime,
+    '../../../../integrations/deepseek-harness/desktop/assistant-word-layout': nativeRuntime,
     './taskExecutionConfiguration': nativeModule('taskExecutionConfiguration.ts', {}),
+    './libraryLearningManage': learning,
+    '../utils/assistantWritingMaterials': writingMaterials,
     './localFolderManage': { authority: (event: any) => ({ contents: event.sender }),
       ...(localParser ? { parseIsolatedLocalDocument: localParser.parseLocalDocument } : {}) },
     './assistantWorkbenchOutput': { ...output, ...(renderWord ? {
@@ -219,45 +326,284 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
   cleanup.push(() => relay.close())
   const listeners: Record<string, (...args: any[]) => any> = {}, registrations: any[] = [], plugin: any = {}, warnings: string[] = []
   const tools = new Map<string, any>(); let toolGuard: (input: unknown) => string | undefined
-  vm.runInNewContext(nativeRuntime.nativeTaskContextPlugin.replace(/export const name/, 'const name').replace(/export function apply/, 'function apply') + '\nplugin.apply=apply;', { plugin, Map, Promise, AbortSignal, process: { env: { ACCEPTCAT_DSH_TOKEN: relay.secret } }, fetch })
+  vm.runInNewContext(nativeRuntime.nativeTaskContextPlugin.replace(/export const name/, 'const name').replace(/export function apply/, 'function apply') + '\nplugin.apply=apply;', { plugin, Map, Promise, AbortSignal, setTimeout, clearTimeout, process: { env: { ACCEPTCAT_DSH_TOKEN: relay.secret } }, fetch })
   plugin.apply({ inject: (names: string[], callback: any) => {
     if (names.includes('systemPrompt')) callback({ effect: (fn: any) => fn(), systemPrompt: { context: (entry: any) => registrations.push(entry) } })
-    if (names.includes('tools')) callback({ effect: () => {}, tools: {
+    if (names.includes('tools')) callback({ effect: (fn: () => () => void) => cleanup.push(fn()), tools: {
       guard: (guard: typeof toolGuard) => { toolGuard = guard; return () => {} },
       register: (tool: any) => { tools.set(tool.name, tool); return () => {} },
     } })
   }, on: (name: string, fn: any) => { listeners[name] = fn }, effect: () => {}, logger: { warn: (text: string) => warnings.push(text) } }, { baseURL: relay.baseURL })
   const preStep = async (sessionId: string) => { await listeners['agent/pre-step']!({ agent: { session: { id: sessionId } } }, async () => ({ kind: 'continue' })); return registrations[0].text({ scope: { session: { id: sessionId } } }) as string }
   const assembleTools = async (id: string, names: string[]) => {
-    const assembly = { tools: names.map(name => ({ name })) }
-    const result = await listeners['system-prompt/assemble']!(assembly, { scope: { session: { id } } }, async () => assembly)
-    return result.tools.map((tool: { name: string }) => tool.name)
+    let root: { getAll: () => { name: string }[] } | undefined
+    await listeners['agent/created']!({ agent: { session: { id }, ctx: { tools: {
+      restrict: () => undefined,
+      setRoot: (registry: NonNullable<typeof root> & { include: (parent: unknown) => void }) => {
+        registry.include({ get: (name: string) => names.includes(name) ? { name } : undefined })
+        root = registry
+      },
+    } } } })
+    return root?.getAll().map(({ name }) => name) ?? names
   }
   const feedback = async (sessionId: string, text: string, source = 'user') => {
     const event = { type: 'user/message', seq: events.length + 1, time: Date.now(), data: { id: 'native_' + randomUUID(), source: { kind: source }, content: [{ type: 'text', text }] } }
     events.push(event); listeners['session/event']!({ id: sessionId }, event)
     return preStep(sessionId)
   }
-  return { root, db, config, call, target, account, ipc, htmlSource, hooks, relay, poll, confirmLegacy, events, prompts, tools, toolGuard: (input: unknown) => toolGuard(input), rpcCalls, businessCalls, selected, preStep, assembleTools, feedback, registrations, warnings, conversation, message, work, material, sessions,
+  return { root, db, config, call, target, account, ipc, htmlSource, hooks, relay, poll, confirmLegacy, events, prompts, tools, toolGuard: (input: unknown) => toolGuard(input), rpcCalls, businessCalls, selected, preStep, assembleTools, feedback, registrations, warnings, conversation, message, work, material, sessions, faults,
     set: (value: { route?: string; running?: boolean; valid?: boolean; actor?: number; picker?: string[]; workbenchEnabled?: boolean; permissionMode?: string }) => { if (value.route !== undefined) route = value.route; if (value.running !== undefined) running = value.running; if (value.valid !== undefined) valid = value.valid; if (value.actor !== undefined) currentActor = value.actor; if (value.picker) picker = value.picker; if (value.workbenchEnabled !== undefined) workbenchEnabled = value.workbenchEnabled; if (value.permissionMode !== undefined) permissionMode = value.permissionMode },
   }
 }
 
 const editHeaders = { 'x-acceptcat-workbench-edit': 'html-v1', 'x-acceptcat-workbench-jobs': 'jobs-v1', 'x-acceptcat-task-files': 'files-v1' }
 
+it('rejects missing coverage, unknown evidence and locations in another draft part', () => {
+  const parts = [
+    { part: 1, section: 'Summary', heading: 'Summary', body: 'The first measurement was 8 ms.', figures: [] },
+    { part: 2, section: 'Method', heading: 'Method', body: 'Compare the original records.', figures: [] },
+  ]
+  const checks = { scope: 'Checked', structure: 'Checked', evidence: 'Checked', quantitative: 'Checked', figures: 'No figures' }
+  const parse = (input: unknown) => nativeRuntime.parseAssistantWordReview(JSON.stringify(input), parts,
+    [{ id: 'E1', text: 'The original result was 80 ms.' }], [])
+  const result = parse({ parts: [2, 1], checks, issues: [
+    { area: 'quantitative', part: 1, anchor: 'P1.2', evidence: 'E1', correction: 'Restore the original result.' },
+  ] })
+  expect(result.issues[0]).toMatchObject({ anchorRef: 'P1.2', evidenceRef: 'E1', evidence: 'The original result was 80 ms.' })
+  expect(() => parse({ parts: [1], checks, issues: [] })).toThrow(expect.objectContaining({
+    failure: 'report_shape', diagnostics: [{ field: 'parts', problem: 'wrong_count', expected: 2, received: 1 }],
+  }))
+  expect(() => parse({ parts: [1, 2], checks, issues: [
+    { area: 'quantitative', part: 1, anchor: 'P2.2', evidence: 'not included in evidence', correction: 'Revise.' },
+  ] })).toThrow(expect.objectContaining({ failure: 'report_anchor', diagnostics: [
+    { field: 'issues[0].anchor', problem: 'not_in_part', invalidLocation: 'P2.2', availableLocations: ['P1.2'] },
+    { field: 'issues[0].evidence', problem: 'not_in_authorized_sources' },
+  ] }))
+  expect(nativeRuntime.assistantWordReviewReply({ choices: [{ finish_reason: 'stop', message: { content: [{ type: 'text', text: '{}' }] } }] }, false))
+    .toEqual({ text: '{}' })
+  expect(nativeRuntime.assistantWordReviewReply({ stop_reason: 'max_tokens', content: [{ type: 'text', text: '{}' }] }, true))
+    .toEqual({ failure: 'report_truncated', diagnostics: [{ field: 'reply.stop', problem: 'output_limit' }] })
+})
+
+it('uses original template headings, rejects summary-only headings and accepts focused findings across all parts', () => {
+  const summary = '任务概况 → 测试条件 → 操作方法 → 主要结果 → 复核记录。'
+  const excerpt = '# 任务概况\n## 设备清单\n# 测试条件\n# 操作方法\n1. 打开设备。\n1.1 读取传感器。'
+  const evidence = [{id:'E1',text:summary},{id:'E2',text:excerpt},{id:'E3',text:'原件测量值是 8.0 ms。'},{id:'E4',text:'复核记录'}]
+  const titles = nativeRuntime.assistantWordTemplateTitles([{sourceRole:'template',references:[{summary,sources:[
+    {sourceRole:'template',excerpt},{sourceRole:'template',excerpt:'复核记录'},
+  ]}]}],evidence)
+  expect(titles.map(({title,level}:{title:string;level:number})=>[title,level])).toEqual([
+    ['任务概况',1],['测试条件',1],['操作方法',1],['复核记录',1],['设备清单',2],
+  ])
+  expect(titles[3]).toMatchObject({id:'T4',source:'E4',origin:'source_excerpt'})
+  expect(titles[0]).toMatchObject({id:'T1',source:'E2',origin:'source_excerpt'})
+  const parts = Array.from({length:16},(_,index)=>({part:index+1,section:'合成部分 '+(index+1),heading:'实验标题',body:'稿件测量值是 8 ms。',figures:[]}))
+  const checks={scope:'已核对目标',structure:'按适用结构',evidence:'已查原件',quantitative:'已经核对数值和单位',figures:'无插图'}
+  const parse=(extra:object)=>nativeRuntime.parseAssistantWordReview(JSON.stringify({parts:parts.map(({part})=>part),checks,templateHeadings:[],issues:[],...extra}),parts,evidence,titles)
+  const report=parse({templateHeadings:[{ref:'T4',part:16}],issues:Array.from({length:18},(_,index)=>({
+    area:'evidence',part:index%16+1,anchor:`P${index%16+1}.3`,correction:`待核实项 ${index+1}`,
+  }))})
+  expect(report.issues).toHaveLength(19)
+  expect(report.issues.at(-1)).toMatchObject({part:16,area:'structure',evidence:'复核记录',evidenceRef:'E4'})
+  expect(()=>parse({templateHeadings:[{ref:'T5',part:2}]})).toThrow(expect.objectContaining({failure:'report_anchor',diagnostics:[{field:'templateHeadings[0].ref',problem:'not_top_level'}]}))
+  expect(()=>parse({issues:[{area:'quantitative',part:1,anchor:'P1.3',evidence:'E3',observed:'8 ms',expected:'8.0 ms',correction:'修正数量'}]}))
+    .toThrow(expect.objectContaining({failure:'report_shape',diagnostics:[{field:'issues[0].expected',problem:'same_value_not_a_mismatch'}]}))
+})
+
+it('requires substantive draft evidence for the main sourced comparisons and preserves exact definitions for audit', () => {
+  const original = `Abstract—We test two frozen scheduling models. At 12 nominations, model A caught 8.45 and 11.26 percentage points more errors. At 12 confirmed events, it caught 3.12 and 4.25 points less. At a cap of 28 checks, retrospective substitution shifted the paired gap by 1.62 points. We observed 40 work units. Keywords: evaluation.\nWe define a recorded loss as the nonnegative excess above the limit.`
+  const instructions = 'Write an evaluation document based on the attached report.'
+  const acceptance = 'Preserve the conditions of each main comparison.'
+  const evidence = [{id:'E1',text:original},{id:'E3',text:acceptance}]
+  const context = { instructions, acceptance, coverageEvidence: nativeRuntime.assistantWordCoverageEvidence({ instructions, acceptance,
+    files: [{excerpts:[{pageNumber:1,text:original}]}] }, evidence) }
+  const candidates = context.coverageEvidence as {id:string;kind:string;source:string;measurements?:string[]}[]
+  expect(candidates.map(({kind,source,measurements})=>({kind,source,measurements}))).toEqual([
+    {kind:'requirement',source:'E3',measurements:undefined},
+    {kind:'comparison',source:'E1',measurements:['8.45','11.26']},
+    {kind:'comparison',source:'E1',measurements:['3.12','4.25']},
+    {kind:'comparison',source:'E1',measurements:['1.62']},
+    {kind:'definition',source:'E1',measurements:undefined},
+  ])
+  const body='固定比较两种排序。\n同为12次提名时，A多捕获8.45和11.26个百分点。\n同为12个确认事件时，A少捕获3.12和4.25个百分点。\n28次检查上限时，事后替换使差额增加1.624个百分点。\n记录损失为超出限值的非负部分。'
+  const parts=[{part:1,section:'评估结果',heading:'对照结果',body,figures:[]}]
+  const checks={scope:'已核对范围',structure:'已核对组织',evidence:'已核对定义',quantitative:'已核对对照',figures:'无图'}
+  const coverage=[{ref:'C1',draft:['P1.4','P1.5','P1.6']},{ref:'C2',draft:['P1.4']},{ref:'C3',draft:['P1.5']},
+    {ref:'C4',draft:['P1.6']},{ref:'C5',draft:['P1.7']}]
+  const parse=(extra:object,draft=parts)=>nativeRuntime.parseAssistantWordReview(JSON.stringify({parts:[1],checks,issues:[],...extra}),draft,evidence,[],[],context)
+  expect(parse({coverage}).issues).toEqual([])
+  expect(parse({coverage}).coverage).toHaveLength(5)
+  expect(()=>parse({})).toThrow(expect.objectContaining({failure:'report_shape',diagnostics:expect.arrayContaining([
+    {field:'coverage.C2',problem:'missing_coverage_check'},
+  ])}))
+  expect(()=>parse({coverage:[...coverage.slice(0,1),{ref:'C2',draft:['P1.0']},...coverage.slice(2)]}))
+    .toThrow(expect.objectContaining({failure:'report_anchor',diagnostics:[expect.objectContaining({
+      field:'coverage.C2.draft',problem:'not_in_substantive_draft',invalidLocation:'P1.0',availableLocations:expect.arrayContaining(['P1.4']),
+    })]}))
+  expect(parse({coverage},[{...parts[0]!,body:body.replace('3.12和4.25','一些')}]).issues)
+    .toEqual([expect.objectContaining({area:'quantitative',part:1,evidenceRef:'E1',correction:expect.stringContaining('3.12、4.25')})])
+  expect(parse({coverage:[...coverage.slice(0,4),{ref:'C5',part:1,correction:'Restore the operational definition from the report.'}]}).issues)
+    .toEqual([expect.objectContaining({area:'evidence',part:1,evidenceRef:'E1'})])
+  expect(()=>parse({coverage:[...coverage.slice(0,1),{ref:'C2',outOfScope:'No explicit request for the main numbers'},...coverage.slice(2)]}))
+    .toThrow(expect.objectContaining({failure:'report_shape',diagnostics:[{field:'coverage.C2',problem:'required_evidence_cannot_be_excluded'}]}))
+  const limited=nativeRuntime.assistantWordCoverageEvidence({ instructions:'Write only the abstract without numerical results.', acceptance:'',
+    files:[{text:original}] },evidence)
+  expect(limited.filter(({kind}:{kind:string})=>kind==='comparison')).toEqual([
+    expect.objectContaining({optional:true}),expect.objectContaining({optional:true}),expect.objectContaining({optional:true}),
+  ])
+})
+
+it('lists required coverage in the response format and anchors each selected reference role separately', () => {
+  const instructions='Write a short field assessment from the site note.'
+  const facts='The inspection took place in the east tunnel.'
+  const template='Start the report with a Site section.'
+  const instruction='Put the findings next to their conditions.'
+  const checklist='Check that the location is named.'
+  const example='The south tunnel report states the scope in one opening sentence.'
+  const evidence=[instructions,facts,template,instruction,checklist,example].map((text,index)=>({id:`E${index+1}`,text}))
+  const coverageEvidence = nativeRuntime.assistantWordCoverageEvidence({instructions,acceptance:'',files:[{text:facts}],
+    guidance:[{sourceRole:'template',references:[{sources:[{excerpt:template},{excerpt:instruction,sourceRole:'instructions'},
+      {excerpt:checklist,sourceRole:'checklist'},{excerpt:example,sourceRole:'worked_example'}]}]}]},evidence)
+  expect(coverageEvidence.map(({kind,source}:{kind:string;source:string})=>[kind,source])).toEqual([
+    ['requirement','E1'],['facts','E2'],['template','E3'],['instructions','E4'],['checklist','E5'],['worked_example','E6'],
+  ])
+  const prompt = nativeRuntime.assistantWordReviewResponsePrompt(coverageEvidence,[{field:'coverage.C1',problem:'missing_coverage_check'}])
+  expect(prompt).toContain('{"coverage":{')
+  expect(prompt).toContain('C1(requirement)、C2(facts)、C3(template，需具体对照说明)')
+  expect(prompt).toContain('C6(worked_example，需具体对照说明)')
+  expect(prompt).toContain('前一回执的 coverage 形式或定位未通过')
+  const parts=[{part:1,section:'Site',heading:'Site',body:'East tunnel inspection: no defects were recorded on the accessible segment.',figures:[]}]
+  const checks={scope:'Checked',structure:'Checked',evidence:'Checked',quantitative:'Checked',figures:'No figures'}
+  const context={instructions,acceptance:'',coverageEvidence}
+  const coverage={C1:'P1.2',C2:['P1.2'],C3:{draft:['P1.0'],note:'The template calls for a Site section, which appears here.'},
+    C4:{draft:['P1.2'],note:'The observation and the accessible-segment condition appear together.'},
+    C5:{draft:['P1.2'],note:'The checklist requires a location, and the draft names the east tunnel.'},
+    C6:{draft:['P1.2'],note:'The draft uses one opening sentence for the scope and uses the actual site.'}}
+  const parse=(input:unknown)=>nativeRuntime.parseAssistantWordReview(JSON.stringify(input),parts,evidence,[],[],context)
+  expect(parse({parts:[1],checks,issues:[],coverage}).coverage).toEqual(expect.arrayContaining([
+    expect.objectContaining({ref:'C3',draft:['P1.0'],note:coverage.C3.note}),expect.objectContaining({ref:'C6',note:coverage.C6.note}),
+  ]))
+  expect(()=>parse({parts:[1],checks,issues:[]})).toThrow(expect.objectContaining({failure:'report_shape',diagnostics:expect.arrayContaining([
+    {field:'coverage.C1',problem:'missing_coverage_check'},{field:'coverage.C6',problem:'missing_coverage_check'},
+  ])}))
+  expect(()=>parse({parts:[1],checks,issues:[],coverage:{...coverage,C6:'P1.2'}})).toThrow(expect.objectContaining({failure:'report_shape',
+    diagnostics:[{field:'coverage.C6.note',problem:'expected_source_comparison'}]}))
+})
+
+it('refuses empty findings when checks call for changes, and catches missing template sections, drafting notes and figure placements', () => {
+  const summary='Summary → Conditions → Results → Supporting Figures.'
+  const excerpt=['Summary','Conditions','Results','Supporting Figures']
+  const evidence=excerpt.map((text,index)=>({id:'E'+(index+1),text,role:'template'}))
+  const titles=nativeRuntime.assistantWordTemplateTitles([{sourceRole:'template',wordSectionHeaders:excerpt,wordSectionHeadersRequired:true,
+    references:[{summary,sources:excerpt.map(excerpt=>({excerpt}))}]}],evidence)
+  const checks={scope:'Checked scope',structure:'Checked headings',evidence:'Checked evidence',quantitative:'Checked measurements',figures:'Checked drawings'}
+  const report={parts:[1,2,3],checks,templateHeadings:[],issues:[]}
+  const context={instructions:'Produce a full evaluation.',acceptance:'Deliver a readable file.',coverageEvidence:[]}
+  const diagrams=[{caption:'Figure 1 Overall flow',nodes:['Read input','Produce result']},{caption:'Figure 2 Study conditions',nodes:['Select runs','Compare outcomes']}]
+  const draft=[{part:1,section:'Summary',heading:'Summary',body:'A proposed evaluation of scheduling policies.',figures:[diagrams[0]]},
+    {part:2,section:'Results',heading:'Results',body:'Drafting note: add source before release.\nBoth policies were measured.',figures:[]},
+    {part:3,section:'Supporting Figures',heading:'Illustrations',body:'Figures 1–2 show the workflow and study conditions.',figures:[diagrams[1]]}]
+  const parse=(input:unknown,parts=draft)=>nativeRuntime.parseAssistantWordReview(JSON.stringify(input),parts,evidence,titles,[],context)
+  expect(parse(report).issues).toEqual(expect.arrayContaining([
+    expect.objectContaining({area:'structure',evidence:'Conditions'}),
+    expect.objectContaining({area:'evidence',part:2,anchor:'Drafting note: add source before release.'}),
+    expect.objectContaining({area:'figures',part:3,correction:expect.stringContaining('1 号图')}),
+  ]))
+  const repaired=[draft[0]!,{...draft[1]!,section:'Conditions',heading:'Conditions',body:'Both policies were measured under the same conditions.'},
+    {...draft[2]!,heading:'Figures 1–2'}]
+  expect(parse(report,repaired).issues).toEqual([expect.objectContaining({area:'structure',evidence:'Results'})])
+  const misordered=[...repaired.slice(0,2),{...draft[2]!,heading:'Figures 1–2'},
+    {part:4,section:'Results',heading:'Results',body:'The competing policies had different measured outcomes.',figures:[]}]
+  expect(parse({...report,parts:[1,2,3,4]},misordered).issues).toEqual([
+    expect.objectContaining({area:'structure',part:3,evidenceRef:'E3'}),expect.objectContaining({area:'structure',part:4,evidenceRef:'E4'}),
+  ])
+  expect(()=>parse({...report,checks:{...checks,scope:'主体范围符合要求；摘要略超出比较范围，需在摘要中改为对照。'}}))
+    .toThrow(expect.objectContaining({failure:'report_shape',diagnostics:[{field:'checks.scope',problem:'unresolved_finding_missing_issue'}]}))
+})
+
 it('loads the matching learned guide before the model writes a fileless private workbench job', async()=>{
   const response=(text:string)=>({text,failure:null,inputTokens:100,outputTokens:12,elapsedMs:1})
   let choices=0
-  const f=await fixture(true,undefined,false,undefined,false,async()=>{choices++;return response('{"use":[1]}')})
+  let reviews=0
+  const evidence='Begin fieldwork summaries with the location and observation period. The first section heading is Observation period.'
+  const sentence = 'The report omits unverified examples.'
+  const revisedBody = 'An observation has no verified duration.\n'+sentence
+  const objection = {part:1,anchor:sentence,reason:'所引句子只有末尾一个句点，请按实际原文重新核对。'}
+  const decisions = [{part:1,decision:'accepted',reason:'逐字核对所引句子，确实只有末尾一个句点。'}]
+  const f=await fixture(true,wordDocument,false,undefined,false,async()=>{
+    choices++
+    if (choices === 1) return {...response(''), failure:'OUTPUT_LIMIT', finishReason:'max-tokens'}
+    return response('{"use":[1],"complementary":[]}')
+  }, async (_url, init)=>{
+    reviews++
+    const request=JSON.parse(String(init?.body))
+    const payload=JSON.parse(request.messages[0].content)
+    const reply = (value:unknown) => Response.json({stop_reason:'end_turn',content:[
+      {type:'thinking',thinking:'unsaved synthetic private text'},
+      {type:'text',text:'检查结果如下：\n```json\n'+JSON.stringify(value)+'\n```'},
+    ]})
+    const patch = [2,3,5,8,9].includes(reviews)
+    if (patch) {
+      expect(payload).not.toHaveProperty('guidance')
+      expect(payload).not.toHaveProperty('files')
+      expect(payload.sourceLocations).toContainEqual(expect.objectContaining({role:'template',source:'fieldwork.md',excerpt:evidence}))
+    } else expect(payload.guidance[0].references[0].sources[0].excerpt).toBe(evidence)
+    expect(payload.instructions).toContain('野外观察简报')
+    expect((payload.parts[0].locations??[]).every((location:{kind:string})=>location.kind!=='heading')).toBe(true)
+    if (!patch) expect(request.system).toContain('C1(requirement)、C2(template，需具体对照说明)')
+    if (reviews===2 || reviews===3) {
+      expect(payload.reviewFormatRetry).toMatchObject({failure:'report_shape',fields:[
+        {field:'coverage.C1',problem:'missing_coverage_check'},{field:'coverage.C2',problem:'missing_coverage_check'},
+      ],patchKeys:{issues:[],coverage:['C1','C2'],templateHeadings:[],fields:[]},previousPatch:{coverage:{C1:null,C2:null}}})
+      if (reviews===2) return reply({coverage:{C1:'P1.2'}})
+      expect(payload.reviewFormatRetry.previousReplyDiagnostics).toEqual([
+        expect.objectContaining({problem:'expected_review_patch_targets'}),
+      ])
+      return reply({coverage:{C1:'P1.2',C2:{draft:['P1.2'],note:'模板要求在报告开头说明观察时段，本段提供时段信息。'}}})
+    }
+    if (reviews===5) {
+      expect(payload.reviewFormatRetry).toMatchObject({failure:'report_shape',
+        fields:[{field:'checks.quantitative',problem:'expected_note'}],patchKeys:{fields:['checks']},previousPatch:{checks:{quantitative:null}}})
+      return reply({checks:{quantitative:'已核对本段出现的数量与单位。'}})
+    }
+    if (reviews>=7) {
+      expect(payload.reviewObjections).toMatchObject([{...objection,issues:[{part:1,anchorRef:'P1.3',correction:'删除本句多余的句点。'}]}])
+      expect(payload.parts[0].body).toBe(revisedBody)
+      expect(request.system).toContain('objectionDecisions')
+    }
+    if (reviews===8 || reviews===9) {
+      expect(payload.reviewFormatRetry).toMatchObject({
+        failure:reviews===8?'report_shape':'report_truncated',
+        fields:[{field:'objectionDecisions',problem:'missing_objection_decisions'}],patchKeys:{fields:['objectionDecisions']},
+      })
+      if (reviews===8) return Response.json({stop_reason:'max_tokens',content:[{type:'text',text:'{'}]})
+      expect(payload.reviewFormatRetry.previousReplyDiagnostics).toEqual([{field:'reply.stop',problem:'output_limit'}])
+      return reply({objectionDecisions:decisions})
+    }
+    expect(payload).not.toHaveProperty('reviewFormatRetry')
+    const heading = payload.templateHeadingEvidence.find((item:{title:string;level:number})=>item.title==='Observation period'&&item.level===1)
+    const finding = (quote:string, correction:string) => {
+      const id = payload.parts[0].locations.find((loc:{text:string})=>loc.text.includes(quote)).id
+      return {area:'evidence',part:1,anchor:id,evidence:id,correction,explanation:'provider extra field'}
+    }
+    const report={ parts:[1],
+      ...(reviews===1 ? {} : {coverage:{C1:'P1.2',C2:{draft:['P1.2'],note:'模板要求在报告开头说明观察时段，本段提供时段信息。'}}}),
+      checks:{scope:'观察简报在要求范围内。',structure:'对照模板一级标题 Observation period。',evidence:'只使用本轮的模板体例。',
+        quantitative:reviews===4?null:'已核对本段出现的数量与单位。'.repeat(30),figures:'委托与稿件均无图示。',providerExtra:true},
+      templateHeadings:[{ref:heading.id,part:1}],
+      issues:reviews===4?[finding('24 hours','删除没有任务原件支持的 24 小时时长，注明有待核对。')]:
+        reviews===6?[finding(sentence,'删除本句多余的句点。')]:[], verdict:'report'}
+    return reply(report)
+  })
   const model=await f.call('me/model-configurations',{name:'Synthetic',provider:'deepseek',model:'deepseek-flash',enabled:true,apiKey:'synthetic'})
   expect(model.statusCode,model.body).toBe(201)
-  const evidence='Begin fieldwork summaries with the location and observation period.'
+  Object.assign(f.account.metadata,(await f.call('local-dsh/configuration')).json().data)
   const source=await f.call(`library-learning/sources/${randomUUID()}/sync`,{expectedVersion:0,name:'Synthetic writing guide',
     upserts:[{id:'fieldwork',revision:'a'.repeat(64),relativePath:'fieldwork.md',text:evidence}],removeIds:[]})
   expect(source.statusCode,source.body).toBe(200)
-  const learner=new LibraryLearningWorker(f.db,f.config,Date.now,async()=>response(JSON.stringify({skills:[{
-    title:'Fieldwork summary',description:'Outline an observation summary.',appliesWhen:'Preparing a fieldwork report.',
-    guidelines:['Give the location and period first.'],examples:[],references:[{title:'Approved opening',text:evidence}],evidence,
+  const learner=new LibraryLearningWorker(f.db,f.config,Date.now,async()=>response(JSON.stringify({sourceKind:'guidance',skills:[{
+    sourceRole:'template',title:'Fieldwork summary',description:'Outline an observation summary.',appliesWhen:'Preparing a fieldwork report.',
+    guidelines:['Give the location and period first under Observation period.'],examples:[],references:[{title:'Approved opening',text:evidence}],evidence,
   }]})))
   expect(await learner.tick()).toBe(true)
   const sent=await f.call(`chat/conversations/${f.conversation.id}/agent-messages`,{
@@ -279,7 +625,52 @@ it('loads the matching learned guide before the model writes a fileless private 
   const tools=JSON.parse(await f.tools.get('acceptcat_workbench_sources').execute({},{agent:{session:{id:sessionId}}}))
   expect(tools.files).toEqual([])
   expect(tools.learnedGuidance[0].references[0].sources[0]).toMatchObject({excerpt:evidence})
-  expect(choices).toBe(1)
+  expect(choices).toBe(2)
+  const exec={agent:{session:{id:sessionId}},signal:new AbortController().signal}
+  const stage=async(wordDraft:unknown)=>{
+    await f.preStep(sessionId)
+    return f.tools.get('acceptcat_workbench_write').execute({wordDraft},exec)
+  }
+  await stage({action:'start',title:'合成观察简报',outline:[{section:'Intro',goal:'交代地点和观察时段。'}]})
+  await stage({action:'review'})
+  await stage({action:'append',part:1,body:'An observation took 24 hours.\n'+sentence})
+  expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'unavailable',failure:'report_shape',
+    diagnostics:[{field:'coverage.C1',problem:'missing_coverage_check'},{field:'coverage.C2',problem:'missing_coverage_check'}]})
+  expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'unavailable',failure:'report_shape',
+    diagnostics:[{problem:'expected_review_patch_targets'}]})
+  expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'revise',issues:[{area:'structure',part:1,evidence:'Observation period'}]})
+  await stage({action:'revise',changes:[{part:1,section:'Observation period'}]})
+  expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'unavailable',failure:'report_shape',
+    diagnostics:[{field:'checks.quantitative',problem:'expected_note'}]})
+  const repairedReview = JSON.parse(await stage({action:'finish'}))
+  expect(repairedReview,JSON.stringify(repairedReview)).toMatchObject({review:'revise',issues:[{area:'evidence',part:1,anchorRef:'P1.2'}]})
+  await stage({action:'revise',changes:[{part:1,patches:[{oldText:'took 24 hours',newText:'has no verified duration'}]}]})
+  expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'revise',issues:[{area:'evidence',part:1,anchorRef:'P1.3'}]})
+  const document = {title:'合成观察简报',sections:[{title:'Observation period',group:'Observation period',body:revisedBody}]}
+  const reviewDraft = {document,parts:[{sectionIndex:1,start:0,end:revisedBody.length,figures:[]}]}
+  await expect(f.hooks.taskReview(sessionId,reviewDraft,exec.signal,[{...objection,anchor:'The disputed sentence does not occur.'}]))
+    .rejects.toThrow('引文无法在指定段核实')
+  await expect(f.hooks.taskReview(sessionId,{...reviewDraft,document:{...document,title:'另一份文稿'}},exec.signal,[objection]))
+    .resolves.toMatchObject({status:'revise'})
+  expect(reviews).toBe(6)
+  await stage({action:'revise',changes:[{part:1,objection:{anchor:objection.anchor,reason:objection.reason}}]})
+  expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'unavailable',failure:'report_shape',
+    diagnostics:[{field:'objectionDecisions',problem:'missing_objection_decisions',expected:1}]})
+  await expect(f.hooks.taskOutput(sessionId,document)).rejects.toThrow('最终文档需先通过全文审稿')
+  expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'unavailable',failure:'report_truncated'})
+  expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({filename:'合成观察简报.docx',review:{attempts:9,revisedParts:[1]}})
+  expect(reviews).toBe(9)
+  const audit = JSON.parse(await readFile(path.join(f.root,'task-workspaces',f.account.identity,`personal-${taskId}.json`),'utf8'))
+  expect(audit.assistantWordReview.entries[0]).toMatchObject({failure:'report_shape',
+    diagnostics:[{field:'coverage.C1',problem:'missing_coverage_check'},{field:'coverage.C2',problem:'missing_coverage_check'}]})
+  const [disputed, incomplete, truncated, accepted] = audit.assistantWordReview.entries.slice(-4)
+  expect(disputed).toMatchObject({result:'revise'})
+  expect(incomplete).toMatchObject({result:'unavailable',changedParts:[],objections:[objection]})
+  expect(truncated).toMatchObject({result:'unavailable',failure:'report_truncated',changedParts:[],objections:[objection]})
+  expect(accepted).toMatchObject({result:'pass',draft:disputed.draft,partDigests:disputed.partDigests,changedParts:[],
+    objections:[objection],report:{objectionDecisions:decisions}})
+  expect(Buffer.byteLength(JSON.stringify(audit.assistantWordReview))).toBeLessThan(nativeRuntime.assistantWordReviewMaxAuditBytes)
+  expect(JSON.stringify(audit)).not.toContain('synthetic private text')
 })
 
 it('requires task-page confirmation for a pending assistant job on a 0.77 service and resumes the same request',async()=>{
@@ -305,6 +696,145 @@ it('requires task-page confirmation for a pending assistant job on a 0.77 servic
   expect(f.prompts[0].requestId).toBe(requestId)
 })
 const delegationHeaders = { ...editHeaders, 'x-acceptcat-file-delegation': 'files-v1' }
+
+it.skipIf(!desktopPdfInstalled || !existsSync(officeArchive))('reads the full authorized PDF and returns every staged Word paragraph to the original chat', async () => {
+  type ReviewPayload = { instructions: string; acceptance: string; files: unknown[]; coverageEvidence: { id: string; kind: string; excerpt: string }[];
+    parts: { part: number; body: string; section: string; figures: unknown[] }[] }
+  const reviewed: ReviewPayload[] = []
+  const f = await fixture(true, undefined, true, undefined, false, undefined, async (_url, init) => {
+    const request = JSON.parse(String(init?.body))
+    expect(request).toMatchObject({ stream: false, thinking: { type: 'disabled' } })
+    expect(request).not.toHaveProperty('tools')
+    expect(request.system).toContain('保存时系统将其绘制并放入 Word')
+    expect(request.system).toContain('起草批注、审稿对照表、自查记录或交付说明')
+    const payload: ReviewPayload = JSON.parse(request.messages[0].content)
+    reviewed.push(payload)
+    expect(payload.coverageEvidence).toEqual([expect.objectContaining({kind:'requirement',excerpt:expect.stringContaining('可复核的流程示意图')}),
+      expect.objectContaining({kind:'facts',excerpt:expect.stringContaining('Synthetic experiment record 1')})])
+    const issues = reviewed.length === 1 ? [{ area: 'quantitative', part: 4, anchor: '第四组记录', evidence: 'Synthetic experiment record 4',
+      correction: '第四组要与原件记录号四对应，避免不受支持的第七组编号。' }] : []
+    const coverage = payload.coverageEvidence.map(({id}) => ({ref:id,draft:['本报告汇总原件的四组实验记录。','逐页读取编号和记录。','第四组记录','图7　合成流程']}))
+    const report = { parts: payload.parts.map(({ part, body }) => ({ part, anchor: body.slice(0, 8) })),
+      checks: { scope: '核对摘要、方法、结果和流程图。', structure: '核对方法与结果一级标题及其小节。',
+        evidence: '核对了原始四页记录号。', quantitative: '将报告分组编号与原始记录号逐一对应。', figures: '两幅实际图示分别对应图7与图9。' },
+      templateHeadings: [], issues, coverage }
+    return Response.json({ stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify(report) }] })
+  })
+  expect((await f.call('me/model-configurations', { name: 'Synthetic review owner model', provider: 'deepseek', model: 'deepseek-flash', enabled: true, apiKey: 'synthetic' })).statusCode).toBe(201)
+  Object.assign(f.account.metadata, (await f.call('local-dsh/configuration')).json().data)
+  const conversation = `chat/conversations/${f.conversation.id}`
+  const sent = await f.call(conversation + '/agent-files', {
+    filename: 'experiment-input.pdf', mediaType: 'application/pdf', contentBase64: fourPagePdf().toString('base64'),
+    text: '帮我根据这篇材料写一份实验报告，包含摘要、方法、结果和可复核的流程示意图。写好之后把 Word 文档发给我。',
+  }, 0, delegationHeaders)
+  expect(sent.statusCode, sent.body).toBe(201)
+  const [{ taskId, requestId }] = (await f.call('me/workbench-jobs?edit=files-v1')).json().data
+  f.target.taskId = taskId
+  const taskPath = 'work/tasks/' + taskId
+  const legacy = (await f.call(taskPath, undefined, 0, delegationHeaders)).json().data
+  expect(legacy.title).toBe('撰写实验报告')
+  expect(legacy.workbenchJob).not.toHaveProperty('sourcePdfPages')
+  expect(legacy.workbenchJob).not.toHaveProperty('chatSourceExcerpts')
+  const task = (await f.call(taskPath, undefined, 0, { ...delegationHeaders, 'x-acceptcat-workbench-source-read': 'local-v1' })).json().data
+  expect(task.workbenchJob.sourcePdfPages).toEqual([])
+  f.set({ route: '#/chat' })
+  await expect.poll(() => f.relay.workbenchReady()).toBe(true)
+  await f.poll()
+  expect(f.prompts).toHaveLength(1)
+  const { sessionId } = f.prompts[0]
+  const exec = { agent: { session: { id: sessionId } }, signal: new AbortController().signal }
+  await f.preStep(sessionId)
+  const result = JSON.parse(await f.tools.get('acceptcat_workbench_sources').execute({}, exec))
+  expect(result.files[0]).toMatchObject({ filename: 'experiment-input.pdf', pageCount: 4, pagesWithoutText: [],
+    excerpts: Array.from({ length: 4 }, (_, index) => ({ pageNumber: index + 1, text: `Synthetic experiment record ${index + 1}` })) })
+  const title = '合成实验报告'
+  const paragraphs = Array.from({ length: 5 }, (_, index) => `段落 ${index + 1}。` + '合成正文。'.repeat(360))
+  paragraphs[0] = '本报告汇总原件的四组实验记录。' + paragraphs[0]
+  paragraphs[1] = '逐页读取编号和记录。' + paragraphs[1]
+  paragraphs[3] = '第四组记录对应原件记录号四。' + paragraphs[3]
+  const stage = async (wordDraft: unknown) => {
+    await f.preStep(sessionId)
+    return f.tools.get('acceptcat_workbench_write').execute({ title, wordDraft }, exec)
+  }
+  const outline = [
+    { section: '摘要', goal: '概括实验目的。' },
+    { section: '方法与结果', heading: '实验方法', goal: '写出实验方法。' },
+    { section: '方法与结果', heading: '实验方法', goal: '补充执行条件。' },
+    { section: '方法与结果', heading: '量化结果', goal: '记录原件能够支持的结果。' },
+    { section: '流程示意', goal: '绘制两张有依据的示意图。' },
+  ]
+  await stage({ action: 'start', title, outline })
+  await stage({ action: 'review' })
+  for (const [index, body] of paragraphs.entries()) {
+    const item = outline[index]!
+    if (index === 2) {
+      const url = `/api/v1/${taskPath}`
+      const businessStart = f.businessCalls.length, rpcStart = f.rpcCalls.length
+      f.faults.push({ url, status: 503 })
+      expect(await f.preStep(sessionId)).toContain('当前第 3 段')
+      expect(f.businessCalls.slice(businessStart).map(({url,status}) => [url,status])).toEqual([[url,503],[url,200]])
+      expect(f.rpcCalls.slice(rpcStart)).not.toContain('session/projections')
+      const authStart = f.businessCalls.length
+      f.faults.push({ url, status: 403 })
+      await expect(f.preStep(sessionId)).rejects.toMatchObject({ status: 403 })
+      expect(f.businessCalls.slice(authStart).map(({status})=>status)).toEqual([403])
+      expect(f.toolGuard({ agent: exec.agent, name: 'acceptcat_workbench_write' })).toBeTruthy()
+    }
+    await stage({ action: 'append', part: index + 1, body: `## ${item.heading ?? item.section}\n\n${index === 3 ? body.replace('记录号四', '记录号七') : body}`,
+      ...(index===outline.length-1 ? { figures: [
+        { caption: '图7　合成流程', nodes: ['原件数据', '核对依据', '形成记录'] },
+      ] } : {}) })
+  }
+  await stage({ action: 'append', part: outline.length, figures: [{ caption: '图9　复核流程', nodes: ['读取记录', '检查原件'] }] })
+  const first = JSON.parse(await stage({ action: 'finish' }))
+  expect(first).toMatchObject({ review: 'revise', issues: [{ area: 'quantitative', part: 4 }] })
+  const readBinding = async () => JSON.parse(await readFile(path.join(f.root,'task-workspaces',f.account.identity,`personal-${taskId}.json`),'utf8'))
+  const before = await readBinding()
+  expect(before).not.toHaveProperty('assistantOutput')
+  expect(before.assistantWordReview.entries[0]).toMatchObject({ draft: expect.stringMatching(/^[a-f0-9]{64}$/), result: 'revise' })
+  await expect(f.hooks.taskOutput(sessionId, { title, body: 'Unreviewed bypass' })).rejects.toThrow('全文审稿')
+  await stage({ action: 'revise', changes: [{ part: 4, patches: [{oldText:'记录号七',newText:'记录号四'}] }] })
+  expect(JSON.parse(await stage({ action: 'finish' }))).toEqual({ filename: title + '.docx', review: { attempts: 2, revisedParts: [4], sections: 4 } })
+  expect(reviewed).toHaveLength(2)
+  expect(reviewed[0]!.instructions).toContain('实验报告')
+  expect(reviewed[0]!.files).toEqual(result.files)
+  expect(reviewed[0]!.parts[3]!.body).toContain('记录号七')
+  expect(reviewed[1]!.parts[3]!.body).toContain('记录号四')
+  expect(reviewed[1]!.parts.filter(item => item.part !== 4)).toEqual(reviewed[0]!.parts.filter(item => item.part !== 4))
+  const after = await readBinding()
+  expect(after.assistantWordReview.entries.map((entry: {result: string}) => entry.result)).toEqual(['revise', 'pass'])
+  expect(after.assistantOutput.reviewedDraft).toBe(after.assistantWordReview.entries[1].draft)
+  expect(after.assistantWordReview.entries[1].draft).not.toBe(after.assistantWordReview.entries[0].draft)
+  f.events.push({ type: 'turn/start', seq: 1, data: { turn: 1 } },
+    { type: 'user/message', seq: 2, data: { source: { kind: 'user-rpc', rpcId: requestId } } },
+    { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } })
+  f.set({ running: false })
+  await expect.poll(async () => (await f.call('work-execution/personal/' + taskId)).json().data.execution.phase,
+    { interval: 250, timeout: 7500 }).toBe('finished')
+  await f.poll()
+  const completed = (await f.call(taskPath, undefined, 0, delegationHeaders)).json().data
+  expect(completed).toMatchObject({ status: 'awaiting_review', result: { sources: [{ label: title + '.docx' }] } })
+  const [, fileId] = completed.result.sources[0].locator.split(':')
+  const download = await f.call('research-library/files/' + fileId + '/content?version=1')
+  expect(download.statusCode).toBe(200)
+  const docx = new AdmZip(download.rawPayload)
+  const xml = docx.readAsText('word/document.xml')
+  const text = [...xml.matchAll(/<w:t[^>]*>(.*?)<\/w:t>/gu)].map(([, paragraph]) => paragraph)
+  expect(text.slice(0, 11)).toEqual([title, '摘要', paragraphs[0], '方法与结果', '实验方法', paragraphs[1], paragraphs[2], '量化结果', paragraphs[3], '流程示意', paragraphs[4]])
+  expect(docx.getEntries().filter((entry: {entryName: string}) => entry.entryName.startsWith('word/media/') && !entry.entryName.endsWith('/'))).toHaveLength(2)
+  const relationships = docx.readAsText('word/_rels/document.xml.rels')
+  for (const [index, caption, height] of [[1, '图7　合成流程', 250], [2, '图9　复核流程', 166]] as const) {
+    const png = docx.readFile(`word/media/assistant-figure-${index}.png`)
+    expect(png.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a')
+    expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([880, height])
+    expect(relationships).toContain(`Target="media/assistant-figure-${index}.png"`)
+    expect(xml.indexOf(`r:embed="rIdAssistantFigure${index}"`)).toBeGreaterThan(xml.indexOf('流程示意'))
+    expect(xml).toContain(`>${caption}</w:t>`)
+  }
+  expect(xml).not.toContain('工作台生成的结构示意')
+  const message = (await f.call(`${conversation}/messages/${completed.result.messageId}/details`)).json().data
+  expect(message.replyTo.messageId).toBe(sent.json().data.message.id)
+}, 40000)
 
 it.each([false, true])('previews the exact native authorization, starts on the task route and reopens the same session (workspace alias: %s)', async workspaceAlias => {
   const f = await fixture(true, undefined, false, undefined, workspaceAlias)
@@ -488,7 +1018,7 @@ it.skipIf(!existsSync(officeArchive))('delivers the title and exact body from th
   const filename = title + '.docx'
   expect(JSON.parse(result)).toEqual({ filename })
   f.events.push({ type: 'turn/start', seq: 1, data: { turn: 1 } },
-    { type: 'user/message', seq: 2, data: { source: { kind: 'user', rpcId: requestId } } },
+    { type: 'user/message', seq: 2, data: { source: { kind: 'user-rpc', rpcId: requestId } } },
     { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } })
   f.set({ running: false })
   await expect.poll(async () => (await f.call('work-execution/personal/' + taskId)).json().data.execution.phase,
@@ -568,7 +1098,7 @@ it('returns an edited Word attachment to its private chat with the same native s
   const taskPath = 'work/tasks/' + taskId
   expect((await f.call(taskPath, undefined, 0, delegationHeaders)).json().data.result).toBeNull()
   f.events.push({ type: 'turn/start', seq: 1, data: { turn: 1 } },
-    { type: 'user/message', seq: 2, data: { source: { kind: 'user', rpcId: requestId } } },
+    { type: 'user/message', seq: 2, data: { source: { kind: 'user-rpc', rpcId: requestId } } },
     { type: 'tool/call', seq: 3, data: { name: 'acceptcat_workbench_write', callId: 'write-word' } },
     { type: 'tool/result', seq: 4, data: { message: { toolCallId: 'write-word', isError: false } } },
     { type: 'assistant/message', seq: 5, data: { message: { content: [{ type: 'text', text: '仅在工作台看到这条执行说明。' }] } } },
@@ -712,7 +1242,7 @@ it.each([
   expect((await f.call(taskPath, undefined, 0, editHeaders)).json().data.result).toBeNull()
 
   f.events.push({ type: 'turn/start', seq: 1, data: { turn: 1 } },
-    { type: 'user/message', seq: 2, data: { source: { kind: 'user', rpcId: requestId } } })
+    { type: 'user/message', seq: 2, data: { source: { kind: 'user-rpc', rpcId: requestId } } })
   if (!historical) f.events.push(
     { type: 'tool/call', seq: 3, data: { name: 'acceptcat_workbench_edit', callId: 'edit-call' } },
     { type: 'tool/result', seq: 4, data: { message: { toolCallId: 'edit-call', isError: false } } },

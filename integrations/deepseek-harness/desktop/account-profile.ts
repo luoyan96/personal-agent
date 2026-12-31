@@ -2,8 +2,19 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { nativeTaskContextPlugin, buildNativeTaskContextClient } from './native-task-context-plugin';
+import { workbenchWordTemplatePlugin } from './workbench-word-template-plugin';
 
 import { workbenchBrandClient } from './workbench-brand';
+
+const pluginEntry = `
+import { apply as applyTaskContext } from './task-context.mjs';
+import { applyWorkbenchWordTemplate } from './word-template.mjs';
+export { name } from './task-context.mjs';
+export function apply(ctx, config) {
+  applyTaskContext(ctx, config);
+  applyWorkbenchWordTemplate(ctx, config);
+}
+`;
 
 // The relay admits these two DeepSeek API model IDs for an eligible account.
 // Use stable labels for the aliases, which can resolve to a different release over time.
@@ -11,11 +22,12 @@ const deepSeekModels = [
   { id: 'deepseek-flash', name: 'DeepSeek Flash' },
   { id: 'deepseek-v4-pro', name: 'DeepSeek Pro' },
 ];
+export const isNativeDeepSeekModel = (model: unknown) => deepSeekModels.some(({ id }) => id === model);
 
 /** Official --patch overlay; the user's profile and installed plugin list remain owned by DSH. */
 export async function prepareAccountProfile(home: string, gateway: { baseURL: string; protocol: string; provider?: string; model: string; maxTokens: number }, avatar?: string) {
   // Use the documented DeepSeek context window only for the standard provider and IDs.
-  const knownDeepSeek = gateway.provider === 'deepseek' && deepSeekModels.some(({ id }) => id === gateway.model);
+  const knownDeepSeek = gateway.provider === 'deepseek' && isNativeDeepSeekModel(gateway.model);
   const contextWindow = knownDeepSeek ? 1048576 : 65536;
   const nativeDeepSeek = knownDeepSeek && gateway.protocol === 'anthropic-messages';
   const file = path.join(home, 'acceptcat-managed.patch.json');
@@ -51,10 +63,12 @@ export async function prepareAccountProfile(home: string, gateway: { baseURL: st
   ];
   await fs.mkdir(home, { recursive: true });
   await fs.mkdir(plugin,{recursive:true});
-  await fs.writeFile(path.join(plugin,'index.mjs'), nativeTaskContextPlugin, { mode:0o600 });
+  await fs.writeFile(path.join(plugin,'index.mjs'), pluginEntry, { mode:0o600 });
+  await fs.writeFile(path.join(plugin,'task-context.mjs'), nativeTaskContextPlugin, { mode:0o600 });
+  await fs.writeFile(path.join(plugin,'word-template.mjs'), workbenchWordTemplatePlugin, { mode:0o600 });
   const nativeTaskContextClient = buildNativeTaskContextClient(avatar ? workbenchBrandClient(avatar) : '');
   await fs.writeFile(path.join(plugin,'client.mjs'), nativeTaskContextClient, { mode:0o600 });
-  const version='1.0.0-'+createHash('sha256').update(nativeTaskContextPlugin+nativeTaskContextClient).digest('hex').slice(0,16);
+  const version='1.0.0-'+createHash('sha256').update(pluginEntry+nativeTaskContextPlugin+nativeTaskContextClient+workbenchWordTemplatePlugin).digest('hex').slice(0,16);
   await fs.writeFile(path.join(plugin,'package.json'),JSON.stringify({name:'acceptcat-task-context',version,type:'module',main:'./index.mjs',exports:{'.':'./index.mjs','./client':'./client.mjs','./package.json':'./package.json'},dsh:{client:{inject:['@deepseek-ai/dsh-client-ui-workspace','@deepseek-ai/dsh-client-ui-layout','@deepseek-ai/dsh-client-ui-conversation',...(avatar ? ['@deepseek-ai/dsh-client-ui-sidebar'] : [])],platform:'web'}}}),{mode:0o600});
   await fs.writeFile(file + '.tmp', JSON.stringify(entries, null, 2), { mode: 0o600 });
   await fs.rename(file + '.tmp', file);

@@ -9,13 +9,13 @@ import {
 import path from "node:path";
 import { getWebContents, getResearchServiceStatus } from "./windowManage";
 import { LocalFolderStore, localFolderFail } from "../utils/localFolder";
-import type { IsolatedDocumentKind, IsolatedDocumentResult } from "../utils/localFolderParser";
+import { workbenchPdfTextLimit, type IsolatedDocumentKind, type IsolatedDocumentResult } from "../utils/localFolderParser";
 import type {
   LocalFolderErrorCode,
   LocalFolderReadRequest,
 } from "../../src/types/localFolder";
 
-export function parseIsolatedLocalDocument(bytes: Uint8Array, kind: IsolatedDocumentKind, signal: AbortSignal) {
+export function parseIsolatedLocalDocument(bytes: Uint8Array, kind: IsolatedDocumentKind, signal: AbortSignal, pdfPages?: number[]) {
   return new Promise<IsolatedDocumentResult>((resolve, reject) => {
       if (signal.aborted) {
         reject(new Error("LOCAL_FOLDER_REVOKED: 文件夹授权已失效，请重新选择。"));
@@ -71,13 +71,23 @@ export function parseIsolatedLocalDocument(bytes: Uint8Array, kind: IsolatedDocu
           (value.ocrPages === undefined ||
             (kind === "learning-pdf" && Array.isArray(value.ocrPages) &&
               value.ocrPages.length <= 200 && value.ocrPages.every((page: unknown) =>
-                typeof page === "number" && Number.isInteger(page) && page >= 1 && page <= value.pageCount)))
+                typeof page === "number" && Number.isInteger(page) && page >= 1 && page <= value.pageCount))) &&
+          (value.pages === undefined ||
+            ((kind === "learning-pdf" || kind === "workbench-pdf") && Array.isArray(value.pages) && value.pages.length <= 200 &&
+              value.pages.every((item: unknown) => {
+                const entry = item as { page?: number; text?: string } | null;
+                return entry && Number.isInteger(entry.page) && entry.page! >= 1 && entry.page! <= value.pageCount &&
+                  typeof entry.text === "string";
+              }) && (kind === "workbench-pdf"
+                ? value.pages.reduce((length: number, page: { text: string }) => length + page.text.length, 0) <= workbenchPdfTextLimit
+                : JSON.stringify(value.pages).length <= 52_000)))
         )
           finish(undefined, {
             text: value.text,
             ...(value.pageCount ? { pageCount: value.pageCount } : {}),
             ...(value.truncated === true ? { truncated: true } : {}),
             ...(value.ocrPages ? { ocrPages: value.ocrPages } : {}),
+            ...(value.pages ? { pages: value.pages } : {}),
           });
         else {
           const allowed: LocalFolderErrorCode[] = [
@@ -91,7 +101,7 @@ export function parseIsolatedLocalDocument(bytes: Uint8Array, kind: IsolatedDocu
           );
         }
       });
-      child.postMessage({ bytes, kind });
+      child.postMessage({ bytes, kind, ...(pdfPages ? { pdfPages } : {}) });
     });
 }
 

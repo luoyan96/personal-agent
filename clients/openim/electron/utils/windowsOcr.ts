@@ -1,6 +1,9 @@
 import { spawn } from "node:child_process";
 import path from "node:path";
 
+const pdfPagesPerBatch = 6;
+const learningPdfOcrPageLimit = 24;
+
 // Fixed code, byte-only stdin; no paths, commands, URLs, or account environment.
 export const windowsOcrScript = String.raw`
 $ErrorActionPreference = 'Stop'
@@ -46,7 +49,6 @@ try {
   if (!$engine) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }
   if (!$engine) { throw 'OCR_LANGUAGE_UNAVAILABLE' }
   $results = @()
-  $truncated = $false
   if ($inputData.pdf) {
     $null = [Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType=WindowsRuntime]
     $null = [Windows.Data.Pdf.PdfPageRenderOptions, Windows.Data.Pdf, ContentType=WindowsRuntime]
@@ -56,9 +58,8 @@ try {
       Write-Bytes $pdfStream $inputData.pdf
       $pdf = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromStreamAsync($pdfStream)) ([Windows.Data.Pdf.PdfDocument])
       $pages = @($inputData.pages)
-      if (!$inputData.pages) { $pages = @(1..([int]$pdf.PageCount)) }
-      $truncated = $pages.Count -gt 12
-      foreach ($number in ($pages | Select-Object -First 12)) {
+      if (!$inputData.pages -or $pages.Count -gt ${pdfPagesPerBatch}) { throw 'OCR_INVALID_PAGE' }
+      foreach ($number in $pages) {
         if ($number -lt 1 -or $number -gt $pdf.PageCount) { throw 'OCR_INVALID_PAGE' }
         $page = $pdf.GetPage([uint32]($number - 1))
         $stream = [Windows.Storage.Streams.InMemoryRandomAccessStream]::new()
@@ -84,7 +85,7 @@ try {
       $results += ,@{ lines=@(Read-Lines $stream $engine) }
     } finally { $stream.Dispose() }
   }
-  @{ ok=$true; language=$engine.RecognizerLanguage.LanguageTag; results=$results; truncated=$truncated } | ConvertTo-Json -Depth 8 -Compress
+  @{ ok=$true; language=$engine.RecognizerLanguage.LanguageTag; results=$results } | ConvertTo-Json -Depth 8 -Compress
 } catch {
   @{ ok=$false; code=($(if ($_.Exception.Message -like '*OCR_LANGUAGE_UNAVAILABLE*') { 'OCR_LANGUAGE_UNAVAILABLE' } elseif ($_.Exception.Message -like '*OCR_IMAGE_DIMENSION*') { 'OCR_IMAGE_DIMENSION' } else { 'OCR_FAILED' })) } | ConvertTo-Json -Compress
   exit 1
@@ -100,22 +101,40 @@ export function runWindowsOcr(
 type WindowsOcrResult = {
   language: string;
   results: { lines: { text: string; y: number; height: number }[] }[];
-  truncated?: boolean;
 };
 
-export async function runLearningOcr(bytes: Buffer, format: "image" | "pdf", signal: AbortSignal, pages?: number[]) {
+export async function runLearningOcr(bytes: Buffer, format: "image" | "pdf", signal: AbortSignal, pages: number[] = []) {
   const encoded = bytes.toString("base64");
-  const result = await recognize(format === "pdf" ? { pdf: encoded, pages } : { tiles: [encoded] }, signal);
+  const read = (lines: WindowsOcrResult["results"][number]["lines"]) =>
+    lines.map(({ text }) => text).join("\n").trim();
+  if (format === "image") {
+    const { results } = await recognize({ tiles: [encoded] }, signal);
+    return { text: read(results[0].lines) };
+  }
+  const selected = pages.slice(0, learningPdfOcrPageLimit);
+  const extracted: { page: number; text: string }[] = [];
+  for (let index = 0; index < selected.length; index += pdfPagesPerBatch) {
+    signal.throwIfAborted();
+    const batch = selected.slice(index, index + pdfPagesPerBatch);
+    try {
+      const { results } = await recognize({ pdf: encoded, pages: batch }, signal);
+      for (const [index, { lines }] of results.entries()) {
+        const page = batch[index], body = read(lines);
+        if (body) extracted.push({ page, text: `### 第 ${page} 页 OCR\n\n${body}` });
+      }
+    } catch (error) {
+      signal.throwIfAborted();
+      throw new Error(`扫描 PDF 第 ${batch.join("、")} 页未能识别。${error instanceof Error ? error.message : ""}`);
+    }
+  }
   return {
-    text: result.results.map(({ lines }, index) => {
-      const body = lines.map(({ text }) => text).join("\n").trim();
-      return format === "pdf" && body ? `### 第 ${pages?.[index] ?? index + 1} 页 OCR\n\n${body}` : body;
-    }).filter(Boolean).join("\n\n"),
-    ...(result.truncated ? { truncated: true } : {}),
+    text: extracted.map(page => page.text).join("\n\n"),
+    pages: extracted,
+    ...(selected.length < pages.length ? { truncated: true } : {}),
   };
 }
 
-function recognize(input: { tiles: string[] } | { pdf: string; pages?: number[] }, signal: AbortSignal): Promise<WindowsOcrResult> {
+function recognize(input: { tiles: string[] } | { pdf: string; pages: number[] }, signal: AbortSignal): Promise<WindowsOcrResult> {
   if (process.platform !== "win32")
     throw new Error("图片识字目前支持 Windows 10/11 桌面端。");
   if (signal.aborted) return Promise.reject(new Error("已取消识别。"));
@@ -156,7 +175,7 @@ function recognize(input: { tiles: string[] } | { pdf: string; pages?: number[] 
     };
     const cancel = () => finish(new Error("已取消识别。"));
     const timer = setTimeout(
-      () => finish(new Error("识别超时，请缩小图片后重试。")),
+      () => finish(new Error("pdf" in input ? "该批页面识别超时。" : "识别超时，请缩小图片后重试。")),
       45000,
     );
     signal.addEventListener("abort", cancel, { once: true });
@@ -182,8 +201,7 @@ function recognize(input: { tiles: string[] } | { pdf: string; pages?: number[] 
         if (
           typeof value.language !== "string" ||
           !Array.isArray(value.results) ||
-          ("tiles" in input ? value.results.length !== input.tiles.length :
-            value.results.length < 1 || value.results.length > 12) ||
+          value.results.length !== ("tiles" in input ? input.tiles.length : input.pages.length) ||
           value.results.some((item: WindowsOcrResult["results"][number]) =>
             !Array.isArray(item?.lines) || item.lines.some((line) => typeof line?.text !== "string"))
         )

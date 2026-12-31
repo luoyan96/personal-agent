@@ -1,5 +1,9 @@
 # HTTP 协议
 
+## 个人助理委托工作台读取 PDF
+
+契约 0.82.0，SQLite 保持 071。支持本机按授权读取原件的客户端使用 `X-AcceptCat-Workbench-Source-Read: local-v1`。个人委托返回的 `sourcePdfPages` 为空数组时表示本次授权读取整份指定 PDF，非空时只允许读取数组中的页码，页码从 1 开始。未返回该字段时不得推断已取得全文权限。旧客户端继续使用原有摘录。此能力不改变任务、设备、请求和原件版本的权限要求。
+
 ## 个人资料目录与自动学习
 
 契约 0.81.0 配套 SQLite 071。新接口位于 `/api/v1/library-learning`，细节见 [library-learning.ts](src/library-learning.ts)。目录授权仅限当前账号，不改变原资料库、成果档案和团队共享范围。

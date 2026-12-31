@@ -8,7 +8,8 @@ import { provisionTestAccounts } from '../src/auth.js'
 import { readConfig } from '../src/config.js'
 import { migrate, openDatabase, seed } from '../src/database.js'
 import type { ModelCall } from '../src/execution-worker.js'
-import { getActiveLearnedSkill, listActiveLearnedSkills } from '../src/library-learning.js'
+import { workbenchLearnedGuidance } from '../src/learned-skill-context.js'
+import { getActiveLearnedSkill, learnedSkillCategoryKey, listActiveLearnedSkills } from '../src/library-learning.js'
 import { LibraryLearningWorker } from '../src/library-learning-worker.js'
 import { createServer } from '../src/server.js'
 
@@ -33,7 +34,7 @@ const calibration = 'Record both reference readings before adjusting the instrum
 const repeatCalibration = 'Compare readings after adjustment and retain the previous reference.'
 const review = 'Assign a reviewer and log their disposition in the review note.'
 const fragment = (title: string, excerpt: string) => ({
-  title, description:`Method for ${title.toLowerCase()}`, appliesWhen:`The task requires ${title.toLowerCase()}`,
+  sourceRole:'instructions',title, description:`Method for ${title.toLowerCase()}`, appliesWhen:`The task requires ${title.toLowerCase()}`,
   guidelines:[excerpt], examples:[{ input:'An item is ready.', output:'Apply the documented review step.' }],
   references:[{ title:'Source method', text:excerpt }], evidence:excerpt,
 })
@@ -119,11 +120,11 @@ describe('private folder learning over local HTTP', { timeout:20_000 }, () => {
       expect(input.prompt).not.toMatch(/SyntheticUser|PrivateFolder|methods\/instrument\.md|notes\/handoff\.md/)
       const payload = JSON.parse(input.prompt) as { excerpt?: string; methods?: unknown[] }
       if (payload.methods) return result({ matches:[0,null] })
-      if (payload.excerpt?.includes(calibration)) return result({ skills:[fragment('Instrument calibration',calibration)] })
+      if (payload.excerpt?.includes(calibration)) return result({ sourceKind:'guidance',skills:[fragment('Instrument calibration',calibration)] })
       if (payload.excerpt?.includes(review)) return result({
-        skills:[fragment('Reference adjustment',repeatCalibration),fragment('Review handoff',review)],
+        sourceKind:'guidance',skills:[fragment('Reference adjustment',repeatCalibration),fragment('Review handoff',review)],
       })
-      return result({ skills:[] })
+      return result({ sourceKind:'reference_only',skills:[] })
     })
     const worker = new LibraryLearningWorker(s.db,s.config,Date.now,call)
     for (let step = 0; step < 3; step++) expect(await worker.tick()).toBe(true)
@@ -197,7 +198,7 @@ describe('private folder learning over local HTTP', { timeout:20_000 }, () => {
     const key = randomUUID()
     expect((await s.call('syncLearningSource',body,s.sourceId,0,key)).status).toBe(200)
     let time = Date.now()
-    const invalid = vi.fn<ModelCall>(async () => result({ skills:[fragment('Review handoff','fabricated supporting text')] }))
+    const invalid = vi.fn<ModelCall>(async () => result({ sourceKind:'guidance',skills:[fragment('Review handoff','fabricated supporting text')] }))
     const worker = new LibraryLearningWorker(s.db,s.config,() => time,invalid)
     expect(await worker.tick()).toBe(true)
     expect(invalid).not.toHaveBeenCalled()
@@ -228,7 +229,7 @@ describe('private folder learning over local HTTP', { timeout:20_000 }, () => {
     expect((await s.call('learningSource',undefined,s.sourceId)).data.learningStatus).toBe('learning')
     const revoked = await s.call('revokeLearningSource',{ expectedVersion:1 },s.sourceId)
     expect(revoked.data).toMatchObject({ version:2,status:'revoked',learningStatus:'revoked',fileCount:0,skillCount:0 })
-    release.resolve(result({ skills:[fragment('Review handoff',review)] }))
+    release.resolve(result({ sourceKind:'guidance',skills:[fragment('Review handoff',review)] }))
     expect(await inFlight).toBe(true)
     expect(s.db.prepare('SELECT count(*) n FROM library_learning_chunks').get()?.n).toBe(0)
     expect((await s.call<LearnedSkillSummary[]>('learnedSkills')).data).toEqual([])
@@ -250,7 +251,7 @@ describe('private folder learning over local HTTP', { timeout:20_000 }, () => {
     const prompt = vi.fn<ModelCall>(async input => {
       const { excerpt } = JSON.parse(input.prompt) as { excerpt: string }
       expect(excerpt.length).toBeLessThanOrEqual(4000)
-      return result({ skills:excerpt.includes(review)?[fragment('Review handoff',review)]:[] })
+      return result({ sourceKind:'guidance',skills:excerpt.includes(review)?[fragment('Review handoff',review)]:[] })
     })
     const worker = new LibraryLearningWorker(s.db,s.config,Date.now,prompt)
     for (let step = 0; step < 6 && await worker.tick(); step++) { /* drain queued chunks */ }
@@ -261,5 +262,225 @@ describe('private folder learning over local HTTP', { timeout:20_000 }, () => {
       .toMatchObject({ start:long.text.lastIndexOf(review),end:long.text.length })
     expect((await s.call('learningSource',undefined,s.sourceId)).data)
       .toMatchObject({ fileCount:1,processedCount:1,learningStatus:'ready' })
+  })
+
+  it('keeps verified original anchors when another proposal or grouping fails', async () => {
+    const s = await setup()
+    await s.configureModel()
+    const original = '核验 格式前\n先复核示例用法｡'
+    const quote = '核验格式前先复核示例用法。'
+    const title = '检查交付格式'
+    const exampleEvidence = '示例将格式核验放在交付前，逐项对照要求并标明每项核验结果。'
+    const instructions = file('a','private/layout.txt',`C:\\SyntheticUser\\local.md\n${original}`)
+    const sample = file('b','private/example.md',exampleEvidence)
+    expect((await s.call('syncLearningSource',{
+      expectedVersion:0,name:'Synthetic procedure',upserts:[instructions,sample],removeIds:[],
+    },s.sourceId)).status).toBe(200)
+    const call = vi.fn<ModelCall>(async input => {
+      const payload = JSON.parse(input.prompt)
+      expect(input.prompt).not.toMatch(/private\/|SyntheticUser/)
+      if (payload.methods) return { ...result(null),failure:'OUTPUT_LIMIT',finishReason:'max-tokens' }
+      if (payload.fileName === 'layout.txt') return result({ sourceKind:'guidance',skills:[
+        { ...fragment(title,quote),sourceRole:'checklist' },
+        fragment('Unsupported procedure','Fabricated text from neither file'),
+      ] })
+      expect(payload.fileName).toBe('example.md')
+      return result({ sourceKind:'worked_example',skills:[{ ...fragment(title,exampleEvidence),sourceRole:'worked_example',
+        description:'仅作格式核验的示例。',appliesWhen:'复核交付格式时。' }] })
+    })
+    const worker = new LibraryLearningWorker(s.db,s.config,Date.now,call)
+    expect(await worker.tick()).toBe(true)
+    expect(await worker.tick()).toBe(true)
+    expect(await worker.tick()).toBe(false)
+    expect(call).toHaveBeenCalledTimes(3)
+    expect((await s.call('learningSource',undefined,s.sourceId)).data)
+      .toMatchObject({ fileCount:2,processedCount:2,failedCount:0,learningStatus:'ready' })
+    const skills = listActiveLearnedSkills(s.db,owner)
+    expect(skills).toHaveLength(1)
+    const [skill] = skills
+    expect(skill?.description).not.toBe('仅作格式核验的示例。')
+    const detail = getActiveLearnedSkill(s.db,owner,skill!.id,skill!.version)
+    expect(detail?.guidelines).toEqual([quote])
+    expect(detail?.sourceExcerpts).toEqual([original,exampleEvidence])
+    expect(JSON.parse(workbenchLearnedGuidance([detail!]))[0].references.flatMap((entry: {sources: unknown[]}) => entry.sources))
+      .toEqual(expect.arrayContaining([
+        expect.objectContaining({relativePath:instructions.relativePath,sourceRole:'checklist',excerpt:original}),
+        expect.objectContaining({relativePath:sample.relativePath,sourceRole:'worked_example',excerpt:exampleEvidence}),
+      ]))
+    const start = instructions.text.indexOf(original)
+    expect(detail?.sources[0]).toMatchObject({ start,end:start+original.length })
+  })
+
+  it('refreshes a prior extract without carrying old groups or changing another account', async () => {
+    const s = await setup()
+    await s.configureModel()
+    const source = s.sourceId, name = '合成资料'
+    const exampleQuote = '按「主张、依据、结论」排列每段，让读者逐项核对。'
+    const caseFact = '灯光设为淡蓝色，延时两秒后播放结束。'
+    const sample = file('a','实例.md',['Sample excerpt',caseFact,exampleQuote].join('\n'))
+    const reference = file('b','背景.md','周一上午举行了第六次节目排练。')
+    const title = '用依据支撑每段主张'
+    const sync = (expectedVersion: number, upserts: ReturnType<typeof file>[], actor = 0) => s.call('syncLearningSource',{
+      expectedVersion,name,upserts,removeIds:[],
+    },source,actor)
+    expect((await sync(0,[sample,reference])).status).toBe(200)
+    expect((await sync(0,[sample],1)).status).toBe(200)
+    const at = new Date().toISOString()
+    const seedLegacy = (account: string, fileId: string, label: string, enabled: number) => {
+      const id = randomUUID()
+      s.db.prepare('INSERT INTO learned_skills VALUES (?,?,?,?,1,?)').run(account,id,source,enabled,at)
+      s.db.prepare('INSERT INTO learned_skill_categories VALUES (?,?,?,?)')
+        .run(account,source,learnedSkillCategoryKey(s.db,label),id)
+      s.db.prepare('INSERT INTO learned_skill_contributions VALUES (?,?,?,0,?,0,?,?)')
+        .run(account,source,fileId,id,caseFact.length,JSON.stringify(fragment(label,caseFact)))
+      s.db.prepare("UPDATE library_learning_chunks SET status='completed',text='' WHERE owner_id=? AND file_id=?").run(account,fileId)
+      return id
+    }
+    const oldOptOut = seedLegacy(owner,sample.id,title,0)
+    const oldReference = seedLegacy(owner,reference.id,'把排练时间写成指导',1)
+    const other = seedLegacy('member_B',sample.id,title,1)
+    const current = (old: typeof sample) => ({...old,revision:createHash('sha256').update(JSON.stringify([5,old.text,false])).digest('hex')})
+    expect((await sync(1,[current(sample)])).data).toMatchObject({version:2,pendingCount:1,skillCount:1})
+    expect((await s.call('learnedSkill',undefined,oldOptOut)).status).toBe(404)
+    const call = vi.fn<ModelCall>(async input => {
+      expect(input.system).toContain('dominant prose language')
+      const payload = JSON.parse(input.prompt)
+      expect(payload.methods).toBeUndefined()
+      if (payload.fileName === '背景.md') return result({sourceKind:'reference_only',skills:[fragment('排练时间指导',reference.text)]})
+      return result({sourceKind:'worked_example',skills:[fragment('设置灯光和延时',caseFact),{
+        ...fragment(title,exampleQuote),sourceRole:'worked_example',description:'示例以依据支撑每段主张。',
+        appliesWhen:'需要让读者逐项核对主张时。',guidelines:[exampleQuote],examples:[],references:[],
+      }]})
+    })
+    const worker = new LibraryLearningWorker(s.db,s.config,Date.now,call)
+    expect(await worker.tick()).toBe(true)
+    expect((await s.call<LearnedSkillSummary[]>('learnedSkills')).data).toEqual(expect.arrayContaining([
+      expect.objectContaining({id:oldReference}),expect.objectContaining({title,enabled:false}),
+    ]))
+    expect((await sync(2,[current(reference)])).data).toMatchObject({version:3,pendingCount:1,skillCount:1})
+    expect(await worker.tick()).toBe(true)
+    expect(await worker.tick()).toBe(false)
+    expect(call).toHaveBeenCalledTimes(2)
+    const ownSkills = (await s.call<LearnedSkillSummary[]>('learnedSkills')).data
+    expect(ownSkills).toHaveLength(1)
+    const [fresh] = ownSkills
+    expect(fresh).toMatchObject({title,enabled:false})
+    expect(fresh?.id).not.toBe(oldOptOut)
+    const published = (await s.call<LearnedSkill>('learnedSkill',undefined,fresh!.id)).data
+    expect(published.guidelines).toEqual([exampleQuote])
+    expect(published.sources).toEqual([{fileId:sample.id,relativePath:sample.relativePath,revision:current(sample).revision,
+      start:sample.text.indexOf(exampleQuote),end:sample.text.length}])
+    expect((await s.call<LearnedSkillSummary[]>('learnedSkills',undefined,undefined,1)).data)
+      .toEqual([expect.objectContaining({id:other,enabled:true,version:1})])
+    expect((await s.call('learningSource',undefined,source,1)).data).toMatchObject({version:1,skillCount:1})
+  })
+
+  it('rechecks a sample that starts with metadata and retains only exact transferable body evidence', async () => {
+    const s = await setup()
+    await s.configureModel()
+    const quote = '3. Findings\nEach finding is followed by its traceable supporting observation.'
+    const original = file('a','reference/worked-example.docx',`Record number: 112, published 2005.\nCover sheet.\n\n${quote}`)
+    const unsupported = file('b','reference/review-checklist.md','Title only. No checks are listed.')
+    expect((await s.call('syncLearningSource',{
+      expectedVersion:0,name:'Synthetic review references',upserts:[original,unsupported],removeIds:[],
+    },s.sourceId)).status).toBe(200)
+    const title = 'Pair findings with traceable observations'
+    const call = vi.fn<ModelCall>(async input => {
+      const payload = JSON.parse(input.prompt)
+      expect(input.prompt).not.toContain('reference/')
+      if (!input.system.includes('Recheck this excerpt solely') || payload.fileName === 'review-checklist.md')
+        return result({sourceKind:'reference_only',skills:[]})
+      expect(input.system).toContain('solely for one usable worked_example')
+      return result({sourceKind:'worked_example',skills:[{
+        ...fragment(title,quote),sourceRole:'worked_example',guidelines:['Group each finding with its supporting observation.'],
+      }]})
+    })
+    const worker = new LibraryLearningWorker(s.db,s.config,Date.now,call)
+    expect(await worker.tick()).toBe(true)
+    expect(await worker.tick()).toBe(true)
+    expect(await worker.tick()).toBe(false)
+    expect(call).toHaveBeenCalledTimes(4)
+    const learned = listActiveLearnedSkills(s.db,owner)
+    expect(learned).toHaveLength(1)
+    const active = getActiveLearnedSkill(s.db,owner,learned[0]!.id,learned[0]!.version)
+    expect(active).toMatchObject({title,sourceRole:'worked_example',sourceExcerpts:[quote],sources:[{
+      relativePath:original.relativePath,revision:original.revision,start:original.text.indexOf(quote),end:original.text.length,
+    }]})
+    expect(s.db.prepare("SELECT count(*) n FROM library_learning_chunks WHERE text!=''").get()?.n).toBe(0)
+  })
+
+  it('retries generated prose in the original writing system and keeps the primary template anchored after grouping', async () => {
+    const s = await setup()
+    await s.configureModel()
+    const templateQuote = 'Обзор, основания, предлагаемое решение и приложения обязательны.'
+    const localQuote = 'В разделе обзора укажите дату события и ответственного сотрудника.'
+    const template = file('a','layout.md',['REPORT TEMPLATE',templateQuote].join('\n'))
+    const notes = file('b','notes.md',localQuote)
+    const primaryTitle = 'Подготовка отчёта по основному шаблону'
+    const sections = ['Обзор','Основания','Предлагаемое решение','Приложения']
+    expect((await s.call('syncLearningSource',{
+      expectedVersion:0,name:'Synthetic bilingual labels',upserts:[template,notes],removeIds:[],
+    },s.sourceId)).status).toBe(200)
+    let time = Date.now(), templateCalls = 0
+    const call = vi.fn<ModelCall>(async input => {
+      const payload = JSON.parse(input.prompt)
+      if (payload.methods) return result({matches:[0]})
+      expect(payload.writingSystem).toBe('Cyrillic')
+      if (payload.fileName === 'layout.md') {
+        templateCalls++
+        if (templateCalls === 1) return result({sourceKind:'guidance',skills:[{
+          ...fragment('Draft the report from its template',templateQuote),sourceRole:'template',
+        }]})
+        return result({sourceKind:'guidance',skills:[{
+          ...fragment(primaryTitle,templateQuote),sourceRole:'template',description:'Обязательные разделы общего отчёта.',
+          appliesWhen:'При подготовке полного отчёта.',guidelines:sections,examples:[],references:[],
+        }]})
+      }
+      return result({sourceKind:'guidance',skills:[{
+        ...fragment('Как начать обзор отчёта',localQuote),description:'Начало раздела обзора.',
+        appliesWhen:'При заполнении раздела обзора.',guidelines:[localQuote],examples:[],
+        references:[{title:'Заполнение обзора',text:localQuote}],
+      }]})
+    })
+    const worker = new LibraryLearningWorker(s.db,s.config,() => time,call)
+    expect(await worker.tick()).toBe(true)
+    expect(listActiveLearnedSkills(s.db,owner)).toEqual([])
+    // Leave the local guide behind the template retry so the regression covers
+    // an explicit template used as the representative before merging a guide.
+    s.db.prepare('UPDATE library_learning_chunks SET available_at=? WHERE owner_id=? AND file_id=?')
+      .run(time+30_000,owner,notes.id)
+    time += 20_000
+    expect(await worker.tick()).toBe(true)
+    time += 20_000
+    expect(await worker.tick()).toBe(true)
+    expect(await worker.tick()).toBe(false)
+    expect(call).toHaveBeenCalledTimes(4)
+    const [skill] = listActiveLearnedSkills(s.db,owner)
+    expect(skill?.title).toBe(primaryTitle)
+    const detail = getActiveLearnedSkill(s.db,owner,skill!.id,skill!.version)!
+    expect(detail.guidelines.slice(0,sections.length)).toEqual(sections)
+    expect(detail.sources[0]).toEqual({fileId:template.id,relativePath:template.relativePath,revision:template.revision,
+      start:template.text.indexOf(templateQuote),end:template.text.length})
+    expect(JSON.parse(workbenchLearnedGuidance([detail]))[0].references.flatMap((ref: {sources: unknown[]}) => ref.sources))
+      .toEqual(expect.arrayContaining([
+        expect.objectContaining({relativePath:template.relativePath,sourceRole:'template',excerpt:templateQuote}),
+        expect.objectContaining({relativePath:notes.relativePath,sourceRole:'instructions',excerpt:localQuote}),
+      ]))
+  })
+
+  it('requeues an expired claim without interrupting an active one', async () => {
+    const s = await setup()
+    await s.configureModel()
+    expect((await s.call('syncLearningSource',{
+      expectedVersion:0,name:'Synthetic leases',upserts:[file('a','a.md',review),file('b','b.md',calibration)],removeIds:[],
+    },s.sourceId)).status).toBe(200)
+    const claim = s.db.prepare("UPDATE library_learning_chunks SET status='learning',attempts=1,claim_id=?,available_at=? WHERE file_id=?")
+    claim.run('expired',Date.now()-100,'a')
+    expect((await s.call('learningSource',undefined,s.sourceId)).data.learningStatus).toBe('pending')
+    claim.run('current',Date.now()+120_000,'b')
+    expect((await s.call('retryLearningSource',{ expectedVersion:1 },s.sourceId)).data.learningStatus).toBe('learning')
+    expect(s.db.prepare('SELECT status,claim_id FROM library_learning_chunks ORDER BY file_id').all()).toEqual([
+      { status:'pending',claim_id:null },{ status:'learning',claim_id:'current' },
+    ])
   })
 })

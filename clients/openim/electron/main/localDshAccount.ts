@@ -60,15 +60,18 @@ export async function dshAccount(event: Electron.IpcMainInvokeEvent) {
 }
 
 export async function createDshRelay(account: Awaited<ReturnType<typeof dshAccount>>, hooks?: {
-  taskContext: (sessionId:string)=>Promise<{content:string; workbenchFormat?: string}>;
+  taskContext: (sessionId:string, continuationSignal?:AbortSignal)=>Promise<{content:string; workbenchFormat?: string}>;
   taskFeedback: (value:{sessionId:string;seq:number;messageId:string;text:string})=>Promise<unknown>;
   taskSources?: (sessionId:string)=>Promise<unknown>;
+  taskReview?: (sessionId:string, draft:unknown, signal:AbortSignal, objections?:unknown)=>Promise<unknown>;
   taskOutput?: (sessionId:string,document:unknown)=>Promise<unknown>;
+  workbenchWordTemplate?: (templateDocx: Buffer, document?: unknown) => Promise<Buffer | { sections: { header?: string; bodyHeading?: string }[] }>;
 }) {
   const secret = randomBytes(32).toString('hex'), pending = new Set<Electron.ClientRequest>();
   const sockets = new Set<Socket>();
   let closed = false;
   let workbenchReady = false;
+  let wordTemplateRunning = false;
   const server = createServer(async (req, res) => {
     const failure = (code: number, message: string) => {
       if (res.destroyed || res.writableEnded) return;
@@ -78,11 +81,62 @@ export async function createDshRelay(account: Awaited<ReturnType<typeof dshAccou
     };
     const key = req.headers.authorization?.replace(/^Bearer /, '') || req.headers['x-api-key'];
     if (closed || req.headers.origin || typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key) || !timingSafeEqual(Buffer.from(key), Buffer.from(secret))) { failure(401, 'DeepChat session required'); return; }
+    if (req.method === 'POST' && req.url === '/acceptcat/workbench-word-template' && hooks?.workbenchWordTemplate) {
+      if (wordTemplateRunning) { failure(429, 'Word 模板正在处理。'); return; }
+      wordTemplateRunning = true;
+      try {
+        await account.valid();
+        const limit = 20 * 1024 * 1024;
+        const bodyLimit = Math.ceil(limit / 3) * 4 + 400000;
+        let length = 0;
+        const chunks: Buffer[] = [];
+        if (Number(req.headers['content-length']) > bodyLimit) { failure(413, 'Word 模板超过大小限制。'); return; }
+        for await (const chunk of req) {
+          if ((length += chunk.length) > bodyLimit) { failure(413, 'Word 模板超过大小限制。'); return; }
+          chunks.push(Buffer.from(chunk));
+        }
+        const { operation, templateDocx, document } = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (typeof templateDocx !== 'string' || templateDocx.length > Math.ceil(limit / 3) * 4 ||
+            (operation === 'fill' ? !document || typeof document !== 'object' || Array.isArray(document)
+              : operation !== 'inspect' || document !== undefined)) {
+          failure(400, 'Word 模板请求无效。'); return;
+        }
+        const original = Buffer.from(templateDocx, 'base64');
+        if (!original.length || original.length > limit || original.toString('base64') !== templateDocx) {
+          failure(400, 'Word 模板原件无效。'); return;
+        }
+        let result: Awaited<ReturnType<NonNullable<typeof hooks.workbenchWordTemplate>>>;
+        try { result = await hooks.workbenchWordTemplate(original, document); }
+        catch (error) {
+          await account.valid();
+          const message = (error as { message?: unknown })?.message;
+          failure(422, typeof message === 'string' && /^[\u4e00-\u9fff]/u.test(message) && message.length <= 200
+            ? message : '无法安全地将内容写入这份 Word 原始模板。');
+          return;
+        }
+        await account.valid();
+        if (closed || res.destroyed) return;
+        if (Buffer.isBuffer(result)) {
+          if (!result.length || result.length > 32 * 1024 * 1024) { failure(422, 'Word 成果文件超过大小限制。'); return; }
+          res.writeHead(200, { 'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            'Cache-Control': 'no-store', 'Content-Length': result.length });
+          res.end(result);
+        } else {
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify(result));
+        }
+      } catch { failure(403, 'Word 模板会话不可用。'); }
+      finally { wordTemplateRunning = false; }
+      return;
+    }
     if(req.method==='POST'&&['/acceptcat/task-context','/acceptcat/task-feedback','/acceptcat/task-worker-ready',
-      '/acceptcat/task-sources','/acceptcat/task-output'].includes(req.url||'')){
+      '/acceptcat/task-sources','/acceptcat/task-review','/acceptcat/task-output'].includes(req.url||'')){
+      const cancelled = new AbortController();
+      res.once('close', () => cancelled.abort());
+      let continuation = false;
       try{
         await account.valid();let length=0;const chunks:Buffer[]=[];
-        const limit = req.url === '/acceptcat/task-output' ? 400000 : 16000;
+        const limit = req.url === '/acceptcat/task-output' || req.url === '/acceptcat/task-review' ? 400000 : 16000;
         for await(const chunk of req){length+=chunk.length;if(length>limit)throw Error('Input too large');chunks.push(Buffer.from(chunk));}
         const value=JSON.parse(Buffer.concat(chunks).toString('utf8'));
         if(req.url==='/acceptcat/task-worker-ready'){
@@ -93,14 +147,24 @@ export async function createDshRelay(account: Awaited<ReturnType<typeof dshAccou
           res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({content:''}));return;
         }
         let result:unknown;
-        if(req.url==='/acceptcat/task-context')result=await hooks.taskContext(value.sessionId);
+        if(req.url==='/acceptcat/task-context'){
+          continuation=value.stagedWordContinuation===true&&value.sessionId.startsWith('acceptcat-job-')&&!value.sessionId.startsWith('acceptcat-job-html-');
+          result=await hooks.taskContext(value.sessionId,continuation?cancelled.signal:undefined);
+        }
         else if(req.url==='/acceptcat/task-feedback')result=await hooks.taskFeedback(value);
         else {
           if(!workbenchReady||!value.sessionId.startsWith('acceptcat-job-'))throw Error('Workbench worker is unavailable');
-          result=req.url==='/acceptcat/task-sources'?await hooks.taskSources!(value.sessionId):await hooks.taskOutput!(value.sessionId,value.document);
+          if(req.url==='/acceptcat/task-sources')result=await hooks.taskSources!(value.sessionId);
+          else if(req.url==='/acceptcat/task-review'&&hooks.taskReview)result=await hooks.taskReview(value.sessionId,value.draft,cancelled.signal,value.objections);
+          else if(req.url==='/acceptcat/task-output')result=await hooks.taskOutput!(value.sessionId,value.document);
+          else throw Error('Workbench review is unavailable');
         }
         await account.valid();res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(result));
-      }catch{failure(403,'DeepChat task context unavailable');}return;
+      }catch(error){
+        const status = (error as {status?:number})?.status;
+        const temporary = continuation && (status === 429 || typeof status === 'number' && status >= 500 && status <= 599);
+        failure(temporary?503:403,'DeepChat task context unavailable');
+      }return;
     }
     const suffix = account.metadata.protocol === 'anthropic-messages' ? '/v1/messages' : '/v1/chat/completions';
     // The bundled Anthropic SDK uses beta.messages.create(), which adds this
