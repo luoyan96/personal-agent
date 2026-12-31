@@ -118,8 +118,29 @@ export function apply(ctx, config) {
     })));
     return rows.filter(row=>!/^\s*(?:#{2,6}\s|\d+(?:\.\d+)+\b|子节|二级)/u.test(row)&&!children.has(headingKey(row).toLowerCase()));
   }
+  const templateSectionKey = title => title.normalize('NFKC').replace(/\s+/gu,'').toLowerCase();
+  function requiredTemplateSections(materials) {
+    const skill=Array.isArray(materials.learnedGuidance)&&materials.learnedGuidance.find(item=>
+      item?.sourceRole==='template'&&item.wordSectionHeadersRequired===true);
+    const sections=skill?.wordSectionHeaders;
+    if(!Array.isArray(sections)||sections.length<3||sections.length>8||
+      sections.some(title=>typeof title!=='string'||!title.trim()||title.length>80||/[\r\n]/u.test(title))||
+      new Set(sections.map(templateSectionKey)).size!==sections.length)return [];
+    return sections;
+  }
+  function templateOutlineMismatch(id,outline) {
+    const required=wordTemplates.get(id)?.required??[];
+    if(!required.length)return '';
+    const keys=required.map(templateSectionKey);
+    const actual=[...new Set(outline.map(({section})=>templateSectionKey(section)))].filter(key=>keys.includes(key));
+    return actual.length===keys.length&&keys.every((key,index)=>actual[index]===key)?'':
+      '本次完整委托采用的模板需要以下独立一级 section 并按所列顺序排列：'+JSON.stringify(required)+'。请修改 wordDraft start，把这些标题放在 section 字段。';
+  }
   function templateOutlineCheck(id,outline) {
-    const candidates=wordTemplates.get(id)?.candidates??[];
+    const template=wordTemplates.get(id);
+    if(template?.required.length)return outline?' '+templateOutlineMismatch(id,outline):
+      ' 已确认整份委托的模板一级 section（按原顺序）：'+JSON.stringify(template.required)+'。各自独立列为 section，适用小节填 heading。';
+    const candidates=template?.candidates??[];
     if(!candidates.length)return '';
     const sections=outline&&outlineSections(outline);
     const missing=sections?candidates.filter(title=>!sections.has(headingKey(title).toLowerCase())):candidates;
@@ -385,7 +406,8 @@ export function apply(ctx, config) {
         const materials=await call('task-sources',{sessionId});
         if(stagedWordJobs.has(sessionId)&&!readWordSources.has(sessionId)){
           readWordSources.set(sessionId,managedReads.get(sessionId));
-          wordTemplates.set(sessionId,{rules:templateLines(materials),candidates:templateOutlineCandidates(materials)});
+          wordTemplates.set(sessionId,{rules:templateLines(materials),candidates:templateOutlineCandidates(materials),
+            required:requiredTemplateSections(materials)});
         }
         const rules=wordTemplates.get(sessionId)?.rules;
         return JSON.stringify(rules?.length?{...materials,templateRuleIds:rules.map(({id,skill,guideline})=>({id,skill,guideline}))}:materials);
@@ -438,6 +460,8 @@ export function apply(ctx, config) {
           const {title,headings}=draft;
           const outline=required ? validateOutline(draft.outline) : undefined;
           if(outline){
+            const mismatch=templateOutlineMismatch(sessionId,outline);
+            if(mismatch)throw Error(mismatch);
             const sections=outlineSections(outline);
             const overflow=outlineOverflows.get(sessionId);
             if(outline.length>maxOutlineParts){
@@ -478,6 +502,8 @@ export function apply(ctx, config) {
         }
         if(draft.action==='review'&&required){
           if(staged.reviewed||Object.keys(draft).some(key=>!['action','templateReview'].includes(key)))throw Error(nextWordAction(sessionId));
+          const mismatch=templateOutlineMismatch(sessionId,staged.outline);
+          if(mismatch)throw Error(mismatch);
           const overflow=outlineOverflows.get(sessionId);
           const missing=overflow?removedSections(overflow.sections,outlineSections(staged.outline)):[];
           if(missing.length)throw Error('先修正目录，保留一级章节：'+missing.join('、')+'。'+outlineBudget);

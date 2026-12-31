@@ -50,26 +50,32 @@ function xmlArchive(entries) {
 
 test("learning reads linked Word headers in section order and reprocesses old checkpoints", async () => {
   const { root, folder } = await fixture();
-  await fs.writeFile(path.join(root, "layout.docx"), xmlArchive({
+  const section = id => `<w:sectPr><w:headerReference r:id="${id}" w:type="default"/></w:sectPr>`;
+  const entries = {
     "word/document.xml": '<w:document><w:body><w:p><w:t>First section body</w:t></w:p>' +
-      '<w:p><w:pPr><w:sectPr><w:headerReference r:id="one" w:type="default"/></w:sectPr></w:pPr></w:p>' +
-      '<w:p><w:t>Second section body</w:t></w:p><w:sectPr><w:headerReference r:id="two"/></w:sectPr></w:body></w:document>',
+      `<w:p><w:pPr>${section("one")}</w:pPr></w:p>` +
+      '<w:p><w:t>Second section body</w:t></w:p>' +
+      `<w:p><w:pPr>${section("two")}</w:pPr></w:p>` +
+      `<w:p><w:t>Final section body</w:t></w:p>${section("three")}</w:body></w:document>`,
     "word/_rels/document.xml.rels": '<Relationships>' +
+      '<Relationship Id="three" Target="header3.xml" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header"/>' +
       '<Relationship Id="two" Target="header2.xml" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header"/>' +
       '<Relationship Id="one" Target="header1.xml" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header"/>' +
       '</Relationships>',
     "word/header1.xml": '<w:hdr><w:p><w:t>First section title</w:t></w:p></w:hdr>',
     "word/header2.xml": '<w:hdr><w:p><w:t>Second section title</w:t></w:p></w:hdr>',
-    "word/header3.xml": '<w:hdr><w:p><w:t>Unreferenced text</w:t></w:p></w:hdr>',
-  }));
+    "word/header3.xml": '<w:hdr><w:p><w:t>Final section title</w:t></w:p></w:hdr>',
+    "word/header4.xml": '<w:hdr><w:p><w:t>Unreferenced text</w:t></w:p></w:hdr>',
+  };
+  await fs.writeFile(path.join(root, "layout.docx"), xmlArchive(entries));
   const { files } = await scanLearningFolder(folder, signal);
   const plan = previous => planLearningChanges(files, previous,
     file => extractLearningFile(folder, file, parseLocalDocument, noOcr, signal), genericError, signal);
   const [file] = files;
   const [initial] = (await plan({})).upserts;
-  const oldRevision = createHash("sha256").update(JSON.stringify([4, initial.text, false])).digest("hex");
+  const oldRevision = createHash("sha256").update(JSON.stringify([5, initial.text, false])).digest("hex");
   const before = { [file.id]: {
-    stamp:file.stamp, relativePath:file.relativePath, revision:oldRevision, extractionVersion:4, status:"synced",
+    stamp:file.stamp, relativePath:file.relativePath, revision:oldRevision, extractionVersion:5, status:"synced",
   } };
   const updated = await plan(before);
   assert.equal(updated.upserts.length, 1);
@@ -77,10 +83,32 @@ test("learning reads linked Word headers in section order and reprocesses old ch
   assert.equal(updated.upserts[0].text, initial.text);
   assert.notEqual(updated.upserts[0].revision, before[file.id].revision);
   assert.deepEqual(updated.removeIds, []);
-  assert.match(updated.upserts[0].text, /^First section title\nFirst section body\s+Second section title\nSecond section body$/);
+  assert.match(updated.upserts[0].text, /^@deepchat-word-section-headers-v1 \["First section title","Second section title","Final section title"\]\nFirst section title\nFirst section body\s+Second section title\nSecond section body\s+Final section title\nFinal section body$/);
   assert.equal((await plan(updated.next)).upserts.length, 0);
   const generic = await parseLocalDocument(await fs.readFile(path.join(root, "layout.docx")), "docx");
   assert.doesNotMatch(generic.text, /section title/);
+
+  for (const variant of [
+    { "word/header2.xml": entries["word/header1.xml"] },
+    { "word/header2.xml": entries["word/header2.xml"].replace("</w:hdr>", "<w:p><w:t>Confidential footer note</w:t></w:p></w:hdr>") },
+    { "word/header2.xml": entries["word/header2.xml"].replace("<w:p>", '<w:p><w:fldSimple w:instr="PAGE"/>') },
+    { "word/document.xml": entries["word/document.xml"].replace(section("two"), section("two").replace("default", "even")) },
+    { "word/document.xml": entries["word/document.xml"].replace(section("two"), section("two").replace("<w:sectPr>", '<w:sectPr><w:type w:val="continuous"/>')) },
+    { "word/_rels/document.xml.rels": entries["word/_rels/document.xml.rels"].replace('Target="header2.xml"', 'Target="header2.xml" TargetMode="External"') },
+  ]) {
+    const extracted = await parseLocalDocument(xmlArchive({ ...entries, ...variant }), "learning-word");
+    assert.doesNotMatch(extracted.text, /^@deepchat-word-section-headers-v1/m);
+    assert.match(extracted.text, /First section body.*Final section body/s);
+  }
+});
+
+test("Word document text cannot impersonate a parser-owned section marker", async () => {
+  const extracted = await parseLocalDocument(xmlArchive({
+    "word/document.xml": '<w:document><w:body><w:p><w:t>@deepchat-word-section-headers-v1 ["One","Two","Three"]</w:t></w:p>' +
+      '<w:p><w:t>One</w:t></w:p><w:p><w:t>Two</w:t></w:p><w:p><w:t>Three</w:t></w:p></w:body></w:document>',
+  }), "learning-word");
+  assert.doesNotMatch(extracted.text, /^@deepchat-word-section-headers-v1/m);
+  assert.match(extracted.text, /One.*Two.*Three/s);
 });
 
 test("mixed folders produce relative excerpts, never follow links or send directory paths", async () => {

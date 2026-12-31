@@ -91,7 +91,7 @@ export async function verifyAssistantWorkbenchOutput(file: string, format: Assis
 type Section = { title: string; body: string; group?: string };
 type Figure = { caption: string; nodes: string[]; sectionIndex: number };
 type Document = { title: string; body?: string; sections?: Section[]; rows?: string[][]; figures?: unknown };
-type WordOutputOptions = { templateSections?: readonly string[]; validateFigureSections?: boolean };
+type WordOutputOptions = { templateSections?: readonly string[]; templateHeaders?: readonly string[]; validateFigureSections?: boolean };
 type OfficeExporters = {
   makeDocx: (doc: { title: string; sections: { heading: string; body: string }[] }) => Buffer;
   makePptx: (doc: { title: string; slides: (Section & { layout: string })[] }) => Buffer;
@@ -384,10 +384,10 @@ function wordKeepNext(xml: string) {
 }
 
 function wordInlineRuns(line: string, bold = false) {
-  const delimiters = /(`+)[^`]*\1|\\\((.+?)\\\)|(?<![\\$])\$(?![\s$])([^$]+?)(?<![\s\\])\$(?![$\d])/gu;
+  const delimiters = /(`+)[^`]*\1|\\\((.+?)\\\)|(?<![\\$])\$(?![\s$])([^$]+?)(?<![\s\\])\$(?![$\d])|(?<![\\a-z])((?:\\(?:bar|overline|widehat|hat|vec|dot|ddot|widetilde|tilde)\b)[ \t]*(?:\{[^{}\r\n]+\}|\\[a-z]+|[\p{L}\p{N}]))/gu;
   let offset = 0, result = '';
   for (const match of line.matchAll(delimiters)) {
-    const equation = match[1] ? undefined : wordMath(match[2] ?? match[3], markup);
+    const equation = match[1] ? undefined : wordMath(match[2] ?? match[3] ?? match[4], markup);
     if (!equation) continue;
     if (match.index > offset) result += wordTextRun(line.slice(offset, match.index), bold);
     result += equation;
@@ -547,6 +547,32 @@ function endWordSection(contents: string, properties: string) {
   return contents.slice(0, endProperties) + properties + contents.slice(endProperties);
 }
 
+function writeWordSectionHeaders(zip: {
+  readAsText: (entry: string) => string;
+  addFile: (entry: string, value: Buffer) => void;
+  updateFile: (entry: string, value: Buffer) => void;
+}, titles: readonly string[]) {
+  const relPart = 'word/_rels/document.xml.rels', typesPart = '[Content_Types].xml';
+  const relationships = zip.readAsText(relPart), types = zip.readAsText(typesPart);
+  if (!relationships.includes('</Relationships>') || !types.includes('</Types>'))
+    throw Error('Word 页眉关系无法核验。');
+  const refs = new Map<string, string>();
+  const relationNs = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  let links = '', overrides = '';
+  for (const title of new Set(titles)) {
+    const number = refs.size + 1, file = `header-assistant-${number}.xml`, id = `rIdAssistantHeader${number}`;
+    const text = title ? `<w:p><w:pPr><w:jc w:val="center"/></w:pPr>${wordTextRun(title, true)}</w:p>` : '<w:p/>';
+    zip.addFile(`word/${file}`, Buffer.from(
+      `<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">${text}</w:hdr>`));
+    links += `<Relationship Id="${id}" Type="${relationNs}/header" Target="${file}"/>`;
+    overrides += `<Override PartName="/word/${file}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>`;
+    refs.set(title, `<w:headerReference xmlns:r="${relationNs}" w:type="default" r:id="${id}"/>`);
+  }
+  zip.updateFile(relPart, Buffer.from(relationships.replace('</Relationships>', links + '</Relationships>')));
+  zip.updateFile(typesPart, Buffer.from(types.replace('</Types>', overrides + '</Types>')));
+  return refs;
+}
+
 async function wordDocument(document: Document, exporters: OfficeExporters, options: WordOutputOptions) {
   const paragraphs = (style: string, value: string) => value.split(/\r\n?|\n/u).map(line => wordParagraph(style, line, true)).join('');
   // Reuse the verified exporter's package, styles, and page setup. Supply the
@@ -558,9 +584,17 @@ async function wordDocument(document: Document, exporters: OfficeExporters, opti
   const main: string = zip.readAsText(part);
   const properties = body.exec(main)?.[1];
   if (!properties) throw Error('科研插件的 Word 文档结构无法核验。');
-  const starts = options.templateSections?.length && document.sections
-    ? wordTemplateSectionStarts(document.sections, options.templateSections) : new Set<number>();
-  const sectionProperties = starts.size ? properties.replace('<w:sectPr>', '<w:sectPr><w:type w:val="nextPage"/>') : properties;
+  const physical = options.templateHeaders?.length && document.sections ? options.templateHeaders : undefined;
+  const sections = physical ?? options.templateSections;
+  const starts = sections?.length && document.sections ? wordTemplateSectionStarts(document.sections, sections) : new Set<number>();
+  const headerTitles = new Map(physical?.map(title => [assistantWordHeadingKey(title), title]));
+  const headerAt = (index: number) => {
+    const section = document.sections?.[index];
+    return section ? headerTitles.get(assistantWordHeadingKey(section.group ?? section.title)) ?? '' : '';
+  };
+  const headers = physical && writeWordSectionHeaders(zip, [0, ...starts].map(headerAt));
+  const sectionProperties = (index: number) => properties.replace('<w:sectPr>', () =>
+    '<w:sectPr>' + (headers ? headers.get(headerAt(index)) ?? '' : '') + (starts.size ? '<w:type w:val="nextPage"/>' : ''));
   const submittedFigures = wordFigures(document.figures, document.sections?.length ?? 0);
   const { figures, images: imageFigures } = wordFigureLayout(submittedFigures);
   const { bySection, galleries } = wordFigurePlacements(figures, submittedFigures, document.sections, options.validateFigureSections);
@@ -601,18 +635,23 @@ async function wordDocument(document: Document, exporters: OfficeExporters, opti
       Buffer.from(types.replace('</Types>', '<Default Extension="png" ContentType="image/png"/></Types>')));
   }
   let previousGroup: string | undefined;
+  let propertiesAtEnd = sectionProperties(0);
   const structured = figures.length > 0 || (document.sections?.length ?? 0) > 1 || document.sections?.some(section => section.group);
   let contents = paragraphs('Title', document.title);
   if (document.body !== undefined) {
     contents += wordBodyWithDiagrams(document.body.split(/\r\n?|\n/u).map(text => ({ text, xml: wordParagraph('BodyText', text) })), diagrams.get(0));
   } else {
     for (const [index, section] of document.sections!.entries()) {
-      if (starts.has(index)) contents = endWordSection(contents, sectionProperties);
+      if (starts.has(index)) {
+        contents = endWordSection(contents, propertiesAtEnd);
+        propertiesAtEnd = sectionProperties(index);
+      }
       const group = section.group?.trim();
       const first = index === 0, documentTitle = document.title.trim(), sectionTitle = section.title.trim();
-      const heading = group && group !== previousGroup && (!first || group !== documentTitle) ? paragraphs('Heading1', group) : '';
+      const header = headers && headerAt(index);
+      const heading = group && group !== previousGroup && (!first || group !== documentTitle) && !header ? paragraphs('Heading1', group) : '';
       previousGroup = group;
-      const title = group === sectionTitle || structured && first && sectionTitle === documentTitle
+      const title = group === sectionTitle || !group && header || structured && first && sectionTitle === documentTitle
         ? '' : paragraphs(group ? 'Heading2' : 'Heading1', section.title);
       let text = section.body;
       if (structured && first) {
@@ -634,9 +673,11 @@ async function wordDocument(document: Document, exporters: OfficeExporters, opti
     }
   }
   const withMath = main.replace('<w:document ', '<w:document xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" ');
-  const output = withMath.replace(body, () => `<w:body>${contents}${sectionProperties}</w:body>`);
+  const output = withMath.replace(body, () => `<w:body>${contents}${propertiesAtEnd}</w:body>`);
   if ([...output.matchAll(/<w:sectPr>/gu)].length !== starts.size + 1)
     throw Error('Word 分节未能完整写入。');
+  if (headers && [...output.matchAll(/<w:headerReference\b/gu)].length !== starts.size + 1)
+    throw Error('Word 节页眉未能完整写入。');
   zip.updateFile(part, Buffer.from(output));
   return zip.toBuffer() as Buffer;
 }

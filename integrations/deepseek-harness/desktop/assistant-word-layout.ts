@@ -47,3 +47,22 @@ export function verifiedAssistantWordSectionSequence(guidance: unknown, reviewed
   }
   return sequence;
 }
+
+export function verifiedAssistantWordSectionHeaders(guidance: unknown, reviewedHeadings: readonly string[]) {
+  if (!Array.isArray(guidance)) return;
+  const reviewed = new Set(reviewedHeadings.map(assistantWordHeadingKey));
+  let suggested: string[] | undefined;
+  for (const skill of guidance) {
+    const headers: unknown = skill?.wordSectionHeaders;
+    if (skill?.sourceRole !== 'template' || !Array.isArray(headers) || headers.length < 3 || headers.length > 8 ||
+        headers.some(title => typeof title !== 'string' || title !== title.trim() || title.length < 2 || title.length > 80 ||
+          /[\p{Cc}\p{Surrogate}\ufffe\uffff]/u.test(title))) continue;
+    const keys = headers.map(assistantWordHeadingKey);
+    const required = skill.wordSectionHeadersRequired === true;
+    if (new Set(keys).size !== keys.length || !required && keys.some(key => !reviewed.has(key))) continue;
+    if (verifiedAssistantWordSectionSequence([skill], headers)?.map(assistantWordHeadingKey).join('\n') !== keys.join('\n')) continue;
+    if (required) return headers as string[];
+    suggested ??= headers as string[];
+  }
+  return suggested;
+}

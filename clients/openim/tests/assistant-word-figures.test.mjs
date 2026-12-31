@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { assistantWordGalleryNumbers, verifiedAssistantWordSectionSequence } from '../../../integrations/deepseek-harness/desktop/assistant-word-layout.ts';
+import { assistantWordGalleryNumbers, verifiedAssistantWordSectionHeaders, verifiedAssistantWordSectionSequence } from '../../../integrations/deepseek-harness/desktop/assistant-word-layout.ts';
 import { buildLocalDshRuntime } from '../../../integrations/deepseek-harness/desktop/build.mjs';
 
 const require = createRequire(import.meta.url);
@@ -21,6 +21,14 @@ test('Word layout uses source-backed complete reviewed sequences and explicit ga
   assert.equal(verifiedAssistantWordSectionSequence(selected, ['Overview', 'Methods']), undefined);
   assert.equal(verifiedAssistantWordSectionSequence([{ ...selected[0], sourceRole: 'instructions' }], ['Overview', 'Methods', 'Figures']), undefined);
   assert.equal(verifiedAssistantWordSectionSequence([{ ...selected[0], references: [{ ...reference, sources: [] }] }],
+    ['Overview', 'Methods', 'Figures']), undefined);
+  const physical = [{ ...selected[0], wordSectionHeaders: ['Overview', 'Methods', 'Figures'] }];
+  assert.deepEqual(verifiedAssistantWordSectionHeaders(physical, ['Overview', 'Methods', 'Figures']), physical[0].wordSectionHeaders);
+  assert.equal(verifiedAssistantWordSectionHeaders(physical, ['Overview', 'Methods']), undefined);
+  assert.deepEqual(verifiedAssistantWordSectionHeaders([{ ...physical[0], wordSectionHeadersRequired: true }], []),
+    physical[0].wordSectionHeaders);
+  assert.equal(verifiedAssistantWordSectionHeaders(selected, ['Overview', 'Methods', 'Figures']), undefined);
+  assert.equal(verifiedAssistantWordSectionHeaders([{ ...physical[0], wordSectionHeaders: ['Methods', 'Overview', 'Figures'] }],
     ['Overview', 'Methods', 'Figures']), undefined);
   assert.deepEqual(assistantWordGalleryNumbers('图１—图３'), ['1', '2', '3']);
   assert.deepEqual(assistantWordGalleryNumbers('Figures 2 through 3'), ['2', '3']);
@@ -215,6 +223,20 @@ app.whenReady().then(async () => {
   assert.match(pages[2], /图示汇总.*rIdAssistantFigure1.*rIdAssistantFigure2.*rIdAssistantFigure3/);
   assert.equal([...pagedXml.matchAll(/r:embed="rIdAssistantFigure1"/g)].length, 2);
   assert.equal(new Set([...pagedXml.matchAll(/<wp:docPr id="([0-9]+)"/g)].map(match => match[1])).size, 4);
+  const physicalZip = new AdmZip(await renderAssistantWorkbenchOutput('docx', paged, __dirname,
+    { ...layout, templateHeaders: layout.templateSections }));
+  const physicalXml = physicalZip.readAsText('word/document.xml');
+  assert.deepEqual([...physicalXml.matchAll(/<w:headerReference [^>]+r:id="([^"]+)"/g)].map(match => match[1]),
+    ['rIdAssistantHeader1', 'rIdAssistantHeader2', 'rIdAssistantHeader3']);
+  const physicalRels = physicalZip.readAsText('word/_rels/document.xml.rels');
+  for (const [index, heading] of layout.templateSections.entries()) {
+    const file = 'header-assistant-' + (index + 1) + '.xml';
+    assert.ok(physicalRels.includes('Target="' + file + '"'));
+    assert.ok(physicalZip.readAsText('[Content_Types].xml').includes('PartName="/word/' + file + '"'));
+    assert.ok(physicalZip.readAsText('word/' + file).includes('>' + heading + '</w:t>'));
+    assert.ok(!physicalXml.includes('>' + heading + '</w:t>'));
+  }
+  assert.equal([...physicalXml.matchAll(/r:embed="rIdAssistantFigure1"/g)].length, 2);
   const unpaged = new AdmZip(await renderAssistantWorkbenchOutput('docx', paged, __dirname));
   assert.equal([...unpaged.readAsText('word/document.xml').matchAll(/<w:sectPr>/g)].length, 1);
   await assert.rejects(renderAssistantWorkbenchOutput('docx', paged, __dirname,
@@ -278,6 +300,21 @@ app.whenReady().then(async () => {
   assert.ok(equationXML.includes(unsupported) && equationXML.includes('$12 到 $18'));
   assert.match(equationXML, /<w:tbl>.*<w:insideV w:val="single".*<w:tblHeader\\/>.*条件 A.*<m:sSup>.*<\\/w:tbl>/);
   assert.doesNotMatch(equationXML, /条件 \\| 结果|:--- \\| ---:/);
+  const editable = await renderAssistantWorkbenchOutput('docx', {
+    title: 'Technical expression rendering',
+    sections: [{ title: 'Definitions', body: [
+      '$$z_j=' + slash + 'sum_{' + slash + 'ell}' + slash + 'left[x_{j' + slash + 'ell}/R_' + slash + 'ell-1' + slash + 'right]_+$$',
+      '$$H=A(P' + slash + 'setminus M),' + slash + 'quad ' + slash + 'bar y_b=0.$$',
+      '$$' + slash + 'mathcal W=' + slash + '{w' + slash + 'geq0:' + slash + '|w-p' + slash + '|_1' + slash + 'leq' + slash + 'varepsilon' + slash + '}.$$',
+      'The estimate ' + slash + 'bar y is compared with the baseline.',
+    ].join('\\n') }],
+  }, __dirname);
+  const editableXML = new AdmZip(editable).readAsText('word/document.xml');
+  assert.equal(editableXML.split('<m:oMathPara>').length - 1, 3);
+  assert.equal(editableXML.split('<m:bar>').length - 1, 2);
+  assert.match(editableXML, /<m:scr m:val="script"/);
+  assert.ok(editableXML.includes('ℓ') && editableXML.includes('∖'));
+  for (const literal of ['$$', slash + 'bar', slash + 'quad', slash + 'mathcal']) assert.ok(!editableXML.includes(literal));
   const literalFormula = await renderAssistantWorkbenchOutput('docx', { title: '逐字保留', body: '$x_i^2$' }, __dirname);
   assert.match(new AdmZip(literalFormula).readAsText('word/document.xml'), />\\$x_i\\^2\\$</);
   app.exit(0);

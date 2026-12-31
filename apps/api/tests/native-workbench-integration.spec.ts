@@ -401,12 +401,11 @@ it('uses evidenced primary template headings, keeps child headings separate and 
 
 it('requires substantive draft evidence for the main sourced comparisons and preserves exact definitions for audit', () => {
   const original = `Abstract—We test two frozen scheduling models. At 12 nominations, model A caught 8.45 and 11.26 percentage points more errors. At 12 confirmed events, it caught 3.12 and 4.25 points less. At a cap of 28 checks, retrospective substitution shifted the paired gap by 1.62 points. We observed 40 work units. Keywords: evaluation.\nWe define a recorded loss as the nonnegative excess above the limit.`
-  const template = 'Abstract—The template detector captured 98.48 and 99.98 percentage points more cases. Keywords: examples.'
   const instructions = 'Write an evaluation document based on the attached report.'
   const acceptance = 'Preserve the conditions of each main comparison.'
-  const evidence = [{id:'E1',text:original},{id:'E2',text:template},{id:'E3',text:acceptance}]
+  const evidence = [{id:'E1',text:original},{id:'E3',text:acceptance}]
   const context = { instructions, acceptance, coverageEvidence: nativeRuntime.assistantWordCoverageEvidence({ instructions, acceptance,
-    files: [{excerpts:[{pageNumber:1,text:original}]},{sourceRole:'template',text:template}] }, evidence) }
+    files: [{excerpts:[{pageNumber:1,text:original}]}] }, evidence) }
   const candidates = context.coverageEvidence as {id:string;kind:string;source:string;measurements?:string[]}[]
   expect(candidates.map(({kind,source,measurements})=>({kind,source,measurements}))).toEqual([
     {kind:'requirement',source:'E3',measurements:undefined},
@@ -439,6 +438,43 @@ it('requires substantive draft evidence for the main sourced comparisons and pre
   expect(limited.filter(({kind}:{kind:string})=>kind==='comparison')).toEqual([
     expect.objectContaining({optional:true}),expect.objectContaining({optional:true}),expect.objectContaining({optional:true}),
   ])
+})
+
+it('lists required coverage in the response format and anchors each selected reference role separately', () => {
+  const instructions='Write a short field assessment from the site note.'
+  const facts='The inspection took place in the east tunnel.'
+  const template='Start the report with a Site section.'
+  const instruction='Put the findings next to their conditions.'
+  const checklist='Check that the location is named.'
+  const example='The south tunnel report states the scope in one opening sentence.'
+  const evidence=[instructions,facts,template,instruction,checklist,example].map((text,index)=>({id:`E${index+1}`,text}))
+  const coverageEvidence = nativeRuntime.assistantWordCoverageEvidence({instructions,acceptance:'',files:[{text:facts}],
+    guidance:[{sourceRole:'template',references:[{sources:[{excerpt:template},{excerpt:instruction,sourceRole:'instructions'},
+      {excerpt:checklist,sourceRole:'checklist'},{excerpt:example,sourceRole:'worked_example'}]}]}]},evidence)
+  expect(coverageEvidence.map(({kind,source}:{kind:string;source:string})=>[kind,source])).toEqual([
+    ['requirement','E1'],['facts','E2'],['template','E3'],['instructions','E4'],['checklist','E5'],['worked_example','E6'],
+  ])
+  const prompt = nativeRuntime.assistantWordReviewResponsePrompt(coverageEvidence,[{field:'coverage.C1',problem:'missing_coverage_check'}])
+  expect(prompt).toContain('{"coverage":{')
+  expect(prompt).toContain('C1(requirement)、C2(facts)、C3(template，需具体对照说明)')
+  expect(prompt).toContain('C6(worked_example，需具体对照说明)')
+  expect(prompt).toContain('前一回执的 coverage 形式或定位未通过')
+  const parts=[{part:1,section:'Site',heading:'Site',body:'East tunnel inspection: no defects were recorded on the accessible segment.',figures:[]}]
+  const checks={scope:'Checked',structure:'Checked',evidence:'Checked',quantitative:'Checked',figures:'No figures'}
+  const context={instructions,acceptance:'',coverageEvidence}
+  const coverage={C1:'P1.2',C2:['P1.2'],C3:{draft:['P1.0'],note:'The template calls for a Site section, which appears here.'},
+    C4:{draft:['P1.2'],note:'The observation and the accessible-segment condition appear together.'},
+    C5:{draft:['P1.2'],note:'The checklist requires a location, and the draft names the east tunnel.'},
+    C6:{draft:['P1.2'],note:'The draft uses one opening sentence for the scope and uses the actual site.'}}
+  const parse=(input:unknown)=>nativeRuntime.parseAssistantWordReview(JSON.stringify(input),parts,evidence,[],[],context)
+  expect(parse({parts:[1],checks,issues:[],coverage}).coverage).toEqual(expect.arrayContaining([
+    expect.objectContaining({ref:'C3',draft:['P1.0'],note:coverage.C3.note}),expect.objectContaining({ref:'C6',note:coverage.C6.note}),
+  ]))
+  expect(()=>parse({parts:[1],checks,issues:[]})).toThrow(expect.objectContaining({failure:'report_shape',diagnostics:expect.arrayContaining([
+    {field:'coverage.C1',problem:'missing_coverage_check'},{field:'coverage.C6',problem:'missing_coverage_check'},
+  ])}))
+  expect(()=>parse({parts:[1],checks,issues:[],coverage:{...coverage,C6:'P1.2'}})).toThrow(expect.objectContaining({failure:'report_shape',
+    diagnostics:[{field:'coverage.C6.note',problem:'expected_source_comparison'}]}))
 })
 
 it('refuses empty findings when checks call for changes, and catches missing template sections, drafting notes and figure placements', () => {
@@ -486,13 +522,20 @@ it('loads the matching learned guide before the model writes a fileless private 
     const payload=JSON.parse(request.messages[0].content)
     expect(payload.guidance[0].references[0].sources[0].excerpt).toBe(evidence)
     expect(payload.instructions).toContain('野外观察简报')
-    if (reviews===2) expect(payload.reviewFormatRetry).toEqual({failure:'report_shape',fields:[{field:'checks.quantitative',problem:'expected_note'}]})
+    expect(request.system).toContain('C1(requirement)、C2(template，需具体对照说明)')
+    if (reviews===2) {
+      expect(payload.reviewFormatRetry).toEqual({failure:'report_shape',fields:[
+        {field:'coverage.C1',problem:'missing_coverage_check'},{field:'coverage.C2',problem:'missing_coverage_check'},
+      ]})
+      expect(request.system).toContain('前一回执的 coverage 形式或定位未通过')
+    }
     if (reviews===3 || reviews===5) expect(payload).not.toHaveProperty('reviewFormatRetry')
     if (reviews===4) expect(payload.reviewFormatRetry).toMatchObject({failure:'report_shape',fields:[{field:'checks.quantitative',problem:'expected_note'}]})
     const heading = payload.templateHeadingEvidence.find((item:{title:string;level:number})=>item.title==='Observation period'&&item.level===1)
     const report={ parts:[1],
+      ...(reviews===1 ? {} : {coverage:{C1:'P1.2',C2:{draft:['P1.2'],note:'模板要求在报告开头说明观察时段，本段提供时段信息。'}}}),
       checks:{scope:'观察简报在要求范围内。',structure:'对照模板一级标题 Observation period。',evidence:'只使用本轮的模板体例。',
-        quantitative:reviews===1||reviews===3?null:'核对原稿是否写入未经核验的时长。'.repeat(30),figures:'委托与稿件均无图示。',providerExtra:true},
+        quantitative:reviews===3?null:'核对原稿是否写入未经核验的时长。'.repeat(30),figures:'委托与稿件均无图示。',providerExtra:true},
       templateHeadings:[{ref:heading.id,part:1}],
       issues:reviews===4?[{area:'quantitative',part:1,anchor:payload.parts[0].locations.find((loc:{text:string})=>loc.text.includes('24 hours')).id,
         correction:'删除没有任务原件支持的 24 小时时长，注明有待核对。',explanation:'provider extra field'}]:[], verdict:'report'}
@@ -539,7 +582,7 @@ it('loads the matching learned guide before the model writes a fileless private 
   await stage({action:'review'})
   await stage({action:'append',part:1,body:'An observation took 24 hours.'})
   expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'unavailable',failure:'report_shape',
-    diagnostics:[{field:'checks.quantitative',problem:'expected_note'}]})
+    diagnostics:[{field:'coverage.C1',problem:'missing_coverage_check'},{field:'coverage.C2',problem:'missing_coverage_check'}]})
   expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'revise',issues:[{area:'structure',part:1,evidence:'Observation period'}]})
   await stage({action:'revise',changes:[{part:1,section:'Observation period'}]})
   expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'unavailable',failure:'report_shape',
@@ -549,7 +592,8 @@ it('loads the matching learned guide before the model writes a fileless private 
   expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({filename:'合成观察简报.docx',review:{attempts:5,revisedParts:[1]}})
   expect(reviews).toBe(5)
   const audit = JSON.parse(await readFile(path.join(f.root,'task-workspaces',f.account.identity,`personal-${taskId}.json`),'utf8'))
-  expect(audit.assistantWordReview.entries[0]).toMatchObject({failure:'report_shape',diagnostics:[{field:'checks.quantitative',problem:'expected_note'}]})
+  expect(audit.assistantWordReview.entries[0]).toMatchObject({failure:'report_shape',
+    diagnostics:[{field:'coverage.C1',problem:'missing_coverage_check'},{field:'coverage.C2',problem:'missing_coverage_check'}]})
   expect(Buffer.byteLength(JSON.stringify(audit.assistantWordReview))).toBeLessThan(nativeRuntime.assistantWordReviewMaxAuditBytes)
   expect(JSON.stringify(audit)).not.toContain('synthetic private text')
 })
@@ -590,7 +634,8 @@ it.skipIf(!desktopPdfInstalled || !existsSync(officeArchive))('reads the full au
     expect(request.system).toContain('起草批注、审稿对照表、自查记录或交付说明')
     const payload: ReviewPayload = JSON.parse(request.messages[0].content)
     reviewed.push(payload)
-    expect(payload.coverageEvidence).toEqual([expect.objectContaining({kind:'requirement',excerpt:expect.stringContaining('可复核的流程示意图')})])
+    expect(payload.coverageEvidence).toEqual([expect.objectContaining({kind:'requirement',excerpt:expect.stringContaining('可复核的流程示意图')}),
+      expect.objectContaining({kind:'facts',excerpt:expect.stringContaining('Synthetic experiment record 1')})])
     const issues = reviewed.length === 1 ? [{ area: 'quantitative', part: 4, anchor: '第四组记录', evidence: 'Synthetic experiment record 4',
       correction: '第四组要与原件记录号四对应，避免不受支持的第七组编号。' }] : []
     const coverage = payload.coverageEvidence.map(({id}) => ({ref:id,draft:['本报告汇总原件的四组实验记录。','逐页读取编号和记录。','第四组记录','图7　合成流程']}))

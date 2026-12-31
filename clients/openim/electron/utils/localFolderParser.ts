@@ -14,6 +14,13 @@ export type IsolatedDocumentResult = {
   pages?: { page: number; text: string }[];
 };
 const officeEntities = new Map([["amp", "&"], ["lt", "<"], ["gt", ">"], ["quot", '"'], ["apos", "'"]]);
+const wordSectionHeaderMarker = "@deepchat-word-section-headers-v1";
+
+function sanitizeWordLearningText(text: string) {
+  // This reserved prefix is added by the parser after reading the package.
+  return text.replace(/[\x00-\x08\x0b\x0e-\x1f]/gu, "")
+    .replace(/^([^\S\r\n]*)@deepchat-word-section-headers-v1(?=\s|$)/gmu, "$1＠deepchat-word-section-headers-v1");
+}
 
 function officeZip(bytes: Uint8Array) {
   const AdmZip = require("adm-zip");
@@ -134,7 +141,7 @@ export async function parseLocalDocument(
       const header: string = document.getHeaders(options), body: string = document.getBody(options);
       const text = [header, body].filter(value => value.trim()).join("\n\n");
       if (!text.trim()) localFolderFail("LOCAL_FOLDER_NO_TEXT");
-      return boundLearningText(text);
+      return boundLearningText(sanitizeWordLearningText(text));
     }
     if (buffer.subarray(0, 4).toString("hex") !== "504b0304")
       localFolderFail("LOCAL_FOLDER_PARSE_FAILED");
@@ -257,31 +264,55 @@ function readWordText(xml: string) {
 
 function readWordSections(zip: ReturnType<typeof officeZip>, xml: string) {
   const relsPath = "word/_rels/document.xml.rels";
-  if (!zip.getEntry(relsPath)) return readWordText(xml);
+  const fallback = () => sanitizeWordLearningText(readWordText(xml));
+  if (!zip.getEntry(relsPath)) return fallback();
+  const attributes = (tag: string) => Object.fromEntries(Array.from(tag.matchAll(/\s([\w:]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g),
+    ([, name, doubleQuoted, singleQuoted]) => [name, doubleQuoted ?? singleQuoted]));
   const headers = new Map<string, string>();
   for (const [tag] of readOfficeXml(zip, relsPath).matchAll(/<Relationship\b[^>]*>/g)) {
-    const attributes = Object.fromEntries(Array.from(tag.matchAll(/\s([A-Za-z]+)=(?:"([^"]*)"|'([^']*)')/g),
-      ([, name, doubleQuoted, singleQuoted]) => [name, doubleQuoted ?? singleQuoted]));
-    const filename = /^(?:\/word\/)?(header[\w.-]*\.xml)$/.exec(attributes.Target ?? "")?.[1];
-    if (attributes.Id && attributes.Type?.endsWith("/header") && attributes.TargetMode !== "External" && filename)
-      headers.set(attributes.Id, `word/${filename}`);
+    const link = attributes(tag);
+    const filename = /^(?:\/word\/)?(header[\w.-]*\.xml)$/.exec(link.Target ?? "")?.[1];
+    if (link.Id && link.Type?.endsWith("/header") && (!link.TargetMode || link.TargetMode === "Internal") && filename)
+      headers.set(link.Id, `word/${filename}`);
   }
-  if (!headers.size) return readWordText(xml);
+  if (!headers.size) return fallback();
   const included = new Set<string>();
+  const sectionHeaders: string[] = [];
+  const sections = Array.from(xml.matchAll(/<w:sectPr\b[^>]*>[\s\S]*?<\/w:sectPr>/g));
+  const bodyStart = xml.search(/<w:body\b/u);
+  let checked = bodyStart >= 0 && sections.length >= 3 && sections.length <= 8 && !/<w:sectPrChange\b/u.test(xml) &&
+    sections.every((section, index) => section.index > bodyStart &&
+      (index === sections.length - 1 ? /^\s*<\/w:body>/u : /^\s*<\/w:pPr>/u).test(xml.slice(section.index + section[0].length)));
   let text = "", from = 0;
-  for (const section of xml.matchAll(/<w:sectPr\b[^>]*>[\s\S]*?<\/w:sectPr>/g)) {
-    for (const [, id] of section[0].matchAll(/<w:headerReference\b[^>]*\br:id="([^"]+)"[^>]*>/g)) {
-      const entry = headers.get(id);
+  for (const section of sections) {
+    const properties = section[0];
+    const references = Array.from(properties.matchAll(/<w:headerReference\b[^>]*>/g), ([tag]) => attributes(tag));
+    const type = properties.match(/<w:type\b[^>]*>/u)?.[0];
+    if (references.length !== 1 || references[0]["w:type"] !== "default" ||
+        (type && attributes(type)["w:val"] !== "nextPage") || /<w:titlePg\b/u.test(properties)) checked = false;
+    for (const reference of references) {
+      const entry = headers.get(reference["r:id"]);
       if (!entry || included.has(entry) || !zip.getEntry(entry)) continue;
       included.add(entry);
-      const header = readWordText(readOfficeXml(zip, entry)).trim();
+      const headerXml = readOfficeXml(zip, entry);
+      const header = readWordText(headerXml).trim();
       if (header) text += `${header}\n`;
+      if (checked && header.length >= 2 && header.length <= 80 &&
+          /^[\p{L}\p{N}][\p{L}\p{N}\p{M} .()（）·、&:：‐‑–—-]*$/u.test(header) &&
+          /\p{L}/u.test(header) && !/[.:：]$/u.test(header) &&
+          !/<w:(?:fldSimple|instrText|fldChar|drawing|pict|object|sdt|tbl|hyperlink|br|tab|del|moveFrom)\b/u.test(headerXml)) {
+        sectionHeaders.push(header);
+      }
     }
     text += `${readWordText(xml.slice(from, section.index)).trim()}\n\n`;
-    if (text.length > 24000) return text;
+    if (text.length > 24000) return sanitizeWordLearningText(text);
     from = section.index + section[0].length;
   }
-  return text + readWordText(xml.slice(from));
+  const combined = sanitizeWordLearningText(text + readWordText(xml.slice(from)));
+  if (!checked || sections.length !== sectionHeaders.length || sectionHeaders.join(" → ").length > 450 ||
+      new Set(sectionHeaders.map(title => title.normalize("NFKC").replace(/\s+/gu, "").toLowerCase())).size !== sections.length) return combined;
+  const marker = `${wordSectionHeaderMarker} ${JSON.stringify(sectionHeaders)}\n`;
+  return marker.length + combined.length <= 24000 ? marker + combined : combined;
 }
 
 function boundLearningText(text: string) {

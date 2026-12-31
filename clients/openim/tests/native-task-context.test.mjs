@@ -214,7 +214,7 @@ test("the pinned DSH client binds the draft and original list to the exact edita
 
 test('the native task plugin denies arbitrary tools in managed jobs and only exposes the scoped writer and sources', async () => {
   const events = new Map(), registered = new Map(), requests = [], cleanup = [], masks = [], roots = [];
-  let guard, taskContext, workflowContext, reviewCalls=0, timeoutContextOnce=false, reviewOverride;
+  let guard, taskContext, workflowContext, reviewCalls=0, timeoutContextOnce=false, reviewOverride, physicalTemplateScope;
   const ctx = {
     tools: {
       guard: callback => { guard = callback; return () => {}; },
@@ -239,7 +239,9 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
       : url.endsWith('task-sources') ? {files:[],learnedGuidance:body.sessionId==='acceptcat-job-pdf-fixture'
         ? [{title:'Synthetic template',sourceRole:'template',guidelines:['将“Summary”和“Evidence”分别列为两个独立部分。', '用准确单位。'],
           references:[{summary:'「Summary → Measurement → Evidence → Sign-off。」',
-            sources:[{sourceRole:'template',excerpt:'# Summary\n# Evidence\n## Measurement'}]}]}]
+            sources:[{sourceRole:'template',excerpt:'# Summary\n# Evidence\n## Measurement'}]}],
+          ...(physicalTemplateScope ? {wordSectionHeaders:['Summary','Evidence','Sign-off'],
+            ...(physicalTemplateScope==='whole' ? {wordSectionHeadersRequired:true} : {})} : {})}]
         : [{title:'Synthetic writing conventions'}]} : url.endsWith('task-review')
         ? reviewOverride ? reviewOverride(body) : ++reviewCalls===1
           ? {status:'revise',issues:[{part:3,area:'quantitative',anchor:'7 ms',evidence:'70 ms',correction:'Use the source value.'}]}
@@ -555,6 +557,26 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     const diagramPlan=taskContext.text({scope:pdf});
     assert.match(diagramPlan,/核对完整目录：1 Summary；2 Evidence › Schematic（图示 3 张）/);
     assert.match(diagramPlan,/模板保全一级 section 及所属小节.*含自拟图和体例要求的图/);
+
+    const separateSections = ['Summary', 'Evidence', 'Sign-off'].map(section => ({ section, goal: 'Record scoped source evidence.' }));
+    physicalTemplateScope = 'whole';
+    await restartPdf();
+    assert.match(taskContext.text({scope:pdf}), /整份委托的模板一级 section.*Summary.*Evidence.*Sign-off/);
+    await assert.rejects(writePdfWord({wordDraft:{action:'start',title,outline:[
+      separateSections[0], {...separateSections[1], section:'Summary', heading:'Evidence'}, separateSections[2],
+    ]}}), /独立一级 section.*Summary.*Evidence.*Sign-off/);
+    await advancePdf();
+    await assert.rejects(writePdfWord({wordDraft:{action:'start',title,outline:[...separateSections].reverse()}}), /按所列顺序/);
+    await advancePdf();
+    await writePdfWord({wordDraft:{action:'start',title,outline:separateSections}});
+    await advancePdf();
+    assert.match(await writePdfWord({wordDraft:{action:'review'}}), /已确认目录/);
+
+    physicalTemplateScope = 'partial';
+    await restartPdf();
+    await writePdfWord({wordDraft:{action:'start',title,outline:[separateSections[1]]}});
+    await advancePdf();
+    assert.match(await writePdfWord({wordDraft:{action:'review'}}), /已确认目录/);
   } finally { cleanup.forEach(dispose => dispose?.()); }
 });
 

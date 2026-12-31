@@ -23,7 +23,7 @@ const legacyExtensions = new Set([".xls", ".ppt", ".rtf"]);
 type LearningFileKind = "text" | "image" | "legacy" | IsolatedDocumentKind;
 
 const idFor = (value: string) => createHash("sha256").update(value).digest("hex");
-export const learningExtractionVersion = 5;
+export const learningExtractionVersion = 6;
 const rootStamp = (info: Stats) => `${info.dev}:${info.ino}:${info.birthtimeMs}`;
 const fileStamp = (info: Stats) =>
   `${rootStamp(info)}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`;

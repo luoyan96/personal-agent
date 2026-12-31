@@ -19,10 +19,11 @@ import { localLibraryPaths, personalLibraryPaths } from "../utils/localLibrary";
 import type { dshAccount } from "./localDshAccount";
 import { applyAssistantHtmlEdits, isAssistantWorkbenchFormat, literalAssistantWordDocument, readAssistantHtml, renderAssistantWorkbenchOutput, verifyAssistantWorkbenchOutput, type AssistantWorkbenchFormat } from "./assistantWorkbenchOutput";
 const { taskFileContents, taskFilePreviewLimit, assistantWordMaxFigures, assistantWordMaxFiguresPerPart,
-  parseAssistantWordReviewInput, assistantWordReviewParts, assistantWordReviewerPrompt, parseAssistantWordReview,
+  parseAssistantWordReviewInput, assistantWordReviewParts, assistantWordReviewResponsePrompt, parseAssistantWordReview,
   conflictingAssistantWordFigures, assistantWordReviewTimeoutMs, assistantWordReviewMaxRequests, assistantWordReviewMaxChanges,
   assistantWordReviewMaxRevisions, assistantWordReviewMaxAttemptsPerRound, AssistantWordReviewValidationError,
-  assistantWordPartLocations, assistantWordReviewReply, assistantWordTemplateTitles, assistantWordCoverageEvidence, verifiedAssistantWordSectionSequence,
+  assistantWordPartLocations, assistantWordReviewReply, assistantWordTemplateTitles, assistantWordCoverageEvidence,
+  verifiedAssistantWordSectionHeaders, verifiedAssistantWordSectionSequence,
 } = require("./localDshRuntime") as typeof import("../../../../integrations/deepseek-harness/desktop/local-runtime");
 import { taskExecutionConfiguration } from './taskExecutionConfiguration';
 import type { Contact, TaskExecutionConfig } from '@research-agent-platform/contracts';
@@ -977,9 +978,11 @@ export function registerTaskDshBridge(
       const singleAttachedTemplate = files.length === 1 &&
         /(?:以[^。\n]{1,25}为模板|(?:按|按照|参照|使用)[^。\n]{0,16}(?:附件|附上|所给)[^。\n]{0,10}模板|\b(?:attached|provided) template\b)/iu.test(a.job.instructions);
       const isTemplate = (file: object) => singleAttachedTemplate || ('sourceRole' in file && file.sourceRole === 'template');
-      const attachedTemplateText = evidenceStrings(files.filter(isTemplate));
+      const attachedTemplateText = files.filter(isTemplate).flatMap(file => 'text' in file && typeof file.text === 'string' ? [file.text]
+        : 'excerpts' in file && Array.isArray(file.excerpts) ? file.excerpts.map(({ text }) => text) : []);
       const templateHeadingEvidence = assistantWordTemplateTitles(evidence.guidance, sourceLocations, attachedTemplateText);
-      const coverageEvidence = assistantWordCoverageEvidence({ ...evidence, files: files.filter(file => !isTemplate(file)) }, sourceLocations);
+      const coverageEvidence = assistantWordCoverageEvidence({ ...evidence, files: files.filter(file => !isTemplate(file)),
+        attachedTemplates: attachedTemplateText }, sourceLocations);
       const reviewContext = { instructions: evidence.instructions, acceptance: evidence.acceptance, coverageEvidence };
       const previousTemplateHeadings = last?.report?.templateHeadings;
       const userText = JSON.stringify({ ...evidence, title: input.document.title,
@@ -989,9 +992,10 @@ export function registerTaskDshBridge(
         previousReview: last?.report?.issues, reviewFormatRetry });
       const { metadata } = a.c.account;
       const anthropic = metadata.protocol === 'anthropic-messages';
+      const system = assistantWordReviewResponsePrompt(coverageEvidence, reviewFormatRetry?.fields);
       const reportInput = anthropic
-        ? { system: assistantWordReviewerPrompt, messages: [{ role: 'user', content: userText }], thinking: { type: 'disabled' } }
-        : { messages: [{ role: 'system', content: assistantWordReviewerPrompt }, { role: 'user', content: userText }] };
+        ? { system, messages: [{ role: 'user', content: userText }], thinking: { type: 'disabled' } }
+        : { messages: [{ role: 'system', content: system }, { role: 'user', content: userText }] };
       const model = metadata.model;
       let report: AssistantWordReviewRecord['report'];
       let failure: AssistantWordReviewFailure | undefined = 'input_size';
@@ -2385,8 +2389,10 @@ export function registerTaskDshBridge(
       if (reviewedDraft && (binding.assistantWordReview?.requestId !== scope.requestId ||
           lastReview?.result !== 'pass' || lastReview.draft !== reviewedDraft))
         throw Error('最终文档需先通过全文审稿。');
+      const confirmedHeadings = lastReview?.report?.templateHeadings?.map(({ title }) => title) ?? [];
       const wordOptions = reviewedDraft ? {
-        templateSections: verifiedAssistantWordSectionSequence(guidance, lastReview?.report?.templateHeadings.map(({ title }) => title) ?? []),
+        templateSections: verifiedAssistantWordSectionSequence(guidance, confirmedHeadings),
+        templateHeaders: verifiedAssistantWordSectionHeaders(guidance, confirmedHeadings),
         validateFigureSections: true,
       } : undefined;
       const bytes = a.format === 'html' ? applyAssistantHtmlEdits((await readAuthorizedHtml(a, binding)).html, document)

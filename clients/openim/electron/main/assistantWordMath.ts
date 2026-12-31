@@ -9,10 +9,18 @@ const symbols = new Map(Object.entries({
   partial: '∂', nabla: '∇', infty: '∞', int: '∫', iint: '∬', sum: '∑', prod: '∏', forall: '∀', exists: '∃',
   ldots: '…', cdots: '⋯', dots: '…', lvert: '|', rvert: '|', lVert: '‖', rVert: '‖', langle: '⟨', rangle: '⟩',
   sin: 'sin', cos: 'cos', tan: 'tan', log: 'log', ln: 'ln', exp: 'exp', lim: 'lim', max: 'max', min: 'min',
+  ell: 'ℓ', setminus: '∖', smallsetminus: '∖', mid: '∣', vert: '|', Vert: '‖',
+  quad: ' ', qquad: '  ', enspace: ' ', thinspace: ' ', colon: ':',
   '{': '{', '}': '}', '%': '%', '#': '#', '$': '$', '&': '&', '_': '_', '|': '‖', ',': ' ', ';': ' ', ' ': ' ',
 }));
 const normalCommands = new Set(['text', 'mathrm', 'operatorname']);
 const uprightSymbols = new Set(['sin', 'cos', 'tan', 'log', 'ln', 'exp', 'lim', 'max', 'min']);
+const accents = new Map(Object.entries({
+  hat: '\u0302', widehat: '\u0302', tilde: '\u0303', widetilde: '\u0303', vec: '\u20d7', dot: '\u0307', ddot: '\u0308',
+}));
+const scripts = new Map(Object.entries({
+  mathcal: 'script', mathscr: 'script', mathbb: 'double-struck', mathfrak: 'fraktur', mathsf: 'sans-serif', mathtt: 'monospace',
+}));
 const delimiters = new Map(Object.entries({
   '(': '(', ')': ')', '[': '[', ']': ']', '|': '|', '.': '', '\\{': '{', '\\}': '}', '\\|': '‖',
   '\\lvert': '|', '\\rvert': '|', '\\lVert': '‖', '\\rVert': '‖', '\\langle': '⟨', '\\rangle': '⟩',
@@ -68,6 +76,16 @@ export function wordMath(source: string, escape: (text: string) => string): stri
       if (tokens[at++] !== '\\right') return fail();
       const right = delimiter();
       return element('d', `<m:dPr><m:begChr m:val="${escape(left)}"/><m:endChr m:val="${escape(right)}"/></m:dPr>` + element('e', text));
+    }
+    if (command === 'bar' || command === 'overline')
+      return element('bar', '<m:barPr><m:pos m:val="top"/></m:barPr>' + element('e', atom(depth + 1)));
+    const accent = accents.get(command);
+    if (accent) return element('acc', `<m:accPr><m:chr m:val="${accent}"/></m:accPr>` + element('e', atom(depth + 1)));
+    const script = scripts.get(command);
+    if (script) {
+      return atom(depth + 1).replace(/<m:r>(?:<m:rPr>([\s\S]*?)<\/m:rPr>)?/gu, (_match, style: string | undefined) =>
+        style?.includes('<m:scr ') ? `<m:r><m:rPr>${style}</m:rPr>` :
+          `<m:r><m:rPr><m:scr m:val="${script}"/>${style ?? '<m:sty m:val="p"/>'}</m:rPr>`);
     }
     if (normalCommands.has(command)) {
       whitespace();
