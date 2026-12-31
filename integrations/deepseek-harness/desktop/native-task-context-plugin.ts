@@ -419,7 +419,12 @@ export function apply(ctx, config) {
       const body=change.patches!==undefined?wordPartBody(patchWordPart(parts[index],change.patches,change.part),[section,heading])
         :change.body===undefined?parts[index]:wordPartBody(change.body,[section,heading]);
       if(body.length>maxWordPartText)throw new WordLengthError(change.part,body.length,maxWordPartText);
-      const replacement=change.figures===undefined?figures[index]:mergeFigures(change.part,change.figures,[],false,figureDefinitions(figures,index));
+      let replacement=figures[index];
+      if(change.figures!==undefined){
+        const definitions=figureDefinitions(figures,index);
+        for(const [number,variants] of figureDefinitions([figures[index]]))if(!definitions.has(number))definitions.set(number,variants);
+        replacement=mergeFigures(change.part,change.figures,[],false,definitions);
+      }
       const figureCount=change.figures===undefined?entry.figureCount:replacement.length;
       if(section===entry.section&&heading===entry.heading&&body===parts[index]&&JSON.stringify(replacement)===JSON.stringify(figures[index]))
         throw Error('第 '+change.part+' 段没有实际修改。请针对审稿问题更新正文、标题或图。');

@@ -70,6 +70,9 @@ test("the Word review prompt shows supported evidence and a strictly valid repor
   assert.match(prompt, /无效 area.*scope、structure、evidence、quantitative、figures/);
   assert.match(prompt, /从实际要修改的同段选择 anchor/);
   assert.match(prompt, /除 template 外，选择有效正文或图注/);
+  assert.match(prompt, /完整 body.*索引没有采到某行/);
+  assert.match(prompt, /每个 C 项最多引用 6 个位置/);
+  assert.match(prompt, /分页、版面、图像尺寸与最终嵌入属于导出后的核验/);
   const locations = Array.from(assistantWordPartLocations(parts[0]), ({id,kind}) => [id,kind]);
   assert.deepEqual(locations, [['P1.0','heading'],['P1.1','heading'],['P1.2','body']]);
   const exampleJson = prompt.split('\n').find(line => line.startsWith('{"coverage":'));
@@ -754,6 +757,58 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     await assert.rejects(finalize(), /成果未保存/);
     assert.equal(finish(pdf,'completed'),undefined);
     assert.equal(requests.filter(request=>/task-(review|output)$/.test(request.url)).length,beforeNoProgress);
+
+    await beginOutline([
+      {section:'Method',goal:'Describe the verified method.',figureCount:2},
+      {section:'Supporting diagrams',heading:'Matching workflow',goal:'Place the matching figure.',figureCount:1},
+      {section:'Supporting diagrams',heading:'Validation workflow',goal:'Place the validation figure.',figureCount:1},
+      {section:'Closing observations',goal:'Refer to the earlier matching decision.',figureCount:0},
+    ]);
+    const matching = {caption:'Figure 2. Matching',nodes:['Read records','Match counts']};
+    const validation = {caption:'Figure 3. Validation',nodes:['Choose conditions','Compare results']};
+    await append(1,'The source distinguishes the two workflows.',{figures:[matching,validation]});
+    await advancePdf();
+    await assert.rejects(append(2,'Matching workflow explanation.',{figures:[
+      {caption:matching.caption,nodes:['Read different records','Select a different criterion']},
+    ]}), /同一图 2 的节点内容不一致.*Read records/);
+    await append(2,'Matching workflow explanation.',{figures:[{caption:matching.caption,reuse:'2'}]});
+    await advancePdf();
+    await assert.rejects(append(3,'Validation workflow explanation.',{figures:[{caption:validation.caption,reuse:'2'}]}), /caption 必须含同一/);
+    await append(3,'Validation workflow explanation.',{figures:[{caption:validation.caption,reuse:'3'}]});
+    await advancePdf();
+    await append(4,'See Figure 2 for the earlier matching decision.');
+    await advancePdf();
+    let diagramReviews=0;
+    reviewOverride=({draft})=>{
+      diagramReviews++;
+      assert.deepEqual(draft.document.figures.map(({nodes})=>nodes),[matching.nodes,validation.nodes,matching.nodes,validation.nodes]);
+      if(diagramReviews===1)return {status:'revise',issues:[
+        {part:2,area:'figures',correction:'Clarify the caption of the matching workflow.'},
+        {part:3,area:'figures',correction:'Clarify the caption of the validation workflow.'},
+      ]};
+      assert.deepEqual(draft.document.figures.slice(2).map(({caption})=>caption),
+        ['Figure 2. Matching under equal counts','Figure 3. Validation under matching conditions']);
+      return {status:'pass'};
+    };
+    const figureReview=JSON.parse(await finalize());
+    assert.deepEqual(figureReview.currentParts.map(({figures})=>figures),[[matching],[validation]]);
+    assert.deepEqual(figureReview.figureDefinitions.map(({part,nodes,reuse})=>[part,nodes,reuse]),
+      [[1,matching.nodes,{caption:matching.caption,reuse:'2'}],[1,validation.nodes,{caption:validation.caption,reuse:'3'}]]);
+    await advancePdf();
+    const matchingCaption='Figure 2. Matching under equal counts';
+    const validationCaption='Figure 3. Validation under matching conditions';
+    await assert.rejects(writePdfWord({wordDraft:{action:'revise',changes:[
+      {part:2,figures:[{caption:matchingCaption,nodes:['Read records','Alter counts']}]},
+      {part:3,figures:[{caption:validationCaption,reuse:'3'}]},
+    ]}}), /本批没有写入.*Read records/);
+    await writePdfWord({wordDraft:{action:'revise',changes:[
+      {part:2,figures:[{caption:matchingCaption,reuse:'2'}]},
+      {part:3,figures:[{caption:validationCaption,reuse:'3'}]},
+    ]}});
+    await advancePdf();
+    await finalize();
+    assert.equal(diagramReviews,2);
+    assert.equal(requests.at(-1).body.document.figures.length,4);
   } finally { cleanup.forEach(dispose => dispose?.()); }
 });
 

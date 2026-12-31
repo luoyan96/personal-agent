@@ -159,7 +159,7 @@ app.whenReady().then(async () => {
     figures: [
       { caption: '未编号的入口示意', nodes: ['读取', '整理'], sectionIndex: 1 },
       { caption: '图 １　原始流程', nodes: ['建立记录', '保存'], sectionIndex: 1 },
-      { caption: 'Fig.1 — Same workflow', nodes: ['建立记录', '保存'], sectionIndex: 2 },
+      { caption: 'Fig.1 — Same workflow', nodes: ['建立　记录', '保存'], sectionIndex: 2 },
       { caption: '附图1　另一流程', nodes: ['核验数据', '对照'], sectionIndex: 2 },
       { caption: '图二：义项复核', nodes: ['读取', '核对'], sectionIndex: 3 },
       { caption: '图2　重复引用', nodes: ['读取', '核对'], sectionIndex: 3 },
