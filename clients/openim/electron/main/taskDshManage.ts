@@ -981,7 +981,8 @@ export function registerTaskDshBridge(
       const coverageRepair = retry && cachedRepair?.binding === repairBinding ? cachedRepair.repair : undefined;
       const reviewFormatRetry = retry ? { failure: previousAttempt.failure, fields: previousAttempt.diagnostics,
         ...(coverageRepair ? { coveragePatchKeys: coverageRepair.keys, previousCoverage: Object.fromEntries(
-          coverageRepair.keys.filter(key => Object.hasOwn(coverageRepair.coverage, key)).map(key => [key, coverageRepair.coverage[key]])) } : {}),
+          coverageRepair.keys.filter(key => Object.prototype.hasOwnProperty.call(coverageRepair.coverage, key))
+            .map(key => [key, coverageRepair.coverage[key]])) } : {}),
       } : undefined;
       const sourceLocations = [...new Set(evidenceStrings(evidence).filter(text => text.trim().length >= 4))]
         .map((text, index) => ({ id: `E${index + 1}`, text }));

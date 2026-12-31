@@ -423,7 +423,8 @@ function jsonReviewObject(text: string) {
 
 function coverageRepairFor(value: Record<string, unknown>, diagnostics: AssistantWordReviewDiagnostic[]): AssistantWordCoverageRepair | undefined {
   const parsed = object(value.coverage);
-  const coverage = parsed ?? (value.coverage === undefined && object(value.checks)?.coverage === undefined ? {} : undefined);
+  const coverage = parsed ? Object.fromEntries(Object.entries(parsed).map(([key, item]) => [key.toUpperCase(), item]))
+    : value.coverage === undefined && object(value.checks)?.coverage === undefined ? {} : undefined;
   const keys = diagnostics.map(({ field }) => /^coverage\.(C[1-9]\d?)(?:\.|$)/u.exec(field)?.[1]);
   if (!coverage || !keys.every((key): key is string => Boolean(key)) || JSON.stringify(value).length > maxCoverageRepairText) return;
   return { report: value, coverage, keys: [...new Set(keys)] };
@@ -433,7 +434,7 @@ export function applyAssistantWordCoverageRepair(text: string, partial: Assistan
   const response = jsonReviewObject(text);
   const updates = object(response?.coverage);
   if (!updates || Object.keys(response!).length !== 1 || Object.keys(updates).length !== partial.keys.length ||
-    !partial.keys.every(key => Object.hasOwn(updates, key))) {
+    !partial.keys.every(key => Object.prototype.hasOwnProperty.call(updates, key))) {
     throw new AssistantWordReviewValidationError('report_shape', [{ field: 'coverage', problem: 'expected_coverage_patch' }], partial);
   }
   // The caller must parse the entire merged report with the original validation context.
