@@ -450,48 +450,70 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     await writePdfWord({ wordDraft: { action: 'finish' } });
     assert.deepEqual(requests.at(-1).body.document.sections.map(section => section.title), completeOutline.map(entry => entry.section));
 
-    await restartPdf();
     const nine=completeOutline.slice(0,9);
-    await writePdfWord({wordDraft:{action:'start',title,outline:nine}});
-    await advancePdf();
-    await writePdfWord({wordDraft:{action:'review'}});
-    await advancePdf();
-    for(const [index] of nine.entries()){
-      await append(index+1,'Initial content '+(index+1));
+    const prepareForReview=async reviewStep=>{
+      await restartPdf();
+      await writePdfWord({wordDraft:{action:'start',title,outline:nine}});
       await advancePdf();
-    }
-    for(let step=14;step<=19;step++)await advancePdf();
+      await writePdfWord({wordDraft:{action:'review'}});
+      await advancePdf();
+      for(const [index] of nine.entries()){
+        await append(index+1,'Initial content '+(index+1));
+        await advancePdf();
+      }
+      for(let step=14;step<=reviewStep;step++)await advancePdf();
+    };
+    await prepareForReview(19);
     const affected=[1,2,3,4,5,7,9];
     let auditCalls=0;
     reviewOverride=({draft})=>{
       auditCalls++;
       if(auditCalls===1)return {status:'revise',issues:affected.map(part=>({part,area:'evidence',correction:'Issue for part '+part}))};
-      assert.deepEqual(draft.document.sections.map(({body},index)=>body.startsWith('Revised')?index+1:0).filter(Boolean),affected);
+      if(auditCalls===2){
+        assert.deepEqual(draft.document.sections.map(({body},index)=>body.startsWith('Revised')?index+1:0).filter(Boolean),affected);
+        return {status:'revise',issues:[{part:2,area:'evidence',correction:'Second review issue'}]};
+      }
+      assert.equal(draft.document.sections[1].body,'Verified content 2');
       return {status:'pass'};
     };
     const firstBatch=JSON.parse(await finalize());
-    assert.deepEqual(firstBatch.nextParts,[1,2,3]);
-    assert.deepEqual(firstBatch.issues.map(({part})=>part),[1,2,3]);
+    assert.deepEqual(firstBatch.nextParts,[1,2]);
+    assert.deepEqual(firstBatch.issues.map(({part})=>part),[1,2]);
     assert.doesNotMatch(JSON.stringify(firstBatch),/Issue for part 9/);
     const change=part=>({part,patches:[{oldText:'Initial',newText:'Revised'}]});
     const revise=(...parts)=>writePdfWord({wordDraft:{action:'revise',changes:parts.map(change)}});
     await advancePdf();
-    assert.match(taskContext.text({scope:pdf}),/本步只修第 1、2、3 段/);
+    assert.match(taskContext.text({scope:pdf}),/本步只修第 1、2 段/);
     assert.doesNotMatch(taskContext.text({scope:pdf}),/Issue for part 9/);
-    await assert.rejects(revise(1,1,3),/本步只修第 1、2、3 段/);
-    await assert.rejects(revise(1,2,9),/本步只修第 1、2、3 段/);
-    assert.deepEqual(JSON.parse(await revise(1,2,3)).nextParts,[4,5]);
+    await assert.rejects(revise(1,1),/本步只修第 1、2 段/);
+    await assert.rejects(revise(1,9),/本步只修第 1、2 段/);
+    assert.deepEqual(JSON.parse(await revise(1,2)).nextParts,[3,4]);
     await advancePdf();
-    await assert.rejects(finalize(),/本步只修第 4、5 段/);
+    await assert.rejects(finalize(),/本步只修第 3、4 段/);
     assert.equal(auditCalls,1);
-    assert.deepEqual(JSON.parse(await revise(4,5)).nextParts,[7,9]);
+    assert.deepEqual(JSON.parse(await revise(3,4)).nextParts,[5,7]);
     await advancePdf();
-    assert.match(await revise(7,9),/指定段已全部修订/);
+    assert.deepEqual(JSON.parse(await revise(5,7)).nextParts,[9]);
+    await advancePdf();
+    assert.match(await revise(9),/指定段已全部修订/);
+    await advancePdf();
+    assert.deepEqual(JSON.parse(await finalize()).nextParts,[2]);
+    await advancePdf();
+    await writePdfWord({wordDraft:{action:'revise',changes:[{part:2,patches:[{oldText:'Revised',newText:'Verified'}]}]}});
     await advancePdf();
     await finalize();
-    assert.equal(auditCalls,2);
+    assert.equal(auditCalls,3);
     await advancePdf();
     assert.match(taskContext.text({scope:pdf}),/成果已保存/);
+
+    reviewOverride=()=>({status:'revise',issues:affected.map(part=>({part,area:'evidence',correction:'Issue for part '+part}))});
+    await prepareForReview(35);
+    assert.deepEqual(JSON.parse(await finalize()).nextParts,[1,2,3]);
+
+    await prepareForReview(38);
+    assert.equal(JSON.parse(await finalize()).review,'blocked');
+    await advancePdf();
+    await assert.rejects(finalize(),/本轮全文审稿仍有未解决问题或重试预算已用完/);
   } finally { cleanup.forEach(dispose => dispose?.()); }
 });
 

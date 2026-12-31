@@ -47,9 +47,9 @@ export function apply(ctx, config) {
   const readWordSources = new Map();
   const wordTemplates = new Map();
   const maxLegacyWordParts = 12;
-  // Sources, outline, outline check, 16 parts, first review, revision,
-  // re-review and save, final reply: 23 of the native turn's 24 steps.
-  const maxTurnSteps = 24;
+  // The managed Word workflow budgets its own steps for writing and rework.
+  // This is a planning limit, independent of Harness and the execution lease.
+  const maxWordPlanningSteps = 40;
   const maxOutlineParts = 16;
   const maxRevisionBatch = 3;
   const maxWordSections = 30;
@@ -92,7 +92,7 @@ export function apply(ctx, config) {
   function revisionBatch(draft,step) {
     const pending=draft.pendingRevision??[];
     // Keep one step for the re-review/save call and one for the final reply.
-    const calls=maxTurnSteps-step-1;
+    const calls=maxWordPlanningSteps-step-1;
     if(calls<1||Math.ceil(pending.length/calls)>maxRevisionBatch)return [];
     return pending.slice(0,Math.max(2,Math.ceil(pending.length/calls)));
   }
@@ -490,7 +490,7 @@ export function apply(ctx, config) {
               staged.pendingRevision=[...new Set(staged.issues.map(issue=>issue.part))].sort((left,right)=>left-right);
               const batch=revisionBatch(staged,steps+1);
               staged.reviewStatus=review.status==='revise'&&(staged.reworked??0)<maximumRevisions&&batch.length&&staged.pendingRevision.length<=maximumChanges?'revise'
-                :review.status==='unavailable'&&staged.reviewFailures<=2&&steps+2<=maxTurnSteps?'unavailable':'blocked';
+                :review.status==='unavailable'&&staged.reviewFailures<=2&&steps+2<=maxWordPlanningSteps?'unavailable':'blocked';
               const reason=staged.reviewStatus==='unavailable'?'独立全文审稿回执暂不可用。用 finish 重试，工具会把字段诊断提供给审稿模型。'
                 :staged.reviewStatus==='revise'?revisionInstructions(batch):nextWordAction(sessionId);
               return JSON.stringify({review:staged.reviewStatus,instructions:reason,
