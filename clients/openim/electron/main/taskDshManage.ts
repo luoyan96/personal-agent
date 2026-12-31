@@ -18,7 +18,7 @@ import { authority, parseIsolatedLocalDocument } from "./localFolderManage";
 import { localLibraryPaths, personalLibraryPaths } from "../utils/localLibrary";
 import type { dshAccount } from "./localDshAccount";
 import { applyAssistantHtmlEdits, isAssistantWorkbenchFormat, literalAssistantWordDocument, readAssistantHtml, renderAssistantWorkbenchOutput, verifyAssistantWorkbenchOutput, type AssistantWorkbenchFormat } from "./assistantWorkbenchOutput";
-const { taskFileContents, taskFilePreviewLimit, assistantWordMaxFigures, assistantWordMaxFiguresPerPart,
+const { taskFileContents, taskFilePreviewLimit, assistantWordMaxFigures, assistantWordMaxFiguresPerPart, assistantWordMaxPartText,
   parseAssistantWordReviewInput, assistantWordReviewParts, assistantWordReviewResponsePrompt, parseAssistantWordReview,
   conflictingAssistantWordFigures, assistantWordReviewTimeoutMs, assistantWordReviewMaxRequests, assistantWordReviewMaxChanges,
   assistantWordReviewMaxRevisions, assistantWordReviewMaxAttemptsPerRound, AssistantWordReviewValidationError,
@@ -1276,7 +1276,7 @@ export function registerTaskDshBridge(
         : '标题字段填写文档标题。生成 XLSX 时传 rows 表格，其余格式传 sections，其中 PPTX 每节为一张幻灯片。',
       ...(stagedWord ? [
         `读资料后按工作台当前分步提示用 wordDraft:{action:"start",title,outline} 列出完整目录。每项填 section、可选 heading、goal 和 figureCount。一级组成部分分别列为 section，保留适用模板中的准确章节名。每段最多 ${assistantWordMaxFiguresPerPart} 张图，全文最多 ${assistantWordMaxFigures} 张，无图填 0。`,
-        '根据用户要求和资料工具中的模板规则检查目录。确认完整后仅提交 {"wordDraft":{"action":"review"}}。随后每次只用一个工具调用和一个 JSON 对象提交当前指定的 part。每步最多 2400 字。',
+        `根据用户要求和资料工具中的模板规则检查目录。确认完整后仅提交 {"wordDraft":{"action":"review"}}。随后每次只用一个工具调用和一个 JSON 对象提交当前指定的 part。正文单段最多 ${assistantWordMaxPartText} 字，并遵守每步提示的剩余预算。`,
         '图示与成文分开。每张图在 figures 数组单独填 {caption,nodes}，用 2 至 7 个有依据的节点绘图。每张依据不足的图填 {caption,gap}。缺图不用文字图注冒充。仅有 PDF 提取文字时，不得称从原图读出数字。未核实的方法、数字、引用及扩展方案标待核验。全部完成后用 finish 触发独立全文审查，按回执修订并重审，收到实际保存回执再报告交付。',
       ] : a.format === 'docx' ? [
         '长稿先用 wordDraft 开始分段写作。每次调用工具只发送一段，避免单次输出被截断。先传 wordDraft:{action:"start",title,partCount}，段数为 1 至 12。有章节时另传与段数一致的 headings。第一段必须有章节名，后续留空表示续写上一节。',

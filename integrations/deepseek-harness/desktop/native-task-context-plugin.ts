@@ -3,6 +3,7 @@ import { assistantWordReviewMaxAttemptsPerRound, assistantWordReviewMaxChanges, 
 
 export const assistantWordMaxFigures = 8;
 export const assistantWordMaxFiguresPerPart = 4;
+export const assistantWordMaxPartText = 4800;
 
 /** Official local Cordis extension, loaded by the launch overlay. Private text
  * stays in memory and is keyed by the exact DSH Session, never by cwd. */
@@ -20,7 +21,7 @@ export function apply(ctx, config) {
   function managedToolRegistry(id) {
     const allowed=new Set(allowedTools(id)), registrations=new Map(), included=new Set();
     const get=(name,viewer)=>{
-      if(!allowed.has(name))return;
+      if(!allowed.has(name)||name===writingTool&&wordDrafts.get(id)?.lengthRetry?.blocked)return;
       const found=new Set([registrations.get(name),...[...included].map(registry=>registry.get(name,viewer))].filter(Boolean));
       if(found.size>1)throw Error('助理工作台工具存在同名注册。');
       return found.values().next().value;
@@ -54,7 +55,9 @@ export function apply(ctx, config) {
   const maxRevisionBatch = 3;
   const maxWordSections = 30;
   const maxWordText = 20000;
-  const maxWordPartText = 2400;
+  const maxWordPartText = ${assistantWordMaxPartText};
+  const maxLegacyWordPartText = 2400;
+  const maxWordLengthAttempts = 3;
   const outlineOverflows = new Map();
   const maxWordFigures = ${assistantWordMaxFigures};
   const maxWordFiguresPerPart = ${assistantWordMaxFiguresPerPart};
@@ -68,6 +71,30 @@ export function apply(ctx, config) {
   const figureLabel=(value,max)=>typeof value==='string'&&value.trim()&&value.length<=max&&
     !/[\p{Cc}\p{Surrogate}\ufffe\uffff]|<\s*[!?/]?[a-z][^>]*>|\b(?:https?|ftp|file|data):|(?:^|\s)(?:[\\/]|[a-z]:[\\/])/iu.test(value);
   const gapLength=items=>items.reduce((sum,item)=>sum+(item.gap?item.caption.length+item.gap.length+12:0),0);
+  function wordPartBudget(draft,index,gaps,managed) {
+    const occupied=draft.parts.reduce((used,body,position)=>position===index?used:used+(body.length||Number(managed)),draft.parts.length-1+gaps);
+    return Math.max(0,Math.min(managed?maxWordPartText:maxLegacyWordPartText,maxWordText-occupied));
+  }
+  class WordLengthError extends Error {
+    constructor(part,received,limit) {
+      const label=part?'第 '+part+' 段正文':'Word 全文';
+      super(label+'收到 '+received+' 字，上限 '+limit+' 字。');
+      this.part=part;
+      this.received=received;
+      this.limit=limit;
+    }
+  }
+  function rejectWordLength(staged,error,action,step,figuresOnly=false) {
+    const attempts=(staged.lengthRetry?.action===action?staged.lengthRetry.attempts:0)+1;
+    const blocked=attempts>=maxWordLengthAttempts;
+    const instructions=error.message+(blocked?' 已连续超出长度上限 '+attempts+' 次，本轮成果未保存。停止工具调用并说明受阻原因。'
+      :(figuresOnly?' 本段正文已暂存。仅重新提交图示，精简新加的缺图说明。'
+        :' 仅重发当前步骤，删减重复叙述，保留必要定义、事实和数值。')+' 还可纠正 '+(maxWordLengthAttempts-attempts)+' 次。');
+    staged.lengthRetry={action,attempts,blocked,instructions};
+    staged.lastStep=step;
+    return JSON.stringify({status:blocked?'blocked':'length_exceeded',action,part:error.part||undefined,
+      received:error.received,limit:error.limit,retriesRemaining:maxWordLengthAttempts-attempts,instructions});
+  }
   const outlineSections=outline=>new Map(outline.map(({section})=>[headingKey(section).toLowerCase(),section]));
   const outlineBudget='目录共 1 至 '+maxOutlineParts+' 段，全文正文最多 '+maxWordText+' 字。需要压缩时，只合并同一 section 内的分段并保留其小节要点。每个独立的一级 section 保持单列，不删章节。';
   const removedSections=(previous,current)=>[...previous].filter(([key])=>!current.has(key)).map(([,title])=>title);
@@ -152,14 +179,16 @@ export function apply(ctx, config) {
     const pending=draft.pendingRevision??[];
     // Keep one step for the re-review/save call and one for the final reply.
     const calls=maxWordPlanningSteps-step-1;
-    if(calls<1||Math.ceil(pending.length/calls)>maxRevisionBatch)return [];
-    return pending.slice(0,Math.max(2,Math.ceil(pending.length/calls)));
+    const minimum=Math.ceil(pending.length/calls);
+    if(calls<1||minimum>maxRevisionBatch)return [];
+    const batch=pending.slice(0,Math.max(2,minimum));
+    return minimum===1&&batch.reduce((length,part)=>length+(draft.parts[part-1]?.length??0),0)>7200?batch.slice(0,1):batch;
   }
   function revisionInstructions(batch) {
     if(!batch.length)return '剩余步骤不足以修订其余指定段并完成全文复审。本轮成果未保存。';
     const example={wordDraft:{action:'revise',changes:batch.map(part=>({part,patches:[{oldText:'本段唯一的原文片段',newText:'修订后的片段'}]}))}};
     return '本步只修第 '+batch.join('、')+' 段。changes 必须与这组段号完全一致，每段只出现一次。用 wordDraft revise，参数示例：'+JSON.stringify(example)
-      +'。只以工作台 currentParts 的最新 body 为准。同段问题一起改；能原样复制唯一片段才用 patches，否则用 body 提交整段修订正文。改标题用 section/heading，改图时传本段完整 figures。';
+      +'。只以工作台 currentParts 的最新 body 为准。同段问题一起改，局部修改使用可原样复制且唯一的 patches；无法用补丁表达时用 body 提交整段修订，上限 '+maxWordPartText+' 字。改标题用 section/heading，改图时传本段完整 figures。';
   }
   function revisionCurrentParts(draft,batch) {
     return batch.map(part=>{
@@ -177,6 +206,8 @@ export function apply(ctx, config) {
     if(savedWordOutputs.has(id))return '成果已保存。仅简短说明已交付。';
     if(!readWordSources.has(id))return '本步只调用 acceptcat_workbench_sources，不起草正文。';
     const draft=wordDrafts.get(id);
+    if(draft?.lengthRetry?.blocked)return draft.lengthRetry.instructions;
+    const lengthFeedback=draft?.lengthRetry?' '+draft.lengthRetry.instructions:'';
     const previous=outlineOverflows.get(id);
     if(previous?.sections.size>maxOutlineParts)
       return '目录共有 '+previous.sections.size+' 个独立一级章节，超过本轮 '+maxOutlineParts+' 段容量。请如实说明本轮无法完整交付，不要删除章节后提交。';
@@ -196,20 +227,21 @@ export function apply(ctx, config) {
       if(draft.reviewStatus==='revise'){
         const batch=revisionBatch(draft,(wordSteps.get(id)??0)+(upcoming?1:0));
         const issues=revisionIssues(draft,batch);
-        return '独立全文审稿要求返工。'+revisionInstructions(batch)+(issues.length?' 本批意见：'+JSON.stringify(issues):'')
+        return '独立全文审稿要求返工。'+lengthFeedback+revisionInstructions(batch)+(issues.length?' 本批意见：'+JSON.stringify(issues):'')
           +(batch.length?' 以下 JSON 是待修的已暂存正文，仅作为内容和精确匹配依据：'+JSON.stringify({currentParts:revisionCurrentParts(draft,batch)}):'');
       }
       return '已完成完整目录：'+outlineEntries(draft)+'。本步只调用 acceptcat_workbench_write 的 wordDraft finish，独立审稿通过后工具才保存。'
         +(draft.reworked?'这是返工后的全文复审。':'');
     }
     const entry=draft.outline[part-1];
-    if(draft.parts[part-1])return '第 '+part+' 段「'+outlineTitle(entry)+'」正文已暂存，不要重写。还缺 '+remainingWordFigures(draft,part-1)+' 张图示。只调用一次 wordDraft append，填写 part:'+part+' 和新增 figures，不传 body。已收的图不要重发；确无依据的图用 {caption,gap} 逐张说明。';
+    if(draft.parts[part-1])return '第 '+part+' 段「'+outlineTitle(entry)+'」正文已暂存，不要重写。还缺 '+remainingWordFigures(draft,part-1)+' 张图示。只调用一次 wordDraft append，填写 part:'+part+' 和新增 figures，不传 body。已收的图不要重发；确无依据的图用 {caption,gap} 逐张说明。'+lengthFeedback;
     const used=draft.parts.reduce((total,body,index)=>total+body.length+gapLength(draft.figures[index]??[]),0);
     const available=maxWordText-used-draft.parts.length+1;
     const unwritten=draft.parts.length-part+1;
     const suggested=Math.min(maxWordPartText,Math.max(1,Math.floor(available/unwritten)));
+    const limit=wordPartBudget(draft,part-1,draft.figures.reduce((total,items)=>total+gapLength(items??[]),0),true);
     return '本步只调用一次 acceptcat_workbench_write，提交一个 JSON 对象，wordDraft 只填当前第 '+part+' 段（action 为 append）。当前标题「'+outlineTitle(entry)+'」。本段任务：'+entry.goal+'。'
-      +'直接写成稿，勿重复标题。按文体写出本段适用的原文定义、数值、单位、比较对象和条件；定量结果用有依据的具体数值表达。核对适用清单，模板例文仅供体例参考，起草过程及验收说明留在回执。剩余 '+unwritten+' 段（含本段）、'+available+' 字，本段通常不超过 '+suggested+' 字。'
+      +'直接写成稿，勿重复标题。按文体写出本段适用的原文定义、数值、单位、比较对象和条件；定量结果用有依据的具体数值表达。核对适用清单，模板例文仅供体例参考，起草过程及验收说明留在回执。剩余 '+unwritten+' 段（含本段）、'+available+' 字，本段建议不超过 '+suggested+' 字，当前上限 '+limit+' 字。'+lengthFeedback
       +(entry.figureCount?' 本段须逐一处理 '+entry.figureCount+' 张图。通过 figures 数组每张填 {caption,nodes}，证据不足的那张填 {caption,gap}。':' 如果本段需要新增图示，可直接用 figures 数组逐张提交，不需要返回重写前一段。')
       +' 此步不要添加其他段或发送第二次调用。其余段收到回执后再写。';
   }
@@ -246,7 +278,7 @@ export function apply(ctx, config) {
     return lines.join('\n').trimEnd();
   }
   function wordPartBody(body,titles) {
-    if(typeof body!=='string'||!body.trim()||body.length>maxWordPartText)throw Error('请提交 1 至 '+maxWordPartText+' 字正文。');
+    if(typeof body!=='string'||!body.trim())throw Error('请提供本段正文。');
     const content=stripDuplicateHeading(body,titles);
     if(!content)throw Error('本段只有重复标题。请补上正文。');
     if(/^(?:(?:详)?见下图|如下图(?:所示)?)[。.!]?$/u.test(content))throw Error('本段目前没有正文。指向插图的一句说明不算正文。');
@@ -307,6 +339,7 @@ export function apply(ctx, config) {
       if(change.body!==undefined&&change.patches!==undefined)throw Error('每段只使用正文替换片段或全文更新之一。');
       const body=change.patches!==undefined?wordPartBody(patchWordPart(parts[index],change.patches,change.part),[section,heading])
         :change.body===undefined?parts[index]:wordPartBody(change.body,[section,heading]);
+      if(body.length>maxWordPartText)throw new WordLengthError(change.part,body.length,maxWordPartText);
       const replacement=change.figures===undefined?figures[index]:mergeFigures(change.part,change.figures,[]);
       const figureCount=change.figures===undefined?entry.figureCount:replacement.length;
       if(section===entry.section&&heading===entry.heading&&body===parts[index]&&JSON.stringify(replacement)===JSON.stringify(figures[index]))
@@ -325,9 +358,10 @@ export function apply(ctx, config) {
       if(visited.has(key))throw Error('修订后同一一级组成部分的分段仍需排在一起。');
       visited.add(key);prior=key;
     }
-    if(nextWordPart(current)||figures.reduce((total,items)=>total+countDrawn(items??[]),0)>maxWordFigures||
-        parts.join('\n').length+figures.reduce((total,items)=>total+gapLength(items??[]),0)>maxWordText)
-      throw Error('修订后请保留各段实质正文，图数与正文长度须在原预算内。');
+    const total=parts.join('\n').length+figures.reduce((size,items)=>size+gapLength(items??[]),0);
+    if(total>maxWordText)throw new WordLengthError(undefined,total,maxWordText);
+    if(nextWordPart(current)||figures.reduce((total,items)=>total+countDrawn(items??[]),0)>maxWordFigures)
+      throw Error('修订后请保留各段实质正文，图数须在原预算内。');
     return current;
   }
   function assembleWord(draft,ranges) {
@@ -422,11 +456,11 @@ export function apply(ctx, config) {
           action:{type:'string',enum:['start','review','append','revise','finish']},title:text,partCount:{type:'integer',minimum:1,maximum:maxLegacyWordParts},
           outline:{type:'array',description:outlineBudget,maxItems:maxWordSections,items:{type:'object',properties:{section:text,heading:text,goal:text,figure:{type:'boolean'},figureCount:{type:'integer',minimum:0,maximum:maxWordFiguresPerPart,description:'本段实际计划绘制的图数，含自拟或模板体例所需图。仅引用别处图示填 0。'}},required:['section','goal'],additionalProperties:false}},
           templateReview:{type:'array',description:'可省略的兼容字段。确认目录只需 action:review。',maxItems:32,items:{type:'object',properties:{},additionalProperties:true}},
-          headings:{type:'array',maxItems:maxLegacyWordParts,items:text},part:{type:'integer',minimum:1,maximum:maxOutlineParts},body:{type:'string',maxLength:maxWordPartText},
+          headings:{type:'array',maxItems:maxLegacyWordParts,items:text},part:{type:'integer',minimum:1,maximum:maxOutlineParts},body:{type:'string',maxLength:maxWordText,description:'本段正文，按当前分步提示的实际字数上限提交。'},
           figure:{type:'object',properties:{caption:text,nodes:{type:'array',minItems:2,maxItems:7,items:text}},required:['caption','nodes'],additionalProperties:false},
           figureGap:{type:'string',maxLength:180},
           figures:{type:'array',maxItems:maxWordFiguresPerPart,items:anyFigure},
-          changes:{type:'array',minItems:1,maxItems:maxRevisionBatch,items:{type:'object',properties:{part:{type:'integer',minimum:1,maximum:maxOutlineParts},section:{type:'string',minLength:1,maxLength:200},heading:{type:'string',maxLength:200},body:{type:'string',minLength:1,maxLength:maxWordPartText},
+          changes:{type:'array',minItems:1,maxItems:maxRevisionBatch,items:{type:'object',properties:{part:{type:'integer',minimum:1,maximum:maxOutlineParts},section:{type:'string',minLength:1,maxLength:200},heading:{type:'string',maxLength:200},body:{type:'string',minLength:1,maxLength:maxWordText,description:'整段替换上限 '+maxWordPartText+' 字。局部改动优先提交唯一可定位的 patches。'},
             patches:{type:'array',minItems:1,maxItems:8,items:{type:'object',properties:{oldText:{type:'string',minLength:1,maxLength:360},newText:{type:'string',maxLength:720}},required:['oldText','newText'],additionalProperties:false}},
             figures:{type:'array',maxItems:maxWordFiguresPerPart,items:anyFigure}},required:['part'],additionalProperties:false}},
         },required:['action'],additionalProperties:false}},additionalProperties:false},output:toolOutput,
@@ -437,6 +471,7 @@ export function apply(ctx, config) {
         const staged=wordDrafts.get(sessionId);
         const required=stagedWordJobs.has(sessionId);
         if(required&&!readWordSources.has(sessionId))throw Error('先用 acceptcat_workbench_sources 读取授权资料。');
+        if(staged?.lengthRetry?.blocked)throw Error(staged.lengthRetry.instructions);
         if(required&&draft?.action==='start'&&staged?.reviewStatus==='revise')
           throw Error('返工须沿用已确认目录，不能重新 start。'+nextWordAction(sessionId));
         if(required&&!draft)throw Error('本次受管 Word 写作需先用 wordDraft start 建立完整目录，再逐段提交。');
@@ -521,6 +556,7 @@ export function apply(ctx, config) {
           let revised;
           try { revised=reviseWordDraft(staged,draft.changes,batch); }
           catch(error){
+            if(error instanceof WordLengthError)return rejectWordLength(staged,error,'revise',step);
             if(!(error instanceof WordPatchConflict))throw error;
             staged.lastStep=step;
             const nextBatch=revisionBatch(staged,steps+1);
@@ -530,12 +566,12 @@ export function apply(ctx, config) {
               instructions:'第 '+error.part+' 段的第 '+error.patch+' 处替换'+detail+'，整批改动未写入。按下一步给定批次，以 currentPart.body 的完整当前正文为底稿。可改用 body 交整段成稿，或从中原样选取唯一片段作 oldText。'+revisionInstructions(nextBatch)});
           }
           if(revised.pendingRevision.length){
-            wordDrafts.set(sessionId,{...revised,lastStep:step});
+            wordDrafts.set(sessionId,{...revised,lastStep:step,lengthRetry:undefined});
             const nextBatch=revisionBatch(revised,steps+1);
             return JSON.stringify({review:'revise',acceptedParts:batch,remaining:revised.pendingRevision.length,nextParts:nextBatch,
               instructions:revisionInstructions(nextBatch),issues:revisionIssues(revised,nextBatch),currentParts:revisionCurrentParts(revised,nextBatch)});
           }
-          wordDrafts.set(sessionId,{...revised,reviewStatus:undefined,reviewFailures:0,reworked:(staged.reworked??0)+1,lastStep:step});
+          wordDrafts.set(sessionId,{...revised,reviewStatus:undefined,reviewFailures:0,reworked:(staged.reworked??0)+1,lastStep:step,lengthRetry:undefined});
           return '本轮指定段已全部修订（最后一批：'+batch.join('、')+'）。下一步只调用 finish 触发全文复审。';
         }
         if(draft.action==='append'){
@@ -556,12 +592,16 @@ export function apply(ctx, config) {
           const reserved=staged.outline?.slice(part).reduce((sum,entry)=>sum+entry.figureCount,0)??0;
           if(countDrawn(combined)&&countDrawn(elsewhere)+countDrawn(combined)+reserved>maxWordFigures)
             throw Error('整份文档最多嵌入 '+maxWordFigures+' 张图，后续已计划的图须预留。请仅重发第 '+part+' 段，并逐张注明未能嵌入的图。');
-          const used=staged.parts.reduce((total,section,index)=>total+(index===part-1?0:section.length+(required&&!section?2:1)),content.length);
-          if(used+gapLength(combined)+gapLength(elsewhere)>maxWordText)
-            throw Error('Word 正文总计最多 '+maxWordText+' 字。请缩短当前段，并为后续组成部分保留篇幅。');
+          const limit=wordPartBudget(staged,part-1,gapLength(combined)+gapLength(elsewhere),required);
+          if(content.length>limit){
+            const error=new WordLengthError(part,content.length,limit);
+            if(required)return rejectWordLength(staged,error,'append',step,!!existing);
+            throw error;
+          }
           staged.parts[part-1]=content;
           if(staged.figures)staged.figures[part-1]=combined;
           staged.lastStep=step;
+          staged.lengthRetry=undefined;
           if(required&&remainingWordFigures(staged,part-1))return nextWordAction(sessionId);
           return required?'已暂存第 '+part+' 段。收到工作台提示后再继续。'
             :'已暂存第 '+part+' 段。剩余段号：'+staged.parts.flatMap((value,index)=>value?[]:[index+1]).join(', ')+'。';
@@ -629,6 +669,7 @@ export function apply(ctx, config) {
   ctx.on('agent/request-finish', ({agent,reason,signal}, next) => {
     const id=agent?.session?.id;
     const draft=wordDrafts.get(id);
+    if(draft?.lengthRetry?.blocked)return next();
     const malformed=stagedWordJobs.has(id)&&reason.kind==='error'&&reason.failure?.code==='INVALID_TOOL_ARGUMENTS'&&
       reason.failure.message?.startsWith('Tool call "'+writingTool+'":');
     const early=stagedWordJobs.has(id)&&reason.kind==='completed'&&!savedWordOutputs.has(id)&&draft?.reviewStatus!=='blocked';

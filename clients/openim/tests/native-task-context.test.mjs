@@ -577,6 +577,79 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     await writePdfWord({wordDraft:{action:'start',title,outline:[separateSections[1]]}});
     await advancePdf();
     assert.match(await writePdfWord({wordDraft:{action:'review'}}), /已确认目录/);
+
+    const longOutline = Array.from({length:10}, (_, index) => ({section:'Component '+(index+1), goal:'State the verified finding.'}));
+    const beginOutline = async outline => {
+      await restartPdf();
+      await writePdfWord({wordDraft:{action:'start',title,outline}});
+      await advancePdf();
+      await writePdfWord({wordDraft:{action:'review'}});
+      await advancePdf();
+    };
+    await beginOutline(longOutline);
+    for(let part=1;part<=8;part++){
+      await append(part,'Short verified finding '+part);
+      await advancePdf();
+    }
+    assert.match(taskContext.text({scope:pdf}), /第 9 段.*当前上限 4800 字/);
+    const ninth = '核对段落：' + '甲'.repeat(4255);
+    assert.equal(ninth.length,4260);
+    const oversizedNinth = ninth + '乙'.repeat(600);
+    const oversize = JSON.parse(await append(9,oversizedNinth));
+    assert.deepEqual({status:oversize.status,part:oversize.part,received:oversize.received,limit:oversize.limit,retries:oversize.retriesRemaining},
+      {status:'length_exceeded',part:9,received:4860,limit:4800,retries:2});
+    await assert.rejects(append(9,ninth), /每步只执行一次/);
+    await advancePdf();
+    assert.match(taskContext.text({scope:pdf}), /第 9 段正文收到 4860 字，上限 4800 字/);
+    await append(9,ninth);
+    await advancePdf();
+    await append(10,'Final verified finding.');
+    await advancePdf();
+    let longAudits=0;
+    const revisedNinth = '修订记录：' + '丙'.repeat(4695);
+    reviewOverride=payload=>{
+      longAudits++;
+      assert.equal(payload.draft.document.sections[8].body,longAudits===1?ninth:revisedNinth);
+      assert.equal(payload.draft.parts[8].end,longAudits===1?4260:4700);
+      return longAudits===1?{status:'revise',issues:[{part:9,area:'evidence',correction:'Clarify the finding.'}]}:{status:'pass'};
+    };
+    const longReview=JSON.parse(await finalize());
+    assert.equal(longReview.currentParts[0].body,ninth);
+    await advancePdf();
+    const patchOver=JSON.parse(await writePdfWord({wordDraft:{action:'revise',changes:[{
+      part:9,patches:[{oldText:'核对段落：',newText:'丁'.repeat(600)}],
+    }]}}));
+    assert.equal(patchOver.received,4855);
+    assert.equal(patchOver.limit,4800);
+    await advancePdf();
+    const bodyOver=JSON.parse(await writePdfWord({wordDraft:{action:'revise',changes:[{part:9,body:oversizedNinth}]}}));
+    assert.equal(bodyOver.retriesRemaining,1);
+    assert.match(taskContext.text({scope:pdf}), /核对段落：/);
+    await advancePdf();
+    await writePdfWord({wordDraft:{action:'revise',changes:[{part:9,body:revisedNinth}]}});
+    await advancePdf();
+    await finalize();
+    assert.equal(longAudits,2);
+    assert.equal(requests.at(-1).body.document.sections[8].body,revisedNinth);
+
+    await beginOutline(longOutline.slice(0,5));
+    for(let part=1;part<5;part++){
+      await append(part,'甲'.repeat(4800));
+      await advancePdf();
+    }
+    assert.match(taskContext.text({scope:pdf}), /第 5 段.*当前上限 796 字/);
+    const beforeExhaustion=requests.filter(request=>/task-(review|output)$/.test(request.url)).length;
+    for(let attempt=1;attempt<=3;attempt++){
+      const rejection=JSON.parse(await append(5,'乙'.repeat(797)));
+      assert.deepEqual([rejection.status,rejection.received,rejection.limit,rejection.retriesRemaining],
+        [attempt===3?'blocked':'length_exceeded',797,796,3-attempt]);
+      await advancePdf();
+    }
+    assert.match(taskContext.text({scope:pdf}), /连续超出长度上限 3 次.*成果未保存/);
+    await assert.rejects(append(5,'乙'), /成果未保存/);
+    await assert.rejects(finalize(), /成果未保存/);
+    assert.equal(finish(pdf,'completed'),undefined);
+    assert.equal(requests.filter(request=>/task-(review|output)$/.test(request.url)).length,beforeExhaustion);
   } finally { cleanup.forEach(dispose => dispose?.()); }
 });
 

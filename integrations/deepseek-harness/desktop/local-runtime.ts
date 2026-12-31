@@ -211,7 +211,8 @@ export { TeamExecution } from './team-execution';
 export { verifiedTaskDiscussion, nativePreferenceInput } from './native-task-context';
 export { assistantComposerDraftLimit, assistantDocumentSource, assistantDocumentComposer } from './assistant-document-composer';
 export { effectivePersonalPreferences } from '../../../packages/research-core/src/personal-preferences';
-export { nativeTaskContextPlugin, buildNativeTaskContextClient, assistantWordMaxFigures, assistantWordMaxFiguresPerPart } from './native-task-context-plugin';
+export { nativeTaskContextPlugin, buildNativeTaskContextClient, assistantWordMaxFigures, assistantWordMaxFiguresPerPart,
+  assistantWordMaxPartText } from './native-task-context-plugin';
 export * from './assistant-word-review';
 export { assistantWordFigureNumber, assistantWordGalleryNumbers, assistantWordHeadingKey, verifiedAssistantWordSectionHeaders,
   verifiedAssistantWordSectionSequence } from './assistant-word-layout';
