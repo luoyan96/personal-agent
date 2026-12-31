@@ -133,12 +133,14 @@ function usableProperties(xml: string) {
 const placeholder = /(?:\{\{[^{}]*\}\}|\[\[[^\]]*\]\]|\b[xX]{3,}\b|[XＸxｘ]{4,}|\.{3,}|…{1,})/u;
 const genericTitle = /^(?:title|documenttitle|doctitle|标题|文档标题|题名)$/iu;
 const titleMarker = /^(?:\{\{\s*(?:title|document[ _-]*title|标题|题名)\s*\}\}|\[\[\s*(?:title|标题|题名)\s*\]\])$/iu;
+const bodyMarker = /^(?:\{\{\s*(?:body|content|document[ _-]*body|正文|内容)\s*\}\}|\[\[\s*(?:body|content|正文|内容)\s*\]\])$/iu;
 const headingStyle = /(?:heading|标题|^h)[ _-]*[1-9]/iu;
 const headingText = (text: string) => Boolean(text && text.length <= 90 && !/[。；;!?！？\r\n]/u.test(text) && !placeholder.test(text));
 
 type Paragraph = { text: string; properties: string; run: string; centered: boolean; strong: boolean; styledTitle: boolean; styledHeading: boolean; numbered: boolean; drawing: boolean; caption: boolean };
-type PhysicalSection = { header?: string; bodyHeading?: string; paragraphs: Paragraph[]; properties: string; breakParagraph?: Paragraph; width: number; height: number; table?: string };
-type TemplateDocument = ReturnType<typeof templatePackage> & { sections: PhysicalSection[]; main: string; root: Node; body: Node };
+type PhysicalSection = { header?: string; bodyHeading?: string; paragraphs: Paragraph[]; properties: string; breakParagraph?: Paragraph; width: number; height: number; table?: string; figureSlot: boolean; continuous: boolean };
+type TemplateDocument = ReturnType<typeof templatePackage> & { sections: PhysicalSection[]; main: string; root: Node; body: Node;
+  figureRelationships: Set<string> };
 type DraftSection = { title: string; group?: string };
 
 function profile(xml: string, paragraph: Node, styles: Map<string, string>): Paragraph {
@@ -198,7 +200,9 @@ export function readAssistantWordTemplate(bytes: Buffer): TemplateDocument {
       const bodyHeading = paragraphs.find(paragraph => paragraph.styledHeading && headingText(paragraph.text))?.text;
       sections.push({ header, bodyHeading, paragraphs, table, breakParagraph: last?.text ? undefined : last,
         properties: usableProperties(span(main, section)), width: sectionMeasure(section, 'w:w', 'w:left', 'w:right'),
-        height: sectionMeasure(section, 'w:h', 'w:top', 'w:bottom') });
+        height: sectionMeasure(section, 'w:h', 'w:top', 'w:bottom'),
+        figureSlot: !table && paragraphs.every(paragraph => !paragraph.text || paragraph.caption || paragraph.drawing),
+        continuous: ['continuous', 'nextColumn'].includes(child(section, 'w:type')?.attributes['w:val'] ?? '') });
       paragraphs = [];
       table = undefined;
     };
@@ -215,7 +219,7 @@ export function readAssistantWordTemplate(bytes: Buffer): TemplateDocument {
     }
     if (!sections.length) addSection({ name: 'w:sectPr', start: 0, open: 0, end: 0, children: [], attributes: {}, text: '' });
     if (paragraphs.length || sections.length > 30) throw Error(templateError);
-    return { ...pkg, main, root, body, sections };
+    return { ...pkg, main, root, body, sections, figureRelationships: new Set() };
   } catch { throw Error(templateError); }
 }
 
@@ -243,7 +247,8 @@ export function assistantWordTemplateLayout(template: TemplateDocument, sections
   return { titles, targets };
 }
 
-const listMarker = /^(?:\s*(?:(?:[0-9]+[.、)]|[（(][0-9]+[)）])\s*|[-+*]\s+))(?=\S)/u;
+const decimalMarker = /^\s*(?:(\d+)[.．、)）]|[（(](\d+)[)）])(?!\d)\s*(?=\S)/u;
+const listMarker = /^\s*(?:(?:\d+[.．、)）]|[（(]\d+[)）])(?!\d)\s*|[-+*]\s+)(?=\S)/u;
 const propertyOrder = ['pStyle', 'keepNext', 'keepLines', 'pageBreakBefore', 'framePr', 'widowControl', 'numPr',
   'suppressLineNumbers', 'pBdr', 'shd', 'tabs', 'suppressAutoHyphens', 'kinsoku', 'wordWrap', 'overflowPunct',
   'topLinePunct', 'autoSpaceDE', 'autoSpaceDN', 'bidi', 'adjustRightInd', 'snapToGrid', 'spacing', 'ind',
@@ -285,6 +290,7 @@ function formatParagraph(source: string, node: Node, prototype: Paragraph, mode:
     properties.set('w:jc', '<w:jc w:val="center"/>');
     properties.set('w:keepLines', '<w:keepLines/>');
   }
+  if (mode === 'figure') properties.set('w:keepNext', '<w:keepNext w:val="0"/>');
   if (center || mode === 'table') properties.delete('w:ind');
   if (pageBreak) properties.set('w:pageBreakBefore', '<w:pageBreakBefore/>');
   const ordered = [...properties].sort(([left], [right]) => propertyOrder.indexOf(left.slice(2)) - propertyOrder.indexOf(right.slice(2)));
@@ -321,17 +327,26 @@ function formatTable(source: string, table: Node, layout: PhysicalSection, proto
   return width ? replaced.replace(/(<w:(?:gridCol|tcW) w:w=")\d+/gu, `$1${width}`) : replaced;
 }
 
-export type AssistantWordTemplateDraft = DraftSection & { contents: string; figurePage?: boolean };
+export type AssistantWordTemplateDraft = DraftSection & { contents: string; figurePage?: boolean; literalBody?: boolean };
 
-function sectionContents(section: PhysicalSection, drafts: AssistantWordTemplateDraft[], title: string, titleProfile?: Paragraph) {
+function sectionContents(section: PhysicalSection, drafts: AssistantWordTemplateDraft[], title: string, titleProfile?: Paragraph,
+  bodyProfile?: Paragraph) {
   const candidates = section.paragraphs;
   const named = (text: string) => candidates.find(paragraph => paragraph !== titleProfile &&
     originalHeading(paragraph) && key(paragraph.text) === key(text));
   const headings = candidates.filter(paragraph => paragraph !== titleProfile && (originalHeading(paragraph) || paragraph.styledHeading));
   const normal = (paragraph: Paragraph) => paragraph !== titleProfile && !headings.includes(paragraph) && !paragraph.caption && !paragraph.drawing;
-  const body = candidates.find(paragraph => normal(paragraph) && paragraph.text && !paragraph.numbered) ??
+  const body = bodyProfile ?? candidates.find(paragraph => normal(paragraph) && paragraph.text && !paragraph.numbered) ??
     candidates.find(paragraph => normal(paragraph) && !paragraph.numbered) ?? emptyParagraph;
   const number = candidates.find(paragraph => paragraph.numbered);
+  const literalNumbers = new Map<number, Paragraph>();
+  for (const paragraph of candidates) {
+    const match = decimalMarker.exec(paragraph.text);
+    if (match) literalNumbers.set(Number(match[1] ?? match[2]), paragraph);
+  }
+  const literalSequence = literalNumbers.has(1) && literalNumbers.has(2);
+  const first = candidates.find(paragraph => paragraph !== titleProfile && paragraph.text);
+  const numberedSection = !headings.length && (first?.numbered || literalSequence && decimalMarker.test(first?.text ?? ''));
   const caption = candidates.find(paragraph => paragraph.caption) ?? candidates.find(paragraph => paragraph.centered && normal(paragraph)) ?? body;
   let output = titleProfile ? makeHeading(title, titleProfile) : '';
   let prior = '', priorGroup = '', figures = 0;
@@ -352,9 +367,9 @@ function sectionContents(section: PhysicalSection, drafts: AssistantWordTemplate
   };
   for (const draft of drafts) {
     const groupKey = key(draft.group ?? '');
-    if (draft.group && groupKey !== priorGroup) addHeading(draft.group);
+    if (draft.group && groupKey !== priorGroup && !numberedSection && !draft.figurePage) addHeading(draft.group);
     priorGroup = groupKey;
-    if (!draft.figurePage) addHeading(draft.title, draft.title !== draft.group ? '' : groupKey);
+    if (!draft.figurePage && !numberedSection && !draft.literalBody) addHeading(draft.title, draft.title !== draft.group ? '' : groupKey);
     const original = named(draft.title);
     const following = original && candidates.slice(candidates.indexOf(original) + 1);
     const localBody = following?.[0] && normal(following[0]) ? following[0] : body;
@@ -364,14 +379,17 @@ function sectionContents(section: PhysicalSection, drafts: AssistantWordTemplate
       if (node.name === 'w:tbl') { output += formatTable(fragments, node, section, localBody); continue; }
       if (node.name !== 'w:p') throw Error(templateError);
       if (descendants(node, 'w:drawing').length) {
-        const pageBreak = Boolean(draft.figurePage && figures > 0);
+        const pageBreak = Boolean(draft.figurePage && (figures > 0 || section.continuous || output));
         output += formatParagraph(fragments, node, caption, 'figure', pageBreak);
         figures++;
       } else {
         const generatedHeading = /^Heading\d$/u.test(child(child(node, 'w:pPr'), 'w:pStyle')?.attributes['w:val'] ?? '');
-        const source = generatedHeading ? named(textOf(node)) ?? headings[0] ?? localBody :
-          number && listMarker.test(textOf(node)) ? number : localBody;
-        output += formatParagraph(fragments, node, source, generatedHeading ? 'heading' : 'body');
+        const text = textOf(node);
+        const marker = literalSequence && decimalMarker.exec(text);
+        const literalNumber = marker ? literalNumbers.get(Number(marker[1] ?? marker[2])) ?? literalNumbers.get(2) : undefined;
+        const source = generatedHeading && !numberedSection ? named(text) ?? headings[0] ?? localBody :
+          number && listMarker.test(text) ? number : literalNumber ?? localBody;
+        output += formatParagraph(fragments, node, source, generatedHeading && !numberedSection ? 'heading' : 'body');
       }
     }
   }
@@ -389,7 +407,7 @@ function appendSection(body: string, layout: PhysicalSection) {
   return body.slice(0, at) + layout.properties + body.slice(at);
 }
 
-function displayPart(xml: string, title: string) {
+function safeDisplay(xml: string, replacePlaceholders?: (text: string) => boolean, title = '') {
   const root = xmlTree(xml);
   const fields = [...descendants(root, 'w:instrText').map(node => node.text),
     ...descendants(root, 'w:fldSimple').map(node => node.attributes['w:instr'] ?? '')];
@@ -397,7 +415,8 @@ function displayPart(xml: string, title: string) {
     /\b(?:DDE(?:AUTO)?|INCLUDEPICTURE|INCLUDETEXT|LINK|IMPORT|DATABASE|HYPERLINK|MACROBUTTON|EMBED|RD|AUTOTEXTLIST)\b/iu.test(instructions)))
     throw Error(templateError);
   const drop = ['w:commentRangeStart', 'w:commentRangeEnd', 'w:commentReference', 'w:del', 'w:moveFrom'].flatMap(name => descendants(root, name));
-  const placeholders = descendants(root, 'w:p').filter(node => placeholder.test(textOf(node)));
+  if (['w:footnoteReference', 'w:endnoteReference'].some(name => descendants(root, name).length)) throw Error(templateError);
+  const placeholders = replacePlaceholders ? descendants(root, 'w:p').filter(node => replacePlaceholders(textOf(node))) : [];
   const sanitized = replaceNodes(xml, [...drop, ...placeholders], node => {
     if (!placeholders.includes(node)) return '';
     const original = textOf(node);
@@ -405,7 +424,28 @@ function displayPart(xml: string, title: string) {
     const text = hasTitle ? `<w:r>${span(xml, child(child(node, 'w:r'), 'w:rPr'))}<w:t xml:space="preserve">${encode(title)}</w:t></w:r>` : '';
     return `<w:p>${span(xml, child(node, 'w:pPr'))}${text}</w:p>`;
   });
-  return usableProperties(sanitized).replace(/<\/?w:(?:ins|moveTo)\b[^>]*>/gu, '');
+  const display = replacePlaceholders ? usableProperties(sanitized) : sanitized;
+  return display.replace(/<\/?w:(?:ins|moveTo)\b[^>]*>/gu, '');
+}
+
+function fillBodySlots(template: TemplateDocument, title: string, drafts: AssistantWordTemplateDraft[]) {
+  const all = descendants(template.body, 'w:p');
+  const body = all.filter(node => bodyMarker.test(textOf(node)));
+  if (!body.length) return;
+  const titles = all.filter(node => titleMarker.test(textOf(node)));
+  if (body.length !== 1 || titles.length > 1 ||
+    [...body, ...titles].some(node => !template.body.children.includes(node))) throw Error(templateError);
+  const styles = new Map<string, string>();
+  const replacements = new Map<Node, string>([
+    [body[0], sectionContents(template.sections[0], drafts, title, undefined, profile(template.main, body[0], styles))],
+    ...titles.map(node => [node, makeHeading(title, profile(template.main, node, styles))] as const),
+  ]);
+  const source = safeDisplay(replaceNodes(template.main, [...replacements.keys()], node => {
+    const content = replacements.get(node)!;
+    return child(child(node, 'w:pPr'), 'w:sectPr') ? appendSection(content, template.sections[0]) : content;
+  }));
+  const document = child(xmlTree(source), 'w:body')!;
+  return source.slice(document.open, document.end - '</w:body>'.length);
 }
 
 function appendToPart(xml: string, content: string) {
@@ -429,6 +469,7 @@ export function addAssistantWordTemplateImages(template: TemplateDocument, image
   const result = images.map(({ png, ratio }) => {
     while (ids.has(`rIdAssistantFigure${next}`) || template.assets.has(`word/media/assistant-figure-${next}.png`)) next++;
     const id = `rIdAssistantFigure${next}`, file = `assistant-figure-${next++}.png`;
+    template.figureRelationships.add(id);
     template.assets.set(`word/media/${file}`, png);
     links += `<${prefix}Relationship Id="${id}" Type="${relationNs}/image" Target="media/${file}"/>`;
     return { id, file, ratio };
@@ -447,7 +488,8 @@ export function writeAssistantWordTemplate(template: TemplateDocument, title: st
   if (drafts.length !== template.sections.length || drafts.some(sections => !sections.length)) throw Error(mismatchError);
   const titles = template.sections.map(originalTitle);
   const titleAt = titles.findIndex(Boolean);
-  const body = template.sections.map((layout, index) => {
+  const filled = drafts.length === 1 ? fillBodySlots(template, title, drafts[0]) : undefined;
+  const body = filled ?? template.sections.map((layout, index) => {
     const content = sectionContents(layout, drafts[index], title, index === titleAt ? titles[index] : undefined);
     return index + 1 === drafts.length ? content + layout.properties : appendSection(content, layout);
   }).join('');
@@ -455,11 +497,39 @@ export function writeAssistantWordTemplate(template: TemplateDocument, title: st
   const main = template.body.open === template.body.end
     ? prefix + template.main.slice(template.root.open - 1, template.body.open - 2) + `>${body}</w:body>` + template.main.slice(template.body.end)
     : prefix + template.main.slice(template.root.open - 1, template.body.open) + body + template.main.slice(template.body.end - '</w:body>'.length);
-  const validated = xmlTree(main);
-  if (descendants(validated, 'w:sectPr').length !== template.sections.filter(section => section.properties).length) throw Error(templateError);
+  const validated = child(xmlTree(main), 'w:body')!;
+  const actualSections = validated.children.flatMap(node => {
+    const section = node.name === 'w:sectPr' ? node : child(child(node, 'w:pPr'), 'w:sectPr');
+    return section ? [usableProperties(span(main, section))] : [];
+  });
+  const expectedSections = template.sections.map(section => section.properties).filter(Boolean);
+  if (actualSections.length !== expectedSections.length || actualSections.some((section, index) => section !== expectedSections[index]))
+    throw Error(templateError);
+  let physicalIndex = 0, drawingsInSection = 0;
+  const writtenFigures = new Set<string>();
+  for (const paragraph of validated.children) {
+    if (paragraph.name !== 'w:p') continue;
+    const drawings = descendants(paragraph, 'w:drawing');
+    const generated = drawings.flatMap(drawing => {
+      const id = descendants(drawing, 'a:blip')[0]?.attributes['r:embed'];
+      return id && template.figureRelationships.has(id) ? [{ drawing, id }] : [];
+    });
+    const pPr = child(paragraph, 'w:pPr');
+    if (generated.length) {
+      const { drawing, id } = generated[0];
+      const caption = descendants(drawing, 'wp:docPr')[0]?.attributes.descr;
+      if (generated.length !== 1 || !caption || !descendants(paragraph, 'w:t').some(node => node.text === caption) || !child(pPr, 'w:keepLines') ||
+        (template.sections[physicalIndex]?.figureSlot && drawingsInSection > 0 && !child(pPr, 'w:pageBreakBefore')))
+        throw Error(templateError);
+      drawingsInSection++;
+      writtenFigures.add(id);
+    }
+    if (child(pPr, 'w:sectPr')) { physicalIndex++; drawingsInSection = 0; }
+  }
+  if (writtenFigures.size !== template.figureRelationships.size) throw Error(templateError);
   template.xml.set(mainPart, main);
   for (const [name, source] of template.xml) {
-    if (/^word\/(?:header|footer)\d+\.xml$/u.test(name)) template.xml.set(name, displayPart(source, title));
+    if (/^word\/(?:header|footer)\d+\.xml$/u.test(name)) template.xml.set(name, safeDisplay(source, text => placeholder.test(text), title));
     else if (name === 'docProps/core.xml') template.xml.set(name,
       `<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>${encode(title)}</dc:title></cp:coreProperties>`);
     else if (name === 'docProps/app.xml') template.xml.set(name,
@@ -471,19 +541,28 @@ export function writeAssistantWordTemplate(template: TemplateDocument, title: st
     }
   }
   const referenced = new Set<string>();
+  const documentLinks = new Set<string>();
+  const documentReferences = new Set<string>();
+  function collectRefs(node: Node) {
+    for (const name of ['r:id', 'r:embed']) if (node.attributes[name]) documentReferences.add(node.attributes[name]);
+    node.children.forEach(collectRefs);
+  }
+  collectRefs(validated);
   for (const [name, source] of template.xml) {
     if (!name.endsWith('.rels')) continue;
     const folder = name === '_rels/.rels' ? '' : path.posix.dirname(path.posix.dirname(name));
     const remove: Node[] = [];
     for (const node of xmlTree(source).children) {
       const target = node.attributes.Target.startsWith('/') ? node.attributes.Target.slice(1) : path.posix.join(folder, node.attributes.Target);
+      if (name === relationPart && (template.xml.has(target) || template.assets.has(target))) documentLinks.add(node.attributes.Id);
       if (!template.assets.has(target)) continue;
-      if (name === relationPart && !new RegExp(`(?:^|[\\s<])r:(?:embed|id)="${node.attributes.Id.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}"`, 'u').test(main))
+      if (name === relationPart && !documentReferences.has(node.attributes.Id))
         remove.push(node);
       else referenced.add(target);
     }
     if (remove.length) template.xml.set(name, replaceNodes(source, remove));
   }
+  if ([...documentReferences].some(id => !documentLinks.has(id))) throw Error(templateError);
   const types = template.xml.get(typePart)!;
   const detached = xmlTree(types).children.filter(node => {
     const part = node.attributes.PartName?.slice(1);

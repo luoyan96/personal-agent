@@ -15,6 +15,10 @@ const symbols = new Map(Object.entries({
 }));
 const normalCommands = new Set(['text', 'mathrm', 'operatorname']);
 const uprightSymbols = new Set(['sin', 'cos', 'tan', 'log', 'ln', 'exp', 'lim', 'max', 'min']);
+export function isWordMathInlineSymbol(command?: string) {
+  const symbol = command && symbols.get(command);
+  return Boolean(symbol && symbol.length === 1 && /[\p{Script=Greek}\p{Sm}]/u.test(symbol));
+}
 const accents = new Map(Object.entries({
   hat: '\u0302', widehat: '\u0302', tilde: '\u0303', widetilde: '\u0303', vec: '\u20d7', dot: '\u0307', ddot: '\u0308',
 }));
@@ -58,7 +62,7 @@ export function wordMath(source: string, escape: (text: string) => string): stri
     if (!token.startsWith('\\')) return run(token);
     const command = token.slice(1);
     if (command === 'frac' || command === 'dfrac' || command === 'tfrac') {
-      return element('f', element('num', group(depth)) + element('den', group(depth)));
+      return element('f', element('num', atom(depth + 1)) + element('den', atom(depth + 1)));
     }
     if (command === 'sqrt') {
       whitespace();

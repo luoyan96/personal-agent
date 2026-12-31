@@ -3,7 +3,7 @@ import { open, readFile } from "node:fs/promises";
 import path from "node:path";
 import { BrowserWindow } from "electron";
 import { researchPlugin } from "../utils/dshPlugin";
-import { wordMath } from './assistantWordMath';
+import { isWordMathInlineSymbol, wordMath } from './assistantWordMath';
 import { addAssistantWordTemplateImages, assistantWordTemplateLayout, readAssistantWordTemplate, writeAssistantWordTemplate,
   type AssistantWordTemplateDraft } from './assistantWordTemplate';
 const { assistantWordFigureNumber, assistantWordGalleryNumbers, assistantWordHeadingKey,
@@ -187,15 +187,15 @@ function wordFigures(value: unknown, sectionCount: number): Figure[] {
 }
 
 type WordDiagram = { reference: string; xml: string };
+const wordFigureReferences = /(?:(?:附?[图圖]|插[图圖])\s*|\bfig(?:ure)?(?:\.\s*|\s+))\d+(?:[.\-‐‑–]\d+)*(?:[a-z](?![a-z]))?|(?:附?[图圖]|插[图圖])\s*[零〇一二两兩三四五六七八九十]+(?=$|[\s:、.,，。;；)\]】]|所示|中)/giu;
 function wordBodyWithDiagrams(blocks: WordBlock[], diagrams: WordDiagram[] = [], gallery = false) {
   if (!diagrams.length) return blocks.map(block => block.xml).join('');
-  const references = /(?:(?:附?[图圖]|插[图圖])\s*|\bfig(?:ure)?(?:\.\s*|\s+))\d+(?:[.\-‐‑–]\d+)*(?:[a-z](?![a-z]))?|(?:附?[图圖]|插[图圖])\s*[零〇一二两兩三四五六七八九十]+(?=$|[\s:、.,，。;；)\]】]|所示|中)/giu;
   const locations = new Map<string, number>();
   let lastContent = 0;
   blocks.forEach(({ text }, index) => {
     if (text !== undefined && !text.trim()) return;
     lastContent = index;
-    for (const match of (text ?? '').normalize('NFKC').matchAll(references)) {
+    for (const match of (text ?? '').normalize('NFKC').matchAll(wordFigureReferences)) {
       const number = assistantWordFigureNumber(match[0]);
       if (number !== undefined && !locations.has(number)) locations.set(number, index);
     }
@@ -354,7 +354,7 @@ async function renderWordFigures(figures: Figure[], monochrome = false) {
   finally { clearTimeout(timeout); stage.destroy(); }
 }
 
-function inlineFigure(pngName: string, relationship: string, number: number, caption: string, ratio: number, cx = 5181600) {
+function inlineFigure(pngName: string, relationship: string, number: number, caption: string, ratio: number, cx = 5181600, notes: string[] = []) {
   const cy = Math.round(cx * ratio);
   return [
     '<w:p><w:pPr><w:keepLines/><w:spacing w:before="160" w:after="180" w:line="240" w:lineRule="auto"/><w:jc w:val="center"/></w:pPr><w:r><w:drawing>',
@@ -369,7 +369,8 @@ function inlineFigure(pngName: string, relationship: string, number: number, cap
     `<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm>`,
     '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic>',
     '</wp:inline></w:drawing></w:r><w:r><w:br/></w:r>',
-    `<w:r><w:rPr><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr><w:t xml:space="preserve">${caption}</w:t></w:r></w:p>`,
+    `<w:r><w:rPr><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr><w:t xml:space="preserve">${caption}</w:t></w:r>`,
+    ...notes.map(note => `<w:r><w:br/></w:r>${wordInlineRuns(note)}`), '</w:p>',
   ].join('');
 }
 
@@ -387,14 +388,31 @@ function wordKeepNext(xml: string) {
 }
 
 function wordInlineRuns(line: string, bold = false) {
-  const delimiters = /(`+)[^`]*\1|\\\((.+?)\\\)|(?<![\\$])\$(?![\s$])([^$]+?)(?<![\s\\])\$(?![$\d])|(?<![\\a-z])((?:\\(?:bar|overline|widehat|hat|vec|dot|ddot|widetilde|tilde)\b)[ \t]*(?:\{[^{}\r\n]+\}|\\[a-z]+|[\p{L}\p{N}]))/gu;
+  const delimiters = /(?<code>`+)[^`]*\k<code>|\\\((?<parenthesized>.+?)\\\)|(?<![\\$])\$(?![\s$])(?<dollars>[^$]+?)(?<![\s\\])\$(?![$\d])|(?<![\\a-zA-Z:])(?<bare>\\(?<command>[a-zA-Z]+)(?:[_^](?:\{[^{}\r\n]+\}|\\[a-zA-Z]+|[\p{L}\p{N}])){0,2})(?![a-zA-Z\\/])/gu;
+  const argumentsAt = /^(?:[ \t]*(?:\{[^{}\r\n]+\}|\\[a-zA-Z]+|[\p{L}\p{N}]))/u;
   let offset = 0, result = '';
   for (const match of line.matchAll(delimiters)) {
-    const equation = match[1] ? undefined : wordMath(match[2] ?? match[3] ?? match[4], markup);
+    if (match.index < offset) continue;
+    const { parenthesized, dollars, bare, command } = match.groups!;
+    let source = parenthesized ?? dollars ?? (isWordMathInlineSymbol(command) ? bare : undefined);
+    if (bare && command && !source && bare === '\\' + command) {
+      const count = /^[dt]?frac$/u.test(command) ? 2 :
+        /^(?:bar|overline|widehat|hat|vec|dot|ddot|widetilde|tilde)$/u.test(command) ? 1 : 0;
+      const start = match.index + bare.length;
+      let end = start;
+      for (let argument = 0; argument < count; argument++) {
+        const value = argumentsAt.exec(line.slice(end))?.[0];
+        if (!value) { end = start; break; }
+        end += value.length;
+      }
+      if (end > start) source = line.slice(match.index, end);
+    }
+    if (!source) continue;
+    const equation = wordMath(source, markup);
     if (!equation) continue;
     if (match.index > offset) result += wordTextRun(line.slice(offset, match.index), bold);
     result += equation;
-    offset = match.index + match[0].length;
+    offset = match.index + (bare ? source.length : match[0].length);
   }
   return result + (offset < line.length || !result ? wordTextRun(line.slice(offset), bold) : '');
 }
@@ -456,7 +474,7 @@ function wordTableAt(lines: string[], index: number) {
   return { end, xml: wordTable(rows) };
 }
 
-type WordBlock = { xml: string; text?: string; heading?: boolean };
+type WordBlock = { xml: string; text?: string; heading?: boolean; headingText?: string };
 
 function keepWordSectionLabels(blocks: WordBlock[]) {
   let following = blocks.length;
@@ -520,7 +538,7 @@ function wordSectionBlocks(text: string, parentLevel: number): WordBlock[] {
     const heading = /^(#{1,6})[ \t]+(.+)$/u.exec(trimmed);
     if (heading) {
       const level = Math.max(parentLevel + 1, heading[1].length);
-      contents.push({ xml: wordParagraph(`Heading${level}`, heading[2], true), heading: true });
+      contents.push({ xml: wordParagraph(`Heading${level}`, heading[2], true), heading: true, headingText: heading[2] });
     } else contents.push({ xml: wordParagraph('BodyText', line, false, wordInlineRuns(line)), text: line });
     i++;
   }
@@ -584,48 +602,81 @@ async function wordOriginalTemplate(document: Document, options: WordOutputOptio
   const { figures, images } = wordFigureLayout(submitted);
   const { bySection, galleries } = wordFigurePlacements(figures, submitted, document.sections, options.validateFigureSections);
   const rendered = addAssistantWordTemplateImages(template, await renderWordFigures(images, true));
-  const width = Math.min(...template.sections.map(section => section.width)) * 635;
-  const height = Math.min(...template.sections.map(section => section.height)) * 635;
   const drafts: AssistantWordTemplateDraft[][] = template.sections.map(() => []);
   let drawing = Math.max(0, ...[...template.xml.entries()].filter(([name]) => /^word\/(?:header|footer)\d+\.xml$/u.test(name))
     .flatMap(([, xml]) => [...xml.matchAll(/<wp:docPr\b[^>]*\bid="(\d+)"/gu)].map(match => Number(match[1]))));
   for (const [index, section] of sections.entries()) {
     const target = layout.targets[index];
+    const physical = template.sections[target];
     const position = document.sections ? index + 1 : 0;
     const local = bySection.get(position) ?? [];
+    const figurePage = Boolean(local.length && physical.figureSlot);
     let text = section.body;
     const firstLines = text.trimStart().split(/\r\n?|\n/u);
     const leading = new Set([section.title, section.group, layout.titles[target], document.title].filter(Boolean).map(assistantWordHeadingKey));
     while (firstLines.length > 1 && leading.has(assistantWordHeadingKey(firstLines[0].replace(/^#{1,6}\s+/u, '')))) firstLines.shift();
     if (document.sections) text = firstLines.join('\n').trim();
-    const diagram = local.map(figure => {
-      const { file, id, ratio } = rendered[figure.imageIndex];
-      const cx = Math.floor(Math.min(width, height * 0.8 / ratio, 5181600));
-      if (cx <= 0) throw Error('Word 原始模板没有可用于插图的版面。');
-      return { reference: figure.reference, xml: inlineFigure(file, id, ++drawing, markup(figure.caption), ratio, cx) };
-    });
-    const figurePage = diagramsOnly(text, local) && (galleries.has(position) ||
-      template.sections[target].paragraphs.every(paragraph => !paragraph.text || paragraph.caption));
     const literal = document.body !== undefined;
     const blocks = literal ? text.split(/\r\n?|\n/u).map(line => ({ text: line, xml: wordParagraph('BodyText', line) })) :
       wordSectionBlocks(text, section.group && section.group !== section.title ? 2 : 1);
-    const contents = figurePage ? diagram.map(item => item.xml).join('') : wordBodyWithDiagrams(blocks, diagram, galleries.has(position));
+    const gallery = figurePage ? wordGalleryContents(blocks, local, layout.titles[target]) : undefined;
+    const diagram = local.map((figure, index) => {
+      const { file, id, ratio } = rendered[figure.imageIndex];
+      const notes = gallery?.notes.get(index);
+      const width = physical.width * 635, height = physical.height * 635;
+      const available = height * 0.8 - (notes?.length ?? 0) * 260000;
+      const cx = Math.floor(Math.min(width, available / ratio, 5181600));
+      if (cx <= 0) throw Error('Word 原始模板没有可用于插图的版面。');
+      return { reference: figure.reference, xml: inlineFigure(file, id, ++drawing, markup(figure.caption), ratio, cx, notes) };
+    });
+    const contents = gallery ? gallery.blocks.map(block => block.xml).join('') + diagram.map(item => item.xml).join('') :
+      wordBodyWithDiagrams(blocks, diagram, galleries.has(position));
     if (diagram.some(item => !contents.includes(item.xml))) throw Error('Word 附图未能写入原始模板中的对应章节。');
-    drafts[target].push({ title: section.title, group: section.group, contents, figurePage });
+    drafts[target].push({ title: section.title, group: section.group, contents, figurePage, literalBody: literal });
   }
   return writeAssistantWordTemplate(template, document.title, drafts);
 }
 
-function diagramsOnly(text: string, figures: LabeledWordFigure[]) {
-  if (!figures.length) return false;
-  const references = new Set(figures.map(figure => figure.reference));
-  const captions = new Set(figures.map(figure => assistantWordHeadingKey(figure.caption)));
-  return text.split(/\r\n?|\n/u).every(line => {
-    const clean = line.trim().replace(/^#{1,6}\s+/u, '').replace(/[。.]$/u, '');
-    const numbers = assistantWordGalleryNumbers(clean);
-    return !clean || captions.has(assistantWordHeadingKey(clean)) ||
-      Boolean(numbers?.length && numbers.every(number => references.has(number)));
+function wordGalleryContents(blocks: WordBlock[], figures: LabeledWordFigure[], sectionTitle: string) {
+  const referenceAt = new Map<string, number>();
+  figures.forEach(({ reference }, index) => { if (!referenceAt.has(reference)) referenceAt.set(reference, index); });
+  const labelKey = (line: string) => {
+    const clean = line.trim().normalize('NFKC').replace(/[。.:：]+$/u, '');
+    const reference = [...clean.matchAll(wordFigureReferences)][0];
+    return reference?.index === 0
+      ? assistantWordFigureNumber(reference[0]) + ':' + assistantWordHeadingKey(clean.slice(reference[0].length).replace(/^[\s:、.-]+/u, ''))
+      : assistantWordHeadingKey(clean);
+  };
+  const captions = new Set(figures.map(figure => labelKey(figure.caption)));
+  const notes = new Map<number, string[]>();
+  const prose = blocks.filter(block => {
+    const line = block.headingText ?? block.text;
+    if (line === undefined) return true;
+    const clean = line.trim().normalize('NFKC');
+    if (!clean || captions.has(labelKey(clean))) return false;
+    const label = clean.replace(/[。.:：]+$/u, '');
+    const declaration = assistantWordGalleryNumbers(label);
+    if (declaration?.length && declaration.every(number => referenceAt.has(number))) return false;
+    const matches = [...clean.matchAll(wordFigureReferences)].map(match => assistantWordFigureNumber(match[0]));
+    if (!matches.length || matches.some(number => number === undefined || !referenceAt.has(number))) return true;
+    const mentions = clean.replace(wordFigureReferences, '§');
+    const normalizedTitle = sectionTitle.normalize('NFKC');
+    const withNoSectionPrefix = normalizedTitle && mentions.startsWith(normalizedTitle) ? mentions.slice(normalizedTitle.length).trim() : mentions;
+    const nonempty = withNoSectionPrefix.split(/[，,。;；]+/u).map(part => part.trim().replace(/[.!。！:：]+$/u, '')).filter(Boolean);
+    if (nonempty.length && nonempty.every(part =>
+      /^(?:(?:见|请见|参见|详见|请参阅|参阅|如)\s*)?§(?:\s*所示)?$/u.test(part) ||
+      /^(?:(?:采用|使用|沿用|同)\s*[\p{Script=Han}]{0,12})§$/u.test(part) ||
+      /^(?:(?:please\s+)?(?:see|refer\s+to)\s+(?:the\s+(?:original\s+)?)?)?§(?:\s+(?:above|below|as shown))?$/iu.test(part))) return false;
+    const index = referenceAt.get(matches[0]!)!;
+    const context = notes.get(index) ?? [];
+    // A short description travels with its drawing. Longer prose can flow normally.
+    if (!block.heading && context.length < 2 && clean.length <= 160) {
+      notes.set(index, [...context, line]);
+      return false;
+    }
+    return true;
   });
+  return { blocks: prose, notes };
 }
 
 async function wordDocument(document: Document, exporters: OfficeExporters, options: WordOutputOptions) {

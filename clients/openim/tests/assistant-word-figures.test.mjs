@@ -371,9 +371,11 @@ test('real Electron fills and checks the original Word template without an expor
     '<Relationship Id="rNumber" Type="' + rel + '/numbering" Target="numbering.xml"/></Relationships>';
   part('word/_rels/document.xml.rels', relationships);
   const draft = { title: 'Verification from original', sections: [
-    { title: 'Overview', body: 'Compare $x_i^2$ values. See Figure 1.' },
+    { title: 'Overview', body: 'Compare $x_i^2$ values with ' + String.fromCharCode(92) + 'rho and ' +
+      String.fromCharCode(92) + '(1+' + String.fromCharCode(92) + 'frac12' + String.fromCharCode(92) + '). See Figure 1.' },
     { title: 'Steps', group: 'Procedure', body: '1. Compare versions.' },
-    { title: 'Figures 1 to 2', group: 'Appendix', body: 'Figure 1\\nFigure 2' },
+    { title: 'Figures 1 to 2', group: 'Appendix', body: 'Figure 1\\nFigure 1: Version comparison\\nSee Figure 1 below.\\n' +
+      'See Figure 1: The versions are compared before signing.\\nFigure 2\\nRefer to Figure 2: Store a signed version.' },
   ], figures: [
     { caption: 'Figure 1 Version comparison', nodes: ['Read', 'Compare'], sectionIndex: 1 },
     { caption: 'Figure 2 Record storage', nodes: ['Write', 'Save'], sectionIndex: 3 },
@@ -392,6 +394,14 @@ test('real Electron fills and checks the original Word template without an expor
   assert.match(originalXml, /w:numId w:val="7"/);
   assert.match(originalXml, /<w:pageBreakBefore\\/>/);
   assert.match(originalXml, /<m:sSubSup>/);
+  assert.match(originalXml, /<m:t xml:space="preserve">ρ<\\/m:t>/);
+  assert.match(originalXml, /<m:f><m:num>.*>1<\\/m:t>.*<m:den>.*>2<\\/m:t>/);
+  assert.doesNotMatch(originalXml, /See Figure 1 below|>Figure [12]<|Figure 1: Version comparison/);
+  const figures = [...originalXml.matchAll(/<w:p>[\\s\\S]*?<\\/w:p>/g)].map(match => match[0]).filter(xml => xml.includes('<w:drawing>'));
+  assert.equal(figures.length, 3);
+  assert.match(figures[1], /Figure 1 Version comparison.*The versions are compared before signing/);
+  assert.doesNotMatch(figures[1], /<w:pageBreakBefore\\/>/);
+  assert.match(figures[2], /<w:pageBreakBefore\\/>.*Figure 2 Record storage.*Store a signed version/);
   assert.match(originalXml, /Verification from original/);
   assert.doesNotMatch(originalXml, /OLD CASE|OLD NUMBERED|\\{\\{title\\}\\}|Heading[1-6]|w:highlight|>1\\. Compare/);
   assert.equal(fromOriginal.readAsText('word/styles.xml'), sampleStyles);
@@ -411,6 +421,39 @@ test('real Electron fills and checks the original Word template without an expor
   assert.ok(neutralPixels > drawing.length / 4 * 0.95 && blackPixels > 100);
   await assert.rejects(renderAssistantWorkbenchOutput('docx', draft, __dirname,
     { ...templateOptions, templateDocxSections: ['Procedure', 'Overview', 'Appendix'] }), /分节/);
+  const originalMain = original.readAsText('word/document.xml');
+  part('word/document.xml', originalMain.replace(
+    paragraph('Steps', '<w:spacing w:before="123"/>', '<w:b/>') + paragraph('OLD NUMBERED EXAMPLE', numberPr),
+    paragraph('1. First example.', '<w:spacing w:before="324"/>') + paragraph('2. Second example.', '<w:spacing w:before="165"/>')));
+  const typedDraft = { ...draft, sections: draft.sections.map((section, index) =>
+    index === 1 ? { ...section, body: '1. Compare versions.\\n2. Store the compared document.' } : section) };
+  const typed = new AdmZip(await renderAssistantWorkbenchOutput('docx', typedDraft, __dirname,
+    { ...templateOptions, templateDocx: original.toBuffer() })).readAsText('word/document.xml');
+  assert.match(typed, /w:before="324".*w:before="165"/);
+  assert.match(typed, />1\\. Compare versions\\.<.*>2\\. Store the compared document\\.</);
+  assert.doesNotMatch(typed, />Steps<|First example|Second example/);
+
+  const mainStart = '<w:document xmlns:w="' + word + '" xmlns:r="' + rel + '"><w:body>';
+  const mainEnd = section(0) + '</w:body></w:document>';
+  const fixedTable = '<w:tbl><w:tblPr/><w:tr><w:tc>' + paragraph('Table cell stores a fixed label') + '</w:tc></w:tr></w:tbl>';
+  const fixedIntro = paragraph('Read before signing', '', '<w:highlight w:val="yellow"/>');
+  const slot = paragraph('[[正文]]', '<w:ind w:firstLine="415"/>');
+  part('word/document.xml', mainStart + fixedIntro + paragraph('{{title}}', '<w:jc w:val="center"/>') +
+    fixedTable + slot + paragraph('Controlled copy') + mainEnd);
+  const filled = new AdmZip(await renderAssistantWorkbenchOutput('docx', {
+    title: 'New title', body: 'First filled paragraph\\nSecond filled paragraph',
+  }, __dirname, { templateDocx: original.toBuffer() })).readAsText('word/document.xml');
+  const expectedOrder = ['Read before signing', 'New title', 'Table cell stores a fixed label', 'First filled paragraph',
+    'Second filled paragraph', 'Controlled copy'];
+  assert.deepEqual(expectedOrder.map(text => filled.indexOf(text)).sort((a, b) => a - b),
+    expectedOrder.map(text => filled.indexOf(text)));
+  assert.ok(filled.includes(fixedIntro) && filled.includes(fixedTable));
+  assert.equal((filled.match(/w:firstLine="415"/g) ?? []).length, 2);
+  assert.doesNotMatch(filled, /\\{\\{title\\}\\}|\\[\\[正文\\]\\]/);
+  part('word/document.xml', mainStart + '<w:tbl><w:tr><w:tc>' + slot + '</w:tc></w:tr></w:tbl>' + mainEnd);
+  await assert.rejects(renderAssistantWorkbenchOutput('docx', { title: 'New title', body: 'Text' }, __dirname,
+    { templateDocx: original.toBuffer() }), /原始模板/);
+  part('word/document.xml', originalMain);
   part('word/settings.xml', '<w:settings xmlns="' + word + '"><w:documentProtection w:enforcement="1"/></w:settings>');
   await assert.rejects(renderAssistantWorkbenchOutput('docx', draft, __dirname,
     { ...templateOptions, templateDocx: original.toBuffer() }), /原始模板/);

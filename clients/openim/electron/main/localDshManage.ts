@@ -7,6 +7,7 @@ import { dshAccount, createDshRelay } from "./localDshAccount";
 import { registerDshWorkbenchMaterialBridge } from "./dshWorkbenchMaterials";
 import { registerDshWorkbenchLiteratureBridge } from "./dshWorkbenchLiterature";
 import { registerTaskDshBridge } from './taskDshManage';
+import { runWorkbenchWordTemplate } from './workbenchWordTemplate';
 import type { DshBounds } from "../../src/types/localDsh";
 import type { AssistantDocumentComposer } from "../../../../integrations/deepseek-harness/desktop/assistant-document-composer";
 import type { AssistantComposerDraft, TaskTarget } from "../../../../integrations/deepseek-harness/desktop/task-workspace";
@@ -179,17 +180,18 @@ export function registerLocalDshBridge() {
         disposeView(); await clearAccount();
         await runtime.stop();
         if (epoch !== generation) return;
+        const home = path.join(app.getPath('userData'), 'local-dsh', 'accounts', next.identity);
         const connection = await createDshRelay(next,{
           taskContext:(sessionId,continuationSignal)=>taskHooks.taskContext(sessionId,continuationSignal),
           taskFeedback:value=>taskHooks.taskFeedback(value),
           taskSources:sessionId=>taskHooks.taskSources(sessionId),
-          taskReview:(sessionId,draft,signal)=>taskHooks.taskReview(sessionId,draft,signal),
+          taskReview:(sessionId,draft,signal,objections)=>taskHooks.taskReview(sessionId,draft,signal,objections),
           taskOutput:(sessionId,document)=>taskHooks.taskOutput(sessionId,document),
+          workbenchWordTemplate: (templateDocx, document) => runWorkbenchWordTemplate(home, templateDocx, document),
         });
         if (epoch !== generation) { await connection.close(); return; }
         relay = connection; account = next;
         unwatchAccount = next.watch(() => { void verifyAccount(next).catch(() => {}); });
-        const home = path.join(app.getPath('userData'), 'local-dsh', 'accounts', next.identity);
         const patch = await prepareAccountProfile(home, { ...next.metadata, baseURL: connection.baseURL }, avatar);
         if (epoch !== generation) return;
         runtime = new LocalDshRuntime(directory, home,
