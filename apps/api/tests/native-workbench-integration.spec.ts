@@ -428,7 +428,7 @@ it('requires substantive draft evidence for the main sourced comparisons and pre
   ])}))
   expect(()=>parse({coverage:[...coverage.slice(0,1),{ref:'C2',draft:['P1.0']},...coverage.slice(2)]}))
     .toThrow(expect.objectContaining({failure:'report_anchor',diagnostics:[{field:'coverage.C2.draft',problem:'not_in_substantive_draft'}]}))
-  expect(parse({coverage},[{...parts[0],body:body.replace('3.12和4.25','一些')}]).issues)
+  expect(parse({coverage},[{...parts[0]!,body:body.replace('3.12和4.25','一些')}]).issues)
     .toEqual([expect.objectContaining({area:'quantitative',part:1,evidenceRef:'E1',correction:expect.stringContaining('3.12、4.25')})])
   expect(parse({coverage:[...coverage.slice(0,4),{ref:'C5',part:1,correction:'Restore the operational definition from the report.'}]}).issues)
     .toEqual([expect.objectContaining({area:'evidence',part:1,evidenceRef:'E1'})])
