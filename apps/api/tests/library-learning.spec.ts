@@ -339,7 +339,7 @@ describe('private folder learning over local HTTP', { timeout:20_000 }, () => {
     const oldOptOut = seedLegacy(owner,sample.id,title,0)
     const oldReference = seedLegacy(owner,reference.id,'把排练时间写成指导',1)
     const other = seedLegacy('member_B',sample.id,title,1)
-    const current = (old: typeof sample) => ({...old,revision:createHash('sha256').update(JSON.stringify([4,old.text,false])).digest('hex')})
+    const current = (old: typeof sample) => ({...old,revision:createHash('sha256').update(JSON.stringify([5,old.text,false])).digest('hex')})
     expect((await sync(1,[current(sample)])).data).toMatchObject({version:2,pendingCount:1,skillCount:1})
     expect((await s.call('learnedSkill',undefined,oldOptOut)).status).toBe(404)
     const call = vi.fn<ModelCall>(async input => {
@@ -373,6 +373,40 @@ describe('private folder learning over local HTTP', { timeout:20_000 }, () => {
     expect((await s.call<LearnedSkillSummary[]>('learnedSkills',undefined,undefined,1)).data)
       .toEqual([expect.objectContaining({id:other,enabled:true,version:1})])
     expect((await s.call('learningSource',undefined,source,1)).data).toMatchObject({version:1,skillCount:1})
+  })
+
+  it('rechecks a sample that starts with metadata and retains only exact transferable body evidence', async () => {
+    const s = await setup()
+    await s.configureModel()
+    const quote = '3. Findings\nEach finding is followed by its traceable supporting observation.'
+    const original = file('a','reference/worked-example.docx',`Record number: 112, published 2005.\nCover sheet.\n\n${quote}`)
+    const unsupported = file('b','reference/review-checklist.md','Title only. No checks are listed.')
+    expect((await s.call('syncLearningSource',{
+      expectedVersion:0,name:'Synthetic review references',upserts:[original,unsupported],removeIds:[],
+    },s.sourceId)).status).toBe(200)
+    const title = 'Pair findings with traceable observations'
+    const call = vi.fn<ModelCall>(async input => {
+      const payload = JSON.parse(input.prompt)
+      expect(input.prompt).not.toContain('reference/')
+      if (!input.system.includes('Recheck this excerpt solely') || payload.fileName === 'review-checklist.md')
+        return result({sourceKind:'reference_only',skills:[]})
+      expect(input.system).toContain('solely for one usable worked_example')
+      return result({sourceKind:'worked_example',skills:[{
+        ...fragment(title,quote),sourceRole:'worked_example',guidelines:['Group each finding with its supporting observation.'],
+      }]})
+    })
+    const worker = new LibraryLearningWorker(s.db,s.config,Date.now,call)
+    expect(await worker.tick()).toBe(true)
+    expect(await worker.tick()).toBe(true)
+    expect(await worker.tick()).toBe(false)
+    expect(call).toHaveBeenCalledTimes(4)
+    const learned = listActiveLearnedSkills(s.db,owner)
+    expect(learned).toHaveLength(1)
+    const active = getActiveLearnedSkill(s.db,owner,learned[0]!.id,learned[0]!.version)
+    expect(active).toMatchObject({title,sourceRole:'worked_example',sourceExcerpts:[quote],sources:[{
+      relativePath:original.relativePath,revision:original.revision,start:original.text.indexOf(quote),end:original.text.length,
+    }]})
+    expect(s.db.prepare("SELECT count(*) n FROM library_learning_chunks WHERE text!=''").get()?.n).toBe(0)
   })
 
   it('retries generated prose in the original writing system and keeps the primary template anchored after grouping', async () => {

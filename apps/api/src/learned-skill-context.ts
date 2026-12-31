@@ -21,7 +21,7 @@ const workbenchSelectionSystem = [...selectionInstructions,
   'Match across languages and translations. Choose the guidance most useful for the actual deliverable first. Prefer coverage of the deliverable over several narrow variants of the same procedure. A role is a hint; assess the description when the role is absent or ambiguous.',
   'First decide whether the user is creating or revising the whole deliverable (whole), working on a named section or a narrow change (partial), or the scope is unclear (unknown). For a whole deliverable, prioritize the template that gives the top-level structure of the entire work; a list of headings within one section is local guidance.',
   'When a relevant template in use covers only part of a whole deliverable, check for a matching whole-work structure with the same templateSource number. Use the titles, applicability and templateGuidelines to distinguish the complete structure from local advice. Return the pair as templateCompanion with the chosen section number and the matching whole number, or omit it when unsupported. Do not nominate a whole-work companion for a partial request or merely because two choices share a source.',
-  'After identifying the primary guidance, check each remaining role for a clearly relevant contribution: template for the section structure, instructions for how to draft, checklist for how to verify, and worked_example for a concrete presentation or organization choice. A skill can cover several roles. Do not add a source just to fill a role or copy its example facts.',
+  'After identifying the primary guidance, check each remaining role for a clearly relevant contribution: template for the section structure, instructions for how to draft, checklist for how to verify, and worked_example for a concrete presentation or organization choice. Checklists and worked examples can supplement the primary methods even when all four primary places are filled. Nominate them in complementary when they add a specific check or show a transferable choice for this deliverable. A skill can cover several roles. Do not add a source just to fill a role or copy its example facts.',
   'Return only JSON {"deliveryScope":"whole|partial|unknown","use":[number],"complementary":[number],"templateCompanion":{"section":number,"whole":number}}. Rank up to four primary choices in use, strongest first, and up to four additional relevant choices in complementary. The whole-template companion may be named separately without a place in either list. Leave either list empty if nothing qualifies. Never repeat a candidate within or across the two lists. No tools or actions.',
 ].join(' ')
 const selectionOutput = z.strictObject({ use: z.array(z.int().min(1)).max(4) })
@@ -32,6 +32,8 @@ const workbenchSelectionOutput = selectionOutput.extend({
 })
 
 type SelectionReference = LearnedSkillRef & {
+  sourceId: string
+  sourceRole?: LearnedSourceRole
   sourceRoles?: LearnedSourceRole[]
   templateSource?: number
   singleFile: boolean
@@ -76,7 +78,9 @@ export function learnedSelectionInput(db: DatabaseSync, owner: string, request: 
       if (chatInputTokenBound(system,prompt) > maxInput) continue
       return {system,prompt,maxTokens,maxSelections:budget.workbench ? 4 : 2,maxInput,workbench:budget.workbench,
         timeoutMs:Math.min(budget.timeoutMs,budget.workbench ? 9000 : 6000),
-        refs:candidates.slice(0,count).map(({id,version,sourceRoles,templateSource,singleFile})=>({id,version,sourceRoles,templateSource,singleFile}))}
+        refs:candidates.slice(0,count).map(({id,version,sourceId,sourceRole,sourceRoles,templateSource,singleFile})=>({
+          id,version,sourceId,sourceRole,sourceRoles,templateSource,singleFile,
+        }))}
     }
   }
 }
@@ -127,6 +131,17 @@ export async function chooseLearnedSkills(prepared: NonNullable<ReturnType<typeo
         primary.push(reference)
         for (const role of roles) covered.add(role)
       }
+      if (prepared.workbench && primary.length) {
+        // Keep a relevant document for checking or comparison even if an
+        // instruction already cites that role or the four method places are full.
+        const sources = new Set(primary.map(item=>item.sourceId))
+        const nominated = numbers.map(number=>prepared.refs[number-1]!)
+        for (const role of ['checklist','worked_example'] as const) {
+          if (primary.some(item=>item.sourceRole===role)) continue
+          const supplement = nominated.find(item=>item.sourceRole===role && sources.has(item.sourceId))
+          if (supplement) primary.push(supplement)
+        }
+      }
       return {refs:primary.map(({id,version})=>({id,version})),available:true,usage}
     } catch { return {refs:[],usage} }
   } catch { return {refs:[]} }
@@ -155,6 +170,7 @@ export function learnedGuidance(skills: LearnedSkill[]) {
 }
 
 export function workbenchLearnedGuidance(skills: LearnedSkill[]) {
+  const limit = 25_000
   const evidence = (skill: LearnedSkill, indexes: number[]) => {
     return {title:'来源摘录',summary:'',sources:indexes.map(index=>guidanceSource(skill,index))}
   }
@@ -174,17 +190,29 @@ export function workbenchLearnedGuidance(skills: LearnedSkill[]) {
       references:missing.length ? [...entry.references,evidence(skill,missing)] : entry.references}
   })
   const full = JSON.stringify(entries)
-  if (full.length <= 25_000) return full
-  // Keep the selected sources and their exact anchors in every response. Reduce
-  // the generated commentary first if escaping makes the rich form too large.
-  const compact = entries.map((entry,index)=>({...entry,examples:[],references:[evidence(skills[index]!,[0])]}))
-  for (const limit of [240,120,64]) {
-    const result = JSON.stringify(compact.map(entry=>({...entry,
-      guidelines:entry.guidelines.map(line=>line.replace(/[\x00-\x1f]/g,' ').slice(0,limit)),
-    })))
-    if (result.length <= 25_000) return result
+  if (full.length <= limit) return full
+  // Reduce model-generated prose first. Keep an exact quote for every
+  // represented role when the budget permits, including the selected anchor.
+  const compact = entries.map((entry,index)=>{
+    const skill = skills[index]!
+    const indexes = skill.sourceRoles.flatMap((role,i)=>skill.sourceRoles.indexOf(role)===i ? [i] : [])
+    return {...entry,examples:[],references:[evidence(skill,indexes)]}
+  })
+  const withPrimaryEvidence = compact.map((entry,index)=>({...entry,references:[evidence(skills[index]!,[0])]}))
+  for (const selection of [compact,withPrimaryEvidence]) {
+    for (const width of [240,120,64,0]) {
+      const result = JSON.stringify(selection.map(entry=>({...entry,
+        guidelines:width ? entry.guidelines.map(line=>line.replace(/[\x00-\x1f]/g,' ').slice(0,width)) : [],
+      })))
+      if (result.length <= limit) return result
+    }
   }
-  return JSON.stringify(compact.map(entry=>({...entry,guidelines:[]})))
+  return JSON.stringify(withPrimaryEvidence.map(entry=>({...entry,guidelines:[],references:entry.references.map(ref=>({...ref,
+    sources:ref.sources.map(source=>{
+      const excerpt = source.excerpt!.slice(0,160).replace(/[\ud800-\udbff]$/u,'')
+      return {...source,excerpt,end:source.start+excerpt.length}
+    }),
+  }))})))
 }
 
 export function recordLearnedSkillUses(db: DatabaseSync, owner: string, receipt: string, refs: LearnedSkillRef[]) {

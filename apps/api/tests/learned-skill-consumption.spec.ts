@@ -186,6 +186,48 @@ it('binds workbench guidance to the exact claimed owner execution and blocks it 
   expect((await t.call('assistantWorkbenchJobs')).value.data).toEqual([])
 })
 
+it('keeps related checklist and example excerpts when the four primary writing methods are selected',async()=>{
+  const primary = [workbenchTemplate,workbenchMethod,'服务故障复盘 第 1 个技巧','服务故障复盘 第 2 个技巧']
+  const t=await setupAssistantProject({'x-acceptcat-workbench-jobs':'jobs-v1','x-acceptcat-task-files':'files-v1'}, {
+    learnedGuidanceModel:async input=>{
+      const {candidates}=JSON.parse(input.prompt) as {candidates:{number:number;title:string}[]}
+      const number=(title:string)=>candidates.find(candidate=>candidate.title===title)!.number
+      expect(input.prompt).not.toContain('Verify action owners, due dates, and readers before delivery.')
+      return projectModelResult(JSON.stringify({use:primary.map(number),complementary:[workbenchChecklist,workbenchExample].map(number)}))
+    },
+  })
+  const {source}=await grant(t)
+  await seedWorkbenchCoverage(t,source)
+  const longGuidelines = Array.from({length:8},(_,i)=>`Check ${i} ${'"'.repeat(420)}`)
+  t.db.prepare(`UPDATE learned_skill_contributions SET document=json_set(document,'$.guidelines',json(?))
+    WHERE owner_id=? AND source_id=?`).run(JSON.stringify(longGuidelines),t.s.c.actor.id,source)
+  const text='请生成一份完整的服务故障复盘 Word 文件，按学习资料的范例和清单整理。', sent=await t.send(text)
+  const project=transaction(t.db,()=>createAssistantProject(t.s,{title:'服务故障复盘',goal:text,dueAt:null,timeZone:'Asia/Shanghai',
+    authorizationEvidence:text,sourceMessageIds:[],sourceFileMessageIds:[],existingTaskIds:[],commitments:[],
+    workbench:{format:'docx',instructions:text,acceptanceCriteria:'交付 Word 文档。'}},
+  {turnId:sent.turn.id,messageId:sent.message.id,conversationId:t.own.conversation.id},Date.now()))
+  const id=project.workTaskId, requestId=project.workbenchJob!.requestId, body={requestId,deviceId:randomUUID()}
+  expect((await t.call('claimWorkExecution',body,{kind:'personal',id})).status).toBe(200)
+  const select=()=>t.call('assistantWorkbenchLearnedGuidance',body,{id})
+  const chosen=await select()
+  expect(chosen.status).toBe(200)
+  expect(chosen.value.data.length).toBeLessThanOrEqual(25_000)
+  const guidance=JSON.parse(chosen.value.data)
+  expect(guidance.map((item:{title:string})=>item.title)).toEqual([...primary,workbenchChecklist,workbenchExample])
+  for (const [index,sourceRole,relativePath,excerpt] of [
+    [4,'checklist','review/checklist.md','Verify action owners, due dates, and readers before delivery.'],
+    [5,'worked_example','samples/incident.md','09:00 Detection → 09:20 Diagnosis → 10:05 Recovery'],
+  ] as const) {
+    expect(guidance[index].references.flatMap((item:{sources:unknown[]})=>item.sources)).toContainEqual({
+      relativePath,revision,start:0,end:excerpt.length,excerpt,sourceRole,
+    })
+  }
+  expect((await select()).value).toEqual(chosen.value)
+  expect(t.db.prepare('SELECT count(*) n FROM learned_skill_uses WHERE message_id=?').get(`workbench:${requestId}`)?.n).toBe(6)
+  expect((await t.call('syncLearningSource',{expectedVersion:2,name:'Private style references',removeIds:['example'],upserts:[]},{id:source})).status).toBe(200)
+  expect((await select()).status).toBe(403)
+})
+
 it('pairs an authorized same-file full template with a selected section only for whole-work guidance',async()=>{
   const section = 'Timeline section layout', other = 'Unrelated whole report template', mixed = 'Structure from several originals'
   let mode: 'whole'|'legacy'|'partial'|'other'|'mixed' = 'whole'
@@ -239,7 +281,7 @@ it('pairs an authorized same-file full template with a selected section only for
   }
   const wholeText='请生成一个完整的服务故障复盘 DOCX 文件。'
   const guidance=await run(wholeText)
-  expect(guidance.map(item=>item.title)).toEqual([workbenchMethod,workbenchChecklist,workbenchTemplate,section])
+  expect(guidance.map(item=>item.title)).toEqual([workbenchMethod,workbenchChecklist,workbenchTemplate,section,workbenchExample])
   expect(guidance[2]!.references[0]!.sources[0]).toMatchObject({relativePath:'templates/report.docx',revision})
   mode='legacy'
   expect((await run(wholeText)).map(item=>item.title)).toEqual([workbenchTemplate,section])

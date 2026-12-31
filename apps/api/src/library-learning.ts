@@ -11,7 +11,7 @@ type Row = Record<string, unknown>
 type Page = { after?: string; limit?: number }
 export const learnedSourceRoles = ['template','instructions','checklist','worked_example'] as const
 export type LearnedSourceRole = typeof learnedSourceRoles[number]
-export const learningMethodVersion = 3
+export const learningMethodVersion = 4
 type Fragment = Pick<LearnedSkill, 'title' | 'description' | 'appliesWhen' | 'guidelines' | 'examples'> & {
   references: Omit<LearnedSkill['references'][number], 'sourceIndexes'>[]
   evidence: string
