@@ -35,8 +35,8 @@ export async function assistantWorkbenchLearnedGuidance(db: DatabaseSync, input:
     if (completed.owner_id!==owner || completed.task_id!==taskId) fail('FORBIDDEN')
     const refs = workbenchLearnedSkillUses(db,owner,requestId)
     const skills = refs && readLearnedSkills(db,owner,refs)
-    if (!skills) fail('FORBIDDEN')
-    return {data: skills.length ? workbenchLearnedGuidance(skills) : null}
+    if (!refs || !skills) fail('FORBIDDEN')
+    return {data: skills.length ? workbenchLearnedGuidance(skills,refs.find(ref=>ref.snapshot.wordSectionHeadersRequired)?.id) : null}
   }
   const selectionText = (job: NonNullable<ReturnType<typeof assistantWorkbenchJob>>) => {
     const { instructions, acceptanceCriteria } = job
@@ -70,7 +70,7 @@ export async function assistantWorkbenchLearnedGuidance(db: DatabaseSync, input:
     const skills = readLearnedSkills(db,owner,chosen.refs)
     if (!skills) fail('VERSION_CONFLICT')
     db.prepare('INSERT INTO learned_workbench_checks (request_id,owner_id,task_id) VALUES (?,?,?)').run(requestId,owner,taskId)
-    if (chosen.refs.length) recordLearnedSkillUses(db,owner,`workbench:${requestId}`,chosen.refs)
-    return {data:skills.length ? workbenchLearnedGuidance(skills) : null}
+    if (chosen.refs.length) recordLearnedSkillUses(db,owner,`workbench:${requestId}`,chosen.refs,chosen.requiredWordStructure)
+    return {data:skills.length ? workbenchLearnedGuidance(skills,chosen.requiredWordStructure) : null}
   })
 }

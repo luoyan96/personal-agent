@@ -228,6 +228,63 @@ it('keeps related checklist and example excerpts when the four primary writing m
   expect((await select()).status).toBe(403)
 })
 
+it('selects independently anchored Word sections, numbered checks and sample organization without learned labels',async()=>{
+  const headings = ['Impact','Chronology','Remediation','Follow-up']
+  const templateText = `@deepchat-word-section-headers-v1 ${JSON.stringify(headings)}\n${headings.map(heading=>`${heading}\n[Insert material]`).join('\n\n')}`
+  const checklistText = 'Review checklist\n1. Check that owners are named.\n2. Verify the projected dates.\n3. Confirm chronology and ensure every action has a result.'
+  const sampleText = '### 第1页提取文字\nCover sheet\n### 第2页提取文字\n1. Start the incident timeline with the initial alert.\n2. Continue the incident timeline with the mitigation.\n3. Close the incident timeline with independent verification.'
+  const t=await setupAssistantProject({'x-acceptcat-workbench-jobs':'jobs-v1','x-acceptcat-task-files':'files-v1'}, {
+    learnedGuidanceModel:async input=>{
+      const {candidates}=JSON.parse(input.prompt) as {candidates:{number:number;title:string;sourceRole?:string;observed?:true;wordStructure?:true}[]}
+      expect(input.prompt).toMatch(/Check that owners are named/)
+      expect(input.prompt).toMatch(/initial alert/)
+      expect(input.prompt).not.toMatch(/independent verification|Insert material|unsupported\.docx/)
+      const actual = candidates.filter(candidate=>candidate.observed)
+      expect(actual.map(candidate=>candidate.sourceRole).sort()).toEqual(['checklist','template','worked_example'])
+      expect(candidates.find(candidate=>candidate.wordStructure===true)).toMatchObject({sourceRole:'template',observed:true})
+      return projectModelResult(JSON.stringify({deliveryScope:'whole',use:[candidates.find(candidate=>candidate.title==='Incident retrospective')!.number],
+        complementary:actual.map(candidate=>candidate.number)}))
+    },
+  })
+  const {source}=await grant(t)
+  const files = [
+    {id:'word-format',relativePath:'report-layout.docx',text:templateText},
+    {id:'actual-checks',relativePath:'form-review.docx',text:checklistText},
+    {id:'actual-sample',relativePath:'complete-incident-report.pdf',text:sampleText},
+    {id:'unsupported',relativePath:'unsupported.docx',text:'@deepchat-word-section-headers-v1 ["Alpha","Beta","Gamma"]\nOnly Alpha is present.'},
+  ].map(item=>({...item,revision}))
+  expect((await t.call('syncLearningSource',{expectedVersion:1,name:'Private style references',removeIds:[],upserts:files},{id:source})).status).toBe(200)
+  const worker = new LibraryLearningWorker(t.db,t.config,Date.now,async input=>{
+    expect(input.prompt).not.toContain('@deepchat-word-section-headers-v1')
+    return projectModelResult(JSON.stringify({sourceKind:'reference_only',skills:[]}))
+  })
+  for (let index=0;index<files.length;index++) expect(await worker.tick()).toBe(true)
+  expect(t.db.prepare("SELECT count(*) n FROM library_learning_chunks WHERE text!=''").get()?.n).toBe(0)
+  const text='请生成一份完整的服务故障复盘 Word 文件，按资料里的版式、清单和范例整理。', sent=await t.send(text)
+  const project=transaction(t.db,()=>createAssistantProject(t.s,{title:'服务故障复盘',goal:text,dueAt:null,timeZone:'Asia/Shanghai',
+    authorizationEvidence:text,sourceMessageIds:[],sourceFileMessageIds:[],existingTaskIds:[],commitments:[],
+    workbench:{format:'docx',instructions:text,acceptanceCriteria:'交付 Word 文档。'}},
+  {turnId:sent.turn.id,messageId:sent.message.id,conversationId:t.own.conversation.id},Date.now()))
+  const id=project.workTaskId, requestId=project.workbenchJob!.requestId, body={requestId,deviceId:randomUUID()}
+  const select=()=>t.call('assistantWorkbenchLearnedGuidance',body,{id})
+  expect((await select()).status).toBe(403)
+  expect((await t.call('claimWorkExecution',body,{kind:'personal',id})).status).toBe(200)
+  const chosen=await select()
+  expect(chosen.status).toBe(200)
+  const guidance=JSON.parse(chosen.value.data)
+  expect(guidance[0]).toMatchObject({sourceRole:'template',wordSectionHeaders:headings,wordSectionHeadersRequired:true,
+    references:[{summary:headings.join(' → ')}]})
+  expect(guidance[0].references[0].sources.map((anchor:{excerpt:string})=>anchor.excerpt)).toEqual(headings)
+  for (const [file,role] of [[files[0],'template'],[files[1],'checklist'],[files[2],'worked_example']] as const) {
+    const anchors=guidance.find((item:{sourceRole:string})=>item.sourceRole===role).references[0].sources
+    expect(anchors).toHaveLength(role==='template' ? 4 : 3)
+    for (const anchor of anchors) expect(anchor).toMatchObject({relativePath:file!.relativePath,revision,excerpt:file!.text.slice(anchor.start,anchor.end)})
+  }
+  expect((await select()).value).toEqual(chosen.value)
+  expect((await t.call('syncLearningSource',{expectedVersion:2,name:'Private style references',removeIds:['actual-sample'],upserts:[]},{id:source})).status).toBe(200)
+  expect((await select()).status).toBe(403)
+})
+
 it('pairs an authorized same-file full template with a selected section only for whole-work guidance',async()=>{
   const section = 'Timeline section layout', other = 'Unrelated whole report template', mixed = 'Structure from several originals'
   let mode: 'whole'|'legacy'|'partial'|'other'|'mixed' = 'whole'

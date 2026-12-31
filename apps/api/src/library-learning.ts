@@ -1,10 +1,11 @@
-import { createHmac } from 'node:crypto'
+import { createHmac, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import {
   LearnedSkill, LearnedSkillSummary, LearningSource, learningListLimit, type LearningSourceSync, type RequestFor,
 } from '@research-agent-platform/contracts'
 import { signingKey } from './auth.js'
 import { fail } from './errors.js'
+import { extractedFileEvidence } from './library-learning-evidence.js'
 
 export type LibraryLearningCommand = keyof typeof import('@research-agent-platform/contracts').libraryLearningRoutes
 type Row = Record<string, unknown>
@@ -17,6 +18,7 @@ type Fragment = Pick<LearnedSkill, 'title' | 'description' | 'appliesWhen' | 'gu
   evidence: string
   sourceRole?: LearnedSourceRole
   writingSystem?: string
+  observed?: ReturnType<typeof extractedFileEvidence>['evidence'][number]
 }
 
 export type LearnedSkillContribution = Fragment & { start: number; end: number }
@@ -80,18 +82,43 @@ function storeFile(db: DatabaseSync, ownerId: string, sourceId: string, file: Le
   if (old) removeFile(db,ownerId,sourceId,file.id,at)
   db.prepare('INSERT INTO library_learning_files VALUES (?,?,?,?,?,?,?)')
     .run(ownerId,sourceId,file.id,file.revision,file.relativePath,textDigest,truncated)
+  const {queueText,evidence} = extractedFileEvidence(file.relativePath,file.text)
   const save = db.prepare("INSERT INTO library_learning_chunks VALUES (?,?,?,?,?,'pending',0,0,NULL,?)")
-  for (let start = 0; start < file.text.length;) {
-    let end = Math.min(start + chunkSize,file.text.length)
-    if (end < file.text.length) {
+  const chunks: { start:number; end:number }[] = []
+  for (let start = 0; start < queueText.length;) {
+    let end = Math.min(start + chunkSize,queueText.length)
+    if (end < queueText.length) {
       // Prefer a paragraph or line boundary without silently skipping text.
-      const paragraph = file.text.lastIndexOf('\n',end-1)
+      const paragraph = queueText.lastIndexOf('\n',end-1)
       if (paragraph >= start+chunkSize/2) end = paragraph + 1
-      else if (/[\uD800-\uDBFF]/.test(file.text[end-1]!)) end--
+      else if (/[\uD800-\uDBFF]/.test(queueText[end-1]!)) end--
     }
-    const piece = file.text.slice(start,end)
-    if (piece.trim()) save.run(ownerId,sourceId,file.id,start,piece,at)
+    const piece = queueText.slice(start,end)
+    if (piece.trim()) {
+      save.run(ownerId,sourceId,file.id,start,piece,at)
+      chunks.push({start,end})
+    }
     start = end
+  }
+  for (const observed of evidence) {
+    const anchor = observed.quotes[0]!
+    const chunk = chunks.find(item=>anchor.start>=item.start && anchor.start<item.end)
+    if (!chunk) continue
+    const category = digest(db,JSON.stringify(['observed-file-evidence-v1',file.id,observed.role]))
+    const existing = db.prepare('SELECT skill_id FROM learned_skill_categories WHERE owner_id=? AND source_id=? AND category_key=?')
+      .get(ownerId,sourceId,category)
+    const id = existing ? String(existing.skill_id) : randomUUID()
+    if (!existing) {
+      db.prepare('INSERT INTO learned_skills VALUES (?,?,?,1,1,?)').run(ownerId,id,sourceId,at)
+      db.prepare('INSERT INTO learned_skill_categories VALUES (?,?,?,?)').run(ownerId,sourceId,category,id)
+    }
+    const document: Fragment = {
+      title:observed.title,description:observed.selectionDescription,
+      appliesWhen:observed.selectionDescription,guidelines:observed.wordSectionHeaders ?? [observed.summary],examples:[],
+      references:[{title:observed.title,text:observed.summary}],evidence:anchor.excerpt,sourceRole:observed.role,observed,
+    }
+    db.prepare('INSERT INTO learned_skill_contributions VALUES (?,?,?,?,?,?,?,?)')
+      .run(ownerId,sourceId,file.id,chunk.start,id,anchor.start,anchor.end,JSON.stringify(document))
   }
   return true
 }
@@ -186,12 +213,13 @@ export function workbenchLearnedSkillCandidates(db: DatabaseSync, ownerId: strin
   const searchable = "lower(json_extract(document,'$.title') || ' ' || json_extract(document,'$.description') || ' ' || json_extract(document,'$.appliesWhen'))"
   const score = ['0',...terms.map(() => `min(instr(${searchable},?),1)`)].join('+')
   return db.prepare(`WITH candidates AS (${catalog} AND s.enabled=1), scored AS (
-    SELECT *, ${score} score, json_extract(document,'$.sourceRole') source_role FROM candidates
+    SELECT *, ${score} score, json_extract(document,'$.sourceRole') source_role,
+      json_type(document,'$.observed') IS NOT NULL observed FROM candidates
   ), files AS (
-    SELECT *, row_number() OVER (PARTITION BY source_role,source_id,file_id ORDER BY score DESC,updated_at DESC,id) file_position
+    SELECT *, row_number() OVER (PARTITION BY source_role,source_id,file_id ORDER BY observed DESC,score DESC,updated_at DESC,id) file_position
     FROM scored
   ), roles AS (
-    SELECT *, row_number() OVER (PARTITION BY source_role ORDER BY file_position,score DESC,updated_at DESC,id) role_position
+    SELECT *, row_number() OVER (PARTITION BY source_role ORDER BY file_position,observed DESC,score DESC,updated_at DESC,id) role_position
     FROM files
   ) SELECT roles.*, f.revision, (SELECT group_concat(DISTINCT json_extract(c.document,'$.sourceRole'))
     FROM learned_skill_contributions c WHERE c.owner_id=f.owner_id AND c.source_id=roles.source_id AND c.skill_id=roles.id) source_roles,
@@ -201,8 +229,10 @@ export function workbenchLearnedSkillCandidates(db: DatabaseSync, ownerId: strin
     ORDER BY role_position,score DESC,roles.updated_at DESC,roles.id LIMIT ?`)
     .all(ownerId,...terms,ownerId,workbenchLearnedCandidateLimit)
     .map(row=>{
-      const {sourceRole,guidelines} = JSON.parse(String(row.document)) as Fragment
+      const {sourceRole,guidelines,observed} = JSON.parse(String(row.document)) as Fragment
       return { ...summary(row),sourceRole,sourceRoles:learnedSourceRoles.filter(role => String(row.source_roles??'').split(',').includes(role)),
+        observed:!!observed,wordStructure:!!observed?.wordSectionHeaders, fileOrigin:JSON.stringify([row.source_id,row.file_id,row.revision]),
+        observedPreview:observed && !observed.wordSectionHeaders ? observed.quotes.slice(0,2).map(quote=>quote.excerpt) : undefined,
         templateOrigin:sourceRole==='template' ? JSON.stringify([row.source_id,row.file_id,row.revision]) : undefined,
         templateGuidelines:sourceRole==='template' ? guidelines.slice(0,4) : undefined, singleFile:row.single_file===1 }
     })
@@ -240,20 +270,23 @@ function detail(db: DatabaseSync, ownerId: string, skill: LearnedSkillSummary, p
   const sharesWritingSystem = (fragment: Fragment) => !primary.writingSystem || fragment.writingSystem === primary.writingSystem
   const compatible = fragments.filter(sharesWritingSystem)
   const methods = compatible.filter(fragment => fragment.sourceRole !== 'worked_example')
+  const anchored = records.flatMap((record,index)=>{
+    const fragment = fragments[index]!
+    const quotes = fragment.observed?.quotes ?? [{start:Number(record.evidence_start),end:Number(record.evidence_end),excerpt:fragment.evidence}]
+    return quotes.map(({start,end,excerpt})=>({index,source:{fileId:record.file_id,revision:record.revision,relativePath:record.relative_path,start,end},
+      excerpt,role:fragment.sourceRole}))
+  }).slice(0,evidenceLimit)
   const skillDetail = LearnedSkill.parse({
     ...skill,
     guidelines: unique((methods.length ? methods : compatible).flatMap(fragment => fragment.guidelines),16),
     examples: unique(compatible.flatMap(fragment => fragment.examples),8),
     references: fragments.flatMap((fragment,index) => !sharesWritingSystem(fragment) ? [] : fragment.references.map(reference => ({
-      ...reference, sourceIndexes:[index],
-    }))).slice(0,8),
-    sources: records.map(record => ({
-      fileId:record.file_id, revision:record.revision, relativePath:record.relative_path,
-      start:record.evidence_start, end:record.evidence_end,
-    })),
+      ...reference, sourceIndexes:anchored.flatMap((item,anchor)=>item.index===index ? [anchor] : []),
+    })).filter(reference=>reference.sourceIndexes.length)).slice(0,8),
+    sources: anchored.map(item=>item.source),
   })
-  return { skillDetail, sourceExcerpts:fragments.map(fragment => fragment.evidence),
-    sourceRoles:fragments.map(fragment => fragment.sourceRole) }
+  return { skillDetail, sourceExcerpts:anchored.map(item=>item.excerpt), sourceRoles:anchored.map(item=>item.role),
+    observed:primary.observed }
 }
 
 export function getActiveLearnedSkill(db: DatabaseSync, ownerId: string, id: string, expectedVersion: number) {
@@ -264,7 +297,7 @@ export function getActiveLearnedSkill(db: DatabaseSync, ownerId: string, id: str
   const skill = detail(db,ownerId,summary(row),Number(row.primary_record))
   return skill && catalogRow(db,ownerId,id,expectedVersion,true)
     ? { ...skill.skillDetail, sourceExcerpts:skill.sourceExcerpts, sourceRoles:skill.sourceRoles,
-      sourceRole:(JSON.parse(String(row.document)) as Fragment).sourceRole }
+      sourceRole:(JSON.parse(String(row.document)) as Fragment).sourceRole, observed:skill.observed }
     : undefined
 }
 
