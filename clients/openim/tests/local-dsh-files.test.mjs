@@ -89,7 +89,12 @@ const managed = (await esbuild.build({entryPoints:[path.join(client,'electron/ma
     build.onLoad({filter:/dshWorkbenchMaterials\.ts$/},()=>({contents:'export const registerDshWorkbenchMaterialBridge=connect=>globalThis.fixtureMaterials(connect);',loader:'js'}));
     // This fixture tests the frame/account boundary, not package installation.
     // The real bootstrap has separate filesystem/process tests in dsh-plugin.
-    build.onLoad({filter:/dshPlugin\.ts$/},()=>({contents:'export const researchPlugin={tarball:"fixture-plugin.tgz"};export const ensureResearchPlugin=async()=>({changed:false});export const ensureTaskContextPlugin=async()=>({changed:false});',loader:'js'}));
+    build.onLoad({filter:/dshPlugin\.ts$/},()=>({contents:`
+      export const researchPlugin = { tarball: "fixture-plugin.tgz" };
+      export const ensureResearchPlugin = async () => ({ changed: false });
+      export const ensureTaskContextPlugin = async () => ({ changed: false });
+      export const allowsPrivateWorkbenchMethods = async () => false;
+    `,loader:'js'}));
   }}],
 })).outputFiles[0].text;
 
