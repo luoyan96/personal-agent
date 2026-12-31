@@ -633,7 +633,7 @@ it.skipIf(!desktopPdfInstalled || !existsSync(officeArchive))('reads the full au
     const request = JSON.parse(String(init?.body))
     expect(request).toMatchObject({ stream: false, thinking: { type: 'disabled' } })
     expect(request).not.toHaveProperty('tools')
-    expect(request.system).toContain('嵌入 Word 对应章节并附图注')
+    expect(request.system).toContain('保存时系统将其绘制并放入 Word')
     expect(request.system).toContain('起草批注、审稿对照表、自查记录或交付说明')
     const payload: ReviewPayload = JSON.parse(request.messages[0].content)
     reviewed.push(payload)
