@@ -1,0 +1,4 @@
+interface:
+  display_name: "科研图像生成提示词"
+  short_description: "将科研示意需求转为可执行的图像生成提示词，指定画布、视觉层级、标签和允许出现的科学内容。"
+  default_prompt: "用 $figure-prompting 为所给三阶段方法写图像生成提示词，保留模块名称和箭头方向。"

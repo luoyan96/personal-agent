@@ -1,0 +1,4 @@
+interface:
+  display_name: "软著材料准备"
+  short_description: "按真实软件版本整理设计说明或手册、源程序索引和待补申请字段。"
+  default_prompt: "使用 $software-copyright-preparation 用实际代码和界面整理软著材料草稿与缺件。"

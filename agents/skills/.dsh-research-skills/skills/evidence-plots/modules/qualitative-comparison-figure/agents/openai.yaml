@@ -1,0 +1,4 @@
+interface:
+  display_name: "定性案例对照图"
+  short_description: "用匹配样本、统一尺度和反例组织论文中的定性案例对照图。"
+  default_prompt: "使用 $qualitative-comparison-figure 从真实案例中选一组成功与失败样本做公平对照。"

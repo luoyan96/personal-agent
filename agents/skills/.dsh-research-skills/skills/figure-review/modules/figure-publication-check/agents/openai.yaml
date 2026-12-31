@@ -1,0 +1,4 @@
+interface:
+  display_name: "论文图稿缩印与导出检查"
+  short_description: "在目标栏宽检查图稿文字、裁切、颜色、数字和导出版本一致性。"
+  default_prompt: "使用 $figure-publication-check 在目标栏宽核对最终图稿，并报告未验证项。"

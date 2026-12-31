@@ -1,0 +1,4 @@
+interface:
+  display_name: "论文起草"
+  short_description: "根据现有证据撰写论文正文或指定章节，适用于摘要、引言、相关工作、方法、结果、讨论和整稿修订。"
+  default_prompt: "用 $paper-drafting 根据结果表和方法摘要，写一份 200 字中文摘要并列出每个数字的来源。"

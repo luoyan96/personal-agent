@@ -1,0 +1,4 @@
+interface:
+  display_name: "科研生图提示词设计"
+  short_description: "围绕已核实的科学内容固定画面位置、箭头语义及精确可见标签。"
+  default_prompt: "使用 $scientific-image-prompt 将已确认的科学内容写成可审核的生图提示词。"

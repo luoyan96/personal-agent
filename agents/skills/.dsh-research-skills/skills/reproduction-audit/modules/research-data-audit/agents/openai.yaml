@@ -1,0 +1,4 @@
+interface:
+  display_name: "科研数据质量与泄漏审计"
+  short_description: "依据研究目的审计数据来源、版本、划分和泄漏，并给出可验收的修复"
+  default_prompt: "使用 $research-data-audit审计这些研究数据的划分、质量问题和泄漏，并给出可验证的修复计划。"

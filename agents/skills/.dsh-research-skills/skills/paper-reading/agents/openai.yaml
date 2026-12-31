@@ -1,0 +1,4 @@
+interface:
+  display_name: "论文精读与评审"
+  short_description: "精读单篇论文并记录可回查的发现，或按方法、证据和结论撰写评审意见，适用于已有论文材料。"
+  default_prompt: "用 $paper-reading 评审这篇稿件，指出最影响结论的三个问题并附原文定位。"

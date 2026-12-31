@@ -1,0 +1,4 @@
+interface:
+  display_name: "现有技术材料比对"
+  short_description: "按技术特征比对公开文献的原文及项目方案，记录检索范围和缺口。"
+  default_prompt: "使用 $patent-prior-art-comparison 对所给公开文献与方案做逐项技术特征比较。"

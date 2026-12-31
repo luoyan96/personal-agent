@@ -1,0 +1,4 @@
+interface:
+  display_name: "科研项目技术路线图"
+  short_description: "串联科学问题、研究任务、依赖、验证节点与可验收的预期成果。"
+  default_prompt: "使用 $research-roadmap-figure 把项目计划整理成可编辑路线图和验证节点。"

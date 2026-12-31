@@ -1,0 +1,4 @@
+interface:
+  display_name: "论文方法与可复现说明"
+  short_description: "把原稿、实现和实验配置整理成可复现实验与方法章节，追踪冲突、关键步骤和未记录参数。"
+  default_prompt: "使用 $paper-methods-writing，用实现和运行配置撰写方法章节并指出与旧稿矛盾的参数。"

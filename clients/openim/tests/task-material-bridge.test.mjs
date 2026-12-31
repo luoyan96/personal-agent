@@ -33,6 +33,7 @@ async function fixture(t, library, kind = "research", {
   scopedMemory = false, legacySetup = false, instruction, downloadOnly = false, modernWorkingFiles=false,
   title = instruction ? '文档修改' : 'Synthetic task', goal = instruction || 'Local work',
   contractVersion = modernWorkingFiles ? '0.78.0' : '0.38.0',
+  workbenchGuidance,
 } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'acceptcat-material-bridge-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
@@ -115,6 +116,12 @@ async function fixture(t, library, kind = "research", {
     }
     if(knownChatSource&&url.split('?')[0].endsWith(`/workbench-setup/chat-original/${knownChatSource.messageId}`))return {data:knownChatSource};
     if(url.endsWith('/workbench-job/blocked')){blocked.push(body);job.status='blocked';return{data:job};}
+    if(url.endsWith('/workbench-learned-guidance') && workbenchGuidance) {
+      assert.equal(body.researchSkills, 'catalog-v1');
+      assert.equal(body.requestId, job.requestId);
+      assert.equal(body.deviceId, execution.deviceId);
+      return workbenchGuidance;
+    }
     if(url==='/api/v1/work/tasks/synthetic-task')return{data:{id:target.taskId,title,goal,version:1,createdAt:'2026-12-08T12:00:00',fileDeliverySupported,workbenchJob:job,allowedActions:canSubmit?['submit']:[],
       result:fileResults.get('fixture-word-result')?.result ?? (submissions.length?{sources:submissions.at(-1).sources||[]}:null),
       ...(instruction&&{owner:{contactId:'synthetic-owner'},conversationId:'assistant-chat',sourceConversationId:'assistant-chat',sourceMessageId:'document-request'})}};
@@ -166,7 +173,7 @@ async function fixture(t, library, kind = "research", {
     grant:value=>job={...value}, permission:value=>permission=value, ready:value=>{workbenchReady=value;}, workDirectory:()=>workDirectory,
     setup:value=>{setup={...value};if(value.chatSource)knownChatSource=value.chatSource;}, setupRequests, createdSessions,
     pass:(id='member_A')=>invoke('local-dsh-run-pending-assistant-workbench-jobs',id),
-    save:doc=>hooks.taskOutput(sessionId,doc), sources:()=>hooks.taskSources(sessionId),
+    save:doc=>hooks.taskOutput(sessionId,doc), sources:()=>hooks.taskSources(sessionId), context:()=>hooks.taskContext(sessionId),
     tick:async()=>{ticks.forEach(fn=>fn());const end=Date.now()+3000;while(execution?.phase!=='finished'&&Date.now()<end)await new Promise(resolve=>setTimeout(resolve,10));},
     prompts, blocked, uploaded,
     finish:(requestId)=>{events.push({type:'turn/start',seq:1,data:{turn:1}},{type:'user/message',seq:2,data:{source:{kind:'user',rpcId:requestId}}},
@@ -909,7 +916,9 @@ function assistantJobFixture(t, options={}) {
 }
 
 test(`canonical personal job queues once on the correct account and delivers only its exact finished ${bundledOfficeExporter?'DOCX':'TeX'}`,async t=>{
-  const f=await assistantJobFixture(t,{scopedMemory:true}), worker=f.worker;
+  const researchGuidance = [{ selection: { groupId: 'analysis', skillId: 'fixture-method', moduleId: 'fixture-module' },
+    documents: [{ kind: 'module', path: 'fixture/workflow.md', content: 'Check the protocol against independently obtained observations.' }], truncated: false }];
+  const f=await assistantJobFixture(t,{scopedMemory:true,workbenchGuidance:{data:null,researchGuidance}}), worker=f.worker;
   const format = bundledOfficeExporter ? 'docx' : 'tex';
   if (bundledOfficeExporter) await installOfficeExporter(f.root);
   f.set({hash:'#/chat'});
@@ -942,6 +951,10 @@ test(`canonical personal job queues once on the correct account and delivers onl
   assert.ok(f.requests.includes('/api/v1/work/tasks/synthetic-task/workbench-setup?originals=chat-v2&edit=files-v1'));
   assert.equal(path.basename(worker.workDirectory()),'task-synthetic-task');
   assert.equal(path.basename(path.dirname(worker.workDirectory())),'20261208');
+  const context = await worker.context();
+  assert.match(context.content, /用户指定的原件和模板/);
+  assert.match(context.content, /fixture-module/);
+  assert.match(context.content, /independently obtained observations/);
   const saved = await worker.save(bundledOfficeExporter ? {title:'Scoped workbench test',body:'Verified fixture output.'}
     : {title:'Scoped workbench test',sections:[{title:'Scoped workbench test',body:'Verified fixture output.'}]});
   assert.equal(saved.filename,filename);

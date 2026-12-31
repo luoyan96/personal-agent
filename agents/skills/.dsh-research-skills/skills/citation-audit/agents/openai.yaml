@@ -1,0 +1,4 @@
+interface:
+  display_name: "引文证据核验"
+  short_description: "逐条核对引文是否支持对应的稿件论断，适用于参考文献可信度、引用准确性和结论适用范围审查。"
+  default_prompt: "用 $citation-audit 核对引言中的三句比较结论是否得到各自引用的直接支持。"

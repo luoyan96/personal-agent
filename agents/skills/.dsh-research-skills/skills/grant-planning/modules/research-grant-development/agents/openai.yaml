@@ -1,0 +1,4 @@
+interface:
+  display_name: "科研项目申报与论证"
+  short_description: "核对当年指南与辅助规则，组织科学问题、研究基础和路线的证据链"
+  default_prompt: "使用 $research-grant-development围绕我的项目构想核对指南、完善论证链并列出优先补证事项。"

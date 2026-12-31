@@ -50,7 +50,7 @@ import { isLabManager, managerInvites, createManagerInvite, revokeManagerInvite 
 import { labAiRuntime, labAiSettings, updateLabAiSettings } from './lab-ai-settings.js'
 import { extractAgentFile } from './agent-files.js'
 import { assistantWorkspaceChatSourceContent } from './assistant-workspace-setup.js'
-import { assistantWorkbenchLearnedGuidance } from './assistant-workbench-learned.js'
+import { assistantWorkbenchLearnedGuidance, standaloneWorkbenchLearnedGuidance } from './assistant-workbench-learned.js'
 import { ChatService } from './chat.js'
 import { listTaskChains, readTaskChain } from './task-chain-read.js'
 import { readAssistantTopicInspection } from './assistant-topics.js'
@@ -354,17 +354,20 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         })
         return reply.type('application/octet-stream').header('Content-Disposition', 'attachment').send(bytes)
       }
-      if (name === 'assistantWorkbenchLearnedGuidance') {
+      if (name === 'assistantWorkbenchLearnedGuidance' || name === 'standaloneWorkbenchLearnedGuidance') {
         const controller = new AbortController()
         request.raw.once('aborted',()=>controller.abort())
         reply.raw.once('close',()=>{if(!reply.raw.writableEnded)controller.abort()})
-        return route.response.parse(await assistantWorkbenchLearnedGuidance(connection,
-          parsed.data as RequestFor<'assistantWorkbenchLearnedGuidance'>,()=>{
-            const actor=authenticate(connection,token)
-            requireCsrf(actor,request.headers['x-csrf-token'])
-            const runtime=labAiRuntime(connection,actor.labId,config)
-            return new ChatService(new Collaboration(connection,actor,config.blobRoot,runtime,true),config)
-          },controller.signal,options.learnedGuidanceModel))
+        const authorized = () => {
+          const actor=authenticate(connection,token)
+          requireCsrf(actor,request.headers['x-csrf-token'])
+          const runtime=labAiRuntime(connection,actor.labId,config)
+          return new ChatService(new Collaboration(connection,actor,config.blobRoot,runtime,true),config)
+        }
+        const guidance = name === 'assistantWorkbenchLearnedGuidance'
+          ? await assistantWorkbenchLearnedGuidance(connection,parsed.data as RequestFor<'assistantWorkbenchLearnedGuidance'>,authorized,controller.signal,options.learnedGuidanceModel)
+          : await standaloneWorkbenchLearnedGuidance(connection,parsed.data as RequestFor<'standaloneWorkbenchLearnedGuidance'>,authorized,controller.signal,options.learnedGuidanceModel)
+        return route.response.parse(guidance)
       }
       if(name==='probeAgentConnection'){
         const input=parsed.data as RequestFor<'probeAgentConnection'>

@@ -1,0 +1,4 @@
+interface:
+  display_name: "论文主张与证据定位"
+  short_description: "用结果表、方法材料与近邻研究确定论文最强可支持主张，建立全文逐条论证的证据映射。"
+  default_prompt: "使用 $manuscript-claim-evidence，根据结果表与最近工作定位论文主张并标出证据与适用范围。"

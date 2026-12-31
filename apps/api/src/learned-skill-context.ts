@@ -6,6 +6,7 @@ import { fail } from './errors.js'
 import type { ModelCall, ModelInput, ModelResult } from './execution-worker.js'
 import { getActiveLearnedSkill, listActiveLearnedSkills, workbenchLearnedSkillCandidates, type LearnedSourceRole } from './library-learning.js'
 import { parseModelJson } from './model-json.js'
+import { allowedResearchSkills, researchSelectionCatalogs, researchSkillSelectionInstructions } from './research-skill-context.js'
 
 export type LearnedSkillRef = { id: string; version: number }
 type LearnedSkill = NonNullable<ReturnType<typeof getActiveLearnedSkill>>
@@ -32,6 +33,7 @@ const workbenchSelectionOutput = selectionOutput.extend({
   deliveryScope: z.enum(['whole','partial','unknown']).optional(),
   templateCompanion: z.strictObject({section:z.int().min(1),whole:z.int().min(1)}).optional(),
 })
+const workbenchResearchSelectionOutput = workbenchSelectionOutput.extend({researchSkills:z.unknown().optional()})
 
 type SelectionReference = LearnedSkillRef & {
   sourceId: string
@@ -53,12 +55,13 @@ export function learnedConversationIsPrivate(db: DatabaseSync, conversation: str
 }
 
 export function learnedSelectionInput(db: DatabaseSync, owner: string, request: string, budget: {
-  maxTokens: number; timeoutMs: number; workbench?: true;
+  maxTokens: number; timeoutMs: number; workbench?: true; research?: true; library?: false;
 }) {
   if (!request.trim() || budget.maxTokens < 950 || budget.timeoutMs < 1000) return undefined
-  const system = budget.workbench ? workbenchSelectionSystem : selectionSystem
-  const currentRequest = request.slice(0, 3000)
-  const options = budget.workbench ? workbenchLearnedSkillCandidates(db,owner,request)
+  const system = (budget.workbench ? workbenchSelectionSystem : selectionSystem) +
+    (budget.research ? `\n${researchSkillSelectionInstructions} Alongside the private selections, the JSON may include "researchSkills":[id]. The two sources can complement one another. Include "use":[] when no private candidate applies.` : '')
+  const currentRequest = request.length <= 3000 ? request : `${request.slice(0,1796)}\n…\n${request.slice(-1200)}`
+  const options = budget.library === false ? [] : budget.workbench ? workbenchLearnedSkillCandidates(db,owner,request)
     : listActiveLearnedSkills(db,owner,request).slice(0,8).map(skill=>({
       ...skill,sourceRole:undefined,sourceRoles:undefined,templateOrigin:undefined,templateGuidelines:undefined,singleFile:false,
       observed:undefined,wordStructure:undefined,fileOrigin:undefined,observedPreview:undefined,
@@ -68,7 +71,8 @@ export function learnedSelectionInput(db: DatabaseSync, owner: string, request: 
     if (templateOrigin && !origins.has(templateOrigin)) origins.set(templateOrigin,origins.size+1)
     return {...skill,templateSource:templateOrigin ? origins.get(templateOrigin) : undefined}
   })
-  const serialize = (count:number,[titleLimit,descriptionLimit,whenLimit]:readonly [number,number,number]) => JSON.stringify({
+  const serialize = (count:number,[titleLimit,descriptionLimit,whenLimit]:readonly [number,number,number],
+    catalog?: (typeof researchSelectionCatalogs)[number]) => JSON.stringify({
     currentRequest,candidates:candidates.slice(0,count).map(({title,description,appliesWhen,sourceRole,sourceRoles,templateSource,templateGuidelines,
       observed,wordStructure,observedPreview},index)=>({
       number:index+1,title:title.slice(0,titleLimit),description:description.slice(0,descriptionLimit),
@@ -77,19 +81,23 @@ export function learnedSelectionInput(db: DatabaseSync, owner: string, request: 
       observed:observed||undefined,wordStructure:wordStructure||undefined,
       excerpts:observedPreview?.map(text=>text.slice(0,Math.min(descriptionLimit,72))),
     })),
+    researchCatalog:catalog?.groups,
   })
-  const maxTokens = budget.workbench ? 192 : 80, maxInput = budget.maxTokens-maxTokens
+  const maxTokens = budget.research ? 256 : budget.workbench ? 192 : 80, maxInput = budget.maxTokens-maxTokens
   // For long workbench requests, compact summaries before dropping candidates.
   const widths: readonly (readonly [number,number,number])[] = budget.workbench ? [[100,140,180],[80,90,90],[64,52,42]] : [[100,140,180]]
-  for (let count = candidates.length; count > 0; count--) {
+  const catalogs = budget.research ? researchSelectionCatalogs : [undefined]
+  for (let count = candidates.length; count >= (budget.research ? 0 : 1); count--) {
     for (const width of widths) {
-      const prompt = serialize(count,width)
-      if (chatInputTokenBound(system,prompt) > maxInput) continue
-      return {system,prompt,maxTokens,maxSelections:budget.workbench ? 4 : 2,maxInput,workbench:budget.workbench,
-        timeoutMs:Math.min(budget.timeoutMs,budget.workbench ? 9000 : 6000),
-        refs:candidates.slice(0,count).map(({id,version,sourceId,sourceRole,sourceRoles,templateSource,singleFile,observed,wordStructure,fileOrigin})=>({
-          id,version,sourceId,sourceRole,sourceRoles,templateSource,singleFile,observed,wordStructure,fileOrigin,
-        }))}
+      for (const catalog of catalogs) {
+        const prompt = serialize(count,width,catalog)
+        if (chatInputTokenBound(system,prompt) > maxInput) continue
+        return {system,prompt,maxTokens,maxSelections:budget.workbench ? 4 : 2,maxInput,workbench:budget.workbench,researchIds:catalog?.ids,
+          timeoutMs:Math.min(budget.timeoutMs,budget.workbench ? 9000 : 6000),
+          refs:candidates.slice(0,count).map(({id,version,sourceId,sourceRole,sourceRoles,templateSource,singleFile,observed,wordStructure,fileOrigin})=>({
+            id,version,sourceId,sourceRole,sourceRoles,templateSource,singleFile,observed,wordStructure,fileOrigin,
+          }))}
+      }
     }
   }
 }
@@ -97,7 +105,7 @@ export function learnedSelectionInput(db: DatabaseSync, owner: string, request: 
 export async function chooseLearnedSkills(prepared: NonNullable<ReturnType<typeof learnedSelectionInput>>, route: ModelInput,
   credential: {apiKey: string}, call: ModelCall, signal: AbortSignal): Promise<{
     refs: LearnedSkillRef[]; available?: true; usage?: ModelResult; requiredWordStructure?:string
-    deliveryScope?:'whole'|'partial'|'unknown'
+    deliveryScope?:'whole'|'partial'|'unknown'; researchSkills?:string[]
   }> {
   if (signal.aborted) return {refs:[]}
   const {system,prompt,maxTokens,timeoutMs} = prepared
@@ -116,8 +124,10 @@ export async function chooseLearnedSkills(prepared: NonNullable<ReturnType<typeo
         usage.inputTokens > prepared.maxInput || usage.outputTokens > maxTokens) return {refs:[],usage}
     try {
       const response = parseModelJson(usage.text)
-      const {use,complementary,deliveryScope,templateCompanion} = prepared.workbench ? workbenchSelectionOutput.parse(response)
-        : {...selectionOutput.parse(response),complementary:[],deliveryScope:undefined,templateCompanion:undefined}
+      const {use,complementary,deliveryScope,templateCompanion,researchSkills} = prepared.researchIds ? workbenchResearchSelectionOutput.parse(response)
+        : {...(prepared.workbench ? workbenchSelectionOutput.parse(response) : {
+          ...selectionOutput.parse(response),complementary:[],deliveryScope:undefined,templateCompanion:undefined,
+        }),researchSkills:undefined}
       const numbers = [...use,...complementary]
       if (use.length > prepared.maxSelections || new Set(numbers).size !== numbers.length || numbers.some(number=>number > prepared.refs.length)) return {refs:[],usage}
       const applicable = (reference:SelectionReference)=>deliveryScope!=='partial' || !reference.wordStructure
@@ -164,7 +174,8 @@ export async function chooseLearnedSkills(prepared: NonNullable<ReturnType<typeo
         }
       }
       const requiredWordStructure = deliveryScope==='whole' ? primary.find(item=>item.wordStructure)?.id : undefined
-      return {refs:primary.map(({id,version})=>({id,version})),available:true,usage,requiredWordStructure,deliveryScope}
+      return {refs:primary.map(({id,version})=>({id,version})),available:true,usage,requiredWordStructure,deliveryScope,
+        researchSkills:prepared.researchIds ? allowedResearchSkills(researchSkills,prepared.researchIds) : undefined}
     } catch { return {refs:[],usage} }
   } catch { return {refs:[]} }
   finally { if (onAbort) abort.removeEventListener('abort', onAbort) }

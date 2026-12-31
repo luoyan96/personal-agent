@@ -1,0 +1,4 @@
+interface:
+  display_name: "论文检索与文献库"
+  short_description: "围绕研究问题检索并筛选论文，或规范既有文献库的元数据和版本，适用于构建可追溯的文献集合。"
+  default_prompt: "用 $literature-search 搜集近五年与所给问题直接相关的论文，并记录检索式、筛选理由和全文状态。"

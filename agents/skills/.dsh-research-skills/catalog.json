@@ -1,0 +1,768 @@
+{
+  "assistants": [
+    {
+      "id": "writing",
+      "title": "论文写作助手",
+      "skills": [
+        {
+          "id": "paper-drafting",
+          "title": "论文起草",
+          "modules": [
+            {
+              "id": "research-writing-and-rebuttal",
+              "title": "整稿与修订统筹",
+              "summary": "多章节联动时维护证据表、正文和变更记录",
+              "references": [
+                "manuscript-contract.md"
+              ]
+            },
+            {
+              "id": "paper-abstract-writing",
+              "title": "摘要",
+              "summary": "按篇幅提炼问题、方法、主要数字与限制",
+              "references": [
+                "deliverable.md"
+              ]
+            },
+            {
+              "id": "paper-introduction-writing",
+              "title": "引言",
+              "summary": "从决策场景推到有证据的研究缺口",
+              "references": [
+                "deliverable.md"
+              ]
+            },
+            {
+              "id": "paper-related-work-writing",
+              "title": "相关工作",
+              "summary": "将已有比较表写成与本文定位相关的段落",
+              "references": [
+                "deliverable.md"
+              ]
+            },
+            {
+              "id": "paper-methods-writing",
+              "title": "方法",
+              "summary": "对照实现和配置说明变量、处理步骤与复现条件",
+              "references": [
+                "deliverable.md"
+              ]
+            },
+            {
+              "id": "paper-results-writing",
+              "title": "结果",
+              "summary": "核对分母、对照组、绝对差与相对变化",
+              "references": [
+                "deliverable.md"
+              ]
+            },
+            {
+              "id": "paper-discussion-writing",
+              "title": "讨论",
+              "summary": "分开实测现象、可能原因、替代解释和适用范围",
+              "references": [
+                "deliverable.md"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "paper-positioning",
+          "title": "论文定位与主张",
+          "modules": [
+            {
+              "id": "manuscript-claim-evidence",
+              "title": "论点与证据",
+              "summary": "把每项主张对应到数据、图表和引用位置",
+              "references": [
+                "deliverable.md"
+              ]
+            },
+            {
+              "id": "benchmark-paper-writing",
+              "title": "基准论文叙事",
+              "summary": "说明旧指标遗漏了什么，以及新协议如何分辨",
+              "references": [
+                "deliverable.md"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "manuscript-editing",
+          "title": "稿件编辑",
+          "modules": [
+            {
+              "id": "research-language-polishing",
+              "title": "学术润色",
+              "summary": "保持数字、术语、语气强度和公式不变",
+              "references": [
+                "deliverable.md"
+              ]
+            },
+            {
+              "id": "academic-latex-editing",
+              "title": "LaTeX编辑",
+              "summary": "修改源码并检查公式、标签和交叉引用",
+              "references": [
+                "deliverable.md"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "peer-review-response",
+          "title": "审稿回复与修订",
+          "modules": [
+            {
+              "id": "paper-rebuttal-response",
+              "title": "审稿回复",
+              "summary": "逐条回应并区分已完成修改与拟做实验",
+              "references": [
+                "deliverable.md"
+              ]
+            },
+            {
+              "id": "manuscript-revision-audit",
+              "title": "修订核对",
+              "summary": "比较前后稿，验证回复中的承诺是否落实",
+              "references": [
+                "deliverable.md"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "submission-review",
+          "title": "投稿前审查",
+          "modules": [
+            {
+              "id": "iclr-red-team",
+              "title": "ICLR模拟评审",
+              "summary": "从审稿人视角寻找能推翻主张的证据缺口",
+              "references": [
+                "review-gate.md"
+              ]
+            },
+            {
+              "id": "paper-submission-check",
+              "title": "投稿前检查",
+              "summary": "对照目标会刊要求核对材料、匿名与格式",
+              "references": [
+                "deliverable.md"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ip",
+      "title": "专利与软著助手",
+      "skills": [
+        {
+          "id": "patent-discovery",
+          "title": "发明挖掘与现有技术对比",
+          "modules": [
+            {
+              "id": "patent-invention-mining",
+              "title": "发明点挖掘",
+              "summary": "从项目实现中筛选有技术依据的候选点",
+              "references": [
+                "output.md"
+              ]
+            },
+            {
+              "id": "patent-prior-art-comparison",
+              "title": "现有技术比较",
+              "summary": "对齐来源、特征、差异与待查项",
+              "references": [
+                "output.md"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "patent-drafting",
+          "title": "专利技术材料",
+          "modules": [
+            {
+              "id": "patent-technical-disclosure",
+              "title": "技术交底",
+              "summary": "将技术方案整理为可交给代理人审阅的草稿",
+              "references": [
+                "output.md"
+              ]
+            },
+            {
+              "id": "patent-claim-support",
+              "title": "权利要求支持",
+              "summary": "核对每个技术特征在说明书和附图中的依据",
+              "references": [
+                "output.md"
+              ]
+            },
+            {
+              "id": "patent-embodiment-check",
+              "title": "实施例核查",
+              "summary": "跟踪输入、中间变量与输出是否衔接",
+              "references": [
+                "output.md"
+              ]
+            },
+            {
+              "id": "patent-drawing-preparation",
+              "title": "专利附图",
+              "summary": "统一结构图、流程图、图号与正文标记",
+              "references": [
+                "output.md"
+              ]
+            },
+            {
+              "id": "patent-draft-revision",
+              "title": "审阅稿复盘",
+              "summary": "从版本差异整理修改原因和需要确认的技术变化",
+              "references": [
+                "output.md"
+              ]
+            },
+            {
+              "id": "patent-formality-review",
+              "title": "形式检查",
+              "summary": "按所给模板核对文件结构、编号和术语",
+              "references": [
+                "output.md"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "software-registration",
+          "title": "软件著作权材料",
+          "modules": [
+            {
+              "id": "software-copyright-preparation",
+              "title": "软著材料",
+              "summary": "根据真实软件和功能整理说明与材料清单",
+              "references": [
+                "output.md"
+              ]
+            },
+            {
+              "id": "software-copyright-consistency",
+              "title": "软著一致性",
+              "summary": "交叉检查版本、名称、截图和功能说明",
+              "references": [
+                "output.md"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "figures",
+      "title": "科研绘图助手",
+      "skills": [
+        {
+          "id": "figure-planning",
+          "title": "科研图稿规划",
+          "modules": [
+            {
+              "id": "research-figure-design",
+              "title": "整体图稿规划",
+              "summary": "规划一篇稿件需要哪些图、每幅图回答什么",
+              "references": [
+                "output.md"
+              ]
+            },
+            {
+              "id": "figure-reference-retrieval",
+              "title": "参考图检索",
+              "summary": "筛选可借鉴的布局并保留图号和出处",
+              "references": [
+                "output.md"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "method-diagrams",
+          "title": "方法、架构与路线图",
+          "modules": [
+            {
+              "id": "paper-framework-figure",
+              "title": "论文总览图",
+              "summary": "将核心方法组织为读者能快速理解的主图",
+              "references": [
+                "output.md"
+              ]
+            },
+            {
+              "id": "architecture-diagram",
+              "title": "系统架构图",
+              "summary": "核对模块接口、数据流和训练推理边界",
+              "references": [
+                "output.md"
+              ]
+            },
+            {
+              "id": "research-roadmap-figure",
+              "title": "技术路线图",
+              "summary": "展示问题、任务依赖、验证方式和预期成果",
+              "references": [
+                "output.md"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "evidence-plots",
+          "title": "实验与证据图",
+          "modules": [
+            {
+              "id": "scientific-data-plot",
+              "title": "实验数据图",
+              "summary": "从原始数据确定图型、分组、尺度与误差含义",
+              "references": [
+                "output.md"
+              ]
+            },
+            {
+              "id": "qualitative-comparison-figure",
+              "title": "定性对比图",
+              "summary": "对齐案例、基线、输出和失败样本",
+              "references": [
+                "output.md"
+              ]
+            },
+            {
+              "id": "figure-transition-diagram",
+              "title": "状态转移图",
+              "summary": "按配对键核对状态流向、行列合计和缺配样本",
+              "references": [
+                "output.md"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "figure-prompting",
+          "title": "科研图像生成提示词",
+          "modules": [
+            {
+              "id": "scientific-image-prompt",
+              "title": "科研生图提示词",
+              "summary": "编排画布、标签、视觉层级和禁止新增内容",
+              "references": [
+                "output.md"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "figure-review",
+          "title": "科研图稿审查",
+          "modules": [
+            {
+              "id": "figure-candidate-review",
+              "title": "候选图评选",
+              "summary": "从多版草图中选择并说明可执行修改",
+              "references": [
+                "output.md"
+              ]
+            },
+            {
+              "id": "figure-caption-writing",
+              "title": "图注",
+              "summary": "为单图或多面板补齐独立读图所需信息",
+              "references": [
+                "output.md"
+              ]
+            },
+            {
+              "id": "figure-publication-check",
+              "title": "出版前检查",
+              "summary": "按目标栏宽核实可读性、裁切、线宽与导出",
+              "references": [
+                "output.md"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "slides",
+      "title": "科研汇报与PPT助手",
+      "skills": [
+        {
+          "id": "research-slides",
+          "title": "科研汇报与幻灯片策划",
+          "modules": [
+            {
+              "id": "research-presentation",
+              "title": "汇报统筹",
+              "summary": "根据听众和时长编排主线与逐页内容",
+              "references": [
+                "deliverable.md"
+              ]
+            },
+            {
+              "id": "paper-lab-meeting-slides",
+              "title": "论文组会",
+              "summary": "用原文图表讲清论文并提出讨论题",
+              "references": [
+                "deliverable.md"
+              ]
+            },
+            {
+              "id": "research-proposal-defense-slides",
+              "title": "开题答辩",
+              "summary": "说明待解决问题、拟做工作和可行性",
+              "references": [
+                "deliverable.md"
+              ]
+            },
+            {
+              "id": "thesis-defense-slides",
+              "title": "学位答辩",
+              "summary": "让贡献、完成情况、证据与局限逐项对应",
+              "references": [
+                "deliverable.md"
+              ]
+            },
+            {
+              "id": "research-progress-slides",
+              "title": "进展汇报",
+              "summary": "对照计划报告进度、阻塞和待决事项",
+              "references": [
+                "deliverable.md"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "slide-production",
+          "title": "幻灯片制作与验收",
+          "modules": [
+            {
+              "id": "research-slide-template-reuse",
+              "title": "模板复用",
+              "summary": "将新材料匹配到给定母版和样例版式",
+              "references": [
+                "deliverable.md"
+              ]
+            },
+            {
+              "id": "research-slide-chart-redraw",
+              "title": "演示图表重绘",
+              "summary": "从结果表重建可编辑图表，保留数据口径",
+              "references": [
+                "deliverable.md"
+              ]
+            },
+            {
+              "id": "research-deck-quality-check",
+              "title": "逐页验收",
+              "summary": "检查渲染、溢出、图表失真和可编辑性",
+              "references": [
+                "deliverable.md"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "talk-rehearsal",
+          "title": "科研演讲与答辩演练",
+          "modules": [
+            {
+              "id": "research-talk-script",
+              "title": "讲稿与控时",
+              "summary": "分配每页用时并设计过渡与可删内容",
+              "references": [
+                "deliverable.md"
+              ]
+            },
+            {
+              "id": "research-defense-qa",
+              "title": "答辩问答",
+              "summary": "准备追问、证据页和补充材料",
+              "references": [
+                "deliverable.md"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "literature",
+      "title": "文献调研助手",
+      "skills": [
+        {
+          "id": "literature-search",
+          "title": "论文检索与文献库",
+          "modules": [
+            {
+              "id": "paper-search-pro",
+              "title": "论文检索",
+              "summary": "记录检索式、来源覆盖、去重和排序依据",
+              "references": [
+                "report-contract.md"
+              ]
+            },
+            {
+              "id": "research-library-curation",
+              "title": "文献库整理",
+              "summary": "规范已有藏书的元数据、版本和来源",
+              "references": [
+                "output-template.md"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "paper-reading",
+          "title": "论文精读与评审",
+          "modules": [
+            {
+              "id": "literature-reading-notes",
+              "title": "单篇精读",
+              "summary": "提取研究问题、方法细节、结果和原文位置",
+              "references": [
+                "output-template.md"
+              ]
+            },
+            {
+              "id": "academic-paper-review",
+              "title": "论文评审",
+              "summary": "判断方法与证据是否支撑结论并提出修复建议",
+              "references": [
+                "review-contract.md"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "citation-audit",
+          "title": "引文证据核验",
+          "modules": [
+            {
+              "id": "citation-evidence-audit",
+              "title": "引文核验",
+              "summary": "逐条检查引用是否真正支持对应论断",
+              "references": [
+                "output-template.md"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "literature-synthesis",
+          "title": "文献综合与比较",
+          "modules": [
+            {
+              "id": "related-work-synthesis",
+              "title": "跨论文比较",
+              "summary": "沿统一维度整理分歧、共同点与证据缺口",
+              "references": [
+                "output-template.md"
+              ]
+            },
+            {
+              "id": "benchmark-landscape-mapping",
+              "title": "基准调研",
+              "summary": "比较任务、数据划分、评价协议及可比性",
+              "references": [
+                "output-template.md"
+              ]
+            },
+            {
+              "id": "systematic-literature-review",
+              "title": "系统综述",
+              "summary": "按预设协议记录筛选、排除与综合结果",
+              "references": [
+                "slr-checklist.md"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "experiments",
+      "title": "实验研究助手",
+      "skills": [
+        {
+          "id": "research-framing",
+          "title": "研究选题与论题",
+          "modules": [
+            {
+              "id": "research-topic-selection",
+              "title": "研究选题",
+              "summary": "比较方向的价值、可行性和证据成本",
+              "references": [
+                "output-template.md"
+              ]
+            },
+            {
+              "id": "research-thesis",
+              "title": "可证伪论题",
+              "summary": "明确任务、对照、成功标准和推翻条件",
+              "references": [
+                "thesis-contract.md"
+              ]
+            },
+            {
+              "id": "novelty-red-team",
+              "title": "创新性质疑",
+              "summary": "用最接近的工作检验差异是否成立",
+              "references": [
+                "attack-contract.md"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "hypothesis-testing",
+          "title": "假设迭代与验证",
+          "modules": [
+            {
+              "id": "hypothesis-research-loop",
+              "title": "假设迭代",
+              "summary": "依据新证据决定下一轮最小实验",
+              "references": [
+                "loop-contract.md"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "experiment-design",
+          "title": "实验矩阵与协议",
+          "modules": [
+            {
+              "id": "experiment-matrix",
+              "title": "实验矩阵",
+              "summary": "把多项论文主张映射到必做与可选实验",
+              "references": [
+                "matrix-contract.md"
+              ]
+            },
+            {
+              "id": "experiment-protocol-design",
+              "title": "实验协议",
+              "summary": "固定单项实验的样本、变量、指标和停止规则",
+              "references": [
+                "output-template.md"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "reproduction-audit",
+          "title": "数据、复现与运行审计",
+          "modules": [
+            {
+              "id": "research-data-audit",
+              "title": "数据审计",
+              "summary": "排查缺失、重复、泄漏和划分异常",
+              "references": [
+                "output-template.md"
+              ]
+            },
+            {
+              "id": "research-reproduction",
+              "title": "复现诊断",
+              "summary": "排查环境、配置、种子与结果偏差",
+              "references": [
+                "output-template.md"
+              ]
+            },
+            {
+              "id": "experiment-run-review",
+              "title": "运行复盘",
+              "summary": "根据日志判断哪些运行有效、失败或偏离协议",
+              "references": [
+                "output-template.md"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "statistical-analysis",
+          "title": "实验结果统计分析",
+          "modules": [
+            {
+              "id": "statistical-result-analysis",
+              "title": "统计分析",
+              "summary": "按采样设计报告效应、不确定性与限制",
+              "references": [
+                "analysis-contract.md"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "grants",
+      "title": "基金申报助手",
+      "skills": [
+        {
+          "id": "grant-planning",
+          "title": "基金选题与申请规划",
+          "modules": [
+            {
+              "id": "grant-opportunity-screening",
+              "title": "指南筛选",
+              "summary": "核对给定指南、适用条件、时点和缺项",
+              "references": [
+                "output-template.md"
+              ]
+            },
+            {
+              "id": "research-grant-development",
+              "title": "申请书统筹",
+              "summary": "组织立项依据、研究基础与整份材料",
+              "references": [
+                "output-template.md"
+              ]
+            },
+            {
+              "id": "grant-specific-aims",
+              "title": "科学问题与目标",
+              "summary": "将目标拆为可检验的研究内容与成功标准",
+              "references": [
+                "output-template.md"
+              ]
+            },
+            {
+              "id": "grant-workplan-and-budget",
+              "title": "计划与预算",
+              "summary": "对齐任务、里程碑、资源与费用依据",
+              "references": [
+                "output-template.md"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "grant-review",
+          "title": "基金申请书预审",
+          "modules": [
+            {
+              "id": "grant-application-review",
+              "title": "申请书预审",
+              "summary": "检查指南响应、前后矛盾和关键证据缺口",
+              "references": [
+                "output-template.md"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

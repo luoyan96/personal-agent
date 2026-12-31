@@ -1,0 +1,4 @@
+interface:
+  display_name: "权利要求支持关系核查"
+  short_description: "逐权项核查特征、引用基础及说明书和附图中的具体实现依据。"
+  default_prompt: "使用 $patent-claim-support 核查每个权项的特征、引用基础和说明书支持。"

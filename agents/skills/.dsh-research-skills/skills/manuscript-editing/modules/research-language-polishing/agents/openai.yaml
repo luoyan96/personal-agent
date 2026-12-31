@@ -1,0 +1,4 @@
+interface:
+  display_name: "论文语言润色"
+  short_description: "润色、翻译中英文学术文本并统一术语，维护数字、公式、引用以及研究结论的原有强度。"
+  default_prompt: "使用 $research-language-polishing，轻改这段英文并指出任何可能改变研究含义的地方。"

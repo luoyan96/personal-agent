@@ -1,0 +1,4 @@
+interface:
+  display_name: "开题答辩 PPT"
+  short_description: "把开题材料组织成问题、已有基础、研究路线、最小验证与风险预案，并明确拟开展事项。"
+  default_prompt: "使用 $research-proposal-defense-slides，用开题书做 10 分钟答辩稿，清楚区分已有基础和拟开展验证。"

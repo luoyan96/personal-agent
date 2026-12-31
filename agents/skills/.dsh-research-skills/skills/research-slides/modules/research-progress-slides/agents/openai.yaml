@@ -1,0 +1,4 @@
+interface:
+  display_name: "科研进展与项目汇报"
+  short_description: "将阶段记录、运行日志和计划做成可决策的进展汇报，准确展现完成项、失败证据、阻塞及下一步。"
+  default_prompt: "使用 $research-progress-slides，根据本月周报和实验记录制作进展汇报，重点是阻塞和需要团队决定的问题。"

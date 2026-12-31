@@ -114,6 +114,14 @@ export const endpointExamples = Object.fromEntries(Object.entries(routes).map(([
   if (name.startsWith('save') && name.endsWith('ScopedMemory'))
     (request as { body: unknown }).body = memoryEntry
   const response = name === 'content' || name === 'researchFileContent' || name === 'assistantWorkbenchChatSourceContent' ? new Uint8Array([120]) : sample(z.toJSONSchema(route.response, { unrepresentable: 'any' }) as JsonShape)
+  if (name === 'standaloneWorkbenchLearnedGuidance') {
+    (request as {body:unknown}).body = {request:'Compare the replicate reports before drafting the results.'}
+    ;(response as {data:unknown}).data = null
+  }
+  if (name === 'assistantWorkbenchLearnedGuidance') {
+    (request as {body:{researchSkills?:string}}).body.researchSkills = 'catalog-v1'
+    Object.assign(response as object,{data:null,researchGuidance:[]})
+  }
   if (route.stage === 'LEARNING1') {
     const sourceId = '00000000-0000-4000-8000-000000000001'
     const skillId = '00000000-0000-4000-8000-000000000002'

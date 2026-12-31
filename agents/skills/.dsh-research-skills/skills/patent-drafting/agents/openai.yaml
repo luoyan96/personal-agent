@@ -1,0 +1,4 @@
+interface:
+  display_name: "专利技术材料"
+  short_description: "根据真实技术资料整理专利交底、核对权利要求支持、核查实施例和附图，或审阅稿件版本与形式。"
+  default_prompt: "用 $patent-drafting 逐项找出草拟权利要求的说明书段落和附图支持，列出待补依据。"

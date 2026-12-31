@@ -1,0 +1,4 @@
+interface:
+  display_name: "实验矩阵与协议"
+  short_description: "把研究主张映射到实验矩阵，或为单项实验确定样本、变量、指标和停止条件，适用于执行前设计。"
+  default_prompt: "用 $experiment-design 根据所给消融目标写单项实验协议，明确配对键、指标、种子和停止规则。"

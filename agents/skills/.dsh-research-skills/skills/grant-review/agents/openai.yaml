@@ -1,0 +1,4 @@
+interface:
+  display_name: "基金申请书预审"
+  short_description: "对照当期指南预审已有基金申请书，定位论证、规则响应和材料一致性问题，适用于提交前审查。"
+  default_prompt: "用 $grant-review 按这份指南预审已有草稿，优先检查目标、研究计划和预算之间的对应。"

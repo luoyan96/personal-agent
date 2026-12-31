@@ -1,0 +1,4 @@
+interface:
+  display_name: "方法、架构与路线图"
+  short_description: "把论文方法、系统模块或研究计划变成结构图，适用于论文总览图、系统架构图和项目技术路线图。"
+  default_prompt: "用 $method-diagrams 把现有训练和推理流程画成架构图，注明每个接口的输入和输出。"

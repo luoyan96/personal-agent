@@ -1,0 +1,4 @@
+interface:
+  display_name: "科研演讲与答辩演练"
+  short_description: "根据已有研究幻灯片撰写按页控时的讲稿，或为科研答辩准备追问、证据页及可核对的回应。"
+  default_prompt: "用 $talk-rehearsal 根据这套答辩 PPT 准备最可能被追问的三项结果，并为每个回应标证据页。"

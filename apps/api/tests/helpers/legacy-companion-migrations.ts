@@ -46,7 +46,7 @@ export const rewindTaskExecutionMigrations = `
   ALTER TABLE assignments DROP COLUMN role;
   CREATE UNIQUE INDEX one_lead_commitment ON assignments(task_id) WHERE status='accepted';
   CREATE UNIQUE INDEX one_pending_invitation ON assignments(task_id) WHERE status='pending';
-  DELETE FROM schema_migrations WHERE version BETWEEN 63 AND 71;
+  DELETE FROM schema_migrations WHERE version BETWEEN 63 AND 72;
 `
 export const rewindTaskHomeMigration = rewindTaskExecutionMigrations + `
   DROP TABLE personal_task_home_plans;

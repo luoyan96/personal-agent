@@ -1,0 +1,4 @@
+interface:
+  display_name: "论文投稿准备核查"
+  short_description: "核对拟投稿稿件和源包的证据、版式、匿名与披露状况，以当轮官方规则判定待修问题。"
+  default_prompt: "使用 $paper-submission-check，依据指定会议当轮指南检查双盲 PDF、补充材料和源包。"

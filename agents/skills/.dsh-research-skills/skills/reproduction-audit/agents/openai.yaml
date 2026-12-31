@@ -1,0 +1,4 @@
+interface:
+  display_name: "数据、复现与运行审计"
+  short_description: "审计科研数据，诊断复现偏差或复核运行有效性，适用于数据质量、环境配置和实验日志异常。"
+  default_prompt: "用 $reproduction-audit 根据配置和日志诊断指标偏差，定位首个能够核实的差异。"

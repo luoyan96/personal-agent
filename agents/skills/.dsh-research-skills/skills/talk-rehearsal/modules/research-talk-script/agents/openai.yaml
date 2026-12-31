@@ -1,0 +1,4 @@
+interface:
+  display_name: "科研演讲稿与时长压缩"
+  short_description: "按实际页序为研究汇报撰写可口述讲稿、过渡和时间预算，压缩时保留核心证据和局限。"
+  default_prompt: "使用 $research-talk-script，把 10 页 PPT 的讲稿压到 8 分钟，保留问答时间和关键反例。"

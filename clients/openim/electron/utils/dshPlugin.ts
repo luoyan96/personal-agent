@@ -17,6 +17,34 @@ export const researchPlugin = {
 const researchCompatibility = "cordis-root-symbol";
 const originalResearchTree = "4a6a082c6260afbac2a3cc16fabe5b2f5bf6d272d8da0703d7ed2a76af54ac33";
 
+/** Private learned material is scoped to the supplied account's stock embedded DSH profile. */
+export async function allowsPrivateWorkbenchMethods(home: string) {
+  try {
+    const profile = path.join(home, 'profiles', 'web');
+    const read = async (file: string) => JSON.parse(await readFile(file, 'utf8'));
+    const manifest = await read(path.join(profile, 'package.json'));
+    const bundles = manifest.dsh?.profile?.bundles;
+    const official = new Set(['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', researchPlugin.name]);
+    if (!Array.isArray(bundles) || !bundles.every(name => official.has(name))) return false;
+    const packages = new Set(['acceptcat-task-context', researchPlugin.name]);
+    for (const field of ['dependencies', 'optionalDependencies', 'devDependencies', 'peerDependencies']) {
+      if (Object.keys(manifest[field] ?? {}).some(name => !packages.has(name))) return false;
+    }
+    const modules = path.join(profile, 'node_modules');
+    const [source, installed] = await Promise.all([
+      read(path.join(home, 'acceptcat-task-context', 'package.json')),
+      read(path.join(modules, 'acceptcat-task-context', 'package.json')),
+    ]);
+    if (installed.name !== 'acceptcat-task-context' || installed.version !== source.version) return false;
+    if (bundles.includes(researchPlugin.name) || manifest.dependencies?.[researchPlugin.name]) {
+      const research = await read(path.join(modules, researchPlugin.name, 'package.json'));
+      if (research.name !== researchPlugin.name || research.version !== researchPlugin.version ||
+          research.deepchatCompatibility !== researchCompatibility) return false;
+    }
+    return true;
+  } catch { return false; }
+}
+
 type EnsureResult = { changed: boolean; version?: string; reason?: string };
 
 async function normalizePnpmVirtualStore(profile: string) {

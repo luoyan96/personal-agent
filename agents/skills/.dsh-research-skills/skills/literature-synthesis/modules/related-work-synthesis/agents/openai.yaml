@@ -1,0 +1,4 @@
+interface:
+  display_name: "相关工作综合"
+  short_description: "按研究问题对齐多篇文献的比较条件，归纳共识、冲突和可验证缺口"
+  default_prompt: "使用 $related-work-synthesis组织已读文献的相关工作提纲，并指出能由证据支持的研究缺口。"

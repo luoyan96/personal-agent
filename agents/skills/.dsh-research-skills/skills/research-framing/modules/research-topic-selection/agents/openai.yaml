@@ -1,0 +1,4 @@
+interface:
+  display_name: "研究选题与方向比较"
+  short_description: "比较有证据的研究方向、近邻与资源约束，并明确最小验证和转向条件"
+  default_prompt: "使用 $research-topic-selection根据现有材料比较研究方向并给出优先选题和最小验证。"

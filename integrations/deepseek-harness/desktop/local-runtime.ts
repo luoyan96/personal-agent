@@ -217,3 +217,5 @@ export * from './assistant-word-review';
 export { assistantWordFigureNumber, assistantWordGalleryNumbers, assistantWordHeadingKey, verifiedAssistantWordSectionHeaders,
   verifiedAssistantWordSectionSequence } from './assistant-word-layout';
 export { allowedWorkbenchPanel } from './workbench-panel';
+export { accountDshModels } from './account-profile';
+export { readWorkbenchResearchSkill } from './workbench-research-skills';

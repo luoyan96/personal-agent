@@ -1,0 +1,4 @@
+interface:
+  display_name: "假设迭代与验证"
+  short_description: "用现有证据更新竞争假设并选择下一项最小辨别实验，适用于基于结果的假设迭代与研究日志。"
+  default_prompt: "用 $hypothesis-testing 根据这轮失败日志和两个机制假设，设计能区分它们的下一步实验。"

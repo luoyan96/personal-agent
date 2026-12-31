@@ -1,0 +1,4 @@
+interface:
+  display_name: "投稿前审查"
+  short_description: "从审稿人视角预审研究论文，或根据目标会刊要求检查投稿材料，适用于投稿前诊断和验收。"
+  default_prompt: "用 $submission-review 按我给的会议指南检查匿名信息、页数、补充材料和必交声明。"

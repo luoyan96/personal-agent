@@ -7,7 +7,8 @@
     ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" }, "./import": { "types": "./dist/import.d.ts", "import": "./dist/import.js", "require": "./dist/import.cjs" },
     "./roles": { "types": "./dist/roles.d.ts", "import": "./dist/roles.js" },
     "./role-catalog": { "types": "./dist/role-catalog.d.ts", "import": "./dist/role-catalog.js" },
-    "./builtin-methods": { "types": "./dist/builtin-methods.d.ts", "import": "./dist/builtin-methods.js" }
+    "./builtin-methods": { "types": "./dist/builtin-methods.d.ts", "import": "./dist/builtin-methods.js" },
+    "./research-catalog": { "types": "./dist/research-catalog.d.ts", "import": "./dist/research-catalog.js" }
   },
   "files": ["dist", "README.md"],
   "scripts": {

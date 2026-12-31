@@ -1,0 +1,4 @@
+interface:
+  display_name: "论文修订对照审计"
+  short_description: "对照旧稿、新稿、评审意见和变更记录，检查修订是否到位、证据是否一致与哪些问题仍未关闭。"
+  default_prompt: "使用 $manuscript-revision-audit，核对修订稿、旧稿和回复信，标出遗漏及可能改变结论的差异。"

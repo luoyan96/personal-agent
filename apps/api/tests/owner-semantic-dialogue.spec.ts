@@ -1,9 +1,9 @@
 import { expect, it } from 'vitest'
 import { personalModelCapabilityHeader, personalModelCapabilityVersion } from '@research-agent-platform/contracts'
 import { ChatWorker } from '../src/chat-worker.js'
-import { parseOwnerSemanticRoute } from '../src/owner-semantic-route.js'
+import { ownerSemanticRouteSystem, parseOwnerSemanticRoute } from '../src/owner-semantic-route.js'
 import { chatInputTokenBound } from '../src/chat-model-input.js'
-import type { ModelCall } from '../src/execution-worker.js'
+import type { ModelCall, ModelInput } from '../src/execution-worker.js'
 import { projectModelResult, setupAssistantProject } from './helpers/assistant-project-fixture.js'
 
 it('accepts only context IDs presented to the classifier and keeps the valid intent', () => {
@@ -138,15 +138,19 @@ it('reserves classifier budget for memory, agent candidates and the response wit
       text:`过去的记录${i} `+'讨论文字'.repeat(140),mentions:[],resources:[],actionIds:[],turnId:null})
   }
   const sent=await s.send('可以讨论一下输出格式吗？')
-  const classifier=async(input:{system:string;prompt:string;maxTokens:number})=>{
-    const prompt=JSON.parse(input.prompt)
-    expect(prompt.agents).toEqual(expect.arrayContaining([expect.objectContaining({id:s.specialist.id})]))
-    expect(prompt.personalMemories).toEqual(expect.arrayContaining([expect.objectContaining({topic:'合成偏好'})]))
-    expect(chatInputTokenBound(input.system,input.prompt)).toBeLessThanOrEqual(8000)
-    expect(sent.turn.budget.maxTokens-chatInputTokenBound(input.system,input.prompt)-input.maxTokens).toBeGreaterThan(6000)
+  const calls:ModelInput[]=[]
+  const classifier:ModelCall=async input=>{
+    calls.push(input)
     return projectModelResult(JSON.stringify({kind:'chat',relevantDialogueIds:[],relevantMemoryIds:[],useActiveTopic:false}))
   }
   expect(await new ChatWorker(s.db,s.config,async()=>projectModelResult('可以按可读性和兼容性比较。'),undefined,Date.now,undefined,classifier).tick()).toBe(true)
+  expect(calls).toHaveLength(1)
+  const input=calls[0]!
+  const {researchCatalog,learnedCandidates,...routingContext}=JSON.parse(input.prompt)
+  expect(routingContext.agents).toEqual(expect.arrayContaining([expect.objectContaining({id:s.specialist.id})]))
+  expect(routingContext.personalMemories).toEqual(expect.arrayContaining([expect.objectContaining({topic:'合成偏好'})]))
+  expect(chatInputTokenBound(ownerSemanticRouteSystem,JSON.stringify(routingContext))).toBeLessThanOrEqual(8000)
+  expect(sent.turn.budget.maxTokens-chatInputTokenBound(input.system,input.prompt)-input.maxTokens).toBeGreaterThan(6000)
   expect((await s.call('chatTurn',null,{id:sent.turn.id})).value.data.status).toBe('succeeded')
 })
 
@@ -159,12 +163,19 @@ it('admits all 24 short visible memory labels when the routing budget permits',a
     ids.push(memory.value.data.id)
   }
   const sent=await s.send('今天讨论实验安排。')
-  await new ChatWorker(s.db,s.config,async()=>projectModelResult('可以先确定实验的时间和设计。'),undefined,Date.now,undefined,async input=>{
-    const candidates=JSON.parse(input.prompt).personalMemories as {id:string}[]
-    expect(candidates.map(candidate=>candidate.id)).toEqual(expect.arrayContaining(ids))
-    expect(chatInputTokenBound(input.system,input.prompt)).toBeLessThanOrEqual(8000)
+  const calls:ModelInput[]=[]
+  const classifier:ModelCall=async input=>{
+    calls.push(input)
     return projectModelResult(JSON.stringify({kind:'chat',relevantMemoryIds:[],relevantDialogueIds:[]}))
-  }).tick()
+  }
+  await new ChatWorker(s.db,s.config,async()=>projectModelResult('可以先确定实验的时间和设计。'),undefined,Date.now,undefined,classifier).tick()
+  expect(calls).toHaveLength(1)
+  const input=calls[0]!
+  const {researchCatalog,learnedCandidates,...routingContext}=JSON.parse(input.prompt)
+  const candidates=routingContext.personalMemories as {id:string}[]
+  expect(candidates.map(candidate=>candidate.id)).toEqual(expect.arrayContaining(ids))
+  expect(chatInputTokenBound(ownerSemanticRouteSystem,JSON.stringify(routingContext))).toBeLessThanOrEqual(8000)
+  expect(sent.turn.budget.maxTokens-chatInputTokenBound(input.system,input.prompt)-input.maxTokens).toBeGreaterThan(6000)
   expect((await s.call('chatTurn',null,{id:sent.turn.id})).value.data.status).toBe('succeeded')
 })
 

@@ -1,0 +1,4 @@
+interface:
+  display_name: "文献综合与比较"
+  short_description: "比较多篇研究、整理基准评价协议或按筛选方案做系统综述，适用于需要跨文献证据综合的研究问题。"
+  default_prompt: "用 $literature-synthesis 比较这三项基准的数据划分和指标单位，标出哪些结果能横向比较。"

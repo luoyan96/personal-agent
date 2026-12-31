@@ -59,6 +59,12 @@ export function verifyWorkspaceOutputs(client) {
   nonempty(path.join(workspace, 'packages/research-skills/dist/import.cjs'));
   nonempty(path.join(workspace, 'packages/research-skills/dist/role-catalog.js'));
   nonempty(path.join(workspace, 'packages/research-skills/dist/builtin-methods.js'));
+  const skillBuild = path.join(workspace, 'packages/research-skills/dist');
+  const catalog = path.join(skillBuild, 'research-catalog-data.js');
+  nonempty(catalog);
+  const lazyFiles = [...readFileSync(catalog, 'utf8').matchAll(/import\('\.\/(research-catalog-assets\/[a-z0-9.-]+\.js)'\)/g)];
+  if (!lazyFiles.length) throw Error('No packaged research catalog documents');
+  for (const [, file] of lazyFiles) nonempty(path.join(skillBuild, file));
   const roleSource = path.join(workspace, 'agents/roles');
   function verifyRoles(directory) {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -74,7 +80,7 @@ export function verifyWorkspaceOutputs(client) {
   verifyRoles(roleSource);
   const originals = path.join(workspace, 'agents/skills');
   for (const entry of readdirSync(originals, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
+    if (!entry.isDirectory() || entry.name === '.dsh-research-skills') continue;
     const source = path.join(originals, entry.name, 'SKILL.md');
     const built = path.join(workspace, 'packages/research-skills/dist/skills', entry.name, 'SKILL.md');
     nonempty(built);

@@ -2,6 +2,7 @@ import { cp, mkdir, readdir, rm, readFile, writeFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { resolve, relative, isAbsolute } from 'node:path'
+import { buildResearchCatalog } from './build-research-catalog.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const source = resolve(root, 'agents/skills')
@@ -12,10 +13,12 @@ if (!child || child.startsWith('..') || isAbsolute(child)) throw new Error('Inva
 // This exact generated directory is replaced so removed skills cannot remain in a build.
 await rm(target, { recursive: true, force: true })
 await mkdir(target, { recursive: true })
-await cp(source, target, { recursive: true })
 // Public, text-only methods are loaded lazily by the desktop picker. The same
 // parser and normal install API still validate every owner-confirmed copy.
 const { parseImportedSkill } = await import('../packages/research-skills/dist/import.js')
+const directories = (await readdir(source, { withFileTypes: true }))
+  .filter(entry => entry.isDirectory() && entry.name !== '.dsh-research-skills')
+  .sort((a, b) => a.name.localeCompare(b.name))
 async function collect(directory, prefix = '') {
   const files = []
   for (const entry of (await readdir(directory, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
@@ -27,7 +30,8 @@ async function collect(directory, prefix = '') {
   return files
 }
 const methods = []
-for (const entry of (await readdir(source, { withFileTypes: true })).filter(item => item.isDirectory()).sort((a, b) => a.name.localeCompare(b.name))) {
+for (const entry of directories) {
+  await cp(resolve(source, entry.name), resolve(target, entry.name), { recursive: true })
   const files = await collect(resolve(source, entry.name))
   const method = parseImportedSkill(files, 0, 0)
   const displayName = /^displayName:\s*(.+?)\s*$/m.exec(files.find(file => file.path === 'SKILL.md').text)?.[1] || method.name
@@ -35,4 +39,5 @@ for (const entry of (await readdir(source, { withFileTypes: true })).filter(item
 }
 await writeFile(resolve(builtRoot, 'builtin-methods.js'), `// Generated from agents/skills. Public text only.\nexport const builtinMethods = ${JSON.stringify(methods)};\n`)
 await writeFile(resolve(builtRoot, 'builtin-methods.d.ts'), "import type { ImportedSkill } from './import.js';\nexport interface BuiltinMethod { id: string; displayName: string; digest: string; package: ImportedSkill }\nexport declare const builtinMethods: readonly BuiltinMethod[];\n")
-console.log(`Packaged ${(await readdir(source)).length} skills from agents/skills.`)
+console.log(`Packaged ${methods.length} privately installable methods from agents/skills.`)
+await buildResearchCatalog(source, builtRoot, parseImportedSkill, methods)

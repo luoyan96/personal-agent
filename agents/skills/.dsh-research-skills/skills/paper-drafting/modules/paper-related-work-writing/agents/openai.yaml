@@ -1,0 +1,4 @@
+interface:
+  display_name: "相关工作与近邻比较"
+  short_description: "从已读论文或代码写按科学问题组织的相关工作，并定位最接近的研究差异。"
+  default_prompt: "使用 $paper-related-work-writing，用我给的论文原文和附录写相关工作并列出近邻对照矩阵。"

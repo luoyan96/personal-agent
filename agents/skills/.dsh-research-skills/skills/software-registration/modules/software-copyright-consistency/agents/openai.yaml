@@ -1,0 +1,4 @@
+interface:
+  display_name: "软著跨材料一致性核查"
+  short_description: "对照申请表、说明文件、软件界面与实际源码，逐项定位材料冲突。"
+  default_prompt: "使用 $software-copyright-consistency 按字段逐项核查软著材料并定位冲突来源。"

@@ -1,0 +1,4 @@
+interface:
+  display_name: "幻灯片制作与验收"
+  short_description: "按母版制作科研幻灯片、从原数据重建可编辑图表，或检查现有演示文稿的渲染及可编辑性。"
+  default_prompt: "用 $slide-production 从 CSV 重建可编辑的演示图表，保留分组、单位和误差定义。"

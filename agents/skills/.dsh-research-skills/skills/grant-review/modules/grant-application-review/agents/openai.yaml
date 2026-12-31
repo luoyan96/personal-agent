@@ -1,0 +1,4 @@
+interface:
+  display_name: "科研申请材料评审与申报前核对"
+  short_description: "按当期指南审阅作者原稿，定位合规和论证问题并给出关闭条件"
+  default_prompt: "使用 $grant-application-review按已核对的项目指南评审作者原稿并列出优先修订项和关闭条件。"

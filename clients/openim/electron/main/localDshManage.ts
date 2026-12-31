@@ -12,7 +12,7 @@ import type { DshBounds } from "../../src/types/localDsh";
 import type { AssistantDocumentComposer } from "../../../../integrations/deepseek-harness/desktop/assistant-document-composer";
 import type { AssistantComposerDraft, TaskTarget } from "../../../../integrations/deepseek-harness/desktop/task-workspace";
 import type { WorkbenchPanelId, WorkbenchPanelSnapshot } from "../../../../integrations/deepseek-harness/desktop/workbench-panel";
-import { ensureResearchPlugin, ensureTaskContextPlugin, researchPlugin } from "../utils/dshPlugin";
+import { allowsPrivateWorkbenchMethods, ensureResearchPlugin, ensureTaskContextPlugin, researchPlugin } from "../utils/dshPlugin";
 // Built independently by vite.config.ts; the packaged module has no repository-relative imports.
 const { LocalDshRuntime, prepareAccountProfile, dshBrowserCompatibility, allowedWorkbenchPanel, assistantComposerDraftLimit, assistantDaysDirectory } = require("./localDshRuntime") as typeof import("../../../../integrations/deepseek-harness/desktop/local-runtime");
 
@@ -188,6 +188,7 @@ export function registerLocalDshBridge() {
           taskReview:(sessionId,draft,signal,objections)=>taskHooks.taskReview(sessionId,draft,signal,objections),
           taskOutput:(sessionId,document)=>taskHooks.taskOutput(sessionId,document),
           workbenchWordTemplate: (templateDocx, document) => runWorkbenchWordTemplate(home, templateDocx, document),
+          allowsPrivateWorkbenchMethods: () => allowsPrivateWorkbenchMethods(home),
         });
         if (epoch !== generation) { await connection.close(); return; }
         relay = connection; account = next;

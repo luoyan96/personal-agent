@@ -74,6 +74,7 @@ import { modelTerminalDiagnostic } from './model-diagnostics.js'
 import { modelRoute, type ModelRoute } from './model-route.js'
 import { modelJsonBody, parseModelJson } from './model-json.js'
 import { chooseLearnedSkills, learnedConversationIsPrivate, learnedGuidance, learnedGuidanceSystem, learnedSelectionInput, readLearnedSkills, recordLearnedSkillUses, type LearnedSkillRef } from './learned-skill-context.js'
+import { researchGuidance, researchGuidanceSystem } from './research-skill-context.js'
 export { reconcileChat } from './chat-reconciliation.js'
 
 // Local model protocol: validated JSON, no model-side tools or business authority.
@@ -498,7 +499,7 @@ export class ChatWorker {
       }
       if (!routePhase && this.semanticCall && !input.groupPersonalQuoteId) {
         const selected = personalModelRuntime(this.db, s.c.actor, this.config)
-        const routing = selected.enabled ? ownerSemanticRouteInput(s, turn, group, input, selected.model, selected.provider) : undefined
+        const routing = selected.enabled ? ownerSemanticRouteInput(s, turn, group, input, selected.model, selected.provider,selected.source === 'personal') : undefined
         if (routing?.failure) {
           input.ownerSemanticRouteDiagnostic = { status: 'failed', stage: 'admission', inputTokens: 0, outputTokens: 0, elapsedMs: 0 }
           this.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(input), turn.id)
@@ -1254,7 +1255,7 @@ export class ChatWorker {
         maxTokens:maxOutputTokens,timeoutMs,...(directGeneration?{reasoningEffort:'off'}:{}),
         ...(treeContext&&(selected.provider==='qwen'||selected.provider==='custom')?{teamTaskPreview:true}:{})}
       const learnedAgent = selected.source === 'personal' && group.kind !== 'group' ? s.contact(turn.agentContactId) : undefined
-      const learnedSelection = !!learnedAgent && !readEligible && !external && !consultation && !coordinateMode && !workbenchRequest && !treeContext && !todoOnly &&
+      const learnedEligible = !!learnedAgent && !readEligible && !external && !consultation && !coordinateMode && !workbenchRequest && !treeContext && !todoOnly &&
         topicMemoryTurn(input) && !input.externalAgent && !input.pageContext && !input.workTaskId && !input.context.length &&
         !input.pendingHtmlEdit && !input.pendingFileDelegation && !input.groupPersonalQuoteId &&
         (!input.personalFileDelegation || semanticRoute?.kind === 'chat' || !permitsFileDelegationProposal(workbenchText,workbenchText,!!input.delegationSelection)) &&
@@ -1262,9 +1263,13 @@ export class ChatWorker {
         (group.kind === 'personal' && group.ownerMemberId === s.c.actor.id || ownMainDirect) &&
         learnedAgent.identity.kind === 'personal_agent' && learnedAgent.identity.ownerMemberId === s.c.actor.id && !learnedAgent.agentRuntime &&
         learnedConversationIsPrivate(this.db,group.id,s.c.actor.id)
+      const learnedSelection = learnedEligible && !semanticRoute
         ? learnedSelectionInput(this.db,s.c.actor.id,currentTurnText(s,turn.id),{maxTokens:Math.min(3600,Math.floor((remainingOutput-1024)/2)),timeoutMs:Math.floor(timeoutMs/5)}) : undefined
+      const learnedRefs = learnedEligible ? semanticRoute?.learnedSkills : undefined
+      const researchSkills = !readEligible && !external && !consultation && !coordinateMode && !workbenchRequest && !treeContext && !todoOnly &&
+        semanticRoute?.kind === 'chat' ? semanticRoute.researchSkills : undefined
       dispatched = true
-      return { kind: 'model' as const, id: turn.id, conversationId: group.id, ownerId: String(row.owner_id), fence, input,semanticRoute,readEligible,requiresTaskRead,assistantStickers,workbenchRequest,shownTeamAgentIds,todoOnly,treeContext,treeHandoff,groupContextFingerprint,groupSharing,groupSharedRefs,promptMode:todoOnly?'owner_legacy' as const:promptMode,ownerFallback:todoOnly?'todo':ownerFallback,externalEndpoint:external?.endpoint, modelInput, learnedSelection, credential: { apiKey } }
+      return { kind: 'model' as const, id: turn.id, conversationId: group.id, ownerId: String(row.owner_id), fence, input,semanticRoute,readEligible,requiresTaskRead,assistantStickers,workbenchRequest,shownTeamAgentIds,todoOnly,treeContext,treeHandoff,groupContextFingerprint,groupSharing,groupSharedRefs,promptMode:todoOnly?'owner_legacy' as const:promptMode,ownerFallback:todoOnly?'todo':ownerFallback,externalEndpoint:external?.endpoint, modelInput, learnedSelection,learnedRefs,researchSkills, credential: { apiKey } }
       } finally {
         if (routePhase) {
           this.db.prepare("UPDATE chat_turns SET request_json=json_set(request_json,'$.budget',json(?)) WHERE id=?").run(JSON.stringify(originalBudget), turn.id)
@@ -1285,7 +1290,7 @@ export class ChatWorker {
       const startedAt = Date.now()
       let result = await this.classifyOwnerRoute(routingJob)
       let usage = modelUsage(result)
-      const parse = (value: ModelResult) => value.failure ? undefined : parseOwnerSemanticRoute(value, routingJob.agentIds, routingJob.dialogueIds, routingJob.memoryIds, !!routingJob.activeTopicSnapshot, routingJob.fileIds, routingJob.continuationIds, !!routingJob.previousReadScopeFingerprint)
+      const parse = (value: ModelResult) => value.failure ? undefined : parseOwnerSemanticRoute(value, routingJob.agentIds, routingJob.dialogueIds, routingJob.memoryIds, !!routingJob.activeTopicSnapshot, routingJob.fileIds, routingJob.continuationIds, !!routingJob.previousReadScopeFingerprint,routingJob.offeredGuidance)
       let proposed = parse(result)
       // A malformed classification receives one retry with the same lossless
       // current request and candidate set. Never retry an uncertain model
@@ -1406,32 +1411,54 @@ export class ChatWorker {
     })
     if (job.promptMode) console.log(`CHAT_PROMPT mode=${job.promptMode} conversation=${job.conversationId} turn=${job.id}${job.ownerFallback ? ` reason=${job.ownerFallback}` : ''}`)
     try {
+      let selectedLearnedRefs = job.learnedRefs
       if (job.learnedSelection) {
         const choice = await chooseLearnedSkills(job.learnedSelection,job.modelInput,job.credential,this.call,controller.signal)
         if (choice.usage) selectionUsage = modelUsage(choice.usage)
         selectionTokens = choice.usage?.inputTokens != null && choice.usage.outputTokens != null
           ? choice.usage.inputTokens + choice.usage.outputTokens : job.learnedSelection.maxInput + job.learnedSelection.maxTokens
+        selectedLearnedRefs = choice.refs
+      }
+      const remaining = job.input.budget.maxTokens - selectionTokens
+      if (selectedLearnedRefs?.length) {
+        const refs = selectedLearnedRefs
         const guidance = await ownerReadTransaction(()=>{
-          const {chat}=liveOwnerRead()
-          const skills=readLearnedSkills(this.db,chat.c.actor.id,choice.refs)
+          const {chat,group}=liveOwnerRead()
+          if (!learnedConversationIsPrivate(this.db,group.id,chat.c.actor.id)) return undefined
+          const skills=readLearnedSkills(this.db,chat.c.actor.id,refs)
           return skills?.length ? learnedGuidance(skills) : undefined
         })
-        const remaining = job.input.budget.maxTokens - selectionTokens
         if (guidance?.length) {
           const system = job.modelInput.system + '\n' + learnedGuidanceSystem
           const base=JSON.parse(job.modelInput.prompt)
           for(let count=guidance.length;count>0;count--){
             const prompt = JSON.stringify({...base,learnedGuidance:guidance.slice(0,count)})
             if (chatInputTokenBound(system,prompt) + 1024 <= remaining) {
-              skillRefs = choice.refs.slice(0,count)
+              skillRefs = refs.slice(0,count)
               job.modelInput.system = system
               job.modelInput.prompt = prompt
               break
             }
           }
         }
-        job.modelInput.maxTokens = Math.min(job.modelInput.maxTokens, remaining-chatInputTokenBound(job.modelInput.system,job.modelInput.prompt))
       }
+      if (job.researchSkills?.length) {
+        const system = job.modelInput.system + '\n' + researchGuidanceSystem
+        const budget = Math.floor((remaining-chatInputTokenBound(system,job.modelInput.prompt)-1200)/4)
+        if (budget >= 800) {
+          const guidance = await researchGuidance(job.researchSkills,Math.min(9000,budget))
+          if (guidance.length) {
+            controller.signal.throwIfAborted()
+            const prompt = JSON.stringify({...JSON.parse(job.modelInput.prompt),researchGuidance:guidance})
+            if (chatInputTokenBound(system,prompt)+1024 <= remaining) {
+              job.modelInput.system = system
+              job.modelInput.prompt = prompt
+            }
+          }
+        }
+      }
+      if (job.learnedSelection || skillRefs.length || job.researchSkills?.length)
+        job.modelInput.maxTokens = Math.min(job.modelInput.maxTokens, remaining-chatInputTokenBound(job.modelInput.system,job.modelInput.prompt))
       if (draftAllowed && !skillRefs.length) drafts=chatDraftPublisher(controller,text=>transaction(this.db,()=>
         saveChatDelta(service(this.db,job.ownerId,this.config,job.id),job.id,job.fence,text)))
       const generate=job.modelInput.maxTokens<64 ? Promise.resolve<ModelResult>({text:'',failure:'OUTPUT_LIMIT',inputTokens:0,outputTokens:0,elapsedMs:0}) :

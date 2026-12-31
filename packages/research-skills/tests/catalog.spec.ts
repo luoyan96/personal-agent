@@ -8,7 +8,9 @@ const sourceRoot = fileURLToPath(new URL('../../../agents/skills/', import.meta.
 
 describe('packaged research skills', () => {
   it('ships every canonical skill with the full instruction body and references', async () => {
-    const directories = (await readdir(sourceRoot)).sort()
+    const directories = (await readdir(sourceRoot, { withFileTypes: true }))
+      .filter(entry => entry.isDirectory() && entry.name !== '.dsh-research-skills')
+      .map(entry => entry.name).sort()
     const skills = loadResearchSkills()
     expect(skills.map(skill => skill.name)).toEqual(directories)
     expect(skills).toHaveLength(directories.length)

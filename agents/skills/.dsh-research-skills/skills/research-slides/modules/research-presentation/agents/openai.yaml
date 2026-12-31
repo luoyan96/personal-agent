@@ -1,0 +1,4 @@
+interface:
+  display_name: "科研汇报与 PPT"
+  short_description: "为论文、项目或科研演示确定主线，按听众和时长编排逐页观点、事实证据、视觉与讲稿。"
+  default_prompt: "使用 $research-presentation，用项目报告做一套面向同行的 12 分钟研究汇报逐页稿。"

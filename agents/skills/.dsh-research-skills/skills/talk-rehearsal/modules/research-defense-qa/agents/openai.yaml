@@ -1,0 +1,4 @@
+interface:
+  display_name: "科研答辩预演与问答卡"
+  short_description: "根据现有幻灯片与论文模拟答辩追问，生成带证据定位、边界及备份页的简明答问。"
+  default_prompt: "使用 $research-defense-qa，按幻灯片设计八个答辩问题，附短答、反问和相应备份页。"

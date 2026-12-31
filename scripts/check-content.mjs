@@ -39,8 +39,9 @@ for (const path of files) {
   }
 }
 const skillRoot = resolve(root, 'agents/skills')
-const skills = await readdir(skillRoot, { withFileTypes: true })
-for (const skill of skills.filter(entry => entry.isDirectory())) {
+const skills = (await readdir(skillRoot, { withFileTypes: true }))
+  .filter(entry => entry.isDirectory() && entry.name !== '.dsh-research-skills')
+for (const skill of skills) {
   const text = await readFile(resolve(skillRoot, skill.name, 'SKILL.md'), 'utf8')
   const metadata = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text)?.[1]
   const name = metadata?.match(/^name:\s*(\S+)\s*$/m)?.[1]

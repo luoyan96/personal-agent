@@ -1,0 +1,4 @@
+interface:
+  display_name: "状态转移图"
+  short_description: "按配对对象核算状态频数、流向、边际总量与比例分母后再出图。"
+  default_prompt: "使用 $figure-transition-diagram 先核配对和流量，再画状态转移图。"

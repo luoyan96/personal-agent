@@ -1,0 +1,4 @@
+interface:
+  display_name: "软件著作权材料"
+  short_description: "依据真实软件准备软件著作权说明与材料清单，或核对现有登记材料中的软件名称、版本与功能。"
+  default_prompt: "用 $software-registration 根据软件演示和现有说明检查截图、版本号和功能名是否一致。"
