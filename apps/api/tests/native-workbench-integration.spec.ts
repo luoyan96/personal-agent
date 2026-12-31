@@ -376,7 +376,8 @@ it('rejects missing coverage, unknown evidence and locations in another draft pa
   expect(() => parse({ parts: [1, 2], checks, issues: [
     { area: 'quantitative', part: 1, anchor: 'P2.2', evidence: 'not included in evidence', correction: 'Revise.' },
   ] })).toThrow(expect.objectContaining({ failure: 'report_anchor', diagnostics: [
-    {field:'issues[0].anchor',problem:'not_in_part'}, {field:'issues[0].evidence',problem:'not_in_authorized_sources'},
+    { field: 'issues[0].anchor', problem: 'not_in_part', invalidLocation: 'P2.2', availableLocations: ['P1.2'] },
+    { field: 'issues[0].evidence', problem: 'not_in_authorized_sources' },
   ] }))
   expect(nativeRuntime.assistantWordReviewReply({ choices: [{ finish_reason: 'stop', message: { content: [{ type: 'text', text: '{}' }] } }] }, false))
     .toEqual({ text: '{}' })
