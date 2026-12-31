@@ -3,6 +3,7 @@ import { Alert, Button, Modal, Progress } from "antd";
 import { useEffect, useState } from "react";
 import type { DesktopReportArtifact, DesktopReportScope } from "@/types/desktopWork";
 import { activeDesktopWork, stopDesktopWork, useDesktopWork } from "./desktop-work";
+import { DeliveryDetails, DeliverySummary } from "./DeliverySummary";
 
 const labels = { reading: "读取所选文件", analysing: "逐文件分析", synthesising: "汇总结果",
   saving: "保存报告", succeeded: "报告已保存", failed: "任务未完成", cancelled: "任务已停止" };
@@ -43,26 +44,28 @@ export default function DesktopWorkCard({ scope, variant = "toolbar" }: { scope:
   if (variant === "chat") {
     if (!latest) return null;
     const active = activeDesktopWork(latest);
+    const artifact = latest.artifact;
     const percent = latest.phase === "succeeded" ? 100 : Math.min(99, Math.round(latest.completed / Math.max(1, latest.total) * 100));
     return <section className="desktop-work-card" data-desktop-work={latest.id} aria-label="文件任务进度">
-      <div className="desktop-work-card-heading">
-        <span className="desktop-work-icon"><FileTextOutlined /></span>
-        <div className="desktop-work-card-title"><strong>{latest.title}</strong><span role="status">{labels[latest.phase]}</span></div>
-        {active && <Button size="small" className="desktop-work-stop" onClick={() => stopDesktopWork(latest.id)}>停止</Button>}
-        {latest.artifact && <Button size="small" type="primary" onClick={() => void openReport(latest.artifact!)}>打开报告</Button>}
-      </div>
-      <Progress percent={percent} showInfo={false} status={latest.phase === "failed" ? "exception" : latest.phase === "succeeded" ? "success" : "normal"} size="small" />
-      <p className="desktop-work-step-count">{latest.phase === "succeeded" ? "分析已完成，报告已保存到本机" : `已完成 ${latest.completed} / ${latest.total} 步分析`}</p>
-      {latest.currentFile && <p className="desktop-work-current-file" title={latest.currentFile}>{latest.currentFile}</p>}
-      {latest.error && latest.error !== labels[latest.phase] && <p className="desktop-work-error" role="alert">{readableReportError(latest.error, "任务未完成，请在文件任务与报告中查看后重试。")}</p>}
-      {error && <p className="desktop-work-error" role="alert">{error}</p>}
-      <details className="desktop-work-details"><summary>查看详情</summary>
-        <dl><div><dt>开始时间</dt><dd>{new Date(latest.startedAt).toLocaleString()}</dd></div><div><dt>分析进度</dt><dd>{latest.completed} / {latest.total} 步；长文件会分段，汇总时可能增加步骤。</dd></div>
-          {latest.currentFile && <div><dt>当前范围</dt><dd>{latest.currentFile}</dd></div>}
-        </dl>
-        {latest.artifact && <Button size="small" onClick={() => void openReport(latest.artifact!, true)}>打开文件位置</Button>}
-        <p>切换聊天可继续；退出软件会停止本地后续步骤，已保存的报告保留。</p>
-      </details>
+      <DeliverySummary title={latest.title} actions={(artifact || active) && <>
+        {artifact && <Button size="small" type="primary" onClick={() => void openReport(artifact)}>打开报告</Button>}
+        {active && <Button size="small" onClick={() => stopDesktopWork(latest.id)}>停止</Button>}
+      </>} status={<>
+        <p role="status">{active ? "正在处理文件" : labels[latest.phase]}</p>
+        {latest.error && latest.error !== labels[latest.phase] && <p className="desktop-work-error" role="alert">{readableReportError(latest.error, "任务未完成，请在文件任务与报告中查看后重试。")}</p>}
+        {error && <p className="desktop-work-error" role="alert">{error}</p>}
+      </>}>
+        <DeliveryDetails label="处理过程">
+          <p>{labels[latest.phase]}</p>
+          <Progress percent={percent} showInfo={false} status={latest.phase === "failed" ? "exception" : latest.phase === "succeeded" ? "success" : "normal"} size="small" />
+          <dl>
+            <div><dt>开始时间</dt><dd>{new Date(latest.startedAt).toLocaleString()}</dd></div>
+            <div><dt>分析进度</dt><dd>{latest.completed} / {latest.total} 步</dd></div>
+            {latest.currentFile && <div><dt>当前范围</dt><dd>{latest.currentFile}</dd></div>}
+          </dl>
+          {artifact && <Button size="small" onClick={() => void openReport(artifact, true)}>打开文件位置</Button>}
+        </DeliveryDetails>
+      </DeliverySummary>
     </section>;
   }
   return <>

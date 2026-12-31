@@ -122,6 +122,7 @@ async function requestResearchApi<K extends RouteName>(
   if(name==='chatMessageDetails'||name==='chatTranscriptSync'||name==='withdrawChatMessage')headers['X-AcceptCat-Group-Source']='live-v1';
   headers['X-AcceptCat-Work-Rules'] = 'layers-v1';
   headers['X-AcceptCat-Task-Files'] = 'files-v1';
+  headers['X-AcceptCat-Learned-Sources'] = 'files-v1';
   headers['X-AcceptCat-Workbench-Jobs'] = 'jobs-v1';
   headers['X-AcceptCat-Personal-Todo'] = 'todo-v1';
   headers['X-AcceptCat-Personal-Todo-Editing'] = 'todo-v2';

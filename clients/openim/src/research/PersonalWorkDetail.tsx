@@ -9,6 +9,7 @@ import { useWorkspaceConversation, workspaceApi } from "./workspace-api";
 import SafeMessageMarkdown from "./SafeMessageMarkdown";
 import { TaskExecutionRecords } from "./TaskExecutionRecords";
 import { TaskResultReview } from "./TaskResultReview";
+import { PersonalTaskDelivery } from "./PersonalTaskDelivery";
 
 import { workspaceStatusLabel, workspaceMemberLabel } from "./workspace-labels";
 export { workspaceStatusLabel, workspaceMemberLabel } from "./workspace-labels";
@@ -129,6 +130,16 @@ export function PersonalWorkDetail({
           </span>
         </header>
       )}
+      {task.result && !task.summaryOnly && !embedded && (
+        <PersonalTaskDelivery taskId={taskId} result={task.result} title="交付成果"
+          reviewActions={allowed("review") && !task.result.changesRequested &&
+            (task.result.messageId || task.result.deliverableId) && (
+              <TaskResultReview target={{ kind: "personal", taskId }} taskVersion={task.version}
+                messageId={task.result.messageId} personalDeliveryId={task.result.deliverableId}
+                supportsComment={task.fileDeliverySupported} onChanged={async () => { await read.refresh(); await onChanged(); }} />
+            )}
+        />
+      )}
       {!embedded &&
         (task.summaryOnly ? (
           <p className="workspace-task-goal">
@@ -160,18 +171,6 @@ export function PersonalWorkDetail({
             </p>
           ))}
       </div>
-      {task.result && !embedded && (
-        <section className="workspace-result">
-          <h3>
-            {task.result.changesRequested
-              ? "已退回，待修改"
-              : task.result.accepted
-              ? "已验收结果"
-              : "待核对结果"}
-          </h3>
-          <SafeMessageMarkdown text={task.result.summary} />
-        </section>
-      )}
       {(error || notice) && (
         <Alert type={error ? "error" : "info"} message={error || notice} />
       )}
@@ -261,8 +260,7 @@ export function PersonalWorkDetail({
       </div>
       {(allowed("run") ||
         allowed("submit") ||
-        allowed("invite") ||
-        (!embedded && allowed("review"))) && (
+        allowed("invite")) && (
         <details className="workspace-task-more">
           <summary>任务操作</summary>
           <div className="workspace-task-form">
@@ -330,14 +328,6 @@ export function PersonalWorkDetail({
                     提交结果
                   </Button>
                 </section>
-              )}
-            {!embedded &&
-              allowed("review") &&
-              !task.result?.changesRequested &&
-              (task.result?.messageId||task.result?.deliverableId) && (
-                <TaskResultReview target={{kind:'personal',taskId:task.id}} taskVersion={task.version}
-                  messageId={task.result?.messageId} personalDeliveryId={task.result?.deliverableId}
-                  supportsComment={task.fileDeliverySupported} onChanged={async()=>{await read.refresh();await onChanged();}} />
               )}
             {allowed("invite") && (
               <section>

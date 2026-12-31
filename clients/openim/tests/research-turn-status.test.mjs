@@ -106,7 +106,7 @@ test("a confirmed provider quota problem is distinct from a reply budget overage
   assert.doesNotMatch(html, /本次回复触发用量限制|核对并重试/);
 });
 
-test("the desktop opts into quota metadata on projected turn reads and accepts older responses", async () => {
+test("the desktop opts into scoped metadata and accepts older responses", async () => {
   const require = createRequire(import.meta.url);
   const { build } = createRequire(require.resolve("vite/package.json"))("esbuild");
   const bundle = await build({
@@ -145,7 +145,13 @@ test("the desktop opts into quota metadata on projected turn reads and accepts o
     createdAt,
     updatedAt: createdAt,
   };
-  let supportsQuota = true;
+  const learnedSources = [{
+    sourceId: "90a30525-c5b1-496c-bd81-a85d22eaf4f6",
+    fileId: "fixture_file",
+    relativePath: "example.docx",
+    locations: [{ revision: "a".repeat(64), start: 0, end: 10 }],
+  }];
+  let supportsMetadata = true;
   vm.runInNewContext(bundle.outputFiles[0].text, {
     module,
     require,
@@ -155,10 +161,25 @@ test("the desktop opts into quota metadata on projected turn reads and accepts o
     clearTimeout,
     fetch(url, options) {
       const { pathname } = new URL(url, "http://fixture.test");
-      headersByRoute.set(pathname, options.headers["X-AcceptCat-Chat-Model"]);
+      headersByRoute.set(pathname, [
+        options.headers["X-AcceptCat-Chat-Model"],
+        options.headers["X-AcceptCat-Learned-Sources"],
+      ]);
       if (pathname === "/api/v1/chat/turns/synthetic_turn")
         return Response.json({
-          data: supportsQuota ? { ...turn, modelFailureReason: "quota" } : turn,
+          data: supportsMetadata ? { ...turn, modelFailureReason: "quota" } : turn,
+        });
+      if (pathname === "/api/v1/chat/conversations/synthetic_chat/messages/fixture_message/details")
+        return Response.json({
+          data: {
+            message: {
+              id: "fixture_message", conversationId: turn.conversationId, sequence: 2,
+              senderContactId: turn.agentContactId, origin: "model", text: "示例",
+              mentions: [], resources: [], actionIds: [], turnId: turn.id, createdAt,
+              ...(supportsMetadata ? { learnedSources } : {}),
+            },
+            withdrawn: false, version: 1, allowedActions: [], replyTo: null,
+          },
         });
       return Response.json({}, { status: 503 });
     },
@@ -169,11 +190,15 @@ test("the desktop opts into quota metadata on projected turn reads and accepts o
     (await researchApi("chatTurn", options)).data.modelFailureReason,
     "quota",
   );
-  supportsQuota = false;
+  const messageOptions = { params: { id: turn.conversationId, messageId: "fixture_message" } };
+  const projectedSources = (await researchApi("chatMessageDetails", messageOptions)).data.message.learnedSources;
+  assert.deepEqual(JSON.parse(JSON.stringify(projectedSources)), learnedSources);
+  supportsMetadata = false;
   assert.equal(
     (await researchApi("chatTurn", options)).data.modelFailureReason,
     undefined,
   );
+  assert.equal((await researchApi("chatMessageDetails", messageOptions)).data.message.learnedSources, undefined);
   await assert.rejects(researchApi("chatTurnLive", options), { status: 503 });
   await assert.rejects(researchApi("chatTurnProgress", options), { status: 503 });
   await assert.rejects(
@@ -186,10 +211,11 @@ test("the desktop opts into quota metadata on projected turn reads and accepts o
   assert.deepEqual(
     [...headersByRoute],
     [
-      ["/api/v1/chat/turns/synthetic_turn", "reason-v1"],
-      ["/api/v1/chat/turns/synthetic_turn/live", "reason-v1"],
-      ["/api/v1/chat/turns/synthetic_turn/progress", undefined],
-      ["/api/v1/chat/conversations/synthetic_chat/transcript-sync", "reason-v1"],
+      ["/api/v1/chat/turns/synthetic_turn", ["reason-v1", "files-v1"]],
+      ["/api/v1/chat/conversations/synthetic_chat/messages/fixture_message/details", [undefined, "files-v1"]],
+      ["/api/v1/chat/turns/synthetic_turn/live", ["reason-v1", "files-v1"]],
+      ["/api/v1/chat/turns/synthetic_turn/progress", [undefined, "files-v1"]],
+      ["/api/v1/chat/conversations/synthetic_chat/transcript-sync", ["reason-v1", "files-v1"]],
     ],
   );
 });

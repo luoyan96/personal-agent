@@ -32,6 +32,8 @@ import { CreatedAgentChatButton } from "./CreatedAgentChatButton";
 import { agentFileReadCoverage } from "./AgentFileReadSummary";
 import { PersonalReceiptCard } from "./PersonalReceiptCard";
 import { ChatProjectDelivery } from "./ChatProjectDelivery";
+import { DeliveryReferences } from "./DeliveryReferences";
+import { learnedDeliveryReferences } from "./delivery-references";
 import { canonicalChatText, coordinatorChatText, isCoordinatorChatContact } from "./chat-reply";
 import { createProjectNoticeReader, isProjectNoticeCandidate } from './project-message-notice';
 import { ContinueAgentFileReadingButton } from "./ContinueAgentFileReadingButton";
@@ -274,11 +276,14 @@ export default function ResearchMessageRender({
     isCoordinatorChatContact(source?.senderContactId, state),
   );
   const taskReceipt = ownReceipt?.assistantReceipt;
+  const showSources = !read.error && !read.data?.details?.withdrawn;
+  const learnedSources = showSources ? read.data?.fact.learnedSources : undefined;
+  const libraryRead = showSources ? ownReceipt?.libraryRead : undefined;
   const plainTaskReceipt = taskReceipt?.kind === "work_task" &&
     ownReceipt?.status === "succeeded" && !turn.error &&
     !taskNotice && !taskResources.length && !otherResources.length && !actionIds.length &&
     !read.data?.fact.noticeId && !read.data?.fact.files?.length && !fileRead &&
-    !ownReceipt.libraryRead && !ownReceipt.memoryReceipt && !ownReceipt.followupReceipt;
+    !ownReceipt.memoryReceipt && !ownReceipt.followupReceipt;
   const taskId = projectNotice.data?.taskId || (plainTaskReceipt ? taskReceipt.taskId : undefined);
   if (taskId && read.data && !read.error && !read.data.details?.withdrawn) {
     const { fact } = read.data;
@@ -294,6 +299,8 @@ export default function ResearchMessageRender({
           receipt={projectNotice.data?.kind === "workbench_result" ? projectNotice.data.receipt : undefined}
           text={text}
           source={source || undefined}
+          learnedSources={learnedSources}
+          libraryRead={libraryRead}
           onLocateSource={(locator) =>
             locateMessage(timelineScope(actorGeneration, imID || ""), locator)
           }
@@ -441,10 +448,8 @@ export default function ResearchMessageRender({
               }
             />
           )}
-          {currentTurn?.libraryRead &&
-            currentTurn.outputMessageId === read.data.fact.id && (
-              <ResearchReadSummary read={currentTurn.libraryRead} />
-            )}
+          {libraryRead ? <ResearchReadSummary read={libraryRead} references={learnedDeliveryReferences(learnedSources)} />
+            : !!learnedSources?.length && <DeliveryReferences groups={learnedDeliveryReferences(learnedSources)} />}
           {canContinueFileReading && fileRead && (
             <ContinueAgentFileReadingButton
               conversationId={read.data.fact.conversationId}
@@ -498,6 +503,7 @@ export default function ResearchMessageRender({
             turn={currentTurn}
             manager={manager}
             compact
+            showNextStep={ownAssistantSide !== undefined}
             onRetried={
               turn.data && !turn.error
                 ? (next) => {

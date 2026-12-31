@@ -1,6 +1,7 @@
 import {z} from 'zod'
 import {Id,Title,Text,Version,Instant,ErrorResponse,errorStatus,data,page,WorkbenchArtifactFormat,WorkResultSource,DateValue,Dependency,TaskCompletionMode} from './models.js'
 import {Contact,Conversation} from './chat.js'
+import {LearnedSourceFiles} from './library-learning.js'
 import { PersonalTodoPlan, TaskProgressEntry, TaskProgressInput, TaskReference } from './task-progress.js'
 import {WorkbenchSetupGrant,WorkspaceSetupOriginal,WorkspaceSetupChatOriginal} from './workbench-setup.js'
 export {WorkbenchSetupGrant,WorkspaceSetupChatOriginal,workbenchHtmlEditMaxBytes} from './workbench-setup.js'
@@ -21,7 +22,7 @@ export const WorkbenchJob=z.strictObject({
  failure:WorkbenchJobFailure.optional(),
 })
 export type WorkbenchJob=z.infer<typeof WorkbenchJob>
-export const WorkResult=z.strictObject({messageId:Id.nullable(),deliverableId:Id.nullable(),summary:Text,accepted:z.boolean(),changesRequested:z.boolean().default(false),sources:z.array(WorkResultSource).max(5).default([]),reviewComment:z.string().max(8000).nullable().default(null)})
+export const WorkResult=z.strictObject({messageId:Id.nullable(),deliverableId:Id.nullable(),summary:Text,accepted:z.boolean(),changesRequested:z.boolean().default(false),sources:z.array(WorkResultSource).max(5).default([]),learnedSources:LearnedSourceFiles.optional(),reviewComment:z.string().max(8000).nullable().default(null)})
 export const PersonalTaskTime = z.strictObject({
  text: z.string().trim().min(1).max(120),
  range: z.strictObject({start: z.iso.date(), end: z.iso.date()}).refine(value=>value.start<=value.end).nullable(),

@@ -1,7 +1,7 @@
 import "./task-work-page.scss";
 import "./personal-task-list.scss";
 
-import { ApartmentOutlined, CalendarOutlined, CheckCircleOutlined, CheckOutlined, CommentOutlined, EditOutlined, LockOutlined, PaperClipOutlined, ProfileOutlined, RedoOutlined, RightOutlined, StarOutlined, UserOutlined } from "@ant-design/icons";
+import { ApartmentOutlined, CalendarOutlined, CheckCircleOutlined, CheckOutlined, EditOutlined, LockOutlined, ProfileOutlined, RedoOutlined, RightOutlined, StarOutlined, UserOutlined } from "@ant-design/icons";
 import type { TaskProgressEntry, TaskStatus } from "@research-agent-platform/contracts";
 import { Alert, App, Button, Input, Select } from "antd";
 import { type ReactNode, useEffect, useRef, useState } from "react";
@@ -35,14 +35,13 @@ import { usePersonalOperation } from "./usePersonalOperation";
 import { useResearchRead } from "./useResearchRead";
 import { useWorkspaceAvailability } from "./useWorkspaceAvailability";
 import { workbenchJobLabel } from "./workbench-job-status";
-import { nativeWorkbenchTaskPath } from "./workbench-links";
+import { nativeWorkbenchDeliveryPath, nativeWorkbenchTaskPath } from "./workbench-links";
 import { NativeWorkbenchTaskButton } from "./NativeWorkbenchTaskButton";
 import { TaskWorkbenchExecution } from "./TaskWorkbenchExecution";
 import { SharedPersonalTaskPlan } from "./SharedPersonalTaskPlan";
 import { taskWorkbenchReturn } from "./task-workbench-route";
 import { taskFilePreviewLimit } from "./task-file-preview";
 import { taskRunFailureNotice, taskStatusFailure, taskStatusRouteMatches } from "./task-status-read";
-import { taskDate } from "./TaskWeekSchedule";
 import { TaskExecutionRecords } from "./TaskExecutionRecords";
 import { TaskProgressTimeline } from "./TaskProgressTimeline";
 import { TeamTaskVersionComparison, TeamTaskHandoffs } from "./TeamTaskVersionComparison";
@@ -51,6 +50,8 @@ import { TeamTaskDependencies } from "./TeamTaskDependencies";
 import { TeamTaskParent } from "./TeamTaskParent";
 import type { ProjectTaskRelations } from "./team-project";
 import { TaskArtifactDownload } from "./TaskArtifactDownload";
+import { DeliveryDetails } from "./DeliverySummary";
+import { PersonalTaskDelivery } from "./PersonalTaskDelivery";
 import { planDate } from "./task-planning";
 import "./team-task-work-page.scss";
 
@@ -262,8 +263,8 @@ export function TaskWorkPage({
   const isOpen = (id: string) => {
     if (section[id] !== undefined) return section[id];
     if (id === "materials") return materialsOpen || kind === "research";
-    if (id === "plan") return !canWork && !completed;
-    return id === "work" && state?.phase === "running" && !completed;
+    if (id === "plan") return !personalResult && !canWork && !completed && !workbenchJob;
+    return id === "work" && kind === "research" && state?.phase === "running" && !completed;
   };
   const toggle = (id: string) =>
     setSection((value) => ({ ...value, [id]: !isOpen(id) }));
@@ -431,6 +432,24 @@ export function TaskWorkPage({
     <Button size="small" type="primary" onClick={() => setShowTaskDetails(false)}>
       查看成果并验收
     </Button>
+  );
+  const workbenchResultAction = nativeStatusReady && personalResult && (
+    bridge?.taskOpenDeliverySession && workbenchJob && personalResult.messageId && personalResult.sources?.length
+      ? <Button onClick={() => navigate(nativeWorkbenchDeliveryPath(taskId, personalResult.messageId!), { state: { taskReturn } })}>
+        去工作台查看
+      </Button>
+      : bridge?.taskOpen && (workbenchJob || canWork || state) &&
+        <NativeWorkbenchTaskButton target={target} label="去工作台查看" />
+  );
+  const canOpenWorkbench = Boolean(task && nativeStatusReady && !workbenchJob?.authorizationRequired &&
+    !legacyWorkbenchConfirm && canWork && bridge?.taskOpen);
+  const runInWorkbench = canOpenWorkbench && task && !managedExecution && version !== undefined && (
+    <TaskWorkbenchExecution target={target} title={task.title} goal={"goal" in task ? task.goal || "" : ""} version={version}
+      pending={state?.binding.pending?.approval ? state.binding.pending : undefined}
+      disabled={busy || Boolean(connectionError || (state?.binding.pending && !state.binding.pending.approval)) ||
+        (state?.phase === "running" && !state.binding.pending?.approval)}
+      onDispatched={async () => { await refresh(); await detail.refresh(); }}
+    />
   );
   const start = () =>
     command(() =>
@@ -643,14 +662,16 @@ export function TaskWorkPage({
             </>
           )}
           <TaskExploration key={taskId} taskId={taskId} />
-          <AssistantProgressScope kind="personal_task" id={taskId} />
+          <DeliveryDetails label="助理通知设置"><AssistantProgressScope kind="personal_task" id={taskId} /></DeliveryDetails>
           {executionRecords}
           {todoSourceConversation && todoSourceMessage && (
             <section className="personal-todo-source" aria-label="来源">
               <h3>来源</h3>
               <div>
                 <strong><StarOutlined aria-hidden />个人助理 · 对话</strong>
-                {excerpt ? <blockquote>{excerpt.length > 500 ? excerpt.slice(0, 500) + "…" : excerpt}</blockquote> :
+                {excerpt ? <DeliveryDetails label="查看原消息摘录">
+                  <blockquote>{excerpt.length > 500 ? excerpt.slice(0, 500) + "…" : excerpt}</blockquote>
+                </DeliveryDetails> :
                   <p>{message?.withdrawn ? "原消息已撤回" : todoSource.error ? "原消息暂不可用" :
                     message ? "原消息没有文字摘录" : "正在读取原消息…"}</p>}
                 {returnToAssistant}
@@ -670,7 +691,37 @@ export function TaskWorkPage({
       </section>
     );
   }
-  const submittedBy = memberNames?.get(latestDelivery?.submittedBy || "");
+  const localFailure = taskRunFailureNotice(state);
+  const connectionNotice = connectionError && (
+    <Alert type="warning" message="暂时无法读取这项任务的本机进度"
+      description={lastCheckedAt !== undefined ? `${connectionError} · 上次核对 ${new Date(lastCheckedAt).toLocaleString()}` : connectionError}
+      action={<Button onClick={() => void command(async () => {})}>重新读取进度</Button>}
+    />
+  );
+  const approvalNotice = canWork && state?.needsApproval && (
+    <Alert type="warning" message="工具正在等待你确认" description={(
+      <>请到 <Link to={nativeWorkbenchTaskPath(taskId, kind)} state={{ taskReturn }}>工作台</Link>
+        选择“{state.binding.sessionTitle || task?.title}”会话，核对操作并允许一次或拒绝。</>
+    )} />
+  );
+  const pendingRequestNotice = canWork && state?.binding.pending && (
+    <Alert type="warning" message="上一条请求结果待核对"
+      description="先在工作台核对实际结果，确认没有执行完再按原内容重试。"
+      action={!state.binding.pending.approval && (
+        <Button size="small" loading={busy} onClick={() => void send()}>核对并重试原请求</Button>
+      )}
+    />
+  );
+  const personalExecutionNeedsAttention = kind === "personal" && !completed && (
+    <>
+      {approvalNotice}
+      {pendingRequestNotice}
+      {!awaitingReview && (state?.phase === "failed" || state?.phase === "interrupted") && (
+        <Alert type="warning" message={localFailure?.title ?? phases[state.phase]}
+          description={localFailure?.description ?? "请先在工作台核对文件和执行记录，再继续。"} />
+      )}
+    </>
+  );
   const feedbackBy = returnedDelivery?.review
     ? memberNames?.get(returnedDelivery.review.reviewerId)
     : task && "owner" in task ? task.owner.displayName : undefined;
@@ -777,41 +828,37 @@ export function TaskWorkPage({
       </section>
     );
   }
-  if (kind === "personal" && task && version !== undefined && currentResult && !showTaskDetails) {
-    const sources = currentResult.sources || [];
-    const submittedAt = reviewDelivery?.submittedAt;
+  if (kind === "personal" && task && version !== undefined && personalResult && currentResult && !showTaskDetails) {
     return (
-      <section className="task-work-review-page" aria-label="稿件审阅">
+      <section className="task-work-review-page" aria-label="成果验收">
         <div className="task-review-document">
           <article className="task-review-manuscript">
             <header>
               <h2>{task.title}</h2>
               <div className="blue-task-review-meta">
-                <span>{[submittedBy && `${submittedBy} 提交`,
-                  reviewDelivery ? `第 ${reviewDelivery.revision} 版` : "当前版本"].filter(Boolean).join(" · ")}</span>
-                {submittedAt && <time dateTime={submittedAt}>{taskDate(submittedAt)}</time>}
                 {cancelAction}
                 {returnToAssistant}
               </div>
             </header>
             {commandError}
-            <SafeMessageMarkdown className="task-review-prose" text={deliveryDisplaySummary(currentResult.summary)} />
-            {sources.length > 0 && (
-              <div className="task-review-sources">
-                <span><PaperClipOutlined aria-hidden /> 附件（{sources.length}）</span>
-                <ul>
-                  {sources.map((source, index) => (
-                    <li key={`${source.locator}:${index}`}>
-                      <TaskDeliveryDownload appearance="attachment" target={target}
-                        locator={source.locator} label={source.label} />
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-            {reviewDelivery && reviewDelivery.artifactRefs.length > 0 && (
-              <p className="task-review-artifacts">关联材料：{reviewDelivery.artifactRefs.join("、")}</p>
-            )}
+            {connectionNotice}
+            <PersonalTaskDelivery taskId={taskId} result={personalResult} title="待验收成果" actions={workbenchResultAction}
+              reviewActions={<TaskResultReview
+                key={`${taskId}:${version}:${reviewPersonalDeliveryId || reviewMessageId}`}
+                target={target}
+                taskVersion={version}
+                messageId={reviewMessageId}
+                personalDeliveryId={reviewPersonalDeliveryId}
+                supportsComment={Boolean("fileDeliverySupported" in task && task.fileDeliverySupported)}
+                onChanged={async () => {
+                  // Drop any review controls backed by data read before the write.
+                  detail.invalidate(true);
+                  await detail.refresh();
+                  await onChanged();
+                }}
+              />}
+            />
+            <TaskExecutionStatus target={target} compact showReceipt />
             <div className="task-review-breadcrumb">
               <button type="button" onClick={() => setShowTaskDetails(true)}>任务详情</button>
               {reviewContext && <span title={reviewContext}>/　{reviewContext}</span>}
@@ -819,70 +866,30 @@ export function TaskWorkPage({
             {executionRecords}
           </article>
         </div>
-        <TaskResultReview
-          key={`${taskId}:${version}:${reviewDelivery?.id || reviewPersonalDeliveryId || reviewMessageId}:${reviewDelivery?.version || ""}`}
-          target={target}
-          taskVersion={version}
-          messageId={reviewMessageId}
-          personalDeliveryId={reviewPersonalDeliveryId}
-          delivery={reviewDelivery}
-          supportsComment={Boolean(
-            "fileDeliverySupported" in task && task.fileDeliverySupported,
-          )}
-          onChanged={async () => {
-            // A read started before the write cannot keep old review controls alive.
-            detail.invalidate(true);
-            await detail.refresh();
-            await onChanged();
-          }}
-        />
       </section>
     );
   }
-  if (kind === "personal" && task && returnedResult && canWork && !showTaskDetails) {
-    const sources = returnedResult.sources || [];
-    const date = returnedDelivery?.review?.at;
-    const feedback = returnedDelivery?.review?.comment || personalResult?.reviewComment;
+  if (kind === "personal" && task && personalResult && returnedResult && canWork && !showTaskDetails) {
     return (
       <section className="task-work-review-page blue-task-returned" aria-label="退回修改详情">
         <div className="task-review-document">
           <article className="task-review-manuscript">
             <header>
-              <div className="blue-task-returned-title"><h2>{task.title}</h2><span>退回修改</span></div>
+              <div className="blue-task-returned-title"><h2>{task.title}</h2><span>待修改</span></div>
               <div className="blue-task-review-meta">
-                <span>{[submittedBy, returnedDelivery ? `第 ${returnedDelivery.revision} 版` : "上一版"].filter(Boolean).join(" · ")}</span>
-                {date && <time dateTime={date}>{taskDate(date)}</time>}
                 {cancelAction}
                 {returnToAssistant}
               </div>
             </header>
             {commandError}
-            <dl className="blue-task-feedback">
-              {submittedBy && <div><dt><UserOutlined aria-hidden /> 提交人</dt><dd>{submittedBy}</dd></div>}
-              <div><dt><ProfileOutlined aria-hidden /> 状态</dt><dd><span>待修改</span></dd></div>
-              <div>
-                <dt><CommentOutlined aria-hidden /> 审阅反馈</dt>
-                <dd>{feedbackBy}{feedback && <blockquote>{feedback}</blockquote>}</dd>
-              </div>
-            </dl>
-            {sources.length > 0 && (
-              <div className="task-review-sources">
-                <span><PaperClipOutlined aria-hidden /> 上一版附件</span>
-                <ul>{sources.map((source, index) => (
-                  <li key={`${source.locator}:${index}`}>
-                    <TaskDeliveryDownload appearance="attachment" target={target} locator={source.locator} label={source.label} />
-                  </li>
-                ))}</ul>
-              </div>
-            )}
-            {bridge?.taskAttachContext && <NativeWorkbenchTaskButton target={target} primary revision />}
+            {connectionNotice}
+            {personalExecutionNeedsAttention}
+            <PersonalTaskDelivery taskId={taskId} result={personalResult} title="上一版成果"
+              actions={bridge?.taskAttachContext && <NativeWorkbenchTaskButton target={target} primary revision label="在工作台修改" />}
+            />
             <div className="task-review-breadcrumb">
               <button type="button" onClick={() => setShowTaskDetails(true)}>任务详情与重新提交</button>
             </div>
-            <details className="blue-task-returned-summary" open={!sources.length || undefined}>
-              <summary>上一版交付说明</summary>
-              <SafeMessageMarkdown text={deliveryDisplaySummary(returnedResult.summary)} />
-            </details>
             {executionRecords}
           </article>
         </div>
@@ -899,37 +906,17 @@ export function TaskWorkPage({
             {bridge?.taskAttachContext && canWork && <NativeWorkbenchTaskButton target={target} primary revision />}
           </div>
         )}
-        {personalResult && (
-          <div className="task-work-submitted">
-            <div className="task-work-result-heading">
-              <strong>
-                {personalResult.changesRequested
-                  ? "已退回，待修改"
-                  : personalResult.accepted
-                  ? "已验收结果"
-                  : awaitingReview
-                  ? "待验收结果"
-                  : "待核对结果"}
-              </strong>
-              {(reviewMessageId||reviewPersonalDeliveryId) && reviewShortcut}
-              {returnToAssistant}
-            </div>
-            <SafeMessageMarkdown
-              text={deliveryDisplaySummary(personalResult.summary)}
-            />
-            {personalResult.reviewComment && (
-              <p>审阅意见：{personalResult.reviewComment}</p>
-            )}
-            {(personalResult.sources || []).map((source) => (
-              <TaskDeliveryDownload
-                key={source.locator}
-                target={target}
-                locator={source.locator}
-                label={source.label}
-              />
-            ))}
-          </div>
-        )}
+        {personalResult && <PersonalTaskDelivery taskId={taskId} result={personalResult}
+          title={personalResult.changesRequested ? "上一版成果" : "交付成果"}
+          actions={<>
+            {returnedResult && bridge?.taskAttachContext
+              ? <NativeWorkbenchTaskButton target={target} primary revision label="在工作台修改" />
+              : workbenchResultAction}
+            {runInWorkbench}
+            {returnToAssistant}
+          </>}
+          reviewActions={(reviewMessageId || reviewPersonalDeliveryId) && reviewShortcut}
+        />}
         {deliveries.length > 0 && (
           <div className="task-work-delivery-history">
             {[
@@ -1100,7 +1087,7 @@ export function TaskWorkPage({
             <h2>{task?.title || "正在读取任务…"}</h2>
             {(workbenchJob || statusLabel) && (
               <span className="workspace-status" data-task-status={kind === "research" ? serviceStatus : undefined} role={workbenchJob ? "status" : undefined}>
-                {kind === "personal" && workbenchJob ? legacyWorkbenchConfirm ? "等你确认工作台授权" : workbenchJobLabel(workbenchJob) : statusLabel || (workbenchJob && workbenchJobLabel(workbenchJob))}
+                {kind === "personal" && workbenchJob && workbenchJob.status !== "blocked" ? legacyWorkbenchConfirm ? "等你确认工作台授权" : workbenchJobLabel(workbenchJob) : statusLabel || (workbenchJob && workbenchJobLabel(workbenchJob))}
               </span>
             )}
             {teamTask?.completionMode === "direct" && <span className="workspace-status">直接办结</span>}
@@ -1117,8 +1104,11 @@ export function TaskWorkPage({
             </p>
           )}
         </div>
-        {!completed && Boolean(connectionError || state) && (
-          <span role="status">{connectionError ? "本机进度待核对" : state?.needsApproval ? "等待工具确认" : taskRunFailureNotice(state)?.title || phases[state!.phase]}</span>
+        {kind === "research" && !completed && Boolean(connectionError || state) && (
+          <span role="status">{connectionError ? "本机进度待核对" : state?.needsApproval ? "等待工具确认" : localFailure?.title || phases[state!.phase]}</span>
+        )}
+        {kind === "personal" && !workbenchJob && !completed && state?.phase === "running" && !state.needsApproval && (
+          <span role="status">{phases.running}</span>
         )}
         {kind === "research" && actions.includes("submit") && bridge?.taskStageDelivery && (
           <Button type="primary" disabled={busy} onClick={() => {
@@ -1128,8 +1118,13 @@ export function TaskWorkPage({
         )}
       </header>
       {teamTask && <AssistantProgressScope kind="task" id={taskId} />}
-      {kind === "personal" && task && "sourceMessageId" in task && task.sourceMessageId &&
-        <AssistantProgressScope kind="personal_project" id={taskId} />}
+      {kind === "personal" && <>
+        {commandError}
+        {connectionNotice}
+        {personalExecutionNeedsAttention}
+        {workbenchJob?.status === "blocked" && !localFailure &&
+          <Alert type="warning" message={workbenchJobLabel(workbenchJob)} />}
+      </>}
       {workbenchJob && (workbenchJob.authorizationRequired || legacyWorkbenchConfirm) && version !== undefined && <div className="task-work-handoff">
         <Button type="primary" disabled={busy} onClick={()=>modal.confirm({
           title:"确认工作台委托",okText:"授权执行",cancelText:"返回任务",
@@ -1148,25 +1143,19 @@ export function TaskWorkPage({
           },true),
         })}>预览并确认执行</Button>
       </div>}
-      {task && !("projection" in task) && !("summaryOnly" in task && task.summaryOnly) && !workbenchJob?.authorizationRequired && !legacyWorkbenchConfirm && canWork && bridge?.taskOpen && (
+      {canOpenWorkbench && !personalResult && (
         <div className="task-work-handoff">
           <NativeWorkbenchTaskButton target={target} label="进入工作台" />
-          {!managedExecution && version !== undefined && (
-            <TaskWorkbenchExecution target={target} title={task.title} goal={"goal" in task ? task.goal || "" : ""} version={version}
-              pending={state?.binding.pending?.approval ? state.binding.pending : undefined}
-              disabled={busy || Boolean(connectionError || (state?.binding.pending && !state.binding.pending.approval)) ||
-                (state?.phase === "running" && !state.binding.pending?.approval)}
-              onDispatched={async () => { await refresh(); await detail.refresh(); }} />
-          )}
+          {runInWorkbench}
         </div>
       )}
       {kind === "personal" && returnedResult && canWork && (
         <div className="task-work-handoff">
-          {bridge?.taskAttachContext && <NativeWorkbenchTaskButton target={target} primary revision />}
           <Button onClick={() => setShowTaskDetails(false)}>查看修改意见</Button>
         </div>
       )}
-      {!completed && !awaitingReview && <TaskExecutionStatus target={target} failure={taskRunFailureNotice(state)} />}
+      {!completed && !awaitingReview && <TaskExecutionStatus target={target} failure={localFailure} compact={kind === "personal"}
+        showReceipt={Boolean(workbenchJob || personalResult)} />}
       {!state && ((canStart && !canWork) || canClaim || canActivate) && (
         <div className="task-work-start" role="status">
           <Button
@@ -1184,17 +1173,7 @@ export function TaskWorkPage({
           </span>
         </div>
       )}
-      {commandError}
-      {connectionError && (
-        <Alert
-          type="warning"
-          message="暂时无法读取这项任务的本机进度"
-          description={lastCheckedAt !== undefined ? `${connectionError} · 上次核对 ${new Date(lastCheckedAt).toLocaleString()}` : connectionError}
-          action={
-            <Button onClick={() => void command(async () => {})}>重新读取进度</Button>
-          }
-        />
-      )}
+      {kind === "research" && <>{commandError}{connectionNotice}</>}
       {notice && <Alert type="success" message={notice} />}
       <div className={kind === "research" ? "team-task-work-grid team-task-detail-order" : "task-work-legacy-layout"}>
       <div data-focused={focusedModule} className={kind === "research" ? "team-task-work-main" : "task-work-legacy-layout"}>
@@ -1202,9 +1181,9 @@ export function TaskWorkPage({
       {teamCurrent}
       {relatedTasks}
       {kind === "personal" && deliverySection}
-      {awaitingReview && <TaskExecutionStatus target={target} />}
+      {awaitingReview && <TaskExecutionStatus target={target} compact={kind === "personal"} showReceipt={Boolean(personalResult)} />}
       {task && "goal" in task && task.goal && teamTask?.completionMode !== "direct" && (
-        <TaskBrief
+        (personalResult ? <DeliveryDetails label="任务目标"><SafeMessageMarkdown text={task.goal} /></DeliveryDetails> : <TaskBrief
           team={kind === "research"}
           goal={task.goal}
           accepted={
@@ -1212,12 +1191,12 @@ export function TaskWorkPage({
             latestDelivery?.review?.decision === "accepted"
           }
           acceptance={"acceptanceCriteria" in task ? task.acceptanceCriteria : ""}
-        />
+        />)
       )}
       {kind === "personal" && executionRecords}
       {kind === "research" && teamTask && <SharedPersonalTaskPlan taskId={taskId} />}
       <Section
-        title="工作"
+        title={kind === "personal" ? "本机文件与执行记录" : "工作"}
         {...focusProps("work")}
         hint={directoryHint}
         hintTitle={directory}
@@ -1315,21 +1294,7 @@ export function TaskWorkPage({
                   )}
                 </article>
               ))}
-              {canWork && state.needsApproval && (
-                <Alert
-                  type="warning"
-                  message="工具正在等待你确认"
-                  description={
-                    <>
-                      请到{" "}
-                      <Link to={nativeWorkbenchTaskPath(taskId, kind)} state={{ taskReturn }}>工作台</Link>
-                      选择“
-                      {state.binding.sessionTitle || task?.title}
-                      ”会话，核对操作并允许一次或拒绝，然后回到此任务继续查看。
-                    </>
-                  }
-                />
-              )}
+              {kind === "research" && approvalNotice}
               {state.phase === "running" && (
                 <p role="status">正在执行，工具与回复记录会持续更新…</p>
               )}
@@ -1340,18 +1305,7 @@ export function TaskWorkPage({
                 />
               )}
             </div>
-            {canWork && state.binding.pending && (
-              <Alert
-                type="warning"
-                message="上一条请求结果待核对"
-                description="回执可能丢失。先在工作台核对实际结果，确认没有执行完再按原内容重试，不会重复已完成的部分。"
-                action={!state.binding.pending.approval && (
-                  <Button size="small" loading={busy} onClick={() => void send()}>
-                    核对并重试原请求
-                  </Button>
-                )}
-              />
-            )}
+            {kind === "research" && pendingRequestNotice}
             {canWork && (
               <div className="task-work-handoff">
                 {state.phase === "running" && !state.binding.executionWorkspace && (
@@ -1508,6 +1462,8 @@ export function TaskWorkPage({
       </Section>
       {teamTask && (teamTask.completionMode === "direct" ? (serviceStatus === "completed" && teamTask.completionNote && <p>{teamTask.completionNote}</p>) : deliverySection)}
       {teamTask && <TaskCommunicationPanel key={taskId} taskId={taskId}/>}
+      {kind === "personal" && task && "sourceMessageId" in task && task.sourceMessageId &&
+        <DeliveryDetails label="助理通知设置"><AssistantProgressScope kind="personal_project" id={taskId} /></DeliveryDetails>}
       {kind === "personal" && <Section
         {...focusProps("plan")}
         title="安排"

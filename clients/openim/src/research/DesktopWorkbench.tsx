@@ -36,6 +36,8 @@ import { workbenchTaskPath, workbenchTaskTarget } from "./workbench-links";
 import { workbenchView, teamProjectView, personalTaskTitle, type WorkbenchTab, type WorkbenchLayout } from "./workbench-view";
 import { PersonalTaskList, type TaskSort } from "./PersonalTaskList";
 import { PersonalTaskRecord } from "./PersonalTaskRecord";
+import { PersonalTaskDelivery } from "./PersonalTaskDelivery";
+import { DeliveryDetails } from "./DeliverySummary";
 import { CreatePersonalWorkspace } from "./CreatePersonalWorkspace";
 import { TaskChainBrowser } from "./TaskChainPanel";
 import { usePersonalPriorities } from "./usePersonalPriorities";
@@ -54,6 +56,32 @@ function WorkbenchOverview({ card }: { card: WorkbenchCard }) {
   const operation = usePersonalOperation(true, `workspace-overview:${card.id}`),
     openConversation = useWorkspaceConversation();
   const [failure, setFailure] = useState<{ scope: string; message: string }>();
+  const showPersonalDelivery = card.source === "personal_task" && !card.summaryOnly && Boolean(card.taskId && card.result);
+  const taskInformation = <>
+    <div className="workspace-task-goal">
+      {card.goal ? <SafeMessageMarkdown text={card.goal} /> : <p className="workspace-muted">
+        当前只获准查看任务摘要，接受邀请后可查看具体目标。
+      </p>}
+    </div>
+    <h3>负责人和成员</h3>
+    <div className="workspace-member-list">
+      <p>
+        <strong>{card.owner.displayName}</strong>
+        <span className="workspace-kind">负责人</span>
+      </p>
+      {card.participants
+        .filter((p) => p.contactId !== card.owner.contactId)
+        .map((p) => (
+          <p key={p.contactId}>
+            {p.displayName}
+            <span className={`workspace-kind ${p.kind === "agent" ? "agent" : "human"}`}>
+              {p.kind === "agent" ? "Agent" : "个人"}
+            </span>
+            <small>{workspaceMemberLabel[p.status]}</small>
+          </p>
+        ))}
+    </div>
+  </>;
   return (
     <section className="workspace-task-detail" aria-label="任务概览">
       <header>
@@ -69,49 +97,25 @@ function WorkbenchOverview({ card }: { card: WorkbenchCard }) {
           {(card.result?.changesRequested ? "待修改" : workspaceStatusLabel[card.status]) || card.progress.label || "查看状态"}
         </span>
       </header>
-      <div className="workspace-task-goal">
-        {card.goal ? (
-          <SafeMessageMarkdown text={card.goal} />
-        ) : (
-          <p className="workspace-muted">
-            当前只获准查看任务摘要，接受邀请后可查看具体目标。
-          </p>
-        )}
-      </div>
-      <h3>负责人和成员</h3>
-      <div className="workspace-member-list">
-        <p>
-          <strong>{card.owner.displayName}</strong>
-          <span className="workspace-kind">负责人</span>
-        </p>
-        {card.participants
-          .filter((p) => p.contactId !== card.owner.contactId)
-          .map((p) => (
-            <p key={p.contactId}>
-              {p.displayName}
-              <span
-                className={`workspace-kind ${p.kind === "agent" ? "agent" : "human"}`}
-              >
-                {p.kind === "agent" ? "Agent" : "个人"}
-              </span>
-              <small>{workspaceMemberLabel[p.status]}</small>
-            </p>
-          ))}
-      </div>
-      <section className="workspace-task-progress">
+      {showPersonalDelivery && card.taskId && card.result && (
+        <PersonalTaskDelivery taskId={card.taskId} result={card.result} title="交付成果"
+          actions={<Link to={workbenchTaskPath(card.taskId)}>{card.allowedActions.includes("review") ? "查看并验收" : "打开任务"}</Link>} />
+      )}
+      {showPersonalDelivery ? <DeliveryDetails label="任务信息">{taskInformation}</DeliveryDetails> : taskInformation}
+      {(!showPersonalDelivery || card.progress.total > 1) && <section className="workspace-task-progress">
         <h3>进展</h3>
-        <p>
+        {!showPersonalDelivery && <p>
           {workspaceStatusLabel[card.progress.label] ||
             card.progress.label ||
             "当前进展尚未提供"}
-        </p>
+        </p>}
         {card.progress.total > 0 && (
           <p className="workspace-muted">
             已完成 {card.progress.completed} / {card.progress.total} 项
           </p>
         )}
-      </section>
-      {card.result && (
+      </section>}
+      {card.result && !showPersonalDelivery && (
         <section className="workspace-result">
           <h3>{card.result.accepted ? "已验收结果" : "当前结果 · 待核对"}</h3>
           <SafeMessageMarkdown text={card.result.summary} />

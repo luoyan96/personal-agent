@@ -7,6 +7,7 @@ import { deviceExecutionLabels, teamWorkLabel } from './workspace-labels';
 import type { TaskTarget } from '../../../../integrations/deepseek-harness/desktop/task-workspace';
 import { usePersonalOperation } from './usePersonalOperation';
 import { useBrowserOnline } from './useBrowserOnline';
+import { DeliveryDetails } from './DeliverySummary';
 
 type Action = RequestFor<'controlWorkExecution'>['body']['action'];
 const labels:Record<Action,string> = {
@@ -14,7 +15,9 @@ const labels:Record<Action,string> = {
   renew:'续期授权', answer:'回答并继续', retry:'重试未完成步骤',
 };
 
-export function TaskExecutionStatus({target,failure}: {target:TaskTarget; failure?: { title:string; description:string }}){
+export function TaskExecutionStatus({target,failure,compact=false,showReceipt=false}: {
+  target:TaskTarget; failure?: { title:string; description:string }; compact?: boolean; showReceipt?: boolean;
+}){
   const online=useBrowserOnline();
   const read=useResearchRead(
     signal=>researchApi('workExecution',{params:{kind:target.kind,id:target.taskId},signal}),
@@ -75,15 +78,18 @@ export function TaskExecutionStatus({target,failure}: {target:TaskTarget; failur
     }
   };
   const pendingContinuation=e?.continuation&&['claimed','uncertain'].includes(e.phase)?e.continuation:undefined;
-  return <Alert type={e?.phase==='uncertain'||e?.phase==='failed'?'warning':'info'}
-    message={team?`${team.agentName} · ${team.ownerName}的助手 · ${teamWorkLabel(team.status)}`:e ? deviceExecutionLabels[e.phase] : teamWorkLabel('ready')} description={<>
-    {e && <p>
+  const timestamps = e && <p>
       第 {e.rounds} 轮 · 设备领取 <time dateTime={e.startedAt}>{new Date(e.startedAt).toLocaleString()}</time>
       {" · "}上次回执 <time dateTime={e.heartbeatAt}>{new Date(e.heartbeatAt).toLocaleString()}</time>
-    </p>}
+    </p>;
+  const routineStatus = compact && showReceipt && e && ['claimed','running','finished'].includes(e.phase) &&
+    !pendingContinuation && !canStop && !canRenew;
+  const panel = <Alert type={e?.phase==='uncertain'||e?.phase==='failed'||(compact&&(expired||e?.phase==='waiting_input'))?'warning':'info'}
+    message={team?`${team.agentName} · ${team.ownerName}的助手 · ${teamWorkLabel(team.status)}`:e ? deviceExecutionLabels[e.phase] : teamWorkLabel('ready')} description={<>
+    {!compact && timestamps}
     {e?.phase==='uncertain'&&<p>请在原设备打开本任务，核对工作台会话、文件及原请求。</p>}
     {e?.phase==='failed'&&<p>{failure?.description ?? '请到工作台查看失败位置和已生成的文件。'}</p>}
-    {e?.expiresAt && <p>
+    {e?.expiresAt && (!compact || expired || (expiring && canRenew)) && <p>
       授权{expired?"已到期":"截止"} <time dateTime={e.expiresAt}>{new Date(e.expiresAt).toLocaleString()}</time>
       {expiring&&!expired&&canRenew&&"，可在此续期"}
     </p>}
@@ -103,6 +109,11 @@ export function TaskExecutionStatus({target,failure}: {target:TaskTarget; failur
       {canRenew&&<Button size="small" onClick={()=>open('renew')}>{labels.renew}</Button>}
       {canStop&&<Button size="small" danger onClick={()=>open('revoke')}>{labels.revoke}</Button>}
     </Space>}
+    {compact && e && <DeliveryDetails label="执行详情">
+      {timestamps}
+      {e.expiresAt && !expired && !(expiring && canRenew) &&
+        <p>授权截止 <time dateTime={e.expiresAt}>{new Date(e.expiresAt).toLocaleString()}</time></p>}
+    </DeliveryDetails>}
     <Modal open={!!dialog&&dialog.executionId===e?.id} title={dialog?labels[dialog.action]:""}
       okText={dialog?labels[dialog.action]:"确认"} confirmLoading={busy}
       okButtonProps={{disabled:dialog?.action==='answer'&&!value.trim()||dialog?.action==='renew'&&!value}}
@@ -119,4 +130,5 @@ export function TaskExecutionStatus({target,failure}: {target:TaskTarget; failur
       {error&&<Alert type="warning" message={error} />}
     </Modal>
   </>}/>;
+  return routineStatus ? <DeliveryDetails label="执行回执">{panel}</DeliveryDetails> : panel;
 }

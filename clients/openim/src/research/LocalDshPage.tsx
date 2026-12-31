@@ -5,6 +5,7 @@ import { Link, useLocation, useNavigate, useSearchParams } from "react-router-do
 import { ExportOutlined } from "@ant-design/icons";
 import { TaskRevisionWorkbench, type WorkbenchRevision } from "./TaskRevisionWorkbench";
 import { FreeWorkspaceTransfer } from "./FreeWorkspaceTransfer";
+import { DeliveryDetails } from "./DeliverySummary";
 import { taskRunFailureNotice, taskStatusFailure, taskStatusRouteMatches } from "./task-status-read";
 import { taskDeliveryRoute, taskWorkbenchReturn } from "./task-workbench-route";
 import {
@@ -712,7 +713,8 @@ export function LocalDshPage() {
             disabled={!attachedWorkspace && !instruction}
             onClick={() => setSourcesOpen(true)}
           >
-            {instruction ? "查看指令草稿与来源" : revision ? "查看修改意见" : "查看来源"}
+            {instruction ? "查看指令草稿与来源" : revision ? "查看修改意见" :
+              canStage || outputs.length > 0 ? "成果与来源" : "查看来源"}
           </Button>
         </div>
       )}
@@ -771,13 +773,38 @@ export function LocalDshPage() {
       </div>
       </>}
       <Drawer
-        title="已接入的背景与来源"
+        title="任务成果与来源"
         open={sourcesOpen}
         onClose={() => setSourcesOpen(false)}
         width={460}
         destroyOnClose
       >
         <div className="local-dsh-sources">
+          {taskReturn && <Link to={outputs.length > 0 && canStage ? taskDeliveryRoute(taskReturn) : taskReturn}>
+            {outputs.length > 0 && canStage ? "回任务核对并交付" : "返回当前任务"}
+          </Link>}
+          {canStage && brief && (
+            <section aria-label="取回成果">
+              <Button type="primary" loading={busy} disabled={busy || workspace?.phase === "running"}
+                onClick={() => void takeSavedFiles()}>
+                取回已保存的成果
+              </Button>
+              <p>在科研插件中保存并下载「工作副本」，再选择该文件，回到任务核对并提交。</p>
+            </section>
+          )}
+          {outputs.length > 0 && (
+            <section aria-label="本机成果">
+              <h4>本机成果（待你核对）</h4>
+              {outputs.map((file) => (
+                <article key={file.name}>
+                  <strong>{file.name}</strong>
+                  <Button size="small" onClick={() => void reveal(file.name)}>查看</Button>
+                </article>
+              ))}
+            </section>
+          )}
+          {error && <Alert type="warning" message={error} />}
+          {Boolean(receipt?.omitted.length) && <Alert type="warning" message="部分来源未带入" description={receipt?.omitted.join("；")} />}
           {instruction && (
             <section aria-label="本次指令草稿">
               <h4>本次指令草稿</h4>
@@ -803,12 +830,6 @@ export function LocalDshPage() {
               </Button>
             </section>
           )}
-          {brief && (
-            <>
-              <h3>{brief.title}</h3>
-              <p>{brief.goal}</p>
-            </>
-          )}
           {revision && (
             <section aria-label="退回修改意见">
               <h4>退回修改{revision.version ? ` · 第 ${revision.version} 版` : ""}</h4>
@@ -824,21 +845,17 @@ export function LocalDshPage() {
                   )}
                 </article>
               ))}
-              {error && <Alert type="warning" message={error} />}
             </section>
           )}
-          {attachedWorkspace && (
-            <>
-              <h4>继续工作的地方</h4>
-              <p>
-                会话：{attachedWorkspace.binding.sessionTitle || attachedWorkspace.binding.sessionId}
-              </p>
+          {!receipt && <p>尚无成功接入回执。返回工作台重试后核对来源。</p>}
+          {attachedWorkspace && <Button onClick={() => void reveal()}>打开工作文件夹</Button>}
+          {(brief || attachedWorkspace || receipt || materialReceipt) && <DeliveryDetails label="任务背景、工作目录与资料版本">
+            {brief?.goal && <p>{brief.goal}</p>}
+            {attachedWorkspace && <>
+              <p>会话：{attachedWorkspace.binding.sessionTitle || attachedWorkspace.binding.sessionId}</p>
               <p className="local-dsh-source-path">{directory}</p>
-              <Button onClick={() => void reveal()}>打开文件夹</Button>
-            </>
-          )}
-          {receipt ? (
-            <>
+            </>}
+            {receipt && <>
               <h4>
                 {previousRun ? "本轮开始前接入" : "实际接入"} ·{" "}
                 {new Date(receipt.createdAt).toLocaleString()}
@@ -852,71 +869,31 @@ export function LocalDshPage() {
                   <span>版本 {entry.version}</span>
                 </article>
               ))}
-              {receipt.omitted.length > 0 && (
-                <p>未带入：{receipt.omitted.join("；")}</p>
-              )}
-            </>
-          ) : (
-            <p>尚无成功接入回执。返回工作台重试后核对来源。</p>
-          )}
-          {materialReceipt && <p>{materialReceipt}</p>}
-          {(attachedWorkspace?.binding.teamMaterialReceipts || []).map((material) => (
-            <section key={`${material.repository}:${material.revision}`}>
-              <h4>团队资料来源</h4>
-              <p className="local-dsh-source-path">{material.repository}</p>
-              <p className="local-dsh-source-path">已选版本：{material.revision}</p>
-              {material.entries.map((entry) => (
-                <article key={entry.id}>
-                  <strong>{entry.name}</strong>
-                  <span>SHA256 {entry.sha256.slice(0, 12)}</span>
-                </article>
-              ))}
-            </section>
-          ))}
-          {canStage && brief && (
-            <>
-              <h4>取回科研插件中的成果</h4>
-              <p>
-                先在科研插件中保存并下载「工作副本」，再选择下载的文件。所选副本会带回这项任务，等待你核对并确认交付。
-              </p>
-              <Button
-                type="primary"
-                loading={busy}
-                disabled={busy || workspace?.phase === "running"}
-                onClick={() => void takeSavedFiles()}
-              >
-                选择已保存的成果
-              </Button>
-            </>
-          )}
-          {(attachedWorkspace?.binding.localMaterials || []).length > 0 && (
-            <>
+            </>}
+            {materialReceipt && <p>{materialReceipt}</p>}
+            {(attachedWorkspace?.binding.teamMaterialReceipts || []).map((material) => (
+              <section key={`${material.repository}:${material.revision}`}>
+                <h4>团队资料来源</h4>
+                <p className="local-dsh-source-path">{material.repository}</p>
+                <p className="local-dsh-source-path">已选版本：{material.revision}</p>
+                {material.entries.map((entry) => (
+                  <article key={entry.id}>
+                    <strong>{entry.name}</strong>
+                    <span>SHA256 {entry.sha256.slice(0, 12)}</span>
+                  </article>
+                ))}
+              </section>
+            ))}
+            {Boolean(attachedWorkspace?.binding.localMaterials?.length) && <section>
               <h4>本任务的材料副本</h4>
-              {attachedWorkspace!.binding.localMaterials!.map((file) => (
+              {attachedWorkspace?.binding.localMaterials?.map((file) => (
                 <article key={file.localName}>
                   <strong>{file.filename}</strong>
                   <span>SHA256 {file.sha256.slice(0, 12)}</span>
                 </article>
               ))}
-            </>
-          )}
-          {outputs.length > 0 && (
-            <>
-              <h4>本机成果（待你核对）</h4>
-              {outputs.map((file) => (
-                <article key={file.name}>
-                  <strong>{file.name}</strong>
-                  <Button size="small" onClick={() => void reveal(file.name)}>
-                    查看
-                  </Button>
-                </article>
-              ))}
-              {taskReturn && canStage && <Link to={taskDeliveryRoute(taskReturn)}>
-                回任务核对并交付
-              </Link>}
-            </>
-          )}
-          <p>接入背景后，在 DSH 输入框继续提出要求。成果仍由你回到任务核对、提交。</p>
+            </section>}
+          </DeliveryDetails>}
         </div>
       </Drawer>
       <Drawer

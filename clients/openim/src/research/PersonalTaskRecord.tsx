@@ -18,6 +18,8 @@ import { workbenchTaskPath } from "./workbench-links";
 import { startFirstPersonalExecution } from "./CreatePersonalWorkspace";
 import { AssistantProgressScope } from "./AssistantProgressSettings";
 import { TaskExploration } from "./TaskExploration";
+import { DeliveryDetails } from "./DeliverySummary";
+import { PersonalTaskDelivery } from "./PersonalTaskDelivery";
 import "./personal-task-record.scss";
 
 type RecordDetails = {
@@ -228,9 +230,8 @@ export function PersonalTaskRecord({ taskId, task, loading, error, progressAvail
         </div>
       </header>
       {task.expandedTeamTaskId && <Link to={workbenchTaskPath(task.expandedTeamTaskId, "research")}>打开团队任务</Link>}
+      {task.result && !task.summaryOnly && <PersonalTaskDelivery taskId={taskId} result={task.result} title="交付成果" />}
       {task.personalWorkspace && <section className="personal-record-workspace">
-        <h4>工作目标</h4>
-        <p>{task.goal}</p>
         {!task.expandedTeamTaskId && window.electronAPI?.localDsh && <div className="personal-record-detail-actions">
           <NativeWorkbenchTaskButton target={target} label="进入工作台" />
           {recoverFirst && !startingFirstExecution && <Button type="primary" disabled={busy||!!edit} onClick={()=>perform(
@@ -239,7 +240,8 @@ export function PersonalTaskRecord({ taskId, task, loading, error, progressAvail
           {!recoverFirst && !startingFirstExecution && task.allowedActions.includes("run") && <TaskWorkbenchExecution target={target} title={task.title}
             goal={task.goal ?? task.title} version={task.version} disabled={busy || !!edit} onDispatched={onRefresh} />}
         </div>}
-        {!task.expandedTeamTaskId && <TaskExecutionStatus target={target} />}
+        {!task.expandedTeamTaskId && <TaskExecutionStatus target={target} compact showReceipt={Boolean(task.result)} />}
+        {task.goal && <DeliveryDetails label="工作目标"><p>{task.goal}</p></DeliveryDetails>}
       </section>}
       {expansionOptions && canEdit && (!task.personalWorkspace || expansionOptions.labId) &&
         <Button onClick={() => {setFailure(""); setExpanding(true);}} disabled={busy || !!edit}>{task.personalWorkspace ? "扩展为团队任务" : "扩展任务"}</Button>}
@@ -247,20 +249,22 @@ export function PersonalTaskRecord({ taskId, task, loading, error, progressAvail
         onClose={() => setExpanding(false)} onConfirm={body => perform(
           () => researchApi("expandPersonalTodo", {params: {id: taskId}, body}), () => setExpanding(false),
         )} />}
-      {progressAvailable ? <TaskProgressTimeline entries={task.progressEntries ?? []} busy={busy || !!edit}
-        onCreate={canEdit ? recordProgress : undefined} onUpdate={canEdit ? editProgress : undefined} onDelete={canEdit ? deleteProgress : undefined} /> :
+      {progressAvailable ? <DeliveryDetails label="进展记录"><TaskProgressTimeline entries={task.progressEntries ?? []} busy={busy || !!edit}
+        onCreate={canEdit ? recordProgress : undefined} onUpdate={canEdit ? editProgress : undefined} onDelete={canEdit ? deleteProgress : undefined} /></DeliveryDetails> :
         <Alert type="info" message="服务更新后即可记录进展、计划及参考链接。" />}
       <Collapse expandIconPosition="end" items={[{ key: "details", label: <span className="personal-record-details-label"><FileTextOutlined /> 计划、期限与参考资料</span>, children: details }]} />
       {task.personalTodo && <>
         <TaskExploration taskId={taskId} />
-        <AssistantProgressScope kind="personal_task" id={taskId} />
+        <DeliveryDetails label="助理通知设置"><AssistantProgressScope kind="personal_task" id={taskId} /></DeliveryDetails>
       </>}
       <TaskExecutionRecords taskId={taskId} scope="personal" label="查看任务链" showChain
         refreshKey={`${task.version}:${task.progressEntries?.map(entry => `${entry.id}:${entry.version}`).join("|") ?? ""}`} />
       {task.sourceConversationId && task.sourceMessageId && <section className="personal-record-source">
         <strong><StarOutlined /> 来源 · 个人助理</strong>
-        <p>{source.data?.data.withdrawn ? "原消息已撤回" : source.data?.data.message.text?.slice(0, 500) || (source.error ? "原消息暂不可用" : "正在读取原消息…")}</p>
         <Button size="small" disabled={busy} onClick={() => perform(() => openConversation(task.sourceConversationId!, operation.capture().isCurrent, "personal"))}>返回个人助理</Button>
+        {source.data?.data.withdrawn || source.error ? <p>{source.data?.data.withdrawn ? "原消息已撤回" : "原消息暂不可用"}</p> :
+          <DeliveryDetails label="查看原消息摘录"><p>{source.data?.data.message.text?.slice(0, 500) ||
+            (source.data ? "原消息没有文字摘录" : "正在读取原消息…")}</p></DeliveryDetails>}
       </section>}
     </div>}
   </>;

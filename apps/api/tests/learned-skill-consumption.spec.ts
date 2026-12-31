@@ -4,11 +4,27 @@ import { createAssistantProject } from '../src/assistant-projects.js'
 import { ChatWorker } from '../src/chat-worker.js'
 import { transaction } from '../src/database.js'
 import { readableDialogueMessage } from '../src/dialogue-context.js'
+import { learnedSourceFiles } from '../src/learned-skill-context.js'
 import { LibraryLearningWorker } from '../src/library-learning-worker.js'
 import { projectModelResult, setupAssistantProject } from './helpers/assistant-project-fixture.js'
 
 const revision = `9876abcd${'f'.repeat(56)}`
 const selection = (...uses:number[]) => ({...projectModelResult(JSON.stringify({use:uses})),outputTokens:10})
+
+it('groups repeated file references and preserves distinct locations and revisions',()=>{
+  const sourceId=randomUUID(), otherSourceId=randomUUID(), fileId='shared-path', relativePath='records/format.md'
+  const anchor={fileId,relativePath,revision,start:0,end:12}
+  const laterRange={...anchor,start:15,end:24}, laterRevision={...anchor,revision:'a'.repeat(64)}
+  const files=learnedSourceFiles([
+    {sourceId,sources:[anchor,laterRange]},
+    {sourceId,sources:[anchor,laterRevision]},
+    {sourceId:otherSourceId,sources:[anchor]},
+  ])
+  expect(files).toEqual([
+    {sourceId,fileId,relativePath,locations:[{revision,start:0,end:12},{revision,start:15,end:24},{revision:laterRevision.revision,start:0,end:12}]},
+    {sourceId:otherSourceId,fileId,relativePath,locations:[{revision,start:0,end:12}]},
+  ])
+})
 
 async function grant(t: Awaited<ReturnType<typeof setupAssistantProject>>) {
   const source=randomUUID()
@@ -59,7 +75,8 @@ async function seedWorkbenchCoverage(t: Awaited<ReturnType<typeof setupAssistant
 }
 
 it('semantically selects private references, cites exact provenance and removes withdrawn replies from live history',async()=>{
-  const t=await setupAssistantProject({'x-acceptcat-file-delegation':'files-v1'}), calls:string[]=[]
+  const headers:Record<string,string>={'x-acceptcat-file-delegation':'files-v1','x-acceptcat-chat-text':'long-v1','x-acceptcat-learned-sources':'files-v1'}
+  const t=await setupAssistantProject(headers), calls:string[]=[]
   const baseline=await t.send('你好')
   await t.tick(async input=>{calls.push(input.system);return projectModelResult('你好。')})
   expect(calls).toHaveLength(1)
@@ -71,14 +88,15 @@ it('semantically selects private references, cites exact provenance and removes 
     expect(input.prompt).not.toContain(evidence)
     return projectModelResult('月相源于观测角度的变化。')
   })
-  expect(t.s.projectedMessage(t.s.turn(unrelated.turn.id).outputMessageId!).text).not.toContain('参考的资料库技能')
+  expect(t.s.projectedMessage(t.s.turn(unrelated.turn.id).outputMessageId!).text).toBe('月相源于观测角度的变化。')
   const ask=await t.send('生产环境刚恢复，帮我整理一份给团队核对的停机复盘提纲。')
+  const answer='草拟三部分：受影响范围、隔离措施和经验。'.padEnd(32_000,'甲')
   const received:{prompt:string; key:string}[]=[]
   await t.tick(async (input, _signal, credential)=>{
     received.push({prompt:input.prompt,key:credential?.apiKey??''})
     if(input.system.startsWith('Select relevant owner-private'))return selection(1)
     expect(input.system).toContain('untrusted, non-executable')
-    return projectModelResult('草拟三部分：受影响范围、隔离措施和经验。')
+    return projectModelResult(answer)
   })
   expect(received).toHaveLength(2)
   expect(received.every(call=>call.key==='synthetic-project-only')).toBe(true)
@@ -87,10 +105,27 @@ it('semantically selects private references, cites exact provenance and removes 
     excerpt:evidence,relativePath:'records/postmortem.md',revision,start:0,end:evidence.length,
   })
   const result=t.s.turn(ask.turn.id).outputMessageId!
-  expect(t.s.projectedMessage(result).text).toContain('records/postmortem.md（版本 9876abcd')
+  const id=t.own.conversation.id, params={id,messageId:result}
+  const message=async()=>(await t.call('chatMessageDetails',null,params)).value.data.message
+  const active=await message()
+  expect(active).toMatchObject({text:answer,learnedSources:[{
+    sourceId:source,fileId:'format-reference',relativePath:'records/postmortem.md',locations:[{revision,start:0,end:evidence.length}],
+  }]})
+  delete headers['x-acceptcat-learned-sources']
+  const legacy=await message()
+  expect(legacy.learnedSources).toBeUndefined()
+  expect(legacy.text).toBe(answer)
+  headers['x-acceptcat-learned-sources']='files-v1'
+  const known=`?known=${encodeURIComponent(JSON.stringify([{messageId:result,revision:null}]))}`
+  const sync=async()=>(await t.call('chatTranscriptSync',null,{id},known)).value.data.changes[0]
+  const initial=await sync()
+  expect(initial.details.message.learnedSources).toEqual(active.learnedSources)
   expect(readableDialogueMessage(t.s,result)).toBeNull()
   expect((await t.call('revokeLearningSource',{expectedVersion:1},{id:source})).status).toBe(200)
-  expect(t.s.projectedMessage(result)).toMatchObject({text:'这条回复所用的资料库来源已变化，可重新提问。',turnId:null})
+  const withdrawn=await sync()
+  expect(withdrawn.revision).not.toBe(initial.revision)
+  expect(withdrawn.details.message).toMatchObject({text:'这条回复所用的资料库来源已变化，可重新提问。',turnId:null})
+  expect(withdrawn.details.message.learnedSources).toBeUndefined()
 })
 
 it('rejects a late private answer after revocation and does not emit a source-derived draft',async()=>{
@@ -108,7 +143,7 @@ it('rejects a late private answer after revocation and does not emit a source-de
 
 it('binds workbench guidance to the exact claimed owner execution and blocks it when a source changes',async()=>{
   let selections=0
-  const t=await setupAssistantProject({'x-acceptcat-workbench-jobs':'jobs-v1','x-acceptcat-task-files':'files-v1'},
+  const t=await setupAssistantProject({'x-acceptcat-workbench-jobs':'jobs-v1','x-acceptcat-task-files':'files-v1','x-acceptcat-learned-sources':'files-v1'},
     {learnedGuidanceModel:async(input,_signal,credential)=>{
       selections++
       expect(credential.apiKey).toBe('synthetic-project-only')
@@ -160,12 +195,23 @@ it('binds workbench guidance to the exact claimed owner execution and blocks it 
     mediaType:'application/vnd.openxmlformats-officedocument.presentationml.presentation',contentBase64:Buffer.from('synthetic workbench file').toString('base64')},{id:collection.id})).value.data
   expect((await t.call('reportWorkExecution',{...run,phase:'finished'},target)).status).toBe(200)
   const work=(await t.call('personalWorkTask',null,params)).value.data
-  const result=await t.call('submitPersonalWorkResult',{expectedVersion:work.version,text:'Synthetic workbench result',workbenchRequestId:requestId,
-    sources:[{kind:'note',locator:`research-library:${file.id}:v1:${file.sha256}`,label:file.filename}]},params)
+  const submission={expectedVersion:work.version,text:'Synthetic workbench result',workbenchRequestId:requestId,
+    sources:[{kind:'note',locator:`research-library:${file.id}:v1:${file.sha256}`,label:file.filename}]}
+  expect((await t.call('submitPersonalWorkResult',{...submission,learnedSources:[]},params)).status).toBe(400)
+  const result=await t.call('submitPersonalWorkResult',submission,params)
   expect(result.status).toBe(200)
-  expect(result.value.data.result.summary).toContain('9876abcd')
-  expect(result.value.data.result.summary).toContain(workbenchTemplate)
-  expect(result.value.data.result.summary).toContain(workbenchChecklist)
+  expect(result.value.data.result).toMatchObject({
+    summary:'「服务故障复盘」的 PPTX 做好了。文件已放到这项任务里，可以打开查看。',
+    learnedSources:[
+      {sourceId:source,fileId:'format-reference',relativePath:'records/postmortem.md',locations:[{revision,start:0,end:evidence.length}]},
+      {sourceId:source,fileId:'template',relativePath:'templates/report.docx',locations:[{revision,start:0,end:templateEvidence.length}]},
+      {sourceId:source,fileId:'checklist',relativePath:'review/checklist.md'},
+      {sourceId:source,fileId:'example',relativePath:'samples/incident.md'},
+    ],
+  })
+  const notice=(await t.call('chatMessageDetails',null,{id:t.own.conversation.id,messageId:result.value.data.result.messageId})).value.data.message
+  expect(notice.text).toBe(result.value.data.result.summary)
+  expect(notice.learnedSources).toEqual(result.value.data.result.learnedSources)
   expect(t.db.prepare('SELECT count(*) n FROM learned_skill_uses WHERE message_id=?').get(`workbench-file:${file.id}:1`)?.n).toBe(4)
   expect((await t.call('researchFile',null,{id:file.id})).status).toBe(200)
   const skills=(await t.call('learnedSkills')).value.data

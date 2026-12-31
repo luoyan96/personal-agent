@@ -1,5 +1,8 @@
 .chat-project-delivery-bubble,
-.personal-agent-desktop #chat-container .desktop-message-row div.chat-project-delivery-bubble {
+.personal-agent-desktop
+  #chat-container
+  .desktop-message-row
+  div.chat-project-delivery-bubble {
   width: 560px;
   max-width: 100%;
   padding: 0;
@@ -10,20 +13,20 @@
 
 .chat-project-delivery {
   --delivery-accent: var(--ac-chat-link, #155187);
-  --delivery-border: var(--ac-chat-border, #cadff1);
+  --delivery-border: var(--ac-chat-border, #dce5ef);
   --delivery-hover: var(--ac-chat-hover, #eef6fd);
-  padding: 12px 14px;
+  padding: 10px 12px;
   border: 1px solid var(--delivery-border);
   border-radius: 10px;
-  background: #f7fbff;
+  background: #f8fbfe;
   color: #1d2b38;
   font-size: 14px;
   line-height: 1.6;
   overflow-wrap: anywhere;
 
   h3 {
-    margin: 0 0 6px;
-    font-size: 17px;
+    margin: 0;
+    font-size: 15px;
     font-weight: 650;
     line-height: 1.4;
   }
@@ -32,7 +35,9 @@
     line-height: inherit;
   }
 
-  .chat-project-delivery-summary { margin: 0; }
+  .delivery-summary-status p {
+    margin: 0;
+  }
 
   .chat-project-delivery-file {
     min-width: 0;
@@ -40,8 +45,8 @@
 
     .ant-btn > span:not(.anticon) {
       min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
+      white-space: normal;
+      overflow-wrap: anywhere;
     }
   }
 
@@ -56,47 +61,48 @@
     align-items: center;
     gap: 6px;
     width: 100%;
-    min-height: 30px;
-    margin-top: 8px;
-    padding: 4px 0 0;
+    min-height: 28px;
+    padding: 0;
     border: 0;
-    border-top: 1px solid var(--delivery-border);
     background: transparent;
     color: var(--delivery-accent);
     text-align: left;
     font-size: 12px;
 
-    .anticon { flex: none; font-size: 13px; }
-    > span:not(.anticon) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    &:hover > span:not(.anticon) { text-decoration: underline; }
+    .anticon {
+      flex: none;
+      font-size: 13px;
+    }
+    > span:not(.anticon) {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    &:hover > span:not(.anticon) {
+      text-decoration: underline;
+    }
   }
 
-  .chat-project-delivery-actions {
-    display: flex;
-    align-items: flex-start;
-    flex-wrap: wrap;
-    gap: 6px 8px;
-    margin-top: 8px;
-
+  .delivery-summary-actions {
     .ant-btn {
-      height: 32px;
+      display: inline-flex;
+      align-items: center;
+      min-height: 32px;
+      height: auto;
       max-width: 100%;
-      padding: 0 10px;
+      padding: 4px 10px;
       border-radius: 6px;
       border-color: var(--delivery-border);
       background: #fff;
       color: var(--delivery-accent);
       font-size: 13px;
+      text-align: left;
 
-      &:hover:enabled { border-color: var(--delivery-accent); background: var(--delivery-hover); }
-    }
-
-    > span { min-width: 0; max-width: 100%; }
-    > span .ant-btn-default {
-      border-color: transparent;
-      background: transparent;
-
-      &:hover:enabled { border-color: transparent; }
+      &:hover:enabled {
+        border-color: var(--delivery-accent);
+        background: var(--delivery-hover);
+      }
     }
 
     .ant-btn-primary {
@@ -105,7 +111,11 @@
       color: var(--delivery-accent);
       font-weight: 600;
 
-      &:hover:enabled { border-color: transparent; background: #aedbfb; color: var(--delivery-accent); }
+      &:hover:enabled {
+        border-color: transparent;
+        background: #aedbfb;
+        color: var(--delivery-accent);
+      }
     }
   }
 }

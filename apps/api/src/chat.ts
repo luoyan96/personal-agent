@@ -18,13 +18,13 @@ import {hasLabMembership} from './lab-access.js'
 import {sendGroupAgents,groupMessageStatuses,addressedGroupChat} from './group-agent-message.js'
 import {skillContext,type SkillCall} from './skills.js'
 import { captureResearchSnapshot, libraryHistoryCurrent } from './research-chat-context.js'
-import { learnedConversationIsPrivate, learnedSkillSourceNote, publishedLearnedProvenance, recordedLearnedSkillUses } from './learned-skill-context.js'
+import { learnedConversationIsPrivate, learnedSourceFiles, publishedLearnedProvenance, recordedLearnedSkillUses } from './learned-skill-context.js'
 import { ResearchLibraryService } from './research-library.js'
 import type { ResearchContextSnapshot, ResearchReadReceipt, AssistantPagePromptContext } from '@research-agent-platform/contracts'
 import { randomUUID, createHmac } from 'node:crypto'
 import type { SQLOutputValue } from 'node:sqlite'
 import { z } from 'zod'
-import { Contact, Conversation, ConversationMember, ConversationViewerState, ChatMessage, ChatAction, AgentTurn, SendChatMessage, ChatResource, MODEL_REPLY_TEXT_LIMIT, Text, routes, chatRoutes, agentIntegrationRoutes, personalAssistantRoutes, assistantMemoryRoutes, assistantRelationshipMemoryRoutes, assistantTopicRoutes, workspaceRoutes } from '@research-agent-platform/contracts'
+import { Contact, Conversation, ConversationMember, ConversationViewerState, ChatMessage, ChatAction, AgentTurn, SendChatMessage, ChatResource, routes, chatRoutes, agentIntegrationRoutes, personalAssistantRoutes, assistantMemoryRoutes, assistantRelationshipMemoryRoutes, assistantTopicRoutes, workspaceRoutes } from '@research-agent-platform/contracts'
 import { assistantMemoryCommands, assistantMemoryReplay, authorizeAssistantMemory, handleAssistantMemory } from './assistant-memories.js'
 import { listRelationshipMemories, recordRelationshipCompletion, relationshipLearningVersion, relationshipMemoryReceipt, relationshipSourcesCurrent, relationshipTurn, topicPromptSourcesCurrent, updateRelationshipMemory } from './assistant-relationship-memory.js'
 import { assistantTopicCommands, assistantTopicReplay, authorizeAssistantTopic, handleAssistantTopic } from './assistant-topics.js'
@@ -99,7 +99,7 @@ const encode = JSON.stringify
 type TurnInputChecks = { ignoreModelSelection?: boolean }
 export class ChatService {
   constructor(readonly c: Collaboration, readonly config: Config,readonly clock:()=>number=Date.now,
-    readonly client: { automaticWorkbenchEdit?: boolean; personalFileDelegation?: boolean; semanticFileDelegation?: boolean; agentProgressActivity?: boolean; chatBudgetReason?: boolean; chatModelReason?: boolean; liveGroupSource?:boolean; readOnly?: boolean; legacyChatText?: boolean } = {}) {}
+    readonly client: { automaticWorkbenchEdit?: boolean; personalFileDelegation?: boolean; semanticFileDelegation?: boolean; agentProgressActivity?: boolean; chatBudgetReason?: boolean; chatModelReason?: boolean; learnedSources?: boolean; liveGroupSource?:boolean; readOnly?: boolean; legacyChatText?: boolean } = {}) {}
   get db() { return this.c.db }
   get directory() { return new ContactDirectory(this) }
   get ai() { const r = labAiRuntime(this.db, this.c.actor.labId, this.config); return new AiService(this.c, r.enabled, r.model) }
@@ -444,7 +444,7 @@ export class ChatService {
     if(turn.purpose==='create_agent') {input.purpose='create_agent';input.createdAgent=turn.createdAgent??null;input.creationFailure=turn.failure==='AGENT_LIMIT_REACHED'?'AGENT_LIMIT_REACHED':undefined}
     this.db.prepare('UPDATE chat_turns SET status=?,document=?,request_json=? WHERE id=?').run(turn.status,encode(legacyTurnDocument(turn)),encode(input),turn.id)
   }
-  message(groupId: string, value: Omit<ChatMessage, 'id' | 'conversationId' | 'sequence' | 'createdAt'>) {
+  message(groupId: string, value: Omit<ChatMessage, 'id' | 'conversationId' | 'sequence' | 'createdAt' | 'learnedSources'>) {
     const group = this.rawConversation(groupId)
     const message = ChatMessage.parse({ ...value, id: randomUUID(), conversationId: groupId, sequence: group.lastSequence + 1, createdAt: instant() })
     this.db.prepare('INSERT INTO chat_messages VALUES (?,?,?,?)').run(message.id, groupId, message.sequence, encode(legacyChatMessage(message)))
@@ -457,18 +457,16 @@ export class ChatService {
   }
   projectedMessage(id: string): ChatMessage {
     const row = this.db.prepare('SELECT document FROM chat_messages WHERE id=?').get(id); if (!row) fail('NOT_FOUND')
-    const m = ChatMessage.parse(decode(row.document)); const group = this.conversation(m.conversationId, false)
+    const { learnedSources:_learnedSources, ...m } = ChatMessage.parse(decode(row.document))
+    const group = this.conversation(m.conversationId, false)
     if(group.kind==='group' && !groupMessageInScope(this.db,id,m.sequence,groupBoundary(this.db,group.id,this.c.actor.id)))fail('NOT_FOUND')
     if(isMessageRetracted(this,id))return {...m,text:'这条消息已撤回',mentions:[],resources:[],actionIds:[],turnId:null,files:undefined}
     const learned = recordedLearnedSkillUses(this.db,id)
+    let provenance: ReturnType<typeof publishedLearnedProvenance>
     if (learned.length) {
       const privateOwner = learnedConversationIsPrivate(this.db,group.id,this.c.actor.id)
-      const skills = privateOwner ? publishedLearnedProvenance(this.db,this.c.actor.id,learned) : undefined
-      if (!skills) return {...m,text:'这条回复所用的资料库来源已变化，可重新提问。',mentions:[],resources:[],actionIds:[],turnId:null,files:undefined}
-      if (m.text) {
-        const note = learnedSkillSourceNote(skills)
-        m.text = m.text.slice(0,(m.origin==='model'?MODEL_REPLY_TEXT_LIMIT:Text.maxLength??8000)-note.length)+note
-      }
+      provenance = privateOwner ? publishedLearnedProvenance(this.db,this.c.actor.id,learned) : undefined
+      if (!provenance) return {...m,text:'这条回复所用的资料库来源已变化，可重新提问。',mentions:[],resources:[],actionIds:[],turnId:null,files:undefined}
     }
     if(!groupDerivedMessageCurrent(this.db,id,this.c.actor.id))return {...m,text:'这条消息引用的群记录已不可读取。',mentions:[],resources:[],actionIds:[],turnId:null,files:undefined}
     if(m.origin==='service'&&m.text===personalGroupQuoteReceipt&&group.kind==='personal'){
@@ -506,6 +504,10 @@ export class ChatService {
     if(m.origin==='human'){const source=this.fileDocumentForMessage(m.id,m.conversationId);if(source)m.files=[source.metadata]}
     m.resources = m.resources.filter(ref => { try { this.checkResource(ref, m.conversationId); return true } catch { return false } })
     m.actionIds = m.actionIds.filter(actionId => { try { this.action(actionId); return true } catch { return false } })
+    if (this.client.learnedSources && provenance) {
+      const learnedSources = learnedSourceFiles(provenance)
+      if (learnedSources.length) return { ...m, learnedSources }
+    }
     return m
   }
   assertDailyConversation(id:string){
@@ -1158,4 +1160,4 @@ export class ChatService {
   }
 }
 
-export function legacyChatMessage(message:ChatMessage){const {files:_files,...document}=message;return document}
+export function legacyChatMessage(message:ChatMessage){const {files:_files,learnedSources:_learnedSources,...document}=message;return document}

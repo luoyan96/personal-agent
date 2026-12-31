@@ -30,7 +30,7 @@ test("task delivery has one area and keeps server review history beside the file
   assert.match(page, /latestAccepted/);
   assert.match(page, /personalResult\.summary/);
   const personal = await read("../src/research/PersonalWorkDetail.tsx");
-  assert.match(personal, /task.result && !embedded/);
+  assert.match(personal, /task.result && !task.summaryOnly && !embedded/);
   assert.match(personal, /!embedded \|\| !window.electronAPI/);
   assert.match(page, /TaskDeliveryDownload/);
   assert.match(page, /delivery\.review\.comment/);
@@ -74,13 +74,21 @@ async function loadTaskWorkDependencies(ts, vm, dependencies) {
   dependencies["./useWorkspaceAvailability"] = { useWorkspaceAvailability: () => ({supports: () => true}) };
   dependencies["./TaskDeliveryDownload"] = { TaskDeliveryDownload: "TaskDeliveryDownload" };
   dependencies["@ant-design/icons"] = new Proxy({}, { get: (_, key) => String(key) });
-  dependencies["./workbench-links"] = { nativeWorkbenchTaskPath: (id, kind) => `/dsh?task=${id}&taskKind=${kind}` };
+  dependencies["./workbench-links"] = {
+    nativeWorkbenchTaskPath: (id, kind) => `/dsh?task=${id}&taskKind=${kind}`,
+    nativeWorkbenchDeliveryPath: (id, messageId) => `/dsh?task=${id}&taskKind=personal&deliveryMessage=${messageId}`,
+  };
   for (const [name, file] of [
     ["./task-work-state", "task-work-state.ts"],
     ["./TaskWorkSections", "TaskWorkSections.tsx"],
     ["./TeamTaskVersionComparison", "TeamTaskVersionComparison.tsx"],
     ["./task-workbench-route", "task-workbench-route.ts"],
     ["./task-status-read", "task-status-read.ts"],
+    ["./workbench-job-status", "workbench-job-status.ts"],
+    ["./DeliverySummary", "DeliverySummary.tsx"],
+    ["./delivery-references", "delivery-references.ts"],
+    ["./DeliveryReferences", "DeliveryReferences.tsx"],
+    ["./PersonalTaskDelivery", "PersonalTaskDelivery.tsx"],
   ]) {
     const module = { exports: {} };
     const source = await read("../src/research/" + file);
@@ -93,13 +101,13 @@ async function loadTaskWorkDependencies(ts, vm, dependencies) {
 
 // Execute the actual work page against returned service snapshots. Transport and
 // the React host are controlled; no account data or desktop IPC is touched.
-async function workPageHost({ kind = "research", status = "completed", completionMode, deliveries = [], result, localState, allowedActions = [], bridge, materialsOpen = false, cancellation, conversationId, sourceConversationId, onOpenConversation, todo = false, todoSourceDetails, dueDate, notes, progressEntries, canRecordProgress } = {}) {
+async function workPageHost({ kind = "research", status = "completed", completionMode, deliveries = [], result, localState, allowedActions = [], bridge, materialsOpen = false, cancellation, conversationId, sourceConversationId, onOpenConversation, todo = false, todoSourceDetails, dueDate, notes, progressEntries, canRecordProgress, workbenchJob, onNavigate } = {}) {
   const ts = (await import("typescript")).default;
   const vm = await import("node:vm");
   const source = await read("../src/research/TaskWorkPage.tsx");
   const task = { id: "synthetic_task", title: "Synthetic report", goal: "Compare the evidence", acceptanceCriteria: "Show source limitations", version: 3, status, allowedActions, ...(kind === "research" ? {schedule: {}, leadId: "lead", reviewerId: "reviewer", completionMode } : {}), ...(kind === "personal" ? {
     owner: { contactId: "synthetic_owner", displayName: "Synthetic owner", kind: "human", status: "accepted" },
-    result, conversationId, sourceConversationId,
+    result, conversationId, sourceConversationId, workbenchJob,
   } : {}), ...(todo ? { personalTodo: true, fileDeliverySupported: false, sourceMessageId: "synthetic_source", conversationId: null, dueDate, notes } : {}) };
   const jsx = (type, props) => typeof type === "function" ? type(props) : { type, props };
   let hook = 0;
@@ -111,7 +119,7 @@ async function workPageHost({ kind = "research", status = "completed", completio
       return [state[index], (next) => { state[index] = typeof next === "function" ? next(state[index]) : next; }];
     }, useRef: value => ({ current: value }), useEffect() {} },
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "fragment" },
-    "react-router-dom": { useNavigate: () => () => {}, useLocation: () => ({ key: "work-page" }), Link: "Link" },
+    "react-router-dom": { useNavigate: () => onNavigate ?? (() => {}), useLocation: () => ({ key: "work-page" }), Link: "Link" },
     "./workspace-api": { useWorkspaceConversation: () => async (id, isCurrent, kind) => { if (isCurrent()) onOpenConversation?.(id, kind); } },
     antd: { Alert: "Alert", App: { useApp: () => ({ modal: { confirm: cancellation?.confirm } }) }, Button: "Button", Checkbox: "Checkbox", Input: { TextArea: "TextArea" }, Select: "Select" },
     "./task-delivery-command": { stagedDeliveryNames: () => undefined, deliveryFilename: name => name.split(/[\\/]/).at(-1), deliveryDisplaySummary: summary => summary.replace(/delivery-[a-f0-9]{64}[\\/]/g, "") },
@@ -295,7 +303,7 @@ test("personal work and result headers cancel only after confirmation and preser
   for (const { status, actions, page, changesRequested } of [
     { status: "proposed", actions: [], page: "任务工作页" },
     { status: "ready", actions: [], page: "任务工作页", changesRequested: true },
-    { status: "awaiting_review", actions: ["review"], page: "稿件审阅", changesRequested: false },
+    { status: "awaiting_review", actions: ["review"], page: "成果验收", changesRequested: false },
     { status: "ready", actions: ["submit"], page: "退回修改详情", changesRequested: true },
   ]) {
     let confirmation;
@@ -405,7 +413,7 @@ test("an older accepted revision cannot certify the latest unaccepted delivery",
 });
 test("personal accepted text results stay visible in the single delivery area without a local receipt", async () => {
   const text = renderText(await renderWorkPage({ kind: "personal", result: { accepted: true, summary: "Synthetic accepted text" } }));
-  assert.match(text, /已验收结果/);
+  assert.match(text, /已验收/);
   assert.match(text, /Synthetic accepted text/);
   assert.doesNotMatch(text, /暂无可查看的交付记录/);
   assert.doesNotMatch(text, /开始任务后，这里会出现本机工作区/);
@@ -434,16 +442,56 @@ test("the current delivery opens a focused review and details keep historical fi
   assert.ok(nodes(render()).some(node => node.type === "TaskResultReview"));
 });
 
-test("the document can scroll independently while the exact review action remains in its own region", async () => {
+test("a text-only personal submission keeps its full text below the exact review action", async () => {
   const summary = ("Long result text for manual review and copy.\n").repeat(60).trim();
   const result = { messageId: "personal_current", summary, accepted: false };
   const tree = await renderWorkPage({ kind: "personal", status: "awaiting_review", result, allowedActions: ["review"] });
   const ordered = nodes(tree);
   const fullText = ordered.findIndex(node => node.props?.text === summary);
   const review = ordered.findIndex(node => node.type === "TaskResultReview" && node.props.messageId === "personal_current" && node.props.taskVersion === 3);
-  assert.ok(fullText >= 0 && fullText < review);
-  assert.equal(tree.props.children[0].props.className, "task-review-document");
-  assert.equal(tree.props.children[1].type, "TaskResultReview");
+  assert.ok(review >= 0 && review < fullText);
+  assert.equal(ordered.some(node => node.type === "summary" && node.props.children === "交付说明"), false);
+});
+
+test("personal file delivery puts the exact download and workbench session beside review before the collapsed explanation and references", async () => {
+  const summary = ("Long report explanation for manual review.\n").repeat(60).trim();
+  const result = {
+    messageId: "personal_receipt", deliverableId: "current_version", summary, accepted: false,
+    sources: [{ locator: "research-library:report:v3:" + "a".repeat(64), label: "report.pptx" }],
+    learnedSources: [{
+      sourceId: "library", fileId: "paper", relativePath: "references/paper.md",
+      locations: [{ revision: "a".repeat(64), start: 4, end: 45 }, { revision: "a".repeat(64), start: 60, end: 90 }],
+    }],
+  };
+  const routes = [];
+  const tree = await renderWorkPage({
+    kind: "personal", status: "awaiting_review", result, allowedActions: ["review"],
+    workbenchJob: { status: "awaiting_review", format: "pptx", delegation: true },
+    bridge: { taskOpenDeliverySession: async () => {} }, onNavigate: path => routes.push(path),
+  });
+  const ordered = nodes(tree);
+  const download = ordered.findIndex(node => node.type === "TaskDeliveryDownload" && node.props.locator === result.sources[0].locator);
+  const openWorkbench = ordered.findIndex(node => node.type === "Button" && node.props.children === "去工作台查看");
+  const review = ordered.findIndex(node => node.type === "TaskResultReview" && node.props.personalDeliveryId === result.deliverableId);
+  const explanation = ordered.findIndex(node => node.type === "details" && nodes(node).some(child => child.props.text === summary));
+  assert.ok(download >= 0 && download < openWorkbench && openWorkbench < review && review < explanation);
+  assert.equal(ordered[explanation].props.open, undefined);
+  assert.equal(ordered.filter(node => node.type === "summary" && node.props.children === "references/paper.md").length, 1);
+  assert.match(renderText(tree), /参考资料（1 份）/);
+  ordered[openWorkbench].props.onClick();
+  assert.deepEqual(routes, ["/dsh?task=synthetic_task&taskKind=personal&deliveryMessage=personal_receipt"]);
+});
+
+test("personal work shows a tool confirmation and a real execution failure with its transcript folded", async () => {
+  const options = { kind: "personal", status: "running", allowedActions: ["run"] };
+  const localState = { events: [], files: [], binding: { sessionTitle: "Evidence check", directory: "C:/synthetic/task", sources: [] } };
+  const waiting = await renderWorkPage({ ...options, localState: { ...localState, phase: "running", needsApproval: true } });
+  const approval = nodes(waiting).find(node => node.type === "Alert" && node.props.message === "工具正在等待你确认");
+  assert.ok(approval);
+  assert.ok(nodes(approval.props.description).some(node => node.props.to === "/dsh?task=synthetic_task&taskKind=personal"));
+  assert.equal(nodes(waiting).find(node => node.props.className === "task-work-transcript"), undefined);
+  const failed = await renderWorkPage({ ...options, localState: { ...localState, phase: "failed", failureReason: "output_limit" } });
+  assert.ok(nodes(failed).some(node => node.type === "Alert" && node.props.message === "模型达到单次输出上限"));
 });
 
 test("a team delivery containing artifact references never claims that it has no files or offers a guessed version", async () => {
@@ -641,7 +689,10 @@ test("a returned personal result retains files and feedback while asking for a f
   const source = { locator: "research-library:file:v1:" + "a".repeat(64), label: "report.pptx" };
   const tree = await renderWorkPage({ kind: "personal", status: "ready", result: { messageId: "returned_message", summary: "Original report", accepted: false, changesRequested: true, reviewComment: "Revise slide four", sources: [source] }, allowedActions: ["submit", "review"] });
   const text = renderText(tree);
-  assert.match(text, /待修改/); assert.match(text, /Original report/); assert.match(text, /Revise slide four/);
+  assert.match(text, /待修改/);
+  assert.match(text, /Original report/);
+  const feedback = nodes(tree).find(node => node.type === "Alert" && node.props.message === "修改意见");
+  assert.match(renderText(feedback?.props.description), /Revise slide four/);
   assert.equal(nodes(tree).some(node => node.type === "TaskResultReview"), false);
   assert.equal(nodes(tree).find(node => node.type === "TaskDeliveryDownload").props.locator, source.locator);
 });

@@ -24,6 +24,8 @@ export function ResearchTurnStatus({
   compact = false,
   hideLabel = false,
   iconActions = false,
+  activity,
+  showNextStep = false,
   onRetried,
 }: {
   turn: AgentTurn;
@@ -31,6 +33,8 @@ export function ResearchTurnStatus({
   compact?: boolean;
   hideLabel?: boolean;
   iconActions?: boolean;
+  activity?: string;
+  showNextStep?: boolean;
   onRetried?: (turn: AgentTurn) => void;
 }) {
   const actorGeneration = useResearchStore((s) => s.generation);
@@ -162,6 +166,7 @@ export function ResearchTurnStatus({
   const facts = (
     <div className="space-y-2 pt-2 text-slate-700" data-ai-turn-facts>
       <p>请求状态：{statusLabels[turn.status]}</p>
+      {activity && <p>{activity}</p>}
       <p>
         本次预算：上下文与回复合计 {turn.budget.maxTokens} Token，最多{" "}
         {turn.budget.maxSeconds} 秒。
@@ -264,6 +269,9 @@ export function ResearchTurnStatus({
           {feedback}
           <div className="mt-1">{retryButton}</div>
         </>
+      )}
+      {compact && showNextStep && turn.status === "waiting_input" && !hideLabel && (
+        <p className="mt-1 text-slate-600">{guidance.nextStep}</p>
       )}
       {compact && failure?.scope === scope && <p className="mt-1 text-red-700" role="alert">{failure.message}</p>}
       <Modal
