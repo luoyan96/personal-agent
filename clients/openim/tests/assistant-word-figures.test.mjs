@@ -1,12 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assistantWordGalleryNumbers, verifiedAssistantWordSectionSequence } from '../../../integrations/deepseek-harness/desktop/assistant-word-layout.ts';
+import { buildLocalDshRuntime } from '../../../integrations/deepseek-harness/desktop/build.mjs';
 
 const require = createRequire(import.meta.url);
 const client = fileURLToPath(new URL('../', import.meta.url));
@@ -40,16 +41,22 @@ test('real Electron produces Word figures, tables and section hierarchy from app
     await writeFile(path.join(plugin, name), bytes);
   }
   const esbuild = createRequire(require.resolve('vite'))('esbuild');
-  await esbuild.build({ entryPoints: [path.join(client, 'electron/main/assistantWorkbenchOutput.ts')],
-    outfile: path.join(root, 'exporter.cjs'), bundle: true, platform: 'node', format: 'cjs', external: ['electron', './localDshRuntime'] });
-  await writeFile(path.join(root, 'localDshRuntime.js'), 'exports.workbenchHtmlEditMaxBytes = 65536; exports.assistantWordMaxFigures = 8;');
+  await esbuild.build({
+    absWorkingDir: path.join(client, 'electron'),
+    entryPoints: ['main/assistantWorkbenchOutput.ts', 'main/assistantWordMath.ts', 'main/taskDshManage.ts', 'utils/dshPlugin.ts'],
+    outbase: '.', outdir: root, platform: 'node', format: 'cjs', target: 'node16',
+  });
+  const bridge = await readFile(path.join(root, 'main/taskDshManage.js'), 'utf8');
+  assert.doesNotMatch(bridge, /require\(["'](?:\.\.\/)+integrations\//u);
+  buildLocalDshRuntime(client, path.join(root, 'main/localDshRuntime.js'));
+  await cp(path.dirname(require.resolve('adm-zip/package.json')), path.join(root, 'node_modules/adm-zip'), { recursive: true });
   const runner = path.join(root, 'runner.cjs');
   await writeFile(runner, `
 const { app, nativeImage } = require('electron');
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const AdmZip = require(${JSON.stringify(require.resolve('adm-zip'))});
-const { renderAssistantWorkbenchOutput } = require('./exporter.cjs');
+const AdmZip = require('adm-zip');
+const { renderAssistantWorkbenchOutput } = require('./main/assistantWorkbenchOutput.js');
 app.disableHardwareAcceleration();
 app.on('window-all-closed', () => {});
 app.setPath('userData', path.join(__dirname, 'electron-data'));
