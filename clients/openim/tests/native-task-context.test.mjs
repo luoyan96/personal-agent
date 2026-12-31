@@ -34,6 +34,7 @@ const {
   assistantDocumentComposer,
   assistantWordPartLocations,
   assistantWordSubstantiveLocations,
+  assistantWordCoverageLocations,
   assistantWordReviewResponsePrompt,
   assistantWordReviewParts,
   parseAssistantWordReview,
@@ -97,6 +98,7 @@ test("the Word review prompt shows supported evidence and a strictly valid repor
   assert.match(prompt, /完整 body.*索引没有采到某行/);
   assert.match(prompt, /每个 C 项最多引用 16 个位置/);
   assert.match(prompt, /分页、版面、图像尺寸与最终嵌入属于导出后的核验/);
+  assert.doesNotMatch(prompt, /\b(?:observed|expected)\b/);
   const locations = Array.from(assistantWordPartLocations(parts[0]), ({id,kind}) => [id,kind]);
   assert.deepEqual(locations, [['P1.0','heading'],['P1.1','heading'],['P1.2','body']]);
   const filtered = assistantWordSubstantiveLocations({...parts[0],body:'是\n---\n# 检查详情\n检查地点为东侧通道。'});
@@ -108,8 +110,9 @@ test("the Word review prompt shows supported evidence and a strictly valid repor
   const checked = parse(report);
   assert.deepEqual(Array.from(checked.issues, ({part,area,anchorRef}) => [part,area,anchorRef]),
     [[2,'quantitative','P2.2'],[2,'scope','P2.0']]);
-  const issue = report.issues[0];
-  assert.equal(checked.issues[0].expected,'70 ms');
+  assert.equal(checked.issues[0].evidenceRef,'E3');
+  const issue = {...report.issues[0],observed:'7 ms',expected:'70 ms'};
+  assert.equal(parse({...report,issues:[issue]}).issues[0].expected,'70 ms');
   for (const [badFields, field, problem] of [
     [{part:[1,2]},'issues[0].part','invalid_part'],
     [{area:'source_fidelity'},'issues[0].area','invalid_area'],
@@ -148,8 +151,7 @@ test("mixed Word review repairs preserve other findings and validate the merged 
   assert.match(repairPrompt,/reviewFormatRetry.patchKeys/);
   assert.doesNotMatch(repairPrompt,/"parts" 应为/);
   assert.deepEqual(Array.from(repair.keys.coverage),['C1']);
-  assert.throws(() => applyAssistantWordReviewRepair(JSON.stringify({coverage:report.coverage,issues:[]}),repair), /report_shape/);
-  const merged = applyAssistantWordReviewRepair(JSON.stringify({coverage:report.coverage}),repair);
+  const merged = applyAssistantWordReviewRepair(JSON.stringify({coverage:report.coverage,issues:[],checks:{scope:'Unrequested rewrite'}}),repair);
   assert.deepEqual(JSON.parse(merged),report);
   assert.equal(parse(merged).coverage[0].draft.length,7);
   const validIssue={part:1,area:'evidence',anchor:'P1.2',correction:'Clarify the observation.'};
@@ -163,6 +165,7 @@ test("mixed Word review repairs preserve other findings and validate the merged 
   });
   assert.deepEqual(Array.from(repair.keys.issues),['1','2']);
   assert.deepEqual(Array.from(repair.keys.coverage),['C1']);
+  assert.doesNotMatch(JSON.stringify(repair.previous.issues['2']), /"observed"|"expected"/);
   assert.throws(() => applyAssistantWordReviewRepair(JSON.stringify({coverage:report.coverage,issues:{2:measurableIssue}}),repair), /report_shape/);
   const validPatch={coverage:report.coverage,issues:{1:{...validIssue,anchor:'P1.3'},2:measurableIssue}};
   const correctedReport=applyAssistantWordReviewRepair(JSON.stringify(validPatch),repair);
@@ -170,6 +173,19 @@ test("mixed Word review repairs preserve other findings and validate the merged 
   const corrected=parse(correctedReport);
   assert.equal(corrected.issues[2].evidenceSource,'Measurement log · 2');
   assert.equal(corrected.issues[2].evidence,'Measured duration 70 ms.');
+  const fullPatch={...report,issues:[{...validIssue,correction:'Unrequested rewrite.'},validPatch.issues[1],measurableIssue]};
+  assert.deepEqual(JSON.parse(applyAssistantWordReviewRepair(JSON.stringify(fullPatch),repair)).issues,JSON.parse(correctedReport).issues);
+  const compactBase={...report,issues:[validIssue,falseNumber]};
+  assert.throws(()=>parse(JSON.stringify(compactBase)),error=>{
+    const merged=applyAssistantWordReviewRepair(JSON.stringify({issues:[measurableIssue]}),error.reviewRepair);
+    assert.deepEqual(JSON.parse(merged).issues,[validIssue,measurableIssue]);
+    return parse(merged).issues.length===2;
+  });
+  assert.throws(()=>parse(JSON.stringify({...compactBase,issues:[{...validIssue,anchor:'P1.12'},falseNumber]})),error=>{
+    assert.throws(()=>applyAssistantWordReviewRepair(JSON.stringify({issues:[measurableIssue]}),error.reviewRepair),
+      patchError=>patchError.diagnostics[0].problem==='expected_review_patch_targets');
+    return true;
+  });
   assert.throws(()=>parse(applyAssistantWordReviewRepair(JSON.stringify({...validPatch,issues:{...validPatch.issues,2:falseNumber}}),repair)),
     error=>error.reviewRepair.keys.issues.length===1&&error.reviewRepair.keys.issues[0]==='2');
   assert.throws(()=>parse(applyAssistantWordReviewRepair(JSON.stringify({...validPatch,issues:{...validPatch.issues,2:{
@@ -192,6 +208,38 @@ test("mixed Word review repairs preserve other findings and validate the merged 
   assert.throws(() => parse(JSON.stringify({...report,coverage:{C1:{draft:[overlong]}}})), error => error.diagnostics[0].problem === 'not_in_substantive_draft');
   assert.throws(() => parse(JSON.stringify({...report,coverage:{C1:{draft:Array(17).fill('P1.2')}}})),
     error => error.diagnostics[0].problem === 'too_many_items');
+});
+
+test("coverage diagnostics map each required value to a numbered matching draft location", () => {
+  const lines=Array.from({length:35},(_,index)=>'Review text for item '+index+'.');
+  const build=()=>[{part:1,section:'Results',heading:'Results',body:lines.join('\n'),figures:[]}];
+  const sampled=new Set(Array.from(assistantWordSubstantiveLocations(build()[0]),({text})=>text));
+  const missed=lines.flatMap((line,index)=>sampled.has(line)?[]:[index]).slice(0,3);
+  lines[missed[0]]='The first comparison was higher by 8.45 points.';
+  lines[missed[1]]='The first comparison was higher by 11.26 points.';
+  lines[missed[2]]='The second comparison rose by 1.62 points.';
+  const parts=build();
+  const source='The first comparison led by 8.45 and 11.26 points. The second comparison increased by 1.62 points.';
+  const coverageEvidence=[
+    {id:'C3',source:'E1',kind:'comparison',excerpt:source,optional:false,measurements:['8.45','11.26']},
+    {id:'C5',source:'E1',kind:'comparison',excerpt:source,optional:false,measurements:['1.62']},
+  ];
+  const evidence=[{id:'E1',text:source,role:'original'}];
+  const options=assistantWordCoverageLocations(coverageEvidence,parts);
+  const coverage=Object.fromEntries(Object.entries(options).map(([key,groups])=>[key,Array.from(groups,({measurement,locations})=>{
+    assert.ok(locations[0].text.includes(measurement));
+    assert.ok(Number(locations[0].id.split('.')[1])>=18);
+    return locations[0].id;
+  })]));
+  const checks={scope:'Checked',structure:'Checked',evidence:'Checked',quantitative:'Checked',figures:'Checked'};
+  const report={parts:[1],checks,templateHeadings:[],issues:[],coverage:{C3:'P1.2',C5:'P1.2'}};
+  const parse=text=>parseAssistantWordReview(text,parts,evidence,[],[],{instructions:'Review the comparison.',acceptance:'',coverageEvidence});
+  assert.throws(()=>parse(JSON.stringify(report)),error=>{
+    assert.deepEqual(JSON.parse(JSON.stringify(error.diagnostics.map(item=>item.measurementLocations.map(group=>group.measurement)))),
+      [['8.45','11.26'],['1.62']]);
+    const merged=applyAssistantWordReviewRepair(JSON.stringify({coverage,checks,parts:[1],issues:[]}),error.reviewRepair);
+    return parse(merged).coverage.every(item=>item.disposition==='covered');
+  });
 });
 
 test("a figure-only body cannot prove coverage, while a full caption keeps its own numbered location", () => {

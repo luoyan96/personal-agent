@@ -537,26 +537,49 @@ it('loads the matching learned guide before the model writes a fileless private 
     reviews++
     const request=JSON.parse(String(init?.body))
     const payload=JSON.parse(request.messages[0].content)
-    expect(payload.guidance[0].references[0].sources[0].excerpt).toBe(evidence)
+    const reply = (value:unknown) => Response.json({stop_reason:'end_turn',content:[
+      {type:'thinking',thinking:'unsaved synthetic private text'},
+      {type:'text',text:'检查结果如下：\n```json\n'+JSON.stringify(value)+'\n```'},
+    ]})
+    const patch = [2,3,5,8,9].includes(reviews)
+    if (patch) {
+      expect(payload).not.toHaveProperty('guidance')
+      expect(payload).not.toHaveProperty('files')
+      expect(payload.sourceLocations).toContainEqual(expect.objectContaining({role:'template',source:'fieldwork.md',excerpt:evidence}))
+    } else expect(payload.guidance[0].references[0].sources[0].excerpt).toBe(evidence)
     expect(payload.instructions).toContain('野外观察简报')
-    expect(payload.parts[0].locations.every((location:{kind:string})=>location.kind!=='heading')).toBe(true)
-    if (reviews!==2 && reviews!==4 && reviews!==7) expect(request.system).toContain('C1(requirement)、C2(template，需具体对照说明)')
-    if (reviews===2) {
-      expect(payload.reviewFormatRetry).toEqual({failure:'report_shape',fields:[
+    expect((payload.parts[0].locations??[]).every((location:{kind:string})=>location.kind!=='heading')).toBe(true)
+    if (!patch) expect(request.system).toContain('C1(requirement)、C2(template，需具体对照说明)')
+    if (reviews===2 || reviews===3) {
+      expect(payload.reviewFormatRetry).toMatchObject({failure:'report_shape',fields:[
         {field:'coverage.C1',problem:'missing_coverage_check'},{field:'coverage.C2',problem:'missing_coverage_check'},
       ],patchKeys:{issues:[],coverage:['C1','C2'],templateHeadings:[],fields:[]},previousPatch:{coverage:{C1:null,C2:null}}})
-      expect(request.system).toContain('coverage 使用 C 键')
+      if (reviews===2) return reply({coverage:{C1:'P1.2'}})
+      expect(payload.reviewFormatRetry.previousReplyDiagnostics).toEqual([
+        expect.objectContaining({problem:'expected_review_patch_targets'}),
+      ])
+      return reply({coverage:{C1:'P1.2',C2:{draft:['P1.2'],note:'模板要求在报告开头说明观察时段，本段提供时段信息。'}}})
     }
-    if (reviews===3 || reviews===5 || reviews===6) expect(payload).not.toHaveProperty('reviewFormatRetry')
-    if (reviews===4) expect(payload.reviewFormatRetry).toMatchObject({failure:'report_shape',
-      fields:[{field:'checks.quantitative',problem:'expected_note'}],patchKeys:{fields:['checks']},previousPatch:{checks:{quantitative:null}}})
-    if (reviews>=6) {
+    if (reviews===5) {
+      expect(payload.reviewFormatRetry).toMatchObject({failure:'report_shape',
+        fields:[{field:'checks.quantitative',problem:'expected_note'}],patchKeys:{fields:['checks']},previousPatch:{checks:{quantitative:null}}})
+      return reply({checks:{quantitative:'已核对本段出现的数量与单位。'}})
+    }
+    if (reviews>=7) {
       expect(payload.reviewObjections).toMatchObject([{...objection,issues:[{part:1,anchorRef:'P1.3',correction:'删除本句多余的句点。'}]}])
       expect(payload.parts[0].body).toBe(revisedBody)
-      expect(request.system).toContain('本轮必须返回 objectionDecisions')
+      expect(request.system).toContain('objectionDecisions')
     }
-    if (reviews===7) expect(payload.reviewFormatRetry).toMatchObject({failure:'report_shape',
-      fields:[{field:'objectionDecisions',problem:'missing_objection_decisions'}],patchKeys:{fields:['objectionDecisions']}})
+    if (reviews===8 || reviews===9) {
+      expect(payload.reviewFormatRetry).toMatchObject({
+        failure:reviews===8?'report_shape':'report_truncated',
+        fields:[{field:'objectionDecisions',problem:'missing_objection_decisions'}],patchKeys:{fields:['objectionDecisions']},
+      })
+      if (reviews===8) return Response.json({stop_reason:'max_tokens',content:[{type:'text',text:'{'}]})
+      expect(payload.reviewFormatRetry.previousReplyDiagnostics).toEqual([{field:'reply.stop',problem:'output_limit'}])
+      return reply({objectionDecisions:decisions})
+    }
+    expect(payload).not.toHaveProperty('reviewFormatRetry')
     const heading = payload.templateHeadingEvidence.find((item:{title:string;level:number})=>item.title==='Observation period'&&item.level===1)
     const finding = (quote:string, correction:string) => {
       const id = payload.parts[0].locations.find((loc:{text:string})=>loc.text.includes(quote)).id
@@ -565,14 +588,11 @@ it('loads the matching learned guide before the model writes a fileless private 
     const report={ parts:[1],
       ...(reviews===1 ? {} : {coverage:{C1:'P1.2',C2:{draft:['P1.2'],note:'模板要求在报告开头说明观察时段，本段提供时段信息。'}}}),
       checks:{scope:'观察简报在要求范围内。',structure:'对照模板一级标题 Observation period。',evidence:'只使用本轮的模板体例。',
-        quantitative:reviews===3?null:'已核对本段出现的数量与单位。'.repeat(30),figures:'委托与稿件均无图示。',providerExtra:true},
+        quantitative:reviews===4?null:'已核对本段出现的数量与单位。'.repeat(30),figures:'委托与稿件均无图示。',providerExtra:true},
       templateHeadings:[{ref:heading.id,part:1}],
-      issues:reviews===3 || reviews===4?[finding('24 hours','删除没有任务原件支持的 24 小时时长，注明有待核对。')]:
-        reviews===5?[finding(sentence,'删除本句多余的句点。')]:[], verdict:'report'}
-    const result = reviews===2 ? {coverage:report.coverage} : reviews===4 ? {checks:{quantitative:report.checks.quantitative}}
-      : reviews===7 ? {objectionDecisions:decisions} : report
-    return Response.json({stop_reason:'end_turn',content:[{type:'thinking',thinking:'unsaved synthetic private text'},
-      {type:'text',text:'检查结果如下：\n```json\n'+JSON.stringify(result)+'\n```'}]})
+      issues:reviews===4?[finding('24 hours','删除没有任务原件支持的 24 小时时长，注明有待核对。')]:
+        reviews===6?[finding(sentence,'删除本句多余的句点。')]:[], verdict:'report'}
+    return reply(report)
   })
   const model=await f.call('me/model-configurations',{name:'Synthetic',provider:'deepseek',model:'deepseek-flash',enabled:true,apiKey:'synthetic'})
   expect(model.statusCode,model.body).toBe(201)
@@ -615,6 +635,8 @@ it('loads the matching learned guide before the model writes a fileless private 
   await stage({action:'append',part:1,body:'An observation took 24 hours.\n'+sentence})
   expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'unavailable',failure:'report_shape',
     diagnostics:[{field:'coverage.C1',problem:'missing_coverage_check'},{field:'coverage.C2',problem:'missing_coverage_check'}]})
+  expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'unavailable',failure:'report_shape',
+    diagnostics:[{problem:'expected_review_patch_targets'}]})
   expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'revise',issues:[{area:'structure',part:1,evidence:'Observation period'}]})
   await stage({action:'revise',changes:[{part:1,section:'Observation period'}]})
   expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'unavailable',failure:'report_shape',
@@ -629,19 +651,21 @@ it('loads the matching learned guide before the model writes a fileless private 
     .rejects.toThrow('引文无法在指定段核实')
   await expect(f.hooks.taskReview(sessionId,{...reviewDraft,document:{...document,title:'另一份文稿'}},exec.signal,[objection]))
     .resolves.toMatchObject({status:'revise'})
-  expect(reviews).toBe(5)
+  expect(reviews).toBe(6)
   await stage({action:'revise',changes:[{part:1,objection:{anchor:objection.anchor,reason:objection.reason}}]})
   expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'unavailable',failure:'report_shape',
     diagnostics:[{field:'objectionDecisions',problem:'missing_objection_decisions',expected:1}]})
   await expect(f.hooks.taskOutput(sessionId,document)).rejects.toThrow('最终文档需先通过全文审稿')
-  expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({filename:'合成观察简报.docx',review:{attempts:7,revisedParts:[1]}})
-  expect(reviews).toBe(7)
+  expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'unavailable',failure:'report_truncated'})
+  expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({filename:'合成观察简报.docx',review:{attempts:9,revisedParts:[1]}})
+  expect(reviews).toBe(9)
   const audit = JSON.parse(await readFile(path.join(f.root,'task-workspaces',f.account.identity,`personal-${taskId}.json`),'utf8'))
   expect(audit.assistantWordReview.entries[0]).toMatchObject({failure:'report_shape',
     diagnostics:[{field:'coverage.C1',problem:'missing_coverage_check'},{field:'coverage.C2',problem:'missing_coverage_check'}]})
-  const [disputed, incomplete, accepted] = audit.assistantWordReview.entries.slice(-3)
+  const [disputed, incomplete, truncated, accepted] = audit.assistantWordReview.entries.slice(-4)
   expect(disputed).toMatchObject({result:'revise'})
   expect(incomplete).toMatchObject({result:'unavailable',changedParts:[],objections:[objection]})
+  expect(truncated).toMatchObject({result:'unavailable',failure:'report_truncated',changedParts:[],objections:[objection]})
   expect(accepted).toMatchObject({result:'pass',draft:disputed.draft,partDigests:disputed.partDigests,changedParts:[],
     objections:[objection],report:{objectionDecisions:decisions}})
   expect(Buffer.byteLength(JSON.stringify(audit.assistantWordReview))).toBeLessThan(nativeRuntime.assistantWordReviewMaxAuditBytes)
