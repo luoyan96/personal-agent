@@ -19,11 +19,25 @@ const selectionSystem = [...selectionInstructions,
 ].join(' ')
 const workbenchSelectionSystem = [...selectionInstructions,
   'Match across languages and translations. Choose the guidance most useful for the actual deliverable first. Prefer coverage of the deliverable over several narrow variants of the same procedure. A role is a hint; assess the description when the role is absent or ambiguous.',
+  'First decide whether the user is creating or revising the whole deliverable (whole), working on a named section or a narrow change (partial), or the scope is unclear (unknown). For a whole deliverable, prioritize the template that gives the top-level structure of the entire work; a list of headings within one section is local guidance.',
+  'When a relevant template in use covers only part of a whole deliverable, check for a matching whole-work structure with the same templateSource number. Use the titles, applicability and templateGuidelines to distinguish the complete structure from local advice. Return the pair as templateCompanion with the chosen section number and the matching whole number, or omit it when unsupported. Do not nominate a whole-work companion for a partial request or merely because two choices share a source.',
   'After identifying the primary guidance, check each remaining role for a clearly relevant contribution: template for the section structure, instructions for how to draft, checklist for how to verify, and worked_example for a concrete presentation or organization choice. A skill can cover several roles. Do not add a source just to fill a role or copy its example facts.',
-  'Return only JSON {"use":[number],"complementary":[number]}. Put up to four primary candidates in use, strongest first. Put up to four additional clearly relevant candidates for uncovered roles in complementary, strongest first. Leave either list empty if nothing qualifies. Never repeat a candidate. No tools or actions.',
+  'Return only JSON {"deliveryScope":"whole|partial|unknown","use":[number],"complementary":[number],"templateCompanion":{"section":number,"whole":number}}. Rank up to four primary choices in use, strongest first, and up to four additional relevant choices in complementary. The whole-template companion may be named separately without a place in either list. Leave either list empty if nothing qualifies. Never repeat a candidate within or across the two lists. No tools or actions.',
 ].join(' ')
 const selectionOutput = z.strictObject({ use: z.array(z.int().min(1)).max(4) })
-const workbenchSelectionOutput = selectionOutput.extend({ complementary: z.array(z.int().min(1)).max(4).default([]) })
+const workbenchSelectionOutput = selectionOutput.extend({
+  complementary: z.array(z.int().min(1)).max(4).default([]),
+  deliveryScope: z.enum(['whole','partial','unknown']).optional(),
+  templateCompanion: z.strictObject({section:z.int().min(1),whole:z.int().min(1)}).optional(),
+})
+
+type SelectionReference = LearnedSkillRef & {
+  sourceRoles?: LearnedSourceRole[]
+  templateSource?: number
+  singleFile: boolean
+}
+const companionMatches = (whole:SelectionReference|undefined,section:SelectionReference|undefined) =>
+  !!whole?.singleFile && whole!==section && whole.templateSource!==undefined && whole.templateSource===section?.templateSource
 
 export function learnedConversationIsPrivate(db: DatabaseSync, conversation: string, owner: string) {
   return !!db.prepare(`SELECT 1 FROM chat_conversations c WHERE c.id=? AND c.owner_id=? AND c.kind IN ('personal','direct')
@@ -38,23 +52,31 @@ export function learnedSelectionInput(db: DatabaseSync, owner: string, request: 
   const system = budget.workbench ? workbenchSelectionSystem : selectionSystem
   const currentRequest = request.slice(0, 3000)
   const options = budget.workbench ? workbenchLearnedSkillCandidates(db,owner,request)
-    : listActiveLearnedSkills(db,owner,request).slice(0,8).map(skill=>({...skill,sourceRole:undefined,sourceRoles:undefined}))
-  const serialize = (count: number, [titleLimit,descriptionLimit,whenLimit]: readonly number[]) => JSON.stringify({
-    currentRequest,candidates:options.slice(0,count).map(({title,description,appliesWhen,sourceRole,sourceRoles},index)=>({
+    : listActiveLearnedSkills(db,owner,request).slice(0,8).map(skill=>({
+      ...skill,sourceRole:undefined,sourceRoles:undefined,templateOrigin:undefined,templateGuidelines:undefined,singleFile:false,
+    }))
+  const origins = new Map<string,number>()
+  const candidates = options.map(({templateOrigin,...skill})=>{
+    if (templateOrigin && !origins.has(templateOrigin)) origins.set(templateOrigin,origins.size+1)
+    return {...skill,templateSource:templateOrigin ? origins.get(templateOrigin) : undefined}
+  })
+  const serialize = (count:number,[titleLimit,descriptionLimit,whenLimit]:readonly [number,number,number]) => JSON.stringify({
+    currentRequest,candidates:candidates.slice(0,count).map(({title,description,appliesWhen,sourceRole,sourceRoles,templateSource,templateGuidelines},index)=>({
       number:index+1,title:title.slice(0,titleLimit),description:description.slice(0,descriptionLimit),
       appliesWhen:appliesWhen.slice(0,whenLimit),sourceRole,sourceRoles:sourceRoles && sourceRoles.length > 1 ? sourceRoles : undefined,
+      templateSource,templateGuidelines:templateGuidelines?.map(line=>line.slice(0,Math.min(descriptionLimit,80))),
     })),
   })
   const maxTokens = budget.workbench ? 192 : 80, maxInput = budget.maxTokens-maxTokens
   // For long workbench requests, compact summaries before dropping candidates.
-  const widths = budget.workbench ? [[100,140,180],[80,90,90],[64,52,42]] : [[100,140,180]]
-  for (let count = options.length; count > 0; count--) {
+  const widths: readonly (readonly [number,number,number])[] = budget.workbench ? [[100,140,180],[80,90,90],[64,52,42]] : [[100,140,180]]
+  for (let count = candidates.length; count > 0; count--) {
     for (const width of widths) {
       const prompt = serialize(count,width)
       if (chatInputTokenBound(system,prompt) > maxInput) continue
       return {system,prompt,maxTokens,maxSelections:budget.workbench ? 4 : 2,maxInput,workbench:budget.workbench,
         timeoutMs:Math.min(budget.timeoutMs,budget.workbench ? 9000 : 6000),
-        refs:options.slice(0,count).map(({id,version,sourceRoles})=>({id,version,sourceRoles}))}
+        refs:candidates.slice(0,count).map(({id,version,sourceRoles,templateSource,singleFile})=>({id,version,sourceRoles,templateSource,singleFile}))}
     }
   }
 }
@@ -78,15 +100,29 @@ export async function chooseLearnedSkills(prepared: NonNullable<ReturnType<typeo
         usage.inputTokens > prepared.maxInput || usage.outputTokens > maxTokens) return {refs:[],usage}
     try {
       const response = parseModelJson(usage.text)
-      const {use,complementary} = prepared.workbench ? workbenchSelectionOutput.parse(response)
-        : {...selectionOutput.parse(response),complementary:[]}
+      const {use,complementary,deliveryScope,templateCompanion} = prepared.workbench ? workbenchSelectionOutput.parse(response)
+        : {...selectionOutput.parse(response),complementary:[],deliveryScope:undefined,templateCompanion:undefined}
       const numbers = [...use,...complementary]
       if (use.length > prepared.maxSelections || new Set(numbers).size !== numbers.length || numbers.some(number=>number > prepared.refs.length)) return {refs:[],usage}
-      const primary = use.map(number=>prepared.refs[number-1]!)
+      let primary: SelectionReference[] = use.map(number=>prepared.refs[number-1]!)
+      const explicit = deliveryScope==='whole' && templateCompanion && use.includes(templateCompanion.section) ? templateCompanion : undefined
+      // A legacy response can nominate a same-file companion in its ordinary
+      // complementary list, provided the model has not indicated a narrower scope.
+      const legacyWhole = !templateCompanion && (deliveryScope===undefined || deliveryScope==='whole')
+        ? complementary.map(number=>prepared.refs[number-1]!).find(item=>primary.some(section=>companionMatches(item,section))) : undefined
+      const whole = explicit ? prepared.refs[explicit.whole-1] : legacyWhole
+      const section = explicit ? prepared.refs[explicit.section-1] : primary.find(item=>companionMatches(whole,item))
+      if (whole && section && companionMatches(whole,section)) {
+        const wholeIndex = primary.indexOf(whole)
+        const position = wholeIndex<0 ? primary.indexOf(section) : Math.min(wholeIndex,primary.indexOf(section))
+        primary = primary.filter(item=>item!==section && item!==whole).slice(0,prepared.maxSelections-2)
+        primary.splice(position,0,whole,section)
+      }
       const covered = new Set<LearnedSourceRole>(primary.flatMap(item=>item.sourceRoles??[]))
       for (const number of complementary) {
         if (primary.length >= prepared.maxSelections) break
         const reference = prepared.refs[number-1]!, roles = reference.sourceRoles??[]
+        if (primary.includes(reference) || number===templateCompanion?.whole) continue
         if (!roles.some(role=>!covered.has(role))) continue
         primary.push(reference)
         for (const role of roles) covered.add(role)

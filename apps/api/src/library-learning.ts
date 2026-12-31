@@ -193,12 +193,19 @@ export function workbenchLearnedSkillCandidates(db: DatabaseSync, ownerId: strin
   ), roles AS (
     SELECT *, row_number() OVER (PARTITION BY source_role ORDER BY file_position,score DESC,updated_at DESC,id) role_position
     FROM files
-  ) SELECT roles.*, (SELECT group_concat(DISTINCT json_extract(c.document,'$.sourceRole'))
-    FROM learned_skill_contributions c WHERE c.owner_id=? AND c.source_id=roles.source_id AND c.skill_id=roles.id) source_roles
-    FROM roles ORDER BY role_position,score DESC,updated_at DESC,id LIMIT ?`)
+  ) SELECT roles.*, f.revision, (SELECT group_concat(DISTINCT json_extract(c.document,'$.sourceRole'))
+    FROM learned_skill_contributions c WHERE c.owner_id=f.owner_id AND c.source_id=roles.source_id AND c.skill_id=roles.id) source_roles,
+    NOT EXISTS (SELECT 1 FROM learned_skill_contributions c WHERE c.owner_id=f.owner_id AND c.source_id=roles.source_id
+      AND c.skill_id=roles.id AND c.file_id<>roles.file_id) single_file
+    FROM roles JOIN library_learning_files f ON f.owner_id=? AND f.source_id=roles.source_id AND f.id=roles.file_id
+    ORDER BY role_position,score DESC,roles.updated_at DESC,roles.id LIMIT ?`)
     .all(ownerId,...terms,ownerId,workbenchLearnedCandidateLimit)
-    .map(row=>({ ...summary(row),sourceRole:(JSON.parse(String(row.document)) as Fragment).sourceRole,
-      sourceRoles:learnedSourceRoles.filter(role => String(row.source_roles??'').split(',').includes(role)) }))
+    .map(row=>{
+      const {sourceRole,guidelines} = JSON.parse(String(row.document)) as Fragment
+      return { ...summary(row),sourceRole,sourceRoles:learnedSourceRoles.filter(role => String(row.source_roles??'').split(',').includes(role)),
+        templateOrigin:sourceRole==='template' ? JSON.stringify([row.source_id,row.file_id,row.revision]) : undefined,
+        templateGuidelines:sourceRole==='template' ? guidelines.slice(0,4) : undefined, singleFile:row.single_file===1 }
+    })
 }
 
 export function learningSkillCandidates(db: DatabaseSync, ownerId: string, sourceId: string, query: string) {

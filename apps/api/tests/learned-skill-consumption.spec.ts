@@ -185,3 +185,68 @@ it('binds workbench guidance to the exact claimed owner execution and blocks it 
   expect((await t.call('researchFile',null,{id:file.id})).status).toBe(404)
   expect((await t.call('assistantWorkbenchJobs')).value.data).toEqual([])
 })
+
+it('pairs an authorized same-file full template with a selected section only for whole-work guidance',async()=>{
+  const section = 'Timeline section layout', other = 'Unrelated whole report template', mixed = 'Structure from several originals'
+  let mode: 'whole'|'legacy'|'partial'|'other'|'mixed' = 'whole'
+  const t=await setupAssistantProject({'x-acceptcat-workbench-jobs':'jobs-v1','x-acceptcat-task-files':'files-v1'},{
+    learnedGuidanceModel:async input=>{
+      const {candidates}=JSON.parse(input.prompt) as {candidates:{number:number;title:string;templateSource?:number;templateGuidelines?:string[]}[]}
+      const candidate=(title:string)=>candidates.find(item=>item.title===title)!
+      const local=candidate(section), whole=candidate(workbenchTemplate), foreign=candidate(other), blended=candidate(mixed)
+      expect(local.templateSource).toBeDefined()
+      expect(whole.templateSource).toBe(local.templateSource)
+      expect(foreign.templateSource).not.toBe(local.templateSource)
+      expect(blended.templateSource).toBe(local.templateSource)
+      expect(whole.templateGuidelines).toContain('Summary')
+      expect(input.prompt).not.toMatch(/templates\/report\.docx|teaching\/slides\.pdf|9876abcd/)
+      const companion=(entry:typeof whole)=>({section:local.number,whole:entry.number})
+      const response=mode==='whole'
+        ? {deliveryScope:'whole',use:[workbenchMethod,workbenchChecklist,workbenchExample,section].map(title=>candidate(title).number),
+          templateCompanion:companion(whole)}
+        : mode==='legacy' ? {use:[local.number],complementary:[foreign.number,blended.number,whole.number]}
+        : mode==='partial' ? {deliveryScope:'partial',use:[local.number],complementary:[whole.number],templateCompanion:companion(whole)}
+        : {deliveryScope:'whole',use:[local.number],templateCompanion:companion(mode==='other'?foreign:blended)}
+      return projectModelResult(JSON.stringify(response))
+    },
+  })
+  const {source}=await grant(t), templateEvidence=await seedWorkbenchCoverage(t,source)
+  transaction(t.db,()=>{
+    const owner=t.s.c.actor.id, at=new Date().toISOString()
+    const saveSkill=t.db.prepare('INSERT INTO learned_skills VALUES (?,?,?,1,1,?)')
+    const saveContribution=t.db.prepare('INSERT INTO learned_skill_contributions VALUES (?,?,?,0,?,0,?,?)')
+    const add=(id:string,file:string,title:string,evidence:string)=>saveContribution.run(owner,source,file,id,evidence.length,JSON.stringify({
+      title,sourceRole:'template',description:title,appliesWhen:title,guidelines:[title],examples:[],references:[],evidence,
+    }))
+    const localId=randomUUID(), foreignId=randomUUID(), mixedId=randomUUID(), deckEvidence='Use a concise timeline to explain a service disruption.'
+    for (const id of [localId,foreignId,mixedId]) saveSkill.run(owner,id,source,at)
+    add(localId,'template',section,templateEvidence)
+    add(foreignId,'deck',other,deckEvidence)
+    add(mixedId,'template',mixed,templateEvidence)
+    add(mixedId,'deck',mixed,deckEvidence)
+  })
+  const run=async(text:string)=>{
+    const sent=await t.send(text)
+    const project=transaction(t.db,()=>createAssistantProject(t.s,{title:'复盘交付',goal:text,dueAt:null,timeZone:'Asia/Shanghai',
+      authorizationEvidence:text,sourceMessageIds:[],sourceFileMessageIds:[],existingTaskIds:[],commitments:[],
+      workbench:{format:'docx',instructions:text,acceptanceCriteria:'交付所要求的 Word 内容。'}},
+    {turnId:sent.turn.id,messageId:sent.message.id,conversationId:t.own.conversation.id},Date.now()))
+    const id=project.workTaskId,body={requestId:project.workbenchJob!.requestId,deviceId:randomUUID()}
+    expect((await t.call('claimWorkExecution',body,{kind:'personal',id})).status).toBe(200)
+    const response=await t.call('assistantWorkbenchLearnedGuidance',body,{id})
+    expect(response.status).toBe(200)
+    return JSON.parse(response.value.data) as {title:string;references:{sources:{relativePath:string;revision:string}[]}[]}[]
+  }
+  const wholeText='请生成一个完整的服务故障复盘 DOCX 文件。'
+  const guidance=await run(wholeText)
+  expect(guidance.map(item=>item.title)).toEqual([workbenchMethod,workbenchChecklist,workbenchTemplate,section])
+  expect(guidance[2]!.references[0]!.sources[0]).toMatchObject({relativePath:'templates/report.docx',revision})
+  mode='legacy'
+  expect((await run(wholeText)).map(item=>item.title)).toEqual([workbenchTemplate,section])
+  mode='partial'
+  expect((await run('只修改服务故障复盘中的时间线小节，输出 DOCX 文件。')).map(item=>item.title)).toEqual([section])
+  mode='other'
+  expect((await run(wholeText)).map(item=>item.title)).toEqual([section])
+  mode='mixed'
+  expect((await run(wholeText)).map(item=>item.title)).toEqual([section])
+})
