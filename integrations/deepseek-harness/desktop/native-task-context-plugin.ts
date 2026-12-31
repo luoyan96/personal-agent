@@ -1,5 +1,6 @@
 import { assistantDailySidebar } from "./assistant-daily-sidebar";
-import { assistantWordReviewMaxAttemptsPerRound, assistantWordReviewMaxChanges, assistantWordReviewMaxRevisions } from './assistant-word-review';
+import { assistantWordReviewMaxAttemptsPerRound, assistantWordReviewMaxChanges, assistantWordReviewMaxRevisions,
+  assistantWordReviewOrdinaryRevisions } from './assistant-word-review';
 import { assistantWordFigureNumber } from './assistant-word-layout';
 
 export const assistantWordMaxFigures = 8;
@@ -210,10 +211,14 @@ export function apply(ctx, config) {
     return (outline?' 模板候选中尚未列为一级 section 的标题：':' 模板摘要中的候选标题（按原顺序）：')+JSON.stringify(missing)
       +'。逐项对照用户范围和模板原摘录。确认属于本次整稿的独立组成部分时，各自列为一级 section；局部方法、从属小节仍留在所属部分。';
   }
+  function wordPlanningStepLimit(draft,offeredRevision=0) {
+    const rounds=Math.min((draft.reworked??0)+offeredRevision,${assistantWordReviewMaxRevisions});
+    return maxWordPlanningSteps+Math.max(0,rounds-${assistantWordReviewOrdinaryRevisions})*8;
+  }
   function revisionBatch(draft,step) {
     const pending=draft.pendingRevision??[];
     // Keep one step for the re-review/save call and one for the final reply.
-    const calls=maxWordPlanningSteps-step-1;
+    const calls=wordPlanningStepLimit(draft,1)-step-1;
     const minimum=Math.ceil(pending.length/calls);
     if(calls<1||minimum>maxRevisionBatch)return [];
     const batch=pending.slice(0,Math.max(2,minimum));
@@ -744,7 +749,7 @@ export function apply(ctx, config) {
               staged.pendingRevision=[...new Set(staged.issues.map(issue=>issue.part))].sort((left,right)=>left-right);
               const batch=revisionBatch(staged,steps+1);
               staged.reviewStatus=review.status==='revise'&&(staged.reworked??0)<maximumRevisions&&batch.length&&staged.pendingRevision.length<=maximumChanges?'revise'
-                :review.status==='unavailable'&&staged.reviewFailures<maximumReviewAttempts&&steps+2<=maxWordPlanningSteps?'unavailable':'blocked';
+                :review.status==='unavailable'&&staged.reviewFailures<maximumReviewAttempts&&steps+2<=wordPlanningStepLimit(staged)?'unavailable':'blocked';
               const reason=staged.reviewStatus==='unavailable'?'独立全文审稿回执暂不可用。用 finish 重试，工具会把字段诊断提供给审稿模型。'
                 :staged.reviewStatus==='revise'?revisionInstructions(batch):nextWordAction(sessionId);
               return JSON.stringify({review:staged.reviewStatus,instructions:reason,

@@ -20,7 +20,7 @@ import type { dshAccount } from "./localDshAccount";
 import { applyAssistantHtmlEdits, isAssistantWorkbenchFormat, literalAssistantWordDocument, readAssistantHtml, renderAssistantWorkbenchOutput, verifyAssistantWorkbenchOutput, type AssistantWorkbenchFormat } from "./assistantWorkbenchOutput";
 const { taskFileContents, taskFilePreviewLimit, assistantWordMaxFigures, assistantWordMaxFiguresPerPart, assistantWordMaxPartText,
   parseAssistantWordReviewInput, assistantWordReviewParts, assistantWordReviewResponsePrompt, parseAssistantWordReview,
-  conflictingAssistantWordFigures, assistantWordReviewTimeoutMs, assistantWordReviewMaxRequests, assistantWordReviewMaxChanges,
+  conflictingAssistantWordFigures, assistantWordReviewTimeoutMs, assistantWordReviewMaxRequests, assistantWordReviewMayRevise,
   assistantWordReviewMaxRevisions, assistantWordReviewMaxAttemptsPerRound, AssistantWordReviewValidationError,
   assistantWordSubstantiveLocations, assistantWordReviewReply, assistantWordTemplateTitles, assistantWordCoverageEvidence, applyAssistantWordCoverageRepair,
   verifiedAssistantWordSectionHeaders, verifiedAssistantWordSectionSequence,
@@ -955,10 +955,11 @@ export function registerTaskDshBridge(
       const entries = binding.assistantWordReview?.requestId === scope.requestId ? binding.assistantWordReview.entries : [];
       const last = entries.filter(entry => entry.result !== 'unavailable').at(-1);
       if (last?.result === 'pass' && last.draft === hash) return { status: 'pass', reviewedParts: parts.length };
-      const revisionCount = entries.filter(entry => entry.result === 'revise').length;
+      const revisions = entries.filter(entry => entry.result === 'revise');
       const roundAttempts = entries.length - (last ? entries.lastIndexOf(last) + 1 : 0);
       if (last?.result === 'pass' || entries.length >= assistantWordReviewMaxRequests || roundAttempts >= assistantWordReviewMaxAttemptsPerRound ||
-          revisionCount > assistantWordReviewMaxRevisions)
+          revisions.length > assistantWordReviewMaxRevisions || last?.result === 'revise' &&
+            !assistantWordReviewMayRevise(revisions.slice(0, -1), last.report?.issues ?? [], last.changedParts))
         return { status: 'blocked' };
       const partDigests = parts.map(({ part, ...value }) => digestContext(value));
       const changedParts = last ? partDigests.flatMap((digest, index) => digest === last.partDigests[index] ? [] : [index + 1]) : [];
@@ -1078,7 +1079,7 @@ export function registerTaskDshBridge(
       }
       if (result === 'pass') return { status: 'pass', reviewedParts: parts.length };
       const issues = report!.issues;
-      if (revisionCount >= assistantWordReviewMaxRevisions || new Set(issues.map(issue => issue.part)).size > assistantWordReviewMaxChanges)
+      if (!assistantWordReviewMayRevise(revisions, issues, changedParts))
         return { status: 'blocked', issues };
       return { status: 'revise', issues };
     } finally { reviewFlights.delete(sessionId); }

@@ -5,7 +5,8 @@ export { assistantWordFigureNumber } from './assistant-word-layout';
 export const assistantWordReviewTimeoutMs = 110_000;
 export const assistantWordReviewMaxAttemptsPerRound = 3;
 export const assistantWordReviewMaxChanges = 16;
-export const assistantWordReviewMaxRevisions = 2;
+export const assistantWordReviewOrdinaryRevisions = 2;
+export const assistantWordReviewMaxRevisions = 4;
 export const assistantWordReviewMaxRequests = (assistantWordReviewMaxRevisions + 1) * assistantWordReviewMaxAttemptsPerRound;
 export const assistantWordReviewMaxAuditBytes = 512 * 1024;
 const maxIssues = 48;
@@ -67,6 +68,23 @@ export type AssistantWordReviewRecord = {
   failure?: AssistantWordReviewFailure;
   diagnostics?: AssistantWordReviewDiagnostic[];
 };
+
+export function assistantWordReviewMayRevise(priorRevisions: readonly AssistantWordReviewRecord[], issues: readonly AssistantWordReviewIssue[],
+  changedParts: readonly number[]) {
+  if (!issues.length || priorRevisions.length >= assistantWordReviewMaxRevisions ||
+    new Set(issues.map(issue => issue.part)).size > assistantWordReviewMaxChanges) return false;
+  if (priorRevisions.length < assistantWordReviewOrdinaryRevisions) return true;
+  if (!changedParts.length) return false;
+  const earlierIssues = priorRevisions.flatMap(entry => entry.report?.issues ?? []);
+  return issues.every(issue => !earlierIssues.some(earlier => {
+    if (earlier.part !== issue.part) return false;
+    if (normalize(earlier.correction) === normalize(issue.correction)) return true;
+    if (earlier.area !== issue.area) return false;
+    const sameAnchor = earlier.anchorRef && earlier.anchorRef === issue.anchorRef || normalize(earlier.anchor) === normalize(issue.anchor);
+    const sameEvidence = earlier.evidenceRef && earlier.evidenceRef === issue.evidenceRef || normalize(earlier.evidence) === normalize(issue.evidence);
+    return sameAnchor && sameEvidence;
+  }));
+}
 
 export function assistantWordReviewParts(input: AssistantWordReviewInput) {
   let lastSection = 0, lastEnd = 0, lastFigure = 0;

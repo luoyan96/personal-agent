@@ -37,7 +37,27 @@ const {
   assistantWordReviewResponsePrompt,
   parseAssistantWordReview,
   applyAssistantWordCoverageRepair,
+  assistantWordReviewMayRevise,
 } = module.exports;
+
+test("extra Word revisions require actual changes and previously unseen findings within the ceiling", () => {
+  const issue = (anchorRef, evidenceRef, correction) => ({
+    area:'evidence',part:1,anchor:'本文定位 '+anchorRef,anchorRef,evidence:'授权依据 '+evidenceRef,evidenceRef,correction,
+  });
+  const first=issue('P1.2','E1','移除未核对的批次。');
+  const second=issue('P1.3','E2','写清已测条件。');
+  const third=issue('P1.4','E3','删除原件未支持的示例。');
+  const fourth=issue('P1.5','E4','补足原件提供的引用。');
+  const rounds = [first,second,third,fourth].map(finding=>({report:{issues:[finding]}}));
+  assert.equal(assistantWordReviewMayRevise([], [first], []),true);
+  assert.equal(assistantWordReviewMayRevise(rounds.slice(0,1), [first], [1]),true);
+  assert.equal(assistantWordReviewMayRevise(rounds.slice(0,2), [third], [1]),true);
+  assert.equal(assistantWordReviewMayRevise(rounds.slice(0,2), [third], []),false);
+  assert.equal(assistantWordReviewMayRevise(rounds.slice(0,2),
+    [{...first,anchor:'改写后的位置描述',correction:'删掉无法核实的批次。'},third], [1]),false);
+  assert.equal(assistantWordReviewMayRevise(rounds.slice(0,3), [fourth], [1]),true);
+  assert.equal(assistantWordReviewMayRevise(rounds, [issue('P1.6','E5','又一处不同问题。')], [1]),false);
+});
 
 test("the Word review prompt shows supported evidence and a strictly valid report with one numeric part per issue", () => {
   const parts = [
@@ -905,6 +925,26 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
       return {status:'pass'};
     };
     await finalize();
+
+    await beginOutline([{section:'Audit sequence',goal:'Verify the authorized findings.',figureCount:0}]);
+    await append(1,'Verified draft before revisions.');
+    await advancePdf();
+    for(let step=0;step<30;step++)await advancePdf();
+    let extendedReviews=0;
+    reviewOverride=({draft})=>{
+      extendedReviews++;
+      if(extendedReviews<=4)return {status:'revise',issues:[{part:1,area:'evidence',correction:'Independent finding '+extendedReviews}]};
+      assert.equal(draft.document.sections[0].body,'Verified draft after revision 4.');
+      return {status:'pass'};
+    };
+    for(let revision=1;revision<=4;revision++){
+      assert.match(await finalize(), /"review":"revise"/);
+      await advancePdf();
+      await writePdfWord({wordDraft:{action:'revise',changes:[{part:1,body:'Verified draft after revision '+revision+'.'}]}});
+      await advancePdf();
+    }
+    await finalize();
+    assert.equal(extendedReviews,5);
   } finally { cleanup.forEach(dispose => dispose?.()); }
 });
 
