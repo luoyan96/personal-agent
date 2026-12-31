@@ -11,7 +11,7 @@ import { app, BrowserWindow, dialog, ipcMain, net, shell } from "electron";
 import type { ArchiveSelection } from '../../../../integrations/deepseek-harness/desktop/material-archive';
 import type { ExecutionScope, PersonalWorkTask, RequestFor, WorkbenchJob, WorkbenchResultReceipt, WorkExecution } from '@research-agent-platform/contracts';
 import type { AssistantDocumentComposer } from "../../../../integrations/deepseek-harness/desktop/assistant-document-composer";
-import type { AssistantWordReviewDiagnostic, AssistantWordReviewFailure, AssistantWordReviewRecord } from '../../../../integrations/deepseek-harness/desktop/assistant-word-review';
+import type { AssistantWordCoverageRepair, AssistantWordReviewDiagnostic, AssistantWordReviewFailure, AssistantWordReviewRecord } from '../../../../integrations/deepseek-harness/desktop/assistant-word-review';
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { authority, parseIsolatedLocalDocument } from "./localFolderManage";
@@ -22,7 +22,7 @@ const { taskFileContents, taskFilePreviewLimit, assistantWordMaxFigures, assista
   parseAssistantWordReviewInput, assistantWordReviewParts, assistantWordReviewResponsePrompt, parseAssistantWordReview,
   conflictingAssistantWordFigures, assistantWordReviewTimeoutMs, assistantWordReviewMaxRequests, assistantWordReviewMaxChanges,
   assistantWordReviewMaxRevisions, assistantWordReviewMaxAttemptsPerRound, AssistantWordReviewValidationError,
-  assistantWordPartLocations, assistantWordReviewReply, assistantWordTemplateTitles, assistantWordCoverageEvidence,
+  assistantWordSubstantiveLocations, assistantWordReviewReply, assistantWordTemplateTitles, assistantWordCoverageEvidence, applyAssistantWordCoverageRepair,
   verifiedAssistantWordSectionHeaders, verifiedAssistantWordSectionSequence,
 } = require("./localDshRuntime") as typeof import("../../../../integrations/deepseek-harness/desktop/local-runtime");
 import { taskExecutionConfiguration } from './taskExecutionConfiguration';
@@ -940,6 +940,7 @@ export function registerTaskDshBridge(
     return [];
   }
   const reviewFlights = new Set<string>();
+  const reviewCoverageRepairs = new Map<string, { binding: string; repair: AssistantWordCoverageRepair }>();
   async function reviewAssistantWord(sessionId: string, draft: unknown, signal: AbortSignal) {
     if (reviewFlights.has(sessionId)) throw Error('当前全文审稿尚未结束。');
     reviewFlights.add(sessionId);
@@ -970,9 +971,18 @@ export function registerTaskDshBridge(
       const files = [...await readAssistantSources(a, binding)];
       const evidence = { instructions: a.job.instructions, acceptance: a.job.acceptanceCriteria, files,
         guidance: Array.isArray(guidance) ? guidance : [], guidanceUnavailable: guidance === 'unavailable' };
+      const evidenceDigest = digestContext(evidence);
       const previousAttempt = entries.at(-1);
-      const reviewFormatRetry = previousAttempt?.result === 'unavailable' && previousAttempt.draft === hash
-        ? { failure: previousAttempt.failure, fields: previousAttempt.diagnostics } : undefined;
+      const retry = previousAttempt?.result === 'unavailable' && previousAttempt.draft === hash;
+      const repairBinding = digestContext({ account: a.c.account.identity, taskId: scope.target.taskId, requestId: scope.requestId,
+        draft: hash, parts: input.parts, evidence: evidenceDigest, model: a.c.account.metadata.model, protocol: a.c.account.metadata.protocol });
+      const cachedRepair = reviewCoverageRepairs.get(sessionId);
+      reviewCoverageRepairs.delete(sessionId);
+      const coverageRepair = retry && cachedRepair?.binding === repairBinding ? cachedRepair.repair : undefined;
+      const reviewFormatRetry = retry ? { failure: previousAttempt.failure, fields: previousAttempt.diagnostics,
+        ...(coverageRepair ? { coveragePatchKeys: coverageRepair.keys, previousCoverage: Object.fromEntries(
+          coverageRepair.keys.filter(key => Object.hasOwn(coverageRepair.coverage, key)).map(key => [key, coverageRepair.coverage[key]])) } : {}),
+      } : undefined;
       const sourceLocations = [...new Set(evidenceStrings(evidence).filter(text => text.trim().length >= 4))]
         .map((text, index) => ({ id: `E${index + 1}`, text }));
       const singleAttachedTemplate = files.length === 1 &&
@@ -986,18 +996,19 @@ export function registerTaskDshBridge(
       const reviewContext = { instructions: evidence.instructions, acceptance: evidence.acceptance, coverageEvidence };
       const previousTemplateHeadings = last?.report?.templateHeadings;
       const userText = JSON.stringify({ ...evidence, title: input.document.title,
-        parts: parts.map(part => ({ ...part, locations: assistantWordPartLocations(part) })),
+        parts: parts.map(part => ({ ...part, locations: assistantWordSubstantiveLocations(part) })),
         sourceLocations: sourceLocations.map(({ id, text }) => ({ id, excerpt: text.slice(0, 100) })),
         templateHeadingEvidence, previousTemplateHeadings, coverageEvidence,
         previousReview: last?.report?.issues, reviewFormatRetry });
       const { metadata } = a.c.account;
       const anthropic = metadata.protocol === 'anthropic-messages';
-      const system = assistantWordReviewResponsePrompt(coverageEvidence, reviewFormatRetry?.fields, parts.map(({ part }) => part));
+      const system = assistantWordReviewResponsePrompt(coverageEvidence, reviewFormatRetry?.fields, parts.map(({ part }) => part), coverageRepair?.keys);
       const reportInput = anthropic
         ? { system, messages: [{ role: 'user', content: userText }], thinking: { type: 'disabled' } }
         : { messages: [{ role: 'system', content: system }, { role: 'user', content: userText }] };
       const model = metadata.model;
       let report: AssistantWordReviewRecord['report'];
+      let nextCoverageRepair: AssistantWordCoverageRepair | undefined;
       let failure: AssistantWordReviewFailure | undefined = 'input_size';
       let diagnostics: AssistantWordReviewDiagnostic[] = [{ field: 'request', problem: 'input_limit', expected: 480_000, received: Buffer.byteLength(userText) }];
       if (Buffer.byteLength(userText) <= 480_000) {
@@ -1015,7 +1026,8 @@ export function registerTaskDshBridge(
           }, undefined, false, { rawJson: true, signal: modelAbort.signal });
           const reply = assistantWordReviewReply(response, anthropic);
           if ('text' in reply) {
-            report = parseAssistantWordReview(reply.text, parts, sourceLocations, templateHeadingEvidence, previousTemplateHeadings, reviewContext);
+            const reviewText = coverageRepair ? applyAssistantWordCoverageRepair(reply.text, coverageRepair) : reply.text;
+            report = parseAssistantWordReview(reviewText, parts, sourceLocations, templateHeadingEvidence, previousTemplateHeadings, reviewContext);
             failure = undefined;
             diagnostics = [];
           } else {
@@ -1030,6 +1042,7 @@ export function registerTaskDshBridge(
           } else if (error instanceof AssistantWordReviewValidationError) {
             failure = error.failure;
             diagnostics = error.diagnostics;
+            nextCoverageRepair = error.coverageRepair;
           }
         }
         finally { clearTimeout(timer); signal.removeEventListener('abort', abort); }
@@ -1050,11 +1063,18 @@ export function registerTaskDshBridge(
       };
       const result = !report ? 'unavailable' : report.issues.length ? 'revise' : 'pass';
       await a.store.recordAssistantWordReview(scope.target, sessionId, scope.requestId, {
-        draft: hash, evidence: digestContext(evidence), model, completedAt: new Date().toISOString(), partDigests, changedParts, result,
+        draft: hash, evidence: evidenceDigest, model, completedAt: new Date().toISOString(), partDigests, changedParts, result,
         ...(report ? { report } : { failure, diagnostics }),
       }, verify);
-      if (result === 'unavailable') return { status: failure === 'input_size' || entries.length + 1 >= assistantWordReviewMaxRequests ||
-        roundAttempts + 1 >= assistantWordReviewMaxAttemptsPerRound ? 'blocked' : 'unavailable', failure, diagnostics };
+      if (result === 'unavailable') {
+        const blocked = failure === 'input_size' || entries.length + 1 >= assistantWordReviewMaxRequests ||
+          roundAttempts + 1 >= assistantWordReviewMaxAttemptsPerRound;
+        if (nextCoverageRepair && !blocked) {
+          if (reviewCoverageRepairs.size >= 16) reviewCoverageRepairs.delete(reviewCoverageRepairs.keys().next().value!);
+          reviewCoverageRepairs.set(sessionId, { binding: repairBinding, repair: nextCoverageRepair });
+        }
+        return { status: blocked ? 'blocked' : 'unavailable', failure, diagnostics };
+      }
       if (result === 'pass') return { status: 'pass', reviewedParts: parts.length };
       const issues = report!.issues;
       if (revisionCount >= assistantWordReviewMaxRevisions || new Set(issues.map(issue => issue.part)).size > assistantWordReviewMaxChanges)

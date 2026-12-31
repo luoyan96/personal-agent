@@ -33,8 +33,10 @@ const {
   buildNativeTaskContextClient,
   assistantDocumentComposer,
   assistantWordPartLocations,
+  assistantWordSubstantiveLocations,
   assistantWordReviewResponsePrompt,
   parseAssistantWordReview,
+  applyAssistantWordCoverageRepair,
 } = module.exports;
 
 test("the Word review prompt shows supported evidence and a strictly valid report with one numeric part per issue", () => {
@@ -71,10 +73,12 @@ test("the Word review prompt shows supported evidence and a strictly valid repor
   assert.match(prompt, /从实际要修改的同段选择 anchor/);
   assert.match(prompt, /除 template 外，选择有效正文或图注/);
   assert.match(prompt, /完整 body.*索引没有采到某行/);
-  assert.match(prompt, /每个 C 项最多引用 6 个位置/);
+  assert.match(prompt, /每个 C 项最多引用 16 个位置/);
   assert.match(prompt, /分页、版面、图像尺寸与最终嵌入属于导出后的核验/);
   const locations = Array.from(assistantWordPartLocations(parts[0]), ({id,kind}) => [id,kind]);
   assert.deepEqual(locations, [['P1.0','heading'],['P1.1','heading'],['P1.2','body']]);
+  const filtered = assistantWordSubstantiveLocations({...parts[0],body:'是\n---\n# 检查详情\n检查地点为东侧通道。'});
+  assert.deepEqual(Array.from(filtered, ({id}) => id), ['P1.5']);
   const exampleJson = prompt.split('\n').find(line => line.startsWith('{"coverage":'));
   const report = JSON.parse(exampleJson);
   const parse = value => parseAssistantWordReview(JSON.stringify(value),parts,evidence,template,[],
@@ -95,7 +99,49 @@ test("the Word review prompt shows supported evidence and a strictly valid repor
       error.diagnostics.some(item => item.field === field && item.problem === problem));
   }
   assert.throws(() => parse({...report,coverage:{...report.coverage,C1:'P1.0'}}), error =>
-    error.diagnostics.some(item => item.field === 'coverage.C1.draft' && item.problem === 'not_in_substantive_draft'));
+    error.diagnostics.some(item => item.field === 'coverage.C1.draft' && item.problem === 'not_in_substantive_draft' &&
+      item.invalidLocation === 'P1.0' && item.availableLocations.includes('P1.2')));
+});
+
+test("coverage repair preserves the reviewed fields and verifies every supplied evidence location", () => {
+  const lines = Array.from({length:10},(_,index)=>'Verified measurement from authorized observation '+(index+1)+'.');
+  const parts = [{part:1,section:'Observation',heading:'Observation',body:lines.join('\n'),figures:[]}];
+  const evidence = [{id:'E1',text:'Record the verified observations.'}];
+  const coverageEvidence = [{id:'C1',source:'E1',kind:'requirement',excerpt:evidence[0].text,optional:false}];
+  const report = {parts:[1],checks:{scope:'Checked',structure:'Checked',evidence:'Checked',quantitative:'Checked',figures:'No figures'},
+    templateHeadings:[],issues:[],coverage:{C1:{draft:Array.from({length:7},(_,index)=>'P1.'+(index+2))}}};
+  const parse = (text) => parseAssistantWordReview(text,parts,evidence,[],[],{instructions:'Report the observations.',acceptance:'',coverageEvidence});
+  const validated = parse(JSON.stringify(report));
+  assert.equal(validated.coverage[0].draft.length,7);
+  const invalid = {...report,coverage:{C1:{draft:[...report.coverage.C1.draft,'P1.0']}}};
+  let repair;
+  assert.throws(() => parse(JSON.stringify(invalid)), error => {
+    repair = error.coverageRepair;
+    return error.diagnostics[0].invalidLocation === 'P1.0';
+  });
+  const repairPrompt=assistantWordReviewResponsePrompt(coverageEvidence,[],[1],repair.keys);
+  assert.match(repairPrompt,/唯一顶层字段是 coverage/);
+  assert.doesNotMatch(repairPrompt,/"parts" 应为/);
+  assert.deepEqual(Array.from(repair.keys),['C1']);
+  assert.throws(() => applyAssistantWordCoverageRepair(JSON.stringify({coverage:report.coverage,issues:[]}),repair), /report_shape/);
+  const merged = applyAssistantWordCoverageRepair(JSON.stringify({coverage:report.coverage}),repair);
+  assert.deepEqual(JSON.parse(merged),report);
+  assert.equal(parse(merged).coverage[0].draft.length,7);
+  const validIssue={part:1,area:'evidence',anchor:'P1.2',correction:'Clarify the observation.'};
+  const issuesReport={...invalid,issues:[validIssue]};
+  assert.throws(() => parse(JSON.stringify(issuesReport)), error => {
+    assert.deepEqual(JSON.parse(applyAssistantWordCoverageRepair(JSON.stringify({coverage:report.coverage}),error.coverageRepair)).issues,[validIssue]);
+    return true;
+  });
+  assert.throws(() => parse(JSON.stringify({...invalid,issues:[{...validIssue,anchor:'P2.2'}]})), error => !error.coverageRepair);
+  const manyCoverage = Array.from({length:10},(_,index)=>({...coverageEvidence[0],id:'C'+(index+1)}));
+  assert.throws(() => parseAssistantWordReview(JSON.stringify({...report,issues:[{...validIssue,anchor:'P2.2'}]}),parts,evidence,[],[],
+    {instructions:'Report the observations.',acceptance:'',coverageEvidence:manyCoverage}), error =>
+    error.diagnostics.length === 8 && error.diagnostics.every(item=>item.field.startsWith('coverage.C')) && !error.coverageRepair);
+  const overlong = lines[0] + ' unsupported detail'.repeat(10);
+  assert.throws(() => parse(JSON.stringify({...report,coverage:{C1:{draft:[overlong]}}})), error => error.diagnostics[0].problem === 'not_in_substantive_draft');
+  assert.throws(() => parse(JSON.stringify({...report,coverage:{C1:{draft:Array(17).fill('P1.2')}}})),
+    error => error.diagnostics[0].problem === 'too_many_items');
 });
 
 const task = {
@@ -809,6 +855,20 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     await finalize();
     assert.equal(diagramReviews,2);
     assert.equal(requests.at(-1).body.document.figures.length,4);
+
+    await beginOutline([{section:'One diagram',goal:'Show the validated workflow.',figureCount:1}]);
+    await append(1,'This is the only placement.',{figures:[matching]});
+    await advancePdf();
+    let singleReviews=0;
+    reviewOverride=()=>++singleReviews===1
+      ? {status:'revise',issues:[{part:1,area:'figures',correction:'Clarify the caption.'}]}
+      : {status:'pass'};
+    assert.deepEqual(JSON.parse(await finalize()).figureDefinitions[0].reuse,{caption:matching.caption,reuse:'2'});
+    await advancePdf();
+    await writePdfWord({wordDraft:{action:'revise',changes:[{part:1,figures:[{caption:matchingCaption,reuse:'2'}]}]}});
+    await advancePdf();
+    await finalize();
+    assert.deepEqual(requests.at(-1).body.document.figures,[{caption:matchingCaption,nodes:matching.nodes,sectionIndex:1}]);
   } finally { cleanup.forEach(dispose => dispose?.()); }
 });
 

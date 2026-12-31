@@ -522,12 +522,13 @@ it('loads the matching learned guide before the model writes a fileless private 
     const payload=JSON.parse(request.messages[0].content)
     expect(payload.guidance[0].references[0].sources[0].excerpt).toBe(evidence)
     expect(payload.instructions).toContain('野外观察简报')
-    expect(request.system).toContain('C1(requirement)、C2(template，需具体对照说明)')
+    expect(payload.parts[0].locations.every((location:{kind:string})=>location.kind!=='heading')).toBe(true)
+    if (reviews!==2) expect(request.system).toContain('C1(requirement)、C2(template，需具体对照说明)')
     if (reviews===2) {
       expect(payload.reviewFormatRetry).toEqual({failure:'report_shape',fields:[
         {field:'coverage.C1',problem:'missing_coverage_check'},{field:'coverage.C2',problem:'missing_coverage_check'},
-      ]})
-      expect(request.system).toContain('前一回执的 coverage 形式或定位未通过')
+      ],coveragePatchKeys:['C1','C2'],previousCoverage:{}})
+      expect(request.system).toContain('唯一顶层字段是 coverage')
     }
     if (reviews===3 || reviews===5) expect(payload).not.toHaveProperty('reviewFormatRetry')
     if (reviews===4) expect(payload.reviewFormatRetry).toMatchObject({failure:'report_shape',fields:[{field:'checks.quantitative',problem:'expected_note'}]})
@@ -540,7 +541,7 @@ it('loads the matching learned guide before the model writes a fileless private 
       issues:reviews===4?[{area:'quantitative',part:1,anchor:payload.parts[0].locations.find((loc:{text:string})=>loc.text.includes('24 hours')).id,
         correction:'删除没有任务原件支持的 24 小时时长，注明有待核对。',explanation:'provider extra field'}]:[], verdict:'report'}
     return Response.json({stop_reason:'end_turn',content:[{type:'thinking',thinking:'unsaved synthetic private text'},
-      {type:'text',text:'检查结果如下：\n```json\n'+JSON.stringify(report)+'\n```'}]})
+      {type:'text',text:'检查结果如下：\n```json\n'+JSON.stringify(reviews===2?{coverage:report.coverage}:report)+'\n```'}]})
   })
   const model=await f.call('me/model-configurations',{name:'Synthetic',provider:'deepseek',model:'deepseek-flash',enabled:true,apiKey:'synthetic'})
   expect(model.statusCode,model.body).toBe(201)
