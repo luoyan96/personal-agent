@@ -32,7 +32,69 @@ const {
   nativeTaskContextPlugin,
   buildNativeTaskContextClient,
   assistantDocumentComposer,
+  assistantWordPartLocations,
+  assistantWordReviewResponsePrompt,
+  parseAssistantWordReview,
 } = module.exports;
+
+test("the Word review prompt shows supported evidence and a strictly valid report with one numeric part per issue", () => {
+  const parts = [
+    {part:1,section:'检查地点',heading:'检查地点',body:'检查地点为东侧通道。',figures:[]},
+    {part:2,section:'检查数据',heading:'检查数据',body:'平均时长为 7 ms。',figures:[]},
+  ];
+  const evidence = [
+    {id:'E1',text:'现场评估应写明检查地点。'},
+    {id:'E2',text:'原件仅限白天可进入的场景。'},
+    {id:'E3',text:'平均时长为 70 ms。'},
+    {id:'E4',text:'本示例面向运行日志。'},
+    {id:'E5',text:'清单要求写明检查地点。'},
+    {id:'E6',text:'第一个一级标题为检查地点。'},
+  ];
+  const [requirement, scope, example, checklist] = [evidence[0], evidence[1], evidence[3], evidence[4]];
+  const coverageEvidence = [
+    {id:'C1',source:requirement.id,kind:'requirement',excerpt:requirement.text,optional:false},
+    {id:'C2',source:scope.id,kind:'scope',excerpt:scope.text,optional:false},
+    {id:'C3',source:example.id,kind:'worked_example',excerpt:example.text,optional:true},
+    {id:'C4',source:checklist.id,kind:'checklist',excerpt:checklist.text,optional:true,noteRequired:true},
+  ];
+  const template = [{id:'T1',title:'检查地点',level:1,source:'E6',origin:'source_excerpt'}];
+  const diagnostics = [
+    {field:'issues[0].part',problem:'invalid_part'},
+    {field:'issues[0].area',problem:'invalid_area'},
+    {field:'issues[0].anchor',problem:'missing_location'},
+    {field:'coverage.C1.draft',problem:'not_in_substantive_draft'},
+  ];
+  const prompt = assistantWordReviewResponsePrompt(coverageEvidence, diagnostics, [1, 2]);
+  assert.match(prompt, /本轮 "parts" 应为 \[1,2\]/);
+  assert.match(prompt, /多段的意见分别登记/);
+  assert.match(prompt, /无效 area.*scope、structure、evidence、quantitative、figures/);
+  assert.match(prompt, /从实际要修改的同段选择 anchor/);
+  assert.match(prompt, /除 template 外，选择有效正文或图注/);
+  const locations = Array.from(assistantWordPartLocations(parts[0]), ({id,kind}) => [id,kind]);
+  assert.deepEqual(locations, [['P1.0','heading'],['P1.1','heading'],['P1.2','body']]);
+  const exampleJson = prompt.split('\n').find(line => line.startsWith('{"coverage":'));
+  const report = JSON.parse(exampleJson);
+  const parse = value => parseAssistantWordReview(JSON.stringify(value),parts,evidence,template,[],
+    {instructions:'依据本次原件完成现场评估。',acceptance:'',coverageEvidence});
+  const checked = parse(report);
+  assert.deepEqual(Array.from(checked.issues, ({part,area,anchorRef}) => [part,area,anchorRef]),
+    [[2,'quantitative','P2.2'],[2,'scope','P2.0']]);
+  const issue = report.issues[0];
+  for (const [badFields, field, problem] of [
+    [{part:[1,2]},'issues[0].part','invalid_part'],
+    [{area:'source_fidelity'},'issues[0].area','invalid_area'],
+    [{anchor:undefined},'issues[0].anchor','missing_location'],
+    [{anchor:'P1.2'},'issues[0].anchor','not_in_part'],
+    [{observed:'11 ms'},'issues[0].observed','not_in_part'],
+    [{expected:'700 ms'},'issues[0].expected','not_in_authorized_sources_or_draft'],
+  ]) {
+    assert.throws(() => parse({...report,issues:[{...issue,...badFields}]}), error =>
+      error.diagnostics.some(item => item.field === field && item.problem === problem));
+  }
+  assert.throws(() => parse({...report,coverage:{...report.coverage,C1:'P1.0'}}), error =>
+    error.diagnostics.some(item => item.field === 'coverage.C1.draft' && item.problem === 'not_in_substantive_draft'));
+});
+
 const task = {
   kind: "personal",
   taskId: "task_fixture",
