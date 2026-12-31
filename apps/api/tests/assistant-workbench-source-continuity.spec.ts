@@ -98,9 +98,11 @@ async function fixture() {
     const selected = grant.value.data.source ?? grant.value.data.chatSource
     await ok('updateAssistantWorkbenchSetup', { action: 'ready', requestId, deviceId, claimToken: grant.value.data.claimToken,
       ...(selected ? { sourceSha256: selected.sha256 } : {}) }, { id }, 200, setupQuery)
+    const beforeClaim = Date.now()
     const execution = await ok('claimWorkExecution', { requestId, deviceId }, { kind: 'personal', id })
-    expect(Date.parse(execution.deadlineAt) - Date.parse(execution.startedAt))
-      .toBe((work.workbenchJob.format === 'docx' ? 12 : 3) * 60_000)
+    const issuedAt = Date.parse(execution.deadlineAt) - (work.workbenchJob.format === 'docx' ? 12 : 3) * 60_000
+    expect(issuedAt).toBeGreaterThanOrEqual(beforeClaim)
+    expect(issuedAt).toBeLessThanOrEqual(Date.now())
     return { deviceId, requestId, executionId: execution.id }
   }
   return { db, ok, call, own, oldReply, topic, chat, withdraw, delegate, task, jobs, claim, execute, prepareDelivery, submitFile }
