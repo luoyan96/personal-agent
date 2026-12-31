@@ -1,15 +1,32 @@
 import { test } from 'node:test';
+import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { assistantWordGalleryNumbers, verifiedAssistantWordSectionSequence } from '../../../integrations/deepseek-harness/desktop/assistant-word-layout.ts';
 
 const require = createRequire(import.meta.url);
 const client = fileURLToPath(new URL('../', import.meta.url));
 const archive = path.join(client, 'tools/plugins/dsh-research-workbench-0.7.2-deepchat-cordis.tgz');
 const available = await stat(archive).then(value => value.isFile(), () => false);
+
+test('Word layout uses source-backed complete reviewed sequences and explicit gallery headings', () => {
+  const reference = { summary: 'Overview → Methods → Figures', sources: [{ sourceRole: 'template', excerpt: 'Overview\nMethods' }] };
+  const selected = [{ sourceRole: 'template', references: [reference] }];
+  assert.deepEqual(verifiedAssistantWordSectionSequence(selected, ['methods', 'Overview', 'FIGURES']), ['Overview', 'Methods', 'Figures']);
+  assert.equal(verifiedAssistantWordSectionSequence(selected, ['Overview', 'Methods']), undefined);
+  assert.equal(verifiedAssistantWordSectionSequence([{ ...selected[0], sourceRole: 'instructions' }], ['Overview', 'Methods', 'Figures']), undefined);
+  assert.equal(verifiedAssistantWordSectionSequence([{ ...selected[0], references: [{ ...reference, sources: [] }] }],
+    ['Overview', 'Methods', 'Figures']), undefined);
+  assert.deepEqual(assistantWordGalleryNumbers('图１—图３'), ['1', '2', '3']);
+  assert.deepEqual(assistantWordGalleryNumbers('Figures 2 through 3'), ['2', '3']);
+  assert.deepEqual(assistantWordGalleryNumbers('Fig. 3 to 2'), []);
+  assert.equal(assistantWordGalleryNumbers('Figure 1-3'), undefined);
+  assert.equal(assistantWordGalleryNumbers('Figure 2 as referenced above'), undefined);
+});
 
 test('real Electron produces Word figures, tables and section hierarchy from approved structure', {
   skip: !available && 'Pinned Office exporter bundle has not been prepared',
@@ -33,6 +50,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const AdmZip = require(${JSON.stringify(require.resolve('adm-zip'))});
 const { renderAssistantWorkbenchOutput } = require('./exporter.cjs');
+app.disableHardwareAcceleration();
 app.on('window-all-closed', () => {});
 app.setPath('userData', path.join(__dirname, 'electron-data'));
 app.whenReady().then(async () => {
@@ -54,14 +72,15 @@ app.whenReady().then(async () => {
   assert.equal([...xml.matchAll(/w:val="Heading1"/g)].length, 1);
   assert.equal([...xml.matchAll(/w:val="Heading2"/g)].length, 2);
   assert.match(zip.readAsText('word/styles.xml'), /w:styleId="Heading2"/);
-  assert.match(xml, /图1　资料处理流程（工作台生成的结构示意）/);
-  assert.match(xml, /图2　结果确认流程（工作台生成的结构示意）/);
+  assert.match(xml, /图1　资料处理流程/);
+  assert.match(xml, /图2　结果确认流程/);
+  assert.doesNotMatch(xml, /工作台生成的结构示意/);
   assert.ok(xml.indexOf('图1　') < xml.indexOf('交回成果'));
   assert.ok(xml.indexOf('检查输入。见图1。') < xml.indexOf('图1　') && xml.indexOf('图1　') < xml.indexOf('另行登记输入。'));
   for (const block of xml.split('<w:p>').filter(block => block.includes('<wp:inline'))) {
     const paragraph = block.split('</w:p>')[0];
     assert.match(paragraph, /<w:keepLines\\/>/);
-    assert.match(paragraph, /<\\/w:drawing>.*<w:br\\/>.*工作台生成的结构示意/);
+    assert.match(paragraph, /<\\/w:drawing>.*<w:br\\/>.*<w:t xml:space="preserve">图[12]　/);
   }
   const relationships = zip.readAsText('word/_rels/document.xml.rels');
   assert.match(zip.readAsText('[Content_Types].xml'), /Extension="png"/);
@@ -81,7 +100,7 @@ app.whenReady().then(async () => {
   assert.equal(singleZip.getEntries().filter(entry => /word\\/media\\/.+\\.png$/u.test(entry.entryName)).length, 1);
   const singleImage = nativeImage.createFromBuffer(singleZip.readFile('word/media/assistant-figure-1.png'));
   assert.deepEqual(singleImage.getSize(), { width: 880, height: 166 });
-  assert.match(singleZip.readAsText('word/document.xml'), /两步核对（工作台生成的结构示意）/);
+  assert.match(singleZip.readAsText('word/document.xml'), /图1　两步核对/);
   const maximum = {
     title: '八幅图验证',
     sections: Array.from({ length: 3 }, (_, index) => ({ title: '章节 ' + (index + 1), body: '对应的图示段落 ' + (index + 1) })),
@@ -148,11 +167,52 @@ app.whenReady().then(async () => {
   let priorCaption = -1;
   for (const [index, caption] of numberedCaptions.entries()) {
     const drawing = numberedXML.indexOf('r:embed="rIdAssistantFigure' + imageNumbers[index] + '"', priorCaption + 1);
-    const position = numberedXML.indexOf(caption + '（工作台生成的结构示意）', drawing);
+    const position = numberedXML.indexOf(caption + '</w:t>', drawing);
     assert.ok(drawing > priorCaption && position > drawing, caption);
     priorCaption = position;
   }
   assert.doesNotMatch(numberedXML, /图[1-7]　(?:图|附图|Fig)/);
+  const paged = {
+    title: '综合项目文件',
+    sections: [
+      { group: '摘要', title: 'Figure 1', body: 'The first diagram is also included in the figure collection.' },
+      { group: '工作说明', title: '设计方法', body: '方法总述。\\n### 实施阶段\\n\\n先完成校验。' },
+      { group: '工作说明', title: '结果记录', body: '记录核对过程中遇到的情况以及处理方法。\\n来源记录\\n[1] 原始材料以及后续核对使用的相关文档。' },
+      { group: '图示汇总', title: 'Figures 1 through 3', body: 'Examples for the three steps.' },
+    ],
+    figures: [
+      { caption: 'Figure 1 Intake & assessment', nodes: ['收集', '核验'], sectionIndex: 1 },
+      { caption: 'Figure 2 Adjustment', nodes: ['筛选', '调整'], sectionIndex: 4 },
+      { caption: 'Figure 3 Verification', nodes: ['对照', '记录'], sectionIndex: 4 },
+    ],
+  };
+  const layout = { templateSections: ['摘要', '工作说明', '图示汇总'], validateFigureSections: true };
+  const pagedZip = new AdmZip(await renderAssistantWorkbenchOutput('docx', paged, __dirname, layout));
+  const pagedXml = pagedZip.readAsText('word/document.xml');
+  const pages = [''];
+  for (const block of pagedXml.split('<w:p>').slice(1)) {
+    const paragraph = block.split('</w:p>')[0];
+    pages[pages.length - 1] += paragraph;
+    if (paragraph.includes('<w:sectPr>')) pages.push('');
+  }
+  assert.equal(pages.length, 3);
+  assert.equal(pagedXml.split('<w:type w:val="nextPage"/>').length - 1, 3);
+  assert.doesNotMatch(pagedXml, /<w:headerReference|工作台生成的结构示意/);
+  assert.equal(pagedZip.getEntries().filter(entry => entry.entryName.startsWith('word/media/')).length, 3);
+  assert.match(pages[0], /摘要.*rIdAssistantFigure1/);
+  assert.match(pages[1], /工作说明.*设计方法.*结果记录/);
+  assert.ok(pages[1].includes('<w:keepNext/></w:pPr><w:r><w:t xml:space="preserve">实施阶段</w:t>'));
+  assert.ok(pages[1].includes('<w:keepNext/></w:pPr><w:r><w:t xml:space="preserve"></w:t>'));
+  assert.ok(pages[1].includes('<w:keepNext/></w:pPr><w:r><w:t xml:space="preserve">来源记录</w:t>'));
+  assert.doesNotMatch(pages[1], /rIdAssistantFigure/);
+  assert.match(pages[2], /图示汇总.*rIdAssistantFigure1.*rIdAssistantFigure2.*rIdAssistantFigure3/);
+  assert.equal([...pagedXml.matchAll(/r:embed="rIdAssistantFigure1"/g)].length, 2);
+  assert.equal(new Set([...pagedXml.matchAll(/<wp:docPr id="([0-9]+)"/g)].map(match => match[1])).size, 4);
+  const unpaged = new AdmZip(await renderAssistantWorkbenchOutput('docx', paged, __dirname));
+  assert.equal([...unpaged.readAsText('word/document.xml').matchAll(/<w:sectPr>/g)].length, 1);
+  await assert.rejects(renderAssistantWorkbenchOutput('docx', paged, __dirname,
+    { ...layout, templateSections: ['工作说明', '摘要', '图示汇总'] }), /模板顺序不一致/);
+  await assert.rejects(renderAssistantWorkbenchOutput('docx', { ...paged, figures: paged.figures.slice(0, 2) }, __dirname, layout), /唯一对应的图 3/);
   for (const figure of [
     { caption: 'file:///outside', nodes: ['a', 'b'] },
     { caption: '图示', nodes: ['a', 'b'], sectionIndex: 3 },
@@ -218,6 +278,6 @@ app.whenReady().then(async () => {
 `);
   const env = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;
-  const result = execFileSync(require('electron'), [runner], { cwd: root, env, windowsHide: true, timeout: 30000, encoding: 'utf8' });
+  const result = execFileSync(require('electron'), [runner], { cwd: root, env, windowsHide: true, timeout: 60000, encoding: 'utf8' });
   if (result.trim()) t.diagnostic(result.trim());
 });

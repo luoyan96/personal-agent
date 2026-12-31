@@ -67,9 +67,9 @@ test("learning reads linked Word headers in section order and reprocesses old ch
     file => extractLearningFile(folder, file, parseLocalDocument, noOcr, signal), genericError, signal);
   const [file] = files;
   const [initial] = (await plan({})).upserts;
-  const oldRevision = createHash("sha256").update(JSON.stringify([3, initial.text, false])).digest("hex");
+  const oldRevision = createHash("sha256").update(JSON.stringify([4, initial.text, false])).digest("hex");
   const before = { [file.id]: {
-    stamp:file.stamp, relativePath:file.relativePath, revision:oldRevision, extractionVersion:3, status:"synced",
+    stamp:file.stamp, relativePath:file.relativePath, revision:oldRevision, extractionVersion:4, status:"synced",
   } };
   const updated = await plan(before);
   assert.equal(updated.upserts.length, 1);
