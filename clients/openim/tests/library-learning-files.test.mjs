@@ -12,7 +12,7 @@ const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "deepchat-learning-tes
 after(() => fs.rm(workspace, { recursive: true, force: true }));
 const compiled = path.join(workspace, "compiled");
 await fs.mkdir(compiled);
-for (const name of ["localFolder", "localLibrary", "localFolderParser", "libraryLearningFiles", "libraryLearningSync", "windowsOcr"]) {
+for (const name of ["localFolder", "localLibrary", "localFolderParser", "libraryLearningFiles", "libraryLearningSync", "windowsOcr", "assistantWritingMaterials"]) {
   const source = await fs.readFile(new URL(`../electron/utils/${name}.ts`, import.meta.url), "utf8");
   const output = ts.transpileModule(source, { compilerOptions: {
     module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true,
@@ -24,7 +24,8 @@ for (const name of ["localFolder", "localLibrary", "localFolderParser", "library
   await fs.writeFile(path.join(compiled, name + ".js"), output);
 }
 
-const { authorizeLearningFolder, scanLearningFolder, extractLearningFile } = require(path.join(compiled, "libraryLearningFiles.js"));
+const { authorizeLearningFolder, scanLearningFolder, extractLearningFile, readLearningOriginal } = require(path.join(compiled, "libraryLearningFiles.js"));
+const { enrichAssistantWritingGuidance, selectAssistantWritingDocx, writingRevisionKey } = require(path.join(compiled, "assistantWritingMaterials.js"));
 const { parseLocalDocument } = require(path.join(compiled, "localFolderParser.js"));
 const { planLearningChanges } = require(path.join(compiled, "libraryLearningSync.js"));
 const { runLearningOcr } = require(path.join(compiled, "windowsOcr.js"));
@@ -85,7 +86,16 @@ test("learning reads linked Word headers in section order and reprocesses old ch
   assert.deepEqual(updated.removeIds, []);
   assert.match(updated.upserts[0].text, /^@deepchat-word-section-headers-v1 \["First section title","Second section title","Final section title"\]\nFirst section title\nFirst section body\s+Second section title\nSecond section body\s+Final section title\nFinal section body$/);
   assert.equal((await plan(updated.next)).upserts.length, 0);
-  const generic = await parseLocalDocument(await fs.readFile(path.join(root, "layout.docx")), "docx");
+  const bytes = await fs.readFile(path.join(root, "layout.docx"));
+  const checkpoint = { ...file, revision: updated.upserts[0].revision };
+  const extracts = new Map();
+  const original = await readLearningOriginal(folder, checkpoint, parseLocalDocument, noOcr, signal, extracts);
+  assert.deepEqual(original.bytes, bytes);
+  assert.equal(original.sha256, createHash("sha256").update(bytes).digest("hex"));
+  const originalAgain = await readLearningOriginal(folder, checkpoint, async () => assert.fail("same original should reuse extract"), noOcr, signal, extracts);
+  assert.deepEqual(originalAgain.bytes, bytes);
+  await assert.rejects(readLearningOriginal(folder, { ...checkpoint, revision: "f".repeat(64) }, parseLocalDocument, noOcr, signal, extracts), /修订已变化/);
+  const generic = await parseLocalDocument(bytes, "docx");
   assert.doesNotMatch(generic.text, /section title/);
 
   for (const variant of [
@@ -100,6 +110,52 @@ test("learning reads linked Word headers in section order and reprocesses old ch
     assert.doesNotMatch(extracted.text, /^@deepchat-word-section-headers-v1/m);
     assert.match(extracted.text, /First section body.*Final section body/s);
   }
+  await fs.writeFile(path.join(root, "layout.docx"), xmlArchive({ ...entries, "word/styles.xml": "<styles/>" }));
+  await assert.rejects(readLearningOriginal(folder, checkpoint, parseLocalDocument, noOcr, signal, extracts), /变化/);
+});
+
+test("workbench supplements verified template, teaching, checklist and example evidence using exact local ranges", () => {
+  const sections = ["Context", "Measurement", "Results"];
+  const make = (relativePath, sourceRole, text, excerpts, extra = {}, docx) => {
+    const revision = createHash("sha256").update(text).digest("hex");
+    const ref = { relativePath, revision };
+    const sources = excerpts.map(excerpt => {
+      const start = text.indexOf(excerpt, extra.wordSectionHeaders ? text.indexOf("\n") : 0);
+      return { ...ref, sourceRole, start, end: start + excerpt.length, excerpt };
+    });
+    return [{ sourceRole, references: [{ sources }], ...extra },
+      [writingRevisionKey(ref), { text, sha256: "a".repeat(64), docx }]];
+  };
+  const template = make("layout.docx", "template", `@deepchat-word-section-headers-v1 ${JSON.stringify(sections)}\n${sections.join("\n\n")}`,
+    sections, { wordSectionHeaders: sections, wordSectionHeadersRequired: true }, Buffer.from("synthetic Word"));
+  const teaching = make("teaching.pdf", "template", "# Earlier content\n".repeat(550) +
+    "Selected lesson heading\nDescribe how the result links to the original observations.\n", ["Selected lesson heading"]);
+  const checklist = make("review.doc", "checklist", "Review\n# Opening\n1. Include the date.\n2. Omit informal claims.\n# Figures\n1. Size to the page.",
+    ["1. Include the date."]);
+  const sample = make("sample.pdf", "worked_example", "### 第1页提取文字\n\n" +
+    "The team reported the population and the measurement window, then explained the observed trend with contextual evidence. " +
+    "The explanation placed the corresponding benchmark beside the result.\n\n### 第2页提取文字\n\n" +
+    "1. Sample numbering.\n2. More numbering.\n\nThe discussion links each comparison to the observations used to calculate it. " +
+    "A prose paragraph then describes when it is applicable.", ["1. Sample numbering."]);
+  const items = [template, teaching, checklist, sample];
+  const originals = new Map(items.map(([, original]) => original));
+  const expanded = enrichAssistantWritingGuidance(items.map(([guide]) => guide), originals);
+  assert.equal(expanded.originals.length, 4);
+  const supplements = index => expanded.guidance[index].references.at(-1).sources;
+  assert(supplements(1).some(source => source.excerpt.includes("result links to the original observations")));
+  assert(supplements(2).some(source => source.excerpt.includes("Omit informal claims")));
+  assert(supplements(2).some(source => source.excerpt.includes("Size to the page")));
+  assert(supplements(3).some(source => source.excerpt.includes("contextual evidence")));
+  for (const [index, [, [key, original]]] of items.entries()) {
+    for (const source of supplements(index)) {
+      assert.equal(writingRevisionKey(source), key);
+      assert.equal(original.text.slice(source.start, source.end), source.excerpt);
+    }
+  }
+  const required = selectAssistantWritingDocx(expanded.guidance, originals);
+  assert.deepEqual(required.selected.sections, sections);
+  assert.deepEqual(required.selected.bytes, template[1][1].docx);
+  assert.equal(selectAssistantWritingDocx(expanded.guidance, new Map()).selected, undefined);
 });
 
 test("Word document text cannot impersonate a parser-owned section marker", async () => {

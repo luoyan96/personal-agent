@@ -217,7 +217,7 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
   const account = {
     metadata: { memberId: 'member_A', protocol: 'openai-completions', enabled: true, provider: 'deepseek',
       fingerprint: 'synthetic-model-configuration', model: 'deepseek-v4-flash' },
-    identity: 'synthetic-authenticated-account', lease: 'synthetic-lease', csrf: clients[0]!.csrf,
+    identity: 'a'.repeat(64), lease: 'synthetic-lease', csrf: clients[0]!.csrf,
     valid: async () => { if (!valid) throw Error('account expired') },
     request: (url: string, method = 'GET') => request(async (body, headers) => {
       const queuedFault = faults[0];
@@ -279,15 +279,23 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
     electron, './localDshRuntime': nativeRuntime, 'adm-zip': AdmZip,
     '../../../../integrations/deepseek-harness/desktop/assistant-word-layout': nativeRuntime,
     './assistantWordMath': nativeModule('assistantWordMath.ts', {}),
+    './assistantWordTemplate': nativeModule('assistantWordTemplate.ts', { 'adm-zip': AdmZip }),
     '../utils/dshPlugin': { researchPlugin: officePlugin },
   })
   const localParser = (renderWord || bundledOffice) && nativeModule('../utils/localFolderParser.ts', {
     'adm-zip': AdmZip, './localFolder': { localFolderLimits: { pdfBytes: 10 * 1048576 }, localFolderFail: (code: string) => { throw Error(code) } },
   })
+  const writingMaterials = nativeModule('../utils/assistantWritingMaterials.ts', {})
+  const learning = nativeModule('libraryLearningManage.ts', {
+    electron, './desktopAccount': {}, './localFolderManage': {}, '../utils/desktopServer': {}, '../utils/windowsOcr': {},
+    '../utils/libraryLearningFiles': {}, '../utils/libraryLearningSync': {}, '../utils/assistantWritingMaterials': writingMaterials,
+  })
   const bridge = nativeModule('taskDshManage.ts', {
     electron, './localDshRuntime': nativeRuntime,
     '../../../../integrations/deepseek-harness/desktop/assistant-word-layout': nativeRuntime,
     './taskExecutionConfiguration': nativeModule('taskExecutionConfiguration.ts', {}),
+    './libraryLearningManage': learning,
+    '../utils/assistantWritingMaterials': writingMaterials,
     './localFolderManage': { authority: (event: any) => ({ contents: event.sender }),
       ...(localParser ? { parseIsolatedLocalDocument: localParser.parseLocalDocument } : {}) },
     './assistantWorkbenchOutput': { ...output, ...(renderWord ? {
@@ -376,25 +384,27 @@ it('rejects missing coverage, unknown evidence and locations in another draft pa
     .toEqual({ failure: 'report_truncated', diagnostics: [{ field: 'reply.stop', problem: 'output_limit' }] })
 })
 
-it('uses evidenced primary template headings, keeps child headings separate and accepts focused findings across all parts', () => {
+it('uses original template headings, rejects summary-only headings and accepts focused findings across all parts', () => {
   const summary = '任务概况 → 测试条件 → 操作方法 → 主要结果 → 复核记录。'
   const excerpt = '# 任务概况\n## 设备清单\n# 测试条件\n# 操作方法\n1. 打开设备。\n1.1 读取传感器。'
-  const evidence = [{id:'E1',text:summary},{id:'E2',text:excerpt},{id:'E3',text:'原件测量值是 8.0 ms。'}]
-  const titles = nativeRuntime.assistantWordTemplateTitles([{sourceRole:'template',references:[{summary,sources:[{sourceRole:'template',excerpt}]}]}],evidence)
+  const evidence = [{id:'E1',text:summary},{id:'E2',text:excerpt},{id:'E3',text:'原件测量值是 8.0 ms。'},{id:'E4',text:'复核记录'}]
+  const titles = nativeRuntime.assistantWordTemplateTitles([{sourceRole:'template',references:[{summary,sources:[
+    {sourceRole:'template',excerpt},{sourceRole:'template',excerpt:'复核记录'},
+  ]}]}],evidence)
   expect(titles.map(({title,level}:{title:string;level:number})=>[title,level])).toEqual([
-    ['任务概况',1],['测试条件',1],['操作方法',1],['主要结果',1],['复核记录',1],['设备清单',2],
+    ['任务概况',1],['测试条件',1],['操作方法',1],['复核记录',1],['设备清单',2],
   ])
-  expect(titles[4]).toMatchObject({id:'T5',source:'E1',origin:'template_summary'})
+  expect(titles[3]).toMatchObject({id:'T4',source:'E4',origin:'source_excerpt'})
   expect(titles[0]).toMatchObject({id:'T1',source:'E2',origin:'source_excerpt'})
   const parts = Array.from({length:16},(_,index)=>({part:index+1,section:'合成部分 '+(index+1),heading:'实验标题',body:'稿件测量值是 8 ms。',figures:[]}))
   const checks={scope:'已核对目标',structure:'按适用结构',evidence:'已查原件',quantitative:'已经核对数值和单位',figures:'无插图'}
   const parse=(extra:object)=>nativeRuntime.parseAssistantWordReview(JSON.stringify({parts:parts.map(({part})=>part),checks,templateHeadings:[],issues:[],...extra}),parts,evidence,titles)
-  const report=parse({templateHeadings:[{ref:'T5',part:16}],issues:Array.from({length:18},(_,index)=>({
-    area:'evidence',part:index%16+1,anchor:`P${index%16+1}.0`,correction:`待核实项 ${index+1}`,
+  const report=parse({templateHeadings:[{ref:'T4',part:16}],issues:Array.from({length:18},(_,index)=>({
+    area:'evidence',part:index%16+1,anchor:`P${index%16+1}.3`,correction:`待核实项 ${index+1}`,
   }))})
   expect(report.issues).toHaveLength(19)
-  expect(report.issues.at(-1)).toMatchObject({part:16,area:'structure',evidence:'复核记录',evidenceRef:'E1'})
-  expect(()=>parse({templateHeadings:[{ref:'T6',part:2}]})).toThrow(expect.objectContaining({failure:'report_anchor',diagnostics:[{field:'templateHeadings[0].ref',problem:'not_top_level'}]}))
+  expect(report.issues.at(-1)).toMatchObject({part:16,area:'structure',evidence:'复核记录',evidenceRef:'E4'})
+  expect(()=>parse({templateHeadings:[{ref:'T5',part:2}]})).toThrow(expect.objectContaining({failure:'report_anchor',diagnostics:[{field:'templateHeadings[0].ref',problem:'not_top_level'}]}))
   expect(()=>parse({issues:[{area:'quantitative',part:1,anchor:'P1.3',evidence:'E3',observed:'8 ms',expected:'8.0 ms',correction:'修正数量'}]}))
     .toThrow(expect.objectContaining({failure:'report_shape',diagnostics:[{field:'issues[0].expected',problem:'same_value_not_a_mismatch'}]}))
 })
@@ -481,9 +491,10 @@ it('lists required coverage in the response format and anchors each selected ref
 
 it('refuses empty findings when checks call for changes, and catches missing template sections, drafting notes and figure placements', () => {
   const summary='Summary → Conditions → Results → Supporting Figures.'
-  const excerpt='# Summary\n# Conditions\n# Results'
-  const evidence=[{id:'E1',text:summary},{id:'E2',text:excerpt}]
-  const titles=nativeRuntime.assistantWordTemplateTitles([{sourceRole:'template',references:[{summary,sources:[{excerpt}]}]}],evidence)
+  const excerpt=['Summary','Conditions','Results','Supporting Figures']
+  const evidence=excerpt.map((text,index)=>({id:'E'+(index+1),text,role:'template'}))
+  const titles=nativeRuntime.assistantWordTemplateTitles([{sourceRole:'template',wordSectionHeaders:excerpt,wordSectionHeadersRequired:true,
+    references:[{summary,sources:excerpt.map(excerpt=>({excerpt}))}]}],evidence)
   const checks={scope:'Checked scope',structure:'Checked headings',evidence:'Checked evidence',quantitative:'Checked measurements',figures:'Checked drawings'}
   const report={parts:[1,2,3],checks,templateHeadings:[],issues:[]}
   const context={instructions:'Produce a full evaluation.',acceptance:'Deliver a readable file.',coverageEvidence:[]}
@@ -503,7 +514,7 @@ it('refuses empty findings when checks call for changes, and catches missing tem
   const misordered=[...repaired.slice(0,2),{...draft[2]!,heading:'Figures 1–2'},
     {part:4,section:'Results',heading:'Results',body:'The competing policies had different measured outcomes.',figures:[]}]
   expect(parse({...report,parts:[1,2,3,4]},misordered).issues).toEqual([
-    expect.objectContaining({area:'structure',part:3,evidenceRef:'E1'}),expect.objectContaining({area:'structure',part:4,evidenceRef:'E1'}),
+    expect.objectContaining({area:'structure',part:3,evidenceRef:'E3'}),expect.objectContaining({area:'structure',part:4,evidenceRef:'E4'}),
   ])
   expect(()=>parse({...report,checks:{...checks,scope:'主体范围符合要求；摘要略超出比较范围，需在摘要中改为对照。'}}))
     .toThrow(expect.objectContaining({failure:'report_shape',diagnostics:[{field:'checks.scope',problem:'unresolved_finding_missing_issue'}]}))
@@ -525,27 +536,31 @@ it('loads the matching learned guide before the model writes a fileless private 
     expect(payload.guidance[0].references[0].sources[0].excerpt).toBe(evidence)
     expect(payload.instructions).toContain('野外观察简报')
     expect(payload.parts[0].locations.every((location:{kind:string})=>location.kind!=='heading')).toBe(true)
-    if (reviews!==2) expect(request.system).toContain('C1(requirement)、C2(template，需具体对照说明)')
+    if (reviews!==2 && reviews!==4) expect(request.system).toContain('C1(requirement)、C2(template，需具体对照说明)')
     if (reviews===2) {
       expect(payload.reviewFormatRetry).toEqual({failure:'report_shape',fields:[
         {field:'coverage.C1',problem:'missing_coverage_check'},{field:'coverage.C2',problem:'missing_coverage_check'},
-      ],coveragePatchKeys:['C1','C2'],previousCoverage:{}})
-      expect(request.system).toContain('唯一顶层字段是 coverage')
+      ],patchKeys:{issues:[],coverage:['C1','C2'],templateHeadings:[],fields:[]},previousPatch:{coverage:{C1:null,C2:null}}})
+      expect(request.system).toContain('coverage 使用 C 键')
     }
     if (reviews===3 || reviews===5 || reviews===6) expect(payload).not.toHaveProperty('reviewFormatRetry')
-    if (reviews===4) expect(payload.reviewFormatRetry).toMatchObject({failure:'report_shape',fields:[{field:'checks.quantitative',problem:'expected_note'}]})
+    if (reviews===4) expect(payload.reviewFormatRetry).toMatchObject({failure:'report_shape',
+      fields:[{field:'checks.quantitative',problem:'expected_note'}],patchKeys:{fields:['checks']},previousPatch:{checks:{quantitative:null}}})
     const heading = payload.templateHeadingEvidence.find((item:{title:string;level:number})=>item.title==='Observation period'&&item.level===1)
+    const finding = (quote:string, correction:string) => {
+      const id = payload.parts[0].locations.find((loc:{text:string})=>loc.text.includes(quote)).id
+      return {area:'evidence',part:1,anchor:id,evidence:id,correction,explanation:'provider extra field'}
+    }
     const report={ parts:[1],
       ...(reviews===1 ? {} : {coverage:{C1:'P1.2',C2:{draft:['P1.2'],note:'模板要求在报告开头说明观察时段，本段提供时段信息。'}}}),
       checks:{scope:'观察简报在要求范围内。',structure:'对照模板一级标题 Observation period。',evidence:'只使用本轮的模板体例。',
-        quantitative:reviews===3?null:'核对原稿是否写入未经核验的时长。'.repeat(30),figures:'委托与稿件均无图示。',providerExtra:true},
+        quantitative:reviews===3?null:'已核对本段出现的数量与单位。'.repeat(30),figures:'委托与稿件均无图示。',providerExtra:true},
       templateHeadings:[{ref:heading.id,part:1}],
-      issues:reviews===4?[{area:'quantitative',part:1,anchor:payload.parts[0].locations.find((loc:{text:string})=>loc.text.includes('24 hours')).id,
-        correction:'删除没有任务原件支持的 24 小时时长，注明有待核对。',explanation:'provider extra field'}]:
-        reviews===5?[{area:'evidence',part:1,anchor:payload.parts[0].locations.find((loc:{text:string})=>loc.text.includes('glass samples')).id,
-          correction:'删除没有任务原件支持的玻璃样品示例。'}]:[], verdict:'report'}
+      issues:reviews===3 || reviews===4?[finding('24 hours','删除没有任务原件支持的 24 小时时长，注明有待核对。')]:
+        reviews===5?[finding('glass samples','删除没有任务原件支持的玻璃样品示例。')]:[], verdict:'report'}
+    const result = reviews===2 ? {coverage:report.coverage} : reviews===4 ? {checks:{quantitative:report.checks.quantitative}} : report
     return Response.json({stop_reason:'end_turn',content:[{type:'thinking',thinking:'unsaved synthetic private text'},
-      {type:'text',text:'检查结果如下：\n```json\n'+JSON.stringify(reviews===2?{coverage:report.coverage}:report)+'\n```'}]})
+      {type:'text',text:'检查结果如下：\n```json\n'+JSON.stringify(result)+'\n```'}]})
   })
   const model=await f.call('me/model-configurations',{name:'Synthetic',provider:'deepseek',model:'deepseek-flash',enabled:true,apiKey:'synthetic'})
   expect(model.statusCode,model.body).toBe(201)
@@ -585,17 +600,18 @@ it('loads the matching learned guide before the model writes a fileless private 
   }
   await stage({action:'start',title:'合成观察简报',outline:[{section:'Intro',goal:'交代地点和观察时段。'}]})
   await stage({action:'review'})
-  await stage({action:'append',part:1,body:'An observation took 24 hours. A pilot example involved glass samples.'})
+  await stage({action:'append',part:1,body:'An observation took 24 hours.\nA pilot example involved glass samples.'})
   expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'unavailable',failure:'report_shape',
     diagnostics:[{field:'coverage.C1',problem:'missing_coverage_check'},{field:'coverage.C2',problem:'missing_coverage_check'}]})
   expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'revise',issues:[{area:'structure',part:1,evidence:'Observation period'}]})
   await stage({action:'revise',changes:[{part:1,section:'Observation period'}]})
   expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'unavailable',failure:'report_shape',
     diagnostics:[{field:'checks.quantitative',problem:'expected_note'}]})
-  expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'revise',issues:[{area:'quantitative',part:1,anchorRef:'P1.2'}]})
+  const repairedReview = JSON.parse(await stage({action:'finish'}))
+  expect(repairedReview,JSON.stringify(repairedReview)).toMatchObject({review:'revise',issues:[{area:'evidence',part:1,anchorRef:'P1.2'}]})
   await stage({action:'revise',changes:[{part:1,patches:[{oldText:'took 24 hours',newText:'has no verified duration'}]}]})
-  expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'revise',issues:[{area:'evidence',part:1,anchorRef:'P1.2'}]})
-  await stage({action:'revise',changes:[{part:1,patches:[{oldText:' A pilot example involved glass samples.',newText:''}]}]})
+  expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'revise',issues:[{area:'evidence',part:1,anchorRef:'P1.3'}]})
+  await stage({action:'revise',changes:[{part:1,patches:[{oldText:'A pilot example involved glass samples.',newText:''}]}]})
   expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({filename:'合成观察简报.docx',review:{attempts:6,revisedParts:[1]}})
   expect(reviews).toBe(6)
   const audit = JSON.parse(await readFile(path.join(f.root,'task-workspaces',f.account.identity,`personal-${taskId}.json`),'utf8'))

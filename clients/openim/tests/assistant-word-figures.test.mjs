@@ -37,27 +37,30 @@ test('Word layout uses source-backed complete reviewed sequences and explicit ga
   assert.equal(assistantWordGalleryNumbers('Figure 2 as referenced above'), undefined);
 });
 
-test('real Electron produces Word figures, tables and section hierarchy from approved structure', {
-  skip: !available && 'Pinned Office exporter bundle has not been prepared',
-}, async t => {
+async function runElectronWordTest(t, source, useExporter = false) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'acceptcat-word-figures-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const plugin = path.join(root, 'profiles/web/node_modules/dsh-research-workbench');
-  await mkdir(path.join(plugin, 'lib/workbench'), { recursive: true });
-  for (const name of ['package.json', 'lib/workbench/office.js']) {
-    const bytes = execFileSync('tar', ['-xOf', archive, `package/${name}`], { windowsHide: true });
-    await writeFile(path.join(plugin, name), bytes);
+  if (useExporter) {
+    const plugin = path.join(root, 'profiles/web/node_modules/dsh-research-workbench');
+    await mkdir(path.join(plugin, 'lib/workbench'), { recursive: true });
+    for (const name of ['package.json', 'lib/workbench/office.js']) {
+      const bytes = execFileSync('tar', ['-xOf', archive, `package/${name}`], { windowsHide: true });
+      await writeFile(path.join(plugin, name), bytes);
+    }
   }
   const esbuild = createRequire(require.resolve('vite'))('esbuild');
   await esbuild.build({
     absWorkingDir: path.join(client, 'electron'),
-    entryPoints: ['main/assistantWorkbenchOutput.ts', 'main/assistantWordMath.ts', 'main/taskDshManage.ts', 'utils/dshPlugin.ts'],
+    entryPoints: ['main/assistantWorkbenchOutput.ts', 'main/assistantWordMath.ts', 'main/assistantWordTemplate.ts', 'main/taskDshManage.ts', 'utils/dshPlugin.ts'],
     outbase: '.', outdir: root, platform: 'node', format: 'cjs', target: 'node16',
   });
   const bridge = await readFile(path.join(root, 'main/taskDshManage.js'), 'utf8');
   assert.doesNotMatch(bridge, /require\(["'](?:\.\.\/)+integrations\//u);
   buildLocalDshRuntime(client, path.join(root, 'main/localDshRuntime.js'));
   await cp(path.dirname(require.resolve('adm-zip/package.json')), path.join(root, 'node_modules/adm-zip'), { recursive: true });
+  const saxesPackage = require.resolve('saxes/package.json');
+  await cp(path.dirname(saxesPackage), path.join(root, 'node_modules/saxes'), { recursive: true });
+  await cp(path.dirname(createRequire(saxesPackage).resolve('xmlchars/package.json')), path.join(root, 'node_modules/xmlchars'), { recursive: true });
   const runner = path.join(root, 'runner.cjs');
   await writeFile(runner, `
 const { app, nativeImage } = require('electron');
@@ -69,6 +72,19 @@ app.disableHardwareAcceleration();
 app.on('window-all-closed', () => {});
 app.setPath('userData', path.join(__dirname, 'electron-data'));
 app.whenReady().then(async () => {
+${source}
+  app.exit(0);
+}).catch(error => { console.error(error); app.exit(1); });
+`);
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
+  const result = execFileSync(require('electron'), [runner], { cwd: root, env, windowsHide: true, timeout: 60000, encoding: 'utf8' });
+  if (result.trim()) t.diagnostic(result.trim());
+}
+
+test('real Electron produces Word figures, tables and section hierarchy from approved structure', {
+  skip: !available && 'Pinned Office exporter bundle has not been prepared',
+}, t => runElectronWordTest(t, `
   const value = {
     title: '图文核对',
     sections: [
@@ -317,11 +333,90 @@ app.whenReady().then(async () => {
   for (const literal of ['$$', slash + 'bar', slash + 'quad', slash + 'mathcal']) assert.ok(!editableXML.includes(literal));
   const literalFormula = await renderAssistantWorkbenchOutput('docx', { title: '逐字保留', body: '$x_i^2$' }, __dirname);
   assert.match(new AdmZip(literalFormula).readAsText('word/document.xml'), />\\$x_i\\^2\\$</);
-  app.exit(0);
-}).catch(error => { console.error(error); app.exit(1); });
-`);
-  const env = { ...process.env };
-  delete env.ELECTRON_RUN_AS_NODE;
-  const result = execFileSync(require('electron'), [runner], { cwd: root, env, windowsHide: true, timeout: 60000, encoding: 'utf8' });
-  if (result.trim()) t.diagnostic(result.trim());
-});
+
+`, true));
+
+test('real Electron fills and checks the original Word template without an exporter plug-in', t => runElectronWordTest(t, `
+  const original = new AdmZip();
+  const word = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+  const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  const pkg = 'http://schemas.openxmlformats.org/package/2006/relationships';
+  const heads = ['Overview', 'Procedure', 'Appendix'];
+  const part = (name, content) => original.addFile(name, Buffer.from(content));
+  part('[Content_Types].xml', '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>');
+  part('_rels/.rels', '<Relationships xmlns="' + pkg + '"><Relationship Id="rDoc" Type="' + rel + '/officeDocument" Target="word/document.xml"/></Relationships>');
+  const section = index => '<w:sectPr><w:headerReference w:type="default" r:id="rHeader' + index + '"/>' +
+    (index === 0 ? '<w:footerReference w:type="default" r:id="rFooter"/>' : '<w:pgNumType w:start="' + (index + 2) + '"/>') +
+    '<w:pgSz w:w="10000" w:h="15000"/><w:pgMar w:left="1100" w:right="1000" w:top="1300" w:bottom="900"/></w:sectPr>';
+  const paragraph = (value, pPr = '', rPr = '') => '<w:p><w:pPr>' + pPr + '</w:pPr><w:r><w:rPr><w:rFonts w:ascii="Source Serif"/>' + rPr +
+    '</w:rPr><w:t>' + value + '</w:t></w:r></w:p>';
+  const numberPr = '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="7"/></w:numPr>';
+  part('word/document.xml', '<w:document xmlns:w="' + word + '" xmlns:r="' + rel + '"><w:body>' +
+    paragraph('OLD CASE XXXX', '<w:ind w:firstLine="410"/>' + section(0)) +
+    paragraph('{{title}}', '<w:jc w:val="center"/>', '<w:b/><w:highlight w:val="yellow"/>') +
+    paragraph('Steps', '<w:spacing w:before="123"/>', '<w:b/>') + paragraph('OLD NUMBERED EXAMPLE', numberPr) +
+    '<w:p><w:pPr>' + section(1) + '</w:pPr></w:p>' +
+    '<w:p><w:pPr><w:jc w:val="center"/></w:pPr></w:p>' + section(2) + '</w:body></w:document>');
+  const sampleStyles = '<w:styles xmlns:w="' + word + '"><w:style w:type="paragraph" w:styleId="Source"><w:name w:val="Source"/></w:style></w:styles>';
+  const numbering = '<w:numbering xmlns:w="' + word + '"><w:num w:numId="7"><w:abstractNumId w:val="1"/></w:num></w:numbering>';
+  part('word/styles.xml', sampleStyles);
+  part('word/numbering.xml', numbering);
+  heads.forEach((name, index) => part('word/header' + index + '.xml', '<w:hdr xmlns:w="' + word + '">' +
+    paragraph(name, '<w:jc w:val="right"/>', '<w:highlight w:val="yellow"/>') + '</w:hdr>'));
+  part('word/footer1.xml', '<w:ftr xmlns:w="' + word + '"><w:p><w:fldSimple w:instr="PAGE"/></w:p></w:ftr>');
+  const relationships = '<Relationships xmlns="' + pkg + '">' +
+    heads.map((_, index) => '<Relationship Id="rHeader' + index + '" Type="' + rel + '/header" Target="header' + index + '.xml"/>').join('') +
+    '<Relationship Id="rFooter" Type="' + rel + '/footer" Target="footer1.xml"/>' +
+    '<Relationship Id="rStyles" Type="' + rel + '/styles" Target="styles.xml"/>' +
+    '<Relationship Id="rNumber" Type="' + rel + '/numbering" Target="numbering.xml"/></Relationships>';
+  part('word/_rels/document.xml.rels', relationships);
+  const draft = { title: 'Verification from original', sections: [
+    { title: 'Overview', body: 'Compare $x_i^2$ values. See Figure 1.' },
+    { title: 'Steps', group: 'Procedure', body: '1. Compare versions.' },
+    { title: 'Figures 1 to 2', group: 'Appendix', body: 'Figure 1\\nFigure 2' },
+  ], figures: [
+    { caption: 'Figure 1 Version comparison', nodes: ['Read', 'Compare'], sectionIndex: 1 },
+    { caption: 'Figure 2 Record storage', nodes: ['Write', 'Save'], sectionIndex: 3 },
+  ] };
+  const templateOptions = { templateDocx: original.toBuffer(), templateDocxSections: heads, validateFigureSections: true };
+  const fromOriginal = new AdmZip(await renderAssistantWorkbenchOutput('docx', draft, path.join(__dirname, 'no-plugin'), templateOptions));
+  const originalXml = fromOriginal.readAsText('word/document.xml');
+  assert.equal((originalXml.match(/<w:sectPr>/g) ?? []).length, 3);
+  assert.equal((originalXml.match(/w:left="1100"/g) ?? []).length, 3);
+  assert.equal((originalXml.match(/r:embed="rIdAssistantFigure1"/g) ?? []).length, 2);
+  assert.equal((originalXml.match(/<w:drawing>/g) ?? []).length, 3);
+  assert.match(originalXml, /w:start="3"/);
+  assert.match(originalXml, /w:ascii="Source Serif"/);
+  assert.match(originalXml, /w:firstLine="410"/);
+  assert.match(originalXml, /w:before="123"/);
+  assert.match(originalXml, /w:numId w:val="7"/);
+  assert.match(originalXml, /<w:pageBreakBefore\\/>/);
+  assert.match(originalXml, /<m:sSubSup>/);
+  assert.match(originalXml, /Verification from original/);
+  assert.doesNotMatch(originalXml, /OLD CASE|OLD NUMBERED|\\{\\{title\\}\\}|Heading[1-6]|w:highlight|>1\\. Compare/);
+  assert.equal(fromOriginal.readAsText('word/styles.xml'), sampleStyles);
+  assert.equal(fromOriginal.readAsText('word/numbering.xml'), numbering);
+  assert.match(fromOriginal.readAsText('word/header0.xml'), /w:val="right".*Source Serif.*>Overview</);
+  assert.doesNotMatch(fromOriginal.readAsText('word/header0.xml'), /w:highlight/);
+  assert.match(fromOriginal.readAsText('word/footer1.xml'), /w:instr="PAGE"/);
+  const drawing = nativeImage.createFromBuffer(fromOriginal.readFile('word/media/assistant-figure-1.png')).toBitmap();
+  assert.deepEqual([...drawing.subarray(0, 3)], [255, 255, 255]);
+  let neutralPixels = 0, blackPixels = 0;
+  for (let offset = 0; offset < drawing.length; offset += 4) {
+    const blue = drawing[offset], green = drawing[offset + 1], red = drawing[offset + 2];
+    if (blue === green && green === red) neutralPixels++;
+    if (Math.max(blue, green, red) < 60) blackPixels++;
+  }
+  // Windows fonts can add colored subpixel antialiasing on glyph edges.
+  assert.ok(neutralPixels > drawing.length / 4 * 0.95 && blackPixels > 100);
+  await assert.rejects(renderAssistantWorkbenchOutput('docx', draft, __dirname,
+    { ...templateOptions, templateDocxSections: ['Procedure', 'Overview', 'Appendix'] }), /分节/);
+  part('word/settings.xml', '<w:settings xmlns="' + word + '"><w:documentProtection w:enforcement="1"/></w:settings>');
+  await assert.rejects(renderAssistantWorkbenchOutput('docx', draft, __dirname,
+    { ...templateOptions, templateDocx: original.toBuffer() }), /原始模板/);
+  original.deleteFile('word/settings.xml');
+  part('word/_rels/document.xml.rels', relationships.replace('</Relationships>',
+    '<Relationship Id="rExternal" Type="' + rel + '/image" Target="https://example.invalid/" TargetMode="External"/></Relationships>'));
+  await assert.rejects(renderAssistantWorkbenchOutput('docx', draft, __dirname,
+    { ...templateOptions, templateDocx: original.toBuffer() }), /原始模板/);
+`));

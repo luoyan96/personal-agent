@@ -36,7 +36,7 @@ const {
   assistantWordSubstantiveLocations,
   assistantWordReviewResponsePrompt,
   parseAssistantWordReview,
-  applyAssistantWordCoverageRepair,
+  applyAssistantWordReviewRepair,
   assistantWordReviewMayRevise,
 } = module.exports;
 
@@ -107,6 +107,7 @@ test("the Word review prompt shows supported evidence and a strictly valid repor
   assert.deepEqual(Array.from(checked.issues, ({part,area,anchorRef}) => [part,area,anchorRef]),
     [[2,'quantitative','P2.2'],[2,'scope','P2.0']]);
   const issue = report.issues[0];
+  assert.equal(checked.issues[0].expected,'70 ms');
   for (const [badFields, field, problem] of [
     [{part:[1,2]},'issues[0].part','invalid_part'],
     [{area:'source_fidelity'},'issues[0].area','invalid_area'],
@@ -123,10 +124,12 @@ test("the Word review prompt shows supported evidence and a strictly valid repor
       item.invalidLocation === 'P1.0' && item.availableLocations.includes('P1.2')));
 });
 
-test("coverage repair preserves the reviewed fields and verifies every supplied evidence location", () => {
+test("mixed Word review repairs preserve other findings and validate the merged report again", () => {
   const lines = Array.from({length:10},(_,index)=>'Verified measurement from authorized observation '+(index+1)+'.');
-  const parts = [{part:1,section:'Observation',heading:'Observation',body:lines.join('\n'),figures:[]}];
-  const evidence = [{id:'E1',text:'Record the verified observations.'}];
+  const parts = [{part:1,section:'Observation',heading:'Observation',body:lines.join('\n')+'\nMeasured duration 7 ms.',figures:[]}];
+  const evidence = [{id:'E1',text:'Record the verified observations.',role:'requirement'},
+    {id:'E2',text:'Measured duration 70 ms.',role:'original',source:'Measurement log',page:2},
+    {id:'E3',text:'Measured duration 40 ms.',role:'worked_example'}];
   const coverageEvidence = [{id:'C1',source:'E1',kind:'requirement',excerpt:evidence[0].text,optional:false}];
   const report = {parts:[1],checks:{scope:'Checked',structure:'Checked',evidence:'Checked',quantitative:'Checked',figures:'No figures'},
     templateHeadings:[],issues:[],coverage:{C1:{draft:Array.from({length:7},(_,index)=>'P1.'+(index+2))}}};
@@ -136,32 +139,76 @@ test("coverage repair preserves the reviewed fields and verifies every supplied 
   const invalid = {...report,coverage:{C1:{draft:[...report.coverage.C1.draft,'P1.0']}}};
   let repair;
   assert.throws(() => parse(JSON.stringify(invalid)), error => {
-    repair = error.coverageRepair;
+    repair = error.reviewRepair;
     return error.diagnostics[0].invalidLocation === 'P1.0';
   });
   const repairPrompt=assistantWordReviewResponsePrompt(coverageEvidence,[],[1],repair.keys);
-  assert.match(repairPrompt,/唯一顶层字段是 coverage/);
+  assert.match(repairPrompt,/reviewFormatRetry.patchKeys/);
   assert.doesNotMatch(repairPrompt,/"parts" 应为/);
-  assert.deepEqual(Array.from(repair.keys),['C1']);
-  assert.throws(() => applyAssistantWordCoverageRepair(JSON.stringify({coverage:report.coverage,issues:[]}),repair), /report_shape/);
-  const merged = applyAssistantWordCoverageRepair(JSON.stringify({coverage:report.coverage}),repair);
+  assert.deepEqual(Array.from(repair.keys.coverage),['C1']);
+  assert.throws(() => applyAssistantWordReviewRepair(JSON.stringify({coverage:report.coverage,issues:[]}),repair), /report_shape/);
+  const merged = applyAssistantWordReviewRepair(JSON.stringify({coverage:report.coverage}),repair);
   assert.deepEqual(JSON.parse(merged),report);
   assert.equal(parse(merged).coverage[0].draft.length,7);
   const validIssue={part:1,area:'evidence',anchor:'P1.2',correction:'Clarify the observation.'};
-  const issuesReport={...invalid,issues:[validIssue]};
-  assert.throws(() => parse(JSON.stringify(issuesReport)), error => {
-    assert.deepEqual(JSON.parse(applyAssistantWordCoverageRepair(JSON.stringify({coverage:report.coverage}),error.coverageRepair)).issues,[validIssue]);
-    return true;
+  const measurableIssue={part:1,area:'quantitative',anchor:'P1.12',evidence:'E2',observed:'7 ms',expected:'70 ms',correction:'Use the source measurement.'};
+  const falseNumber={...measurableIssue,expected:'700 ms'};
+  const mixed={...invalid,issues:[validIssue,{...validIssue,area:'factualAccuracy',anchor:'P2.2'},falseNumber]};
+  assert.throws(() => parse(JSON.stringify(mixed)), error => {
+    repair=error.reviewRepair;
+    return ['invalid_area','not_in_part','not_in_authorized_sources_or_draft','not_in_substantive_draft']
+      .every(problem=>error.diagnostics.some(item=>item.problem===problem));
   });
-  assert.throws(() => parse(JSON.stringify({...invalid,issues:[{...validIssue,anchor:'P2.2'}]})), error => !error.coverageRepair);
+  assert.deepEqual(Array.from(repair.keys.issues),['1','2']);
+  assert.deepEqual(Array.from(repair.keys.coverage),['C1']);
+  assert.throws(() => applyAssistantWordReviewRepair(JSON.stringify({coverage:report.coverage,issues:{2:measurableIssue}}),repair), /report_shape/);
+  const validPatch={coverage:report.coverage,issues:{1:{...validIssue,anchor:'P1.3'},2:measurableIssue}};
+  const correctedReport=applyAssistantWordReviewRepair(JSON.stringify(validPatch),repair);
+  assert.deepEqual(JSON.parse(correctedReport).issues,[validIssue,validPatch.issues[1],measurableIssue]);
+  const corrected=parse(correctedReport);
+  assert.equal(corrected.issues[2].evidenceSource,'Measurement log · 2');
+  assert.equal(corrected.issues[2].evidence,'Measured duration 70 ms.');
+  assert.throws(()=>parse(applyAssistantWordReviewRepair(JSON.stringify({...validPatch,issues:{...validPatch.issues,2:falseNumber}}),repair)),
+    error=>error.reviewRepair.keys.issues.length===1&&error.reviewRepair.keys.issues[0]==='2');
+  assert.throws(()=>parse(applyAssistantWordReviewRepair(JSON.stringify({...validPatch,issues:{...validPatch.issues,2:{
+    ...measurableIssue,evidence:'E3',expected:'40 ms',
+  }}}),repair)),error=>error.diagnostics.some(({problem})=>problem==='reference_role_does_not_support_issue'));
+  assert.throws(()=>parse(applyAssistantWordReviewRepair(JSON.stringify({...validPatch,issues:{...validPatch.issues,2:null}}),repair)),
+    error=>error.reviewRepair.keys.issues[0]==='2');
+  assert.throws(()=>parse(JSON.stringify({...report,checks:{...report.checks,quantitative:'Still needs to correct the duration.'},issues:[validIssue]})),
+    error=>{
+      const checkRepair=error.reviewRepair;
+      assert.equal(checkRepair.previous.issues['1'].fromCheck,'quantitative');
+      const merged=parse(applyAssistantWordReviewRepair(JSON.stringify({issues:{1:measurableIssue}}),checkRepair));
+      return merged.issues.length===2&&merged.issues[1].evidenceRef==='E2';
+    });
   const manyCoverage = Array.from({length:10},(_,index)=>({...coverageEvidence[0],id:'C'+(index+1)}));
   assert.throws(() => parseAssistantWordReview(JSON.stringify({...report,issues:[{...validIssue,anchor:'P2.2'}]}),parts,evidence,[],[],
     {instructions:'Report the observations.',acceptance:'',coverageEvidence:manyCoverage}), error =>
-    error.diagnostics.length === 8 && error.diagnostics.every(item=>item.field.startsWith('coverage.C')) && !error.coverageRepair);
+    error.diagnostics.length === 8 && error.reviewRepair.diagnostics.length===10 && error.reviewRepair.keys.issues[0]==='0');
   const overlong = lines[0] + ' unsupported detail'.repeat(10);
   assert.throws(() => parse(JSON.stringify({...report,coverage:{C1:{draft:[overlong]}}})), error => error.diagnostics[0].problem === 'not_in_substantive_draft');
   assert.throws(() => parse(JSON.stringify({...report,coverage:{C1:{draft:Array(17).fill('P1.2')}}})),
     error => error.diagnostics[0].problem === 'too_many_items');
+});
+
+test("a figure-only body cannot prove coverage, while a full caption keeps its own numbered location", () => {
+  const caption='图 12 现场设备检查的布置';
+  const parts=[{part:1,section:'附录',heading:caption,body:'图 12',figures:[{caption,nodes:['起点','结束']}]}];
+  const body=assistantWordPartLocations(parts[0]).find(({kind})=>kind==='body');
+  const locations=assistantWordSubstantiveLocations(parts[0]);
+  assert.equal(locations.length,1);
+  assert.equal(locations[0].kind,'figure_caption');
+  assert.equal(locations[0].text,caption);
+  const evidence=[{id:'E1',text:'提供现场设备检查的布置图。',role:'requirement'}];
+  const candidate={id:'C1',source:'E1',kind:'requirement',excerpt:evidence[0].text,optional:false};
+  const report={parts:[1],checks:{scope:'Checked',structure:'Checked',evidence:'Checked',quantitative:'Checked',figures:'Checked'},
+    templateHeadings:[],issues:[]};
+  const parse=draft=>parseAssistantWordReview(JSON.stringify({...report,coverage:{C1:draft}}),parts,evidence,[],[],
+    {instructions:evidence[0].text,acceptance:'',coverageEvidence:[candidate]});
+  assert.equal(parse(locations[0].id).coverage[0].disposition,'covered');
+  for(const draft of ['P1.0',body.id,'图 12'])
+    assert.throws(()=>parse(draft),error=>error.diagnostics[0].problem==='not_in_substantive_draft');
 });
 
 const task = {
@@ -367,7 +414,10 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
       ? { workbenchFormat: body.sessionId.startsWith('acceptcat-job-html-') ? 'html' : 'docx',
         ...(body.sessionId==='acceptcat-job-pdf-fixture'?{stagedWord:true,content:'Synthetic scoped guidance'}:{}),
         ...(body.sessionId==='acceptcat-job-fixture'?{content:'{"learnedGuidance":[{"title":"Synthetic writing conventions"}]}'}:{}) }
-      : url.endsWith('task-sources') ? {files:[],learnedGuidance:body.sessionId==='acceptcat-job-pdf-fixture'
+      : url.endsWith('task-sources') ? {files:[],
+        ...(body.sessionId==='acceptcat-job-pdf-fixture'&&physicalTemplateScope==='unavailable'
+          ? {templateOriginalStatus:'unavailable',templateOriginalMessage:'本机无法读取已授权模板原件'} : {}),
+        learnedGuidance:body.sessionId==='acceptcat-job-pdf-fixture'
         ? [{title:'Synthetic template',sourceRole:'template',guidelines:['将“Summary”和“Evidence”分别列为两个独立部分。', '用准确单位。'],
           references:[{summary:'「Summary → Measurement → Evidence → Sign-off。」',
             sources:[{sourceRole:'template',excerpt:'# Summary\n# Evidence\n## Measurement'}]}],
@@ -677,7 +727,7 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     await prepareForReview(38);
     assert.equal(JSON.parse(await finalize()).review,'blocked');
     await advancePdf();
-    await assert.rejects(finalize(),/本轮全文审稿仍有未解决问题或重试预算已用完/);
+    await assert.rejects(finalize(),/全文审稿受阻.*第 1、2、3、4、5、7、9 段仍有未解决的审稿意见/);
 
     await restartPdf();
     await writePdfWord({wordDraft:{action:'start',title,outline:[
@@ -690,6 +740,12 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     assert.match(diagramPlan,/模板保全一级 section 及所属小节.*含自拟图和体例要求的图/);
 
     const separateSections = ['Summary', 'Evidence', 'Sign-off'].map(section => ({ section, goal: 'Record scoped source evidence.' }));
+    physicalTemplateScope = 'unavailable';
+    await restartPdf();
+    assert.match(taskContext.text({scope:pdf}), /本机无法读取已授权模板原件.*停止写作/);
+    await assert.rejects(writePdfWord({wordDraft:{action:'start',title,outline:separateSections}}),/本机无法读取已授权模板原件/);
+    assert.equal(finish(pdf,'completed'),undefined);
+
     physicalTemplateScope = 'whole';
     await restartPdf();
     assert.match(taskContext.text({scope:pdf}), /整份委托的模板一级 section.*Summary.*Evidence.*Sign-off/);

@@ -18,6 +18,10 @@ const bundled = await esbuild.build({ entryPoints: [path.join(client, 'electron/
   external: ['electron', './localDshRuntime', '@research-agent-platform/research-skills/import', 'adm-zip', 'pdfjs-dist/*', 'web-streams-polyfill/dist/ponyfill.js'],
   plugins: [{ name: 'isolated-window-authority', setup(build) {
     build.onLoad({filter:/teamLibraryManage\.ts$/},()=>({contents:'export const teamLibraryContext=e=>globalThis.teamLibraryFixture(e);',loader:'js'}));
+    build.onLoad({ filter: /desktopAccount\.ts$/ }, () => ({
+      contents: "export const desktopAccountIdentity=(_service,id)=>id; export const desktopCredentials=async()=>null;",
+      loader: 'js',
+    }));
     build.onLoad({ filter: /localFolderManage\.ts$/ }, () => ({
       contents: "export const authority=e=>({contents:e.sender}); export { parseLocalDocument as parseIsolatedLocalDocument } from '../utils/localFolderParser';",
       resolveDir: path.join(client, 'electron', 'main'), loader: 'js',
