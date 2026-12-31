@@ -1,0 +1,4 @@
+interface:
+  display_name: "实验方案与预分析设计"
+  short_description: "制定可执行实验协议，预先确定比较单位、判据、试跑和偏离处理"
+  default_prompt: "使用 $experiment-protocol-design针对这个研究比较制定包含先验判据、试跑和偏离记录的实验协议。"

@@ -7,6 +7,7 @@ import { readableDialogueMessage } from '../src/dialogue-context.js'
 import { learnedSourceFiles } from '../src/learned-skill-context.js'
 import { LibraryLearningWorker } from '../src/library-learning-worker.js'
 import { projectModelResult, setupAssistantProject } from './helpers/assistant-project-fixture.js'
+import { allowedResearchSkills } from '../src/research-skill-context.js'
 
 const revision = `9876abcd${'f'.repeat(56)}`
 const selection = (...uses:number[]) => ({...projectModelResult(JSON.stringify({use:uses})),outputTokens:10})
@@ -37,6 +38,137 @@ async function grant(t: Awaited<ReturnType<typeof setupAssistantProject>>) {
   expect(await new LibraryLearningWorker(t.db,t.config,Date.now,async()=>projectModelResult(JSON.stringify({sourceKind:'guidance',skills:[fragment]}))).tick()).toBe(true)
   return {source,evidence}
 }
+
+it('selects packaged modules and private guidance in the existing owner-chat routing call',async()=>{
+  const t = await setupAssistantProject({'x-acceptcat-learned-sources':'files-v1'})
+  const {source,evidence} = await grant(t)
+  const ask = await t.send('我正整理一次故障复盘里的实验结果，请起草论文摘要和引言。')
+  let calls = 0
+  const worker = new ChatWorker(t.db,t.config,async input=>{
+    calls++
+    const projection=JSON.parse(input.prompt)
+    expect(projection.learnedGuidance[0].references[0].sources[0].excerpt).toBe(evidence)
+    expect(projection.researchGuidance.map((item:{selection:{moduleId:string}})=>item.selection.moduleId)).toEqual([
+      'paper-abstract-writing','paper-introduction-writing',
+    ])
+    expect(projection.researchGuidance[0].documents.map((item:{kind:string})=>item.kind)).toContain('reference')
+    return projectModelResult('摘要先概括问题、方法及结果，引言再展开背景与缺口。')
+  },undefined,Date.now,undefined,async input=>{
+    calls++
+    expect(input.prompt).not.toContain(evidence)
+    const {researchCatalog,learnedCandidates}=JSON.parse(input.prompt) as {
+      researchCatalog:[number,string,[number,string][]?][];learnedCandidates:{number:number;title:string}[]
+    }
+    expect(researchCatalog.flatMap(([_,__,modules])=>modules??[]).length).toBeGreaterThan(60)
+    const paper=researchCatalog.find(([,title])=>title==='论文起草')
+    const modules=paper?.[2]??[]
+    return projectModelResult(JSON.stringify({kind:'chat',researchSkills:[modules.find(([,title])=>title==='摘要')?.[0],modules.find(([,title])=>title==='引言')?.[0]],
+      learnedSkills:[learnedCandidates.find(candidate=>candidate.title==='Incident retrospective')?.number]}))
+  })
+  expect(await worker.tick()).toBe(true)
+  expect(calls).toBe(2)
+  const result=t.s.turn(ask.turn.id)
+  expect(result.status).toBe('succeeded')
+  const details=await t.call('chatMessageDetails',null,{id:t.own.conversation.id,messageId:result.outputMessageId!})
+  expect(details.value.data.message.learnedSources).toEqual([expect.objectContaining({sourceId:source})])
+  expect(allowedResearchSkills(['paper-drafting','paper-abstract-writing'])).toEqual(['paper-abstract-writing'])
+})
+
+it('answers casually without loading guidance or making a third model call',async()=>{
+  const t=await setupAssistantProject(), {evidence}=await grant(t)
+  const ask=await t.send('你好，今天过得怎么样？')
+  let classified=0, answered=0
+  const worker=new ChatWorker(t.db,t.config,async input=>{
+    answered++
+    expect(JSON.parse(input.prompt)).not.toHaveProperty('researchGuidance')
+    expect(JSON.parse(input.prompt)).not.toHaveProperty('learnedGuidance')
+    return projectModelResult('你好。')
+  },undefined,Date.now,undefined,async input=>{
+    classified++
+    expect(input.prompt).not.toContain(evidence)
+    // Invalid optional metadata does not turn an otherwise valid chat route into a retry.
+    return projectModelResult(JSON.stringify({kind:'chat',researchSkills:['../../private'],learnedSkills:'invalid'}))
+  })
+  expect(await worker.tick()).toBe(true)
+  expect({classified,answered}).toEqual({classified:1,answered:1})
+  expect(t.s.turn(ask.turn.id).status).toBe('succeeded')
+})
+
+it('uses one delegated selection for bundled and learned guidance, reuses its receipt and keeps the legacy response',async()=>{
+  let calls=0
+  const t=await setupAssistantProject({'x-acceptcat-workbench-jobs':'jobs-v1'},{learnedGuidanceModel:async(input,_signal,credential)=>{
+    calls++
+    const {researchCatalog,candidates}=JSON.parse(input.prompt)
+    expect(credential.apiKey).toBe('synthetic-project-only')
+    expect(researchCatalog.flatMap((group:{skills:{modules?:{id:string}[]}[]})=>group.skills.flatMap(skill=>skill.modules??[])))
+      .toContainEqual(expect.objectContaining({id:'paper-results-writing'}))
+    const selected=candidates.find((candidate:{title:string})=>candidate.title==='Incident retrospective')
+    return projectModelResult(JSON.stringify({use:selected?[selected.number]:[],researchSkills:['paper-results-writing']}))
+  }})
+  const {source,evidence}=await grant(t)
+  const text='请整理故障复盘实验的结果，生成适用论文的结果章节 DOCX。', sent=await t.send(text)
+  const project=transaction(t.db,()=>createAssistantProject(t.s,{title:'实验结果初稿',goal:text,dueAt:null,timeZone:'Asia/Shanghai',
+    authorizationEvidence:text,sourceMessageIds:[],sourceFileMessageIds:[],existingTaskIds:[],commitments:[],
+    workbench:{format:'docx',instructions:text,acceptanceCriteria:'交付结果章节 DOCX。'}},
+  {turnId:sent.turn.id,messageId:sent.message.id,conversationId:t.own.conversation.id},Date.now()))
+  const id=project.workTaskId, body={deviceId:randomUUID(),requestId:project.workbenchJob!.requestId}
+  expect((await t.call('claimWorkExecution',body,{kind:'personal',id})).status).toBe(200)
+  const select=()=>t.call('assistantWorkbenchLearnedGuidance',{...body,researchSkills:'catalog-v1'},{id})
+  const chosen=await select()
+  expect(chosen.status).toBe(200)
+  expect(chosen.value.data).toContain(evidence)
+  expect(chosen.value.researchGuidance).toEqual([expect.objectContaining({selection:{groupId:expect.any(String),skillId:'paper-drafting',moduleId:'paper-results-writing'},
+    documents:expect.arrayContaining([expect.objectContaining({kind:'module'}),expect.objectContaining({kind:'reference'})])})])
+  expect((await select()).value).toEqual(chosen.value)
+  expect((await t.call('assistantWorkbenchLearnedGuidance',body,{id})).value).toEqual({data:chosen.value.data})
+  expect(calls).toBe(1)
+  expect((await t.call('revokeLearningSource',{expectedVersion:1},{id:source})).status).toBe(200)
+  expect((await select()).status).toBe(403)
+})
+
+it('bypasses a failed optional public-only selector without failing the delegated task',async()=>{
+  let calls=0
+  const t=await setupAssistantProject({'x-acceptcat-workbench-jobs':'jobs-v1'},{learnedGuidanceModel:async input=>{
+    calls++
+    expect(JSON.parse(input.prompt).candidates).toEqual([])
+    expect(JSON.parse(input.prompt).researchCatalog.length).toBeGreaterThan(4)
+    return {...projectModelResult(''),failure:'TIMEOUT'}
+  }})
+  const text='请做一份实验进展的 PPTX。', sent=await t.send(text)
+  const project=transaction(t.db,()=>createAssistantProject(t.s,{title:'实验进展',goal:text,dueAt:null,timeZone:'Asia/Shanghai',
+    authorizationEvidence:text,sourceMessageIds:[],sourceFileMessageIds:[],existingTaskIds:[],commitments:[],
+    workbench:{format:'pptx',instructions:text,acceptanceCriteria:'交付 PPTX。'}},
+  {turnId:sent.turn.id,messageId:sent.message.id,conversationId:t.own.conversation.id},Date.now()))
+  const id=project.workTaskId, body={deviceId:randomUUID(),requestId:project.workbenchJob!.requestId}
+  expect((await t.call('claimWorkExecution',body,{kind:'personal',id})).status).toBe(200)
+  const select=()=>t.call('assistantWorkbenchLearnedGuidance',{...body,researchSkills:'catalog-v1'},{id})
+  expect((await select()).value).toEqual({data:null,researchGuidance:[]})
+  expect((await select()).value).toEqual({data:null,researchGuidance:[]})
+  expect(calls).toBe(1)
+})
+
+it('serves standalone library guidance only to the authenticated owner and rechecks revocation after selection',async()=>{
+  const headers:Record<string,string>={}
+  let onSelect:()=>Promise<unknown>=async()=>undefined, calls=0
+  const t=await setupAssistantProject(headers,{learnedGuidanceModel:async input=>{
+    calls++
+    expect(JSON.parse(input.prompt)).not.toHaveProperty('researchCatalog')
+    await onSelect()
+    return selection(1)
+  }})
+  const {source,evidence}=await grant(t)
+  const body={request:'起草关于昨晚生产环境中断的复盘。'}
+  headers['x-csrf-token']='unauthorized'
+  expect((await t.call('standaloneWorkbenchLearnedGuidance',body)).status).toBe(403)
+  delete headers['x-csrf-token']
+  const first=await t.call('standaloneWorkbenchLearnedGuidance',body)
+  expect(first.status).toBe(200)
+  expect(first.value.data).toContain(evidence)
+  onSelect=()=>t.call('revokeLearningSource',{expectedVersion:1},{id:source})
+  expect((await t.call('standaloneWorkbenchLearnedGuidance',body)).status).toBe(409)
+  expect((await t.call('standaloneWorkbenchLearnedGuidance',body)).value).toEqual({data:null})
+  expect(calls).toBe(2)
+})
 
 const workbenchTemplate = 'Incident Report Structure'
 const workbenchMethod = '核对记录与时间线'
@@ -73,6 +205,29 @@ async function seedWorkbenchCoverage(t: Awaited<ReturnType<typeof setupAssistant
   })
   return templateEvidence
 }
+
+it('keeps several long Chinese library labels available within a tight routing budget',async()=>{
+  const t=await setupAssistantProject(), {source}=await grant(t)
+  await seedWorkbenchCoverage(t,source)
+  t.db.prepare(`UPDATE learned_skill_contributions SET document=json_set(document,
+    '$.title',json_extract(document,'$.title')||?, '$.description',?, '$.appliesWhen',?) WHERE source_id=?`)
+    .run('组织复盘读者核查要点'.repeat(7),'这个参考适合审阅服务中断的复盘记录。'.repeat(11),'撰写并核对真实时间线和事件收束时使用。'.repeat(9),source)
+  const ask=await t.send('请讨论如何核对服务故障复盘的时间线。')
+  t.db.prepare(`UPDATE chat_turns SET request_json=json_set(request_json,'$.budget.maxTokens',12800),
+    document=json_set(document,'$.budget.maxTokens',12800) WHERE id=?`).run(ask.turn.id)
+  const worker=new ChatWorker(t.db,t.config,async input=>{
+    expect(JSON.parse(input.prompt).learnedGuidance).toHaveLength(1)
+    return projectModelResult('请先逐条核对时间点与对应记录。')
+  },undefined,Date.now,undefined,async input=>{
+    const {learnedCandidates,researchCatalog}=JSON.parse(input.prompt)
+    expect(learnedCandidates.length).toBeGreaterThanOrEqual(2)
+    expect(learnedCandidates[0].title.length).toBeLessThan(50)
+    expect((researchCatalog??[]).flatMap((entry:[number,string,unknown[]?])=>entry[2]??[])).toHaveLength(0)
+    return projectModelResult(JSON.stringify({kind:'chat',learnedSkills:[learnedCandidates[1].number]}))
+  })
+  expect(await worker.tick()).toBe(true)
+  expect(t.s.turn(ask.turn.id).status).toBe('succeeded')
+})
 
 it('semantically selects private references, cites exact provenance and removes withdrawn replies from live history',async()=>{
   const headers:Record<string,string>={'x-acceptcat-file-delegation':'files-v1','x-acceptcat-chat-text':'long-v1','x-acceptcat-learned-sources':'files-v1'}

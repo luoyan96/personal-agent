@@ -1,0 +1,4 @@
+interface:
+  display_name: "科研汇报与幻灯片策划"
+  short_description: "按听众、时长和科研材料设计汇报结构与逐页内容，适用于论文组会、开题、学位答辩与进展汇报。"
+  default_prompt: "用 $research-slides 把这篇论文做成 12 分钟组会的逐页提纲，标出原图编号并预留讨论时间。"

@@ -1,0 +1,4 @@
+interface:
+  display_name: "科研图稿规划"
+  short_description: "设计科研稿件的图表组合，或检索可借鉴的版式并保存出处，适用于准备绘图方案和参考样例。"
+  default_prompt: "用 $figure-planning 根据结果表和三项主张，规划正文图和补充图各自要回答的问题。"

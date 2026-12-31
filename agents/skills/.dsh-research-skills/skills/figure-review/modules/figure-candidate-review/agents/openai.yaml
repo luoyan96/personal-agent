@@ -1,0 +1,4 @@
+interface:
+  display_name: "科研图候选审阅与迭代"
+  short_description: "按事实、文字和实际版面审阅图稿，并将作者采纳的元素落实到修改。"
+  default_prompt: "使用 $figure-candidate-review 比较候选图并把已接受的构图偏好落实到下一版。"

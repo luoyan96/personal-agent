@@ -1,0 +1,4 @@
+interface:
+  display_name: "科研项目进度与预算论证"
+  short_description: "将研究目标、验收里程碑与资源依赖对齐，编制可回查的预算依据"
+  default_prompt: "使用 $grant-workplan-and-budget把项目目标对齐到工作包、验收里程碑与有来源的预算台账。"

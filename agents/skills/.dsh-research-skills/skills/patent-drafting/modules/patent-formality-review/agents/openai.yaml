@@ -1,0 +1,4 @@
+interface:
+  display_name: "专利材料形式核对"
+  short_description: "检查专利摘要、权项、说明书及附图之间的形式问题和版本一致性。"
+  default_prompt: "使用 $patent-formality-review 在当前已提供的规则与模板范围内核对专利文稿。"

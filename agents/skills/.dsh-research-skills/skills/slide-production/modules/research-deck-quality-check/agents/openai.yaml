@@ -1,0 +1,4 @@
+interface:
+  display_name: "科研 PPT 质量检查"
+  short_description: "检查实际演示稿的证据、版式、逐页渲染、可编辑性与放映风险，给出页和对象级修复项。"
+  default_prompt: "使用 $research-deck-quality-check，核对此 PPTX 的渲染、内容证据和对象可编辑性并列修复项。"

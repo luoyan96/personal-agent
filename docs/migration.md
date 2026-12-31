@@ -1,5 +1,11 @@
 # 初始迁移记录
 
+## 科研方法目录
+
+2026-12-31 对照 [dsh-research-skills 的 8a06028](https://github.com/luoyan96/dsh-research-skills/tree/8a06028354601baca7546ded2c6e0ba4fadb38bb) 与本体 `21328720`。上游 7 类、27 个科研入口下有 70 个专项，其中 18 个沿用本体的方法名。原名直接指向相应专项，保留旧版安装和手选所需的包。剩下的 `task-decomposition` 单列为通用任务拆解。上游助手分类仅用于组织方法，不新增角色，也不迁入其关键词路由脚本。
+
+随版本分发的科研方法提供一般工作步骤。资料库中的模板、范文和学习结果仍受原有访问范围约束，不能凭方法名获得原件、工作区或工具权限。
+
 ## SurfCore 交流设计参考
 
 2026-11-28 参考 SurfCore 在 `0ce8580048d3dddb21860114edb8b115d5d79d1e` 的分层人格、对话收尾与贴图适配设计。DeepChat 在现有角色包中保留稳定的科研同伴身份，按本人私聊、访客咨询、群聊切换交流提示；贴图沿用大肥鱼现有素材和校验链路。交流规则独立编写，沿用 DeepChat 的权限、上下文和消息协议。[角色设计](https://github.com/Mieksido/surfcore/blob/0ce8580048d3dddb21860114edb8b115d5d79d1e/docs/guides/CHARACTER_PERSONA.md) · [对话收尾](https://github.com/Mieksido/surfcore/blob/0ce8580048d3dddb21860114edb8b115d5d79d1e/docs/guides/PURPOSE_OUTREACH.md) · [贴图适配](https://github.com/Mieksido/surfcore/blob/0ce8580048d3dddb21860114edb8b115d5d79d1e/docs/guides/MODULE-CORE-B.md)

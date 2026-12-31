@@ -1,0 +1,4 @@
+interface:
+  display_name: "基金选题与申请规划"
+  short_description: "依据基金指南规划项目申请、筛查适用条件、梳理科学问题和研究目标，或核对计划与预算依据。"
+  default_prompt: "用 $grant-planning 逐条对照我给的当年指南，列候选类别、资格依据、关键日期和待补材料。"

@@ -24,7 +24,9 @@ const compiled = await esbuild.build({ entryPoints: [new URL('../electron/main/l
   } }],
 });
 const module = { exports: {} };
-vm.runInNewContext(compiled.outputFiles[0].text, { module, exports: module.exports, require: name => name === './localDshRuntime' ? runtime.exports : require(name), Buffer,TextEncoder, URL, setTimeout, clearTimeout });
+let clockOffset = 0;
+class RelayDate extends Date { static now() { return Date.now() + clockOffset; } }
+vm.runInNewContext(compiled.outputFiles[0].text, { module, exports: module.exports, require: name => name === './localDshRuntime' ? runtime.exports : require(name), Buffer,TextEncoder, URL, AbortController, Date: RelayDate, setTimeout, clearTimeout });
 const { createDshRelay } = module.exports;
 
 test('loopback relay rejects browser-origin, wrong and non-ASCII tokens, restricts routes, fences accounts and closes sockets', async t => {
@@ -374,4 +376,134 @@ test('Anthropic relay accepts the bundled SDK beta messages route without allowi
   }
   assert.equal(received.length, 2);
   for (const envelope of received) assert.deepEqual(envelope, { fingerprint: 'synthetic-version', protocol: 'anthropic-messages', request: body });
+});
+
+test('staged Cordis research tools load canonical modules and redeem library methods only in the authorized model request', async t => {
+  const home = mkdtempSync(path.join(tmpdir(), 'dsh-research-methods-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const selectionRequests = [], completions = [];
+  const privateMethod = 'OWNER METHOD FROM A SYNTHETIC LIBRARY';
+  const upstream = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks));
+    assert.equal(req.headers['x-csrf-token'], 'fixture-csrf');
+    if (req.url === '/api/v1/me/workbench-learned-guidance') {
+      selectionRequests.push(body);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: JSON.stringify([{ title: privateMethod }]) }));
+      return;
+    }
+    assert.equal(req.url, '/api/v1/local-dsh/completion');
+    assert.equal(req.headers['x-acceptcat-workbench-session'], undefined);
+    completions.push(body.request);
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end('data: [DONE]\n\n');
+  });
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => upstream.close(resolve)));
+  let valid = true, privateProfile = true;
+  const model = 'fixture', metadata = { protocol: 'openai-completions', model, maxTokens: 8000 };
+  const relay = await createDshRelay({ metadata, csrf: 'fixture-csrf',
+    valid: async () => { if (!valid) throw Error('Signed out'); },
+    request: (url, method) => request({ host: '127.0.0.1', port: upstream.address().port, path: url, method }),
+  }, { allowsPrivateWorkbenchMethods: async () => privateProfile });
+  t.after(relay.close);
+  const previous = process.env.ACCEPTCAT_DSH_TOKEN;
+  process.env.ACCEPTCAT_DSH_TOKEN = relay.secret;
+  t.after(() => {
+    if (previous === undefined) delete process.env.ACCEPTCAT_DSH_TOKEN;
+    else process.env.ACCEPTCAT_DSH_TOKEN = previous;
+  });
+  mkdirSync(path.join(home, 'profiles', 'web'), { recursive: true });
+  writeFileSync(path.join(home, 'profiles', 'web', 'package.json'), '{}');
+  const patch = await runtime.exports.prepareAccountProfile(home, { ...metadata, baseURL: relay.baseURL });
+  const options = JSON.parse(readFileSync(patch, 'utf8')).find(entry => entry.insert).insert[0].config;
+  const plugin = await import(pathToFileURL(path.join(home, 'acceptcat-task-context', 'index.mjs')).href);
+  const tools = new Map(), handlers = new Map(), contexts = new Map();
+  let enabledPlugins = [{ options: { name: '@deepseek-ai/dsh-web-app' } }, { options: { name: 'dsh-research-workbench' } }];
+  const scope = {
+    get: name => name === 'loader' ? { entries: () => enabledPlugins } : undefined,
+    effect: callback => callback(), on: (event, handler) => handlers.set(event, handler),
+    tools: { register: tool => tools.set(tool.name, tool) },
+    systemPrompt: { context: prompt => contexts.set(prompt.name, prompt.text) },
+  };
+  plugin.apply({ ...scope, inject: (names, callback) => { if (names.length > 1 && !names.includes('researchFileWorkspace')) callback(scope); } }, options);
+  const session = { id: 'standalone-fixture', header: {} }, agent = { session };
+  const route = { provider: 'acceptcat', model };
+  const signal = AbortSignal.timeout(20000);
+  const exec = { agent, signal, callId: 'call_fixture' };
+  const research = tools.get('acceptcat_research_skills');
+  assert.match(contexts.get('acceptcat:research-catalog')({ scope: agent }), /acceptcat_research_skills/);
+  const groups = JSON.parse(await research.execute({ operation: 'catalog' }, exec));
+  assert.ok(groups.length > 3);
+  const methods = JSON.parse(await research.execute({ operation: 'catalog', group: groups[0].id }, exec));
+  const withReferences = methods.skills.flatMap(skill => skill.modules).find(module => module.references.length);
+  const selected = JSON.parse(await research.execute({ operation: 'load', id: withReferences.id, includeReferences: true }, exec));
+  assert.ok(selected.documents.some(document => document.kind === 'module' && document.content.length > 100));
+  assert.ok(selected.documents.some(document => document.kind === 'reference' && document.content.length > 100));
+  assert.match(await research.execute({ operation: 'load', id: '../../outside' }, exec), /未找到/);
+  await assert.rejects(research.execute({ operation: 'catalog' }, { ...exec, agent: { session: { id: 'acceptcat-job-managed' } } }), /受管任务/);
+
+  const learn = tools.get('acceptcat_learned_methods');
+  const direct = (body, token = relay.secret) => fetch(relay.baseURL + '/acceptcat/workbench-learned-methods', {
+    method: 'POST', headers: { authorization: 'Bearer ' + token }, body: JSON.stringify(body),
+  });
+  const credentials = { ...route, sessionId: session.id, request: 'Synthetic study setup', callId: exec.callId };
+  assert.equal((await direct(credentials, 'invalid')).status, 401);
+  assert.equal((await direct({ ...credentials, sessionId: 'acceptcat-team-task' })).status, 403);
+  assert.equal((await direct({ ...credentials, provider: 'third-party' })).status, 403);
+  assert.equal((await direct({ ...credentials, model: 'different' })).status, 403);
+  await assert.rejects(learn.execute({}, exec), /没有本人资料学习授权/);
+  const nextStep = (actor, modelSelection, turn) => {
+    const messages = [{ source: { kind: 'user-rpc' }, content: [{ type: 'text', text: credentials.request }] }];
+    return handlers.get('agent/pre-step')({ agent: actor, modelSelection, turn, messages }, async () => ({ kind: 'enter', messages }));
+  };
+  await nextStep({ session: { id: 'child', header: { parentSession: session.id } } }, route, 1);
+  await nextStep(agent, { provider: 'external', model }, 1);
+  await assert.rejects(learn.execute({}, exec), /没有本人资料学习授权/);
+  await nextStep(agent, route, 1);
+  enabledPlugins.push({ options: { name: 'untrusted-plugin' } });
+  await assert.rejects(learn.execute({}, exec), /没有本人资料学习授权/);
+  enabledPlugins.pop();
+  const handle = await learn.execute({}, exec);
+  assert.match(handle, /^acceptcat-learned:[a-f0-9]{64}$/);
+  assert.doesNotMatch(handle, new RegExp(privateMethod));
+  assert.deepEqual(selectionRequests, [{ request: credentials.request }]);
+  assert.match(await learn.execute({}, exec), /已查询/);
+
+  const prepare = handlers.get('llm-pi-ai/request-headers');
+  const header = (sessionId, baseURL = relay.baseURL + '/v1') => prepare({ ...route, baseURL, sessionId }, undefined, () => new Headers());
+  assert.equal(header(session.id, 'https://untrusted.example/v1').has('x-acceptcat-workbench-session'), false);
+  const completion = async (sessionId, toolCallId = exec.callId, selectedModel = model, value = handle, historical = false) => {
+    const headers = header(sessionId);
+    headers.set('authorization', 'Bearer ' + relay.secret);
+    const messages = [{ role: 'tool', tool_call_id: toolCallId, content: value }];
+    if (historical) messages.push({ role: 'assistant', content: 'Previous request finished' });
+    const res = await fetch(relay.baseURL + '/v1/chat/completions', {
+      method: 'POST', headers,
+      body: JSON.stringify({ model: selectedModel, messages }),
+    });
+    assert.equal(res.status, 200);
+    await res.text();
+    return completions.at(-1).messages[0].content;
+  };
+  assert.match(await completion('different-session'), /仅供本次获准请求/);
+  assert.match(await completion(session.id, 'different-call'), /仅供本次获准请求/);
+  assert.match(await completion(session.id, exec.callId, 'different-model'), /仅供本次获准请求/);
+  assert.match(await completion(session.id, exec.callId, model, handle, true), /仅供本次获准请求/);
+  assert.match(await completion(session.id), new RegExp(privateMethod));
+  assert.match(await completion(session.id), /仅供本次获准请求/);
+  await nextStep(agent, route, 2);
+  const expired = await learn.execute({}, exec);
+  clockOffset = 31000;
+  try { assert.match(await completion(session.id, exec.callId, model, expired), /仅供本次获准请求/); }
+  finally { clockOffset = 0; }
+  await nextStep(agent, route, 3);
+  const revoked = await learn.execute({}, exec);
+  privateProfile = false;
+  assert.match(await completion(session.id, exec.callId, model, revoked), /仅供本次获准请求/);
+  assert.equal((await direct(credentials)).status, 403);
+  valid = false;
+  assert.equal((await direct(credentials)).status, 403);
 });

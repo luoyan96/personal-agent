@@ -1,0 +1,4 @@
+interface:
+  display_name: "专利附图与标号整理"
+  short_description: "从真实系统与方法整理黑白线稿、流程分支和正文标号对照表。"
+  default_prompt: "使用 $patent-drawing-preparation 按真实系统与方法做附图结构，并核查跨图标号。"

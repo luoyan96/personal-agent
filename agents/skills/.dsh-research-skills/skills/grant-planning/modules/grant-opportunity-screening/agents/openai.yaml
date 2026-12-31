@@ -1,0 +1,4 @@
+interface:
+  display_name: "资助机会筛选与资格核对"
+  short_description: "对照官方公告逐项核对资格、限项、截止与适用要求，筛选资助机会"
+  default_prompt: "使用 $grant-opportunity-screening筛选这些资助机会，逐条核对资格、关键截止和申请要求。"

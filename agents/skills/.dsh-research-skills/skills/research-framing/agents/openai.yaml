@@ -1,0 +1,4 @@
+interface:
+  display_name: "研究选题与论题"
+  short_description: "比较研究方向、把题目收敛为可证伪论题，或用最接近的工作质疑创新性，适用于立项和论证。"
+  default_prompt: "用 $research-framing 把目前的想法写成一条可证伪论题，给出对照、度量和推翻条件。"

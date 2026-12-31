@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Research Agent Platform B0 contract",
-    "version": "0.82.0"
+    "version": "0.83.0"
   },
   "paths": {
     "/api/v1/outcome-archive": {
@@ -57952,7 +57952,7 @@
     "/api/v1/work/tasks/{id}/workbench-learned-guidance": {
       "post": {
         "operationId": "assistantWorkbenchLearnedGuidance",
-        "description": "Select private, non-executable learned writing guidance for an active owner-authorized desktop execution. Recheck task, device and source revisions before returning.",
+        "description": "Select private learned guidance and opt-in bundled research methods for an active owner-authorized desktop execution. Recheck task, device and source revisions before returning.",
         "x-stage": "CHAT1",
         "x-implemented": true,
         "security": [
@@ -57995,6 +57995,10 @@
                   "deviceId": {
                     "type": "string",
                     "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                  },
+                  "researchSkills": {
+                    "type": "string",
+                    "const": "catalog-v1"
                   }
                 },
                 "required": [
@@ -58005,7 +58009,294 @@
               },
               "example": {
                 "requestId": "synthetic",
-                "deviceId": "synthetic"
+                "deviceId": "synthetic",
+                "researchSkills": "catalog-v1"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "CHAT1 contract; implemented",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$schema": "https://json-schema.org/draft/2020-12/schema",
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "maxLength": 25000
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "researchGuidance": {
+                      "maxItems": 2,
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "selection": {
+                            "type": "object",
+                            "properties": {
+                              "groupId": {
+                                "type": "string",
+                                "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                              },
+                              "skillId": {
+                                "type": "string",
+                                "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                              },
+                              "moduleId": {
+                                "type": "string",
+                                "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                              }
+                            },
+                            "required": [
+                              "groupId",
+                              "skillId"
+                            ],
+                            "additionalProperties": false
+                          },
+                          "documents": {
+                            "minItems": 1,
+                            "maxItems": 8,
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "kind": {
+                                  "type": "string",
+                                  "enum": [
+                                    "skill",
+                                    "module",
+                                    "reference"
+                                  ]
+                                },
+                                "path": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 256
+                                },
+                                "content": {
+                                  "type": "string",
+                                  "maxLength": 14000
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "path",
+                                "content"
+                              ],
+                              "additionalProperties": false
+                            }
+                          },
+                          "truncated": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "selection",
+                          "documents",
+                          "truncated"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                },
+                "example": {
+                  "data": null,
+                  "researchGuidance": []
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/me/workbench-learned-guidance": {
+      "post": {
+        "operationId": "standaloneWorkbenchLearnedGuidance",
+        "description": "Select applicable guidance from the current owner’s active learning sources for a private standalone workbench request. Recheck source revisions before returning.",
+        "x-stage": "CHAT1",
+        "x-implemented": true,
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 32,
+              "maxLength": 128
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "request": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4000
+                  }
+                },
+                "required": [
+                  "request"
+                ],
+                "additionalProperties": false
+              },
+              "example": {
+                "request": "Compare the replicate reports before drafting the results."
               }
             }
           }
@@ -127829,7 +128120,7 @@
                         },
                         "contractVersion": {
                           "type": "string",
-                          "const": "0.82.0"
+                          "const": "0.83.0"
                         },
                         "checks": {
                           "type": "object",
@@ -127888,7 +128179,7 @@
                 "example": {
                   "data": {
                     "status": "ok",
-                    "contractVersion": "0.82.0",
+                    "contractVersion": "0.83.0",
                     "checks": {
                       "database": "ok",
                       "storage": "ok",
@@ -128062,7 +128353,7 @@
                         },
                         "contractVersion": {
                           "type": "string",
-                          "const": "0.82.0"
+                          "const": "0.83.0"
                         },
                         "checks": {
                           "type": "object",
@@ -128121,7 +128412,7 @@
                 "example": {
                   "data": {
                     "status": "ok",
-                    "contractVersion": "0.82.0",
+                    "contractVersion": "0.83.0",
                     "checks": {
                       "database": "ok",
                       "storage": "ok",
@@ -128273,7 +128564,7 @@
                         },
                         "contractVersion": {
                           "type": "string",
-                          "const": "0.82.0"
+                          "const": "0.83.0"
                         },
                         "checks": {
                           "type": "object",
@@ -128332,7 +128623,7 @@
                 "example": {
                   "data": {
                     "status": "ok",
-                    "contractVersion": "0.82.0",
+                    "contractVersion": "0.83.0",
                     "checks": {
                       "database": "ok",
                       "storage": "ok",

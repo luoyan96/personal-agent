@@ -1,0 +1,4 @@
+interface:
+  display_name: "论文引言与贡献组织"
+  short_description: "把具体应用、最小反例、相关工作缺口、研究问题和贡献串成能支持后续实验的引言。"
+  default_prompt: "使用 $paper-introduction-writing，为这篇方法论文设计四段引言并标出各段证据。"

@@ -1,0 +1,4 @@
+interface:
+  display_name: "研究复现与差距诊断"
+  short_description: "对齐论文报告与本地环境、数据和评估，记录最小复现与差距诊断"
+  default_prompt: "使用 $research-reproduction按原报告比较本地配置和结果，制定最小复现排查。"

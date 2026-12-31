@@ -1,0 +1,4 @@
+interface:
+  display_name: "论文方法总览图"
+  short_description: "从论文方法提炼核心机制，比较问题驱动与数据流驱动的总览构图。"
+  default_prompt: "使用 $paper-framework-figure 用论文方法给出问题驱动和流程驱动的 Figure 1。"

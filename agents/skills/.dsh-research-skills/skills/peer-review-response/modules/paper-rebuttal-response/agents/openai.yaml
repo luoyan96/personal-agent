@@ -1,0 +1,4 @@
+interface:
+  display_name: "审稿意见逐条回复"
+  short_description: "拆解审稿意见并生成带真实正文位置与完成状态的逐条回复，覆盖分歧、实验与证据缺口。"
+  default_prompt: "使用 $paper-rebuttal-response，把审稿意见、修订稿和已完成实验整理成回复矩阵与英文答复。"

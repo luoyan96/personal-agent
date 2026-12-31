@@ -1,0 +1,4 @@
+interface:
+  display_name: "科研图稿审查"
+  short_description: "为科研图稿比较候选版、撰写图注或检查出版可读性，适用于完成草图后到图稿导出的阶段。"
+  default_prompt: "用 $figure-review 按目标栏宽检查这张四面板图的字级、裁切、线宽和导出文件。"

@@ -1,0 +1,4 @@
+interface:
+  display_name: "候选发明点提炼"
+  short_description: "从版本差异和实验中提炼候选发明点，并标注技术机制及缺证效果。"
+  default_prompt: "使用 $patent-invention-mining 从版本差异中找出最值得继续交底的技术改动。"

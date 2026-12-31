@@ -1,0 +1,4 @@
+interface:
+  display_name: "论文组会汇报"
+  short_description: "将一篇论文组织成组会导读，串联作者问题、关键设计、证据强度、局限与讨论。"
+  default_prompt: "使用 $paper-lab-meeting-slides，把给定论文做成 15 分钟组会逐页稿，保留原图编号和 3 分钟讨论。"

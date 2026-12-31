@@ -1,0 +1,4 @@
+interface:
+  display_name: "发明挖掘与现有技术对比"
+  short_description: "从已有技术实现提取候选发明点，并逐特征比较现有技术，适用于技术交底前的候选筛选。"
+  default_prompt: "用 $patent-discovery 对照这两份公开文献，按技术特征整理所给方案的重合点与差异。"

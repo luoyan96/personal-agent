@@ -1,0 +1,4 @@
+interface:
+  display_name: "审稿回复与修订"
+  short_description: "逐条起草审稿回复，或根据前后版本核对回复承诺与正文修订，适用于已经收到审稿意见的稿件。"
+  default_prompt: "用 $peer-review-response 比较两个稿件版本，逐项核对回复信中声称补上的消融实验。"

@@ -1,0 +1,4 @@
+interface:
+  display_name: "科研申报目标与验证设计"
+  short_description: "把中心科学问题转成可检验目标，明确竞争假设、对照和失败备选"
+  default_prompt: "使用 $grant-specific-aims把这个项目的科学问题拆成可检验目标、对照和失败备选。"

@@ -1,0 +1,4 @@
+interface:
+  display_name: "论文精读与对比笔记"
+  short_description: "从已读论文提炼方法和证据，区分作者主张、实验观察与阅读推断"
+  default_prompt: "使用 $literature-reading-notes解释这篇论文的方法和实验到底支持什么，并保留原文位置。"

@@ -1,0 +1,4 @@
+interface:
+  display_name: "科研图例检索与借鉴"
+  short_description: "结合图注与论文语境检索参考图，提炼可迁移的布局与图形表达。"
+  default_prompt: "使用 $figure-reference-retrieval 在可访问的图例库里找可借鉴的布局并标出处。"

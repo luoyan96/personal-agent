@@ -6,7 +6,7 @@ import { parseImportedSkill } from '../dist/import.js'
 
 describe('curated methods available for private installation', () => {
   it('keeps the entire root and reference text importable without installing scripts or granting permissions', async () => {
-    const directories = (await readdir(new URL('../../../agents/skills/', import.meta.url), { withFileTypes: true })).filter(e => e.isDirectory()).map(e => e.name).sort()
+    const directories = (await readdir(new URL('../../../agents/skills/', import.meta.url), { withFileTypes: true })).filter(e => e.isDirectory() && e.name !== '.dsh-research-skills').map(e => e.name).sort()
     expect(builtinMethods.map(method => method.id)).toEqual(directories)
     for (const method of builtinMethods) {
       const root = (await readFile(new URL(`../../../agents/skills/${method.id}/SKILL.md`, import.meta.url), 'utf8')).replace(/\r\n/g, '\n')

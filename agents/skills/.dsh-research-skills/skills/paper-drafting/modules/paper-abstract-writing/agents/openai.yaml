@@ -1,0 +1,4 @@
+interface:
+  display_name: "论文摘要撰写"
+  short_description: "按指定语言与字数，用全文、结果表和限制写可逐句回查的学术摘要。"
+  default_prompt: "使用 $paper-abstract-writing，从全文和结果表写两版各不超过 180 词的英文摘要。"

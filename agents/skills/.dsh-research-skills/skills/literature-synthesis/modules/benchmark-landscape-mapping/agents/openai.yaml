@@ -1,0 +1,4 @@
+interface:
+  display_name: "基准与数据集地图"
+  short_description: "比较基准任务、数据版本、划分和评估口径，推荐适用的验证组合"
+  default_prompt: "使用 $benchmark-landscape-mapping建立候选数据集和基准的地图，说明哪些结果可以直接比较。"

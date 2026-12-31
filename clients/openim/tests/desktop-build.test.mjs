@@ -63,9 +63,12 @@ function fixture(t) {
   put('packages/research-skills/dist/import.cjs','module.exports={importer:1}');
   put('packages/research-skills/dist/role-catalog.js','export const agentRoles=[]');
   put('packages/research-skills/dist/builtin-methods.js','export const builtinMethods=[]');
+  put('packages/research-skills/dist/research-catalog-data.js',"export const load = () => import('./research-catalog-assets/sample.js');");
+  put('packages/research-skills/dist/research-catalog-assets/sample.js','export default "sample";');
   put('agents/roles/sample/persona.md','Synthetic colleague');
   put('packages/research-skills/dist/roles/sample/persona.md','Synthetic colleague');
   put('agents/skills/sample/SKILL.md','Synthetic build fixture');
+  put('agents/skills/.dsh-research-skills/catalog.json','{}');
   put('packages/research-skills/dist/skills/sample/SKILL.md','Synthetic build fixture');
   return {temporary,workspace,client,put};
 }
@@ -91,6 +94,12 @@ test('blocks missing newly added contract modules and the Electron CommonJS skil
 test('blocks stale packaged skill text', t => {
   const f=fixture(t);f.put('agents/skills/sample/SKILL.md','Updated source');
   assert.throws(()=>verifyWorkspaceOutputs(f.client),/Stale built skill/);
+});
+
+test('blocks a missing lazy research workflow before desktop bundling', t => {
+  const f=fixture(t);verifyWorkspaceOutputs(f.client);
+  rmSync(path.join(f.workspace,'packages/research-skills/dist/research-catalog-assets/sample.js'));
+  assert.throws(()=>verifyWorkspaceOutputs(f.client),/research-catalog-assets/);
 });
 
 test('blocks stale role Markdown and missing generated catalog before desktop bundling', t => {

@@ -1,0 +1,4 @@
+interface:
+  display_name: "稿件编辑"
+  short_description: "在保留学术含义的前提下润色稿件，或编辑 LaTeX 源码并检查交叉引用，适用于局部修订。"
+  default_prompt: "用 $manuscript-editing 修复这段 LaTeX 中重复的图标签，并检查修改影响的引用。"

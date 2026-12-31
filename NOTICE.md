@@ -1,5 +1,9 @@
 # 来源与许可说明
 
+## 2026-12-31 科研方法目录
+
+科研方法入口、专项工作流及其参考文件来自 [luoyan96/dsh-research-skills 的 8a06028](https://github.com/luoyan96/dsh-research-skills/tree/8a06028354601baca7546ded2c6e0ba4fadb38bb)。上游记录了[来源和整理范围](https://github.com/luoyan96/dsh-research-skills/blob/8a06028354601baca7546ded2c6e0ba4fadb38bb/docs/sources.md)。DeepChat 保留原有方法及其出处，按[迁移记录](docs/migration.md#科研方法目录)合并入口。
+
 ## 2026-12-29 DeepSeek Harness Windows 运行时升级
 
 DeepChat 1.1.1 构建固定使用 DeepSeek 官方 Windows x64 Harness `0.4.0-rc.1`。签名发行包报告构建提交 `ffc697bec91f2534da31a64de8202ae0f2deae60`，上游发行标签 `dsh-v0.4.0-rc.1` 对应提交 `a27af8b2726eccfcbdbffc1c79b5100248bb81bc`。发行源、大小和 SHA-512 固定在 [运行时锁](integrations/deepseek-harness/desktop/runtime-lock.json)。构建静态解包，并在 `resources/dsh` 保留上游完整运行树及 Harness、Electron、Chromium、捆绑运行时和依赖的原始许可。 [上游发行记录](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.4.0-rc.1)

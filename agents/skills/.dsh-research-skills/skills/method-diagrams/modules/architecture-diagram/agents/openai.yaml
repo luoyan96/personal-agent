@@ -1,0 +1,4 @@
+interface:
+  display_name: "模型与系统架构图"
+  short_description: "通过节点、接口及边承载对象区分架构层次与训练、推理路径。"
+  default_prompt: "使用 $architecture-diagram 根据模块和接口设计可核查的架构示意。"

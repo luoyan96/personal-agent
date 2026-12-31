@@ -1,0 +1,4 @@
+interface:
+  display_name: "实验与证据图"
+  short_description: "用原始数据、配对记录或对齐案例制作科研证据图，适用于实验数据图、定性对比图和状态转移图。"
+  default_prompt: "用 $evidence-plots 按样本 ID 对齐两次预测，画出状态转移并列出缺配样本。"

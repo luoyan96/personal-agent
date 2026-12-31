@@ -1,5 +1,12 @@
 # HTTP 协议
 
+## 科研方法与资料库指导
+
+契约 0.83.0 配套 SQLite 072。个人助理在现有语义分类中按需选择随包科研方法及本人资料库学习指导。选择的内置方法可附带专项工作流和预算内的参考。学习来源仍按当前归属、修订和授权复核。
+
+- `POST /api/v1/work/tasks/{id}/workbench-learned-guidance` 可在现有 `requestId` 和 `deviceId` 旁传 `researchSkills: "catalog-v1"`。服务按同一次委托选择两种指导，并以请求编号保存选择。`data` 继续是资料库指导的 JSON 字符串或 `null`。新版响应另含 `researchGuidance`，每项有 `selection`、`documents` 和 `truncated`，空数组表示没有可返回的内置指导。省略请求字段时沿用旧响应形状。
+- `POST /api/v1/me/workbench-learned-guidance` 接收由独立工作台按需发起的 `{request}`。需通过当前账号的登录与 CSRF 校验。`request` 最多 4,000 字符。仅返回匹配且仍有效的本账号学习指导，`data: null` 表示无可用指导。内置目录由本地工作台加载。
+
 ## 个人助理委托工作台读取 PDF
 
 契约 0.82.0，SQLite 保持 071。支持本机按授权读取原件的客户端使用 `X-AcceptCat-Workbench-Source-Read: local-v1`。个人委托返回的 `sourcePdfPages` 为空数组时表示本次授权读取整份指定 PDF，非空时只允许读取数组中的页码，页码从 1 开始。未返回该字段时不得推断已取得全文权限。旧客户端继续使用原有摘录。此能力不改变任务、设备、请求和原件版本的权限要求。
@@ -14,7 +21,7 @@
 - `POST /skills/{id}/enabled` 控制自动使用，停用不等于停止同步。`POST /sources/{id}/revoke` 撤销来源，旧标识不能重新启用。来源变化后过期版本不可再选，在途学习结果不得恢复已撤销的内容。重新授权使用新标识。日常修改或停用保留已交付成果的来源快照。撤销授权或移除对应文件后，不再返回依赖这些来源的历史回复或下载。用户已经保存的本地副本不受影响。
 
 - `POST /sources/{id}/retry` 重试处理失败的摘录。撤销时版本 0 可用于尚未确认的首次授权，阻止迟到的写入。
-- 本人助理私聊按需选择最多两项有效技能。`POST /api/v1/work/tasks/{id}/workbench-learned-guidance` 仅供与任务、请求和设备绑定的个人执行读取参考。返回空值表示没有选用任何技能。独立工作台及群聊不自动获得私人学习资料。
+- 本人助理私聊按需选择最多两项有效学习技能。`POST /api/v1/work/tasks/{id}/workbench-learned-guidance` 仅供与任务、请求和设备绑定的个人执行读取参考。群聊不会读取私人学习资料。
 
 ## 成果档案与原件读取
 

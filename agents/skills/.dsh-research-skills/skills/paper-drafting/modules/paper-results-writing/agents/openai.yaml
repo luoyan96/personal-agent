@@ -1,0 +1,4 @@
+interface:
+  display_name: "论文结果撰写与核数"
+  short_description: "从实验与统计记录写结果段落，核对配对单位、分母、效应、区间及正负结果的叙事。"
+  default_prompt: "使用 $paper-results-writing，用实验表写结果段并复核比例差、样本范围和显著性措辞。"

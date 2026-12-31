@@ -1,0 +1,4 @@
+interface:
+  display_name: "科研汇报图表重绘"
+  short_description: "将有原始数据或可核对数值的论文图表重绘成演示图表，保留比较、单位、误差信息和编辑路径。"
+  default_prompt: "使用 $research-slide-chart-redraw，按照原始结果表重绘可编辑柱状图并注明缺失值及轴单位。"

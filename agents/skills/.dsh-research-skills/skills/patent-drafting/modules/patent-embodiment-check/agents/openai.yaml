@@ -1,0 +1,4 @@
+interface:
+  display_name: "专利实施例核查"
+  short_description: "沿输入逐步追踪具体实施例，检查变量、单位、异常分支及复现断点。"
+  default_prompt: "使用 $patent-embodiment-check 沿一个实际输入追踪实施例，定位无法复核的步骤。"

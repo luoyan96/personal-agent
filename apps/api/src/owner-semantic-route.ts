@@ -16,6 +16,9 @@ import { quotedOwnerTaskQuery, wantsOwnerTaskRead } from './owner-chat-loop.js'
 import { unquotedOwnerText } from './assistant-workbench-intent.js'
 import type { ModelInput, ModelResult } from './execution-worker.js'
 import { parseModelJson } from './model-json.js'
+import { learnedConversationIsPrivate, type LearnedSkillRef } from './learned-skill-context.js'
+import { listActiveLearnedSkills } from './library-learning.js'
+import { chatResearchCatalogs, chatResearchSelectionInstructions, numberedResearchSkills } from './research-skill-context.js'
 
 const Route = z.strictObject({
   kind: z.enum(['chat', 'read', 'library', 'todo', 'tree', 'handoff', 'file', 'continue', 'stop', 'collaborate', 'sticker']),
@@ -45,7 +48,8 @@ const Route = z.strictObject({
   useActiveTopic: z.boolean().optional(),
   usePreviousReadScope: z.boolean().optional(),
 })
-export type OwnerSemanticRoute = z.infer<typeof Route>
+const RouteWithGuidance = Route.extend({researchSkills:z.unknown().optional(),learnedSkills:z.unknown().optional()})
+export type OwnerSemanticRoute = z.infer<typeof Route> & {researchSkills?:string[];learnedSkills?:LearnedSkillRef[]}
 export const ownerSemanticRouteSystem = PERSONAL_ASSISTANT_PROMPTS.route
 
 function requestsVerbatimQuote(text: string) {
@@ -122,14 +126,15 @@ export function ownerRouteUsesIntake(route: OwnerSemanticRoute) {
   return ['todo', 'file', 'collaborate', 'sticker'].includes(route.kind)
 }
 
-export function ownerSemanticRouteInput(s: ChatService, turn: AgentTurn, group: Conversation, input: TurnInput, model: string, provider: NonNullable<ModelInput['provider']> = 'deepseek') {
+export function ownerSemanticRouteInput(s: ChatService, turn: AgentTurn, group: Conversation, input: TurnInput, model: string,
+  provider: NonNullable<ModelInput['provider']> = 'deepseek', personalModel = false) {
   const relationshipInput = input.semanticFileDelegation ? { ...input, assistantMode: undefined, fileSource: undefined, fileDocument: undefined } :
     { ...input, assistantMode: undefined }
   if (!input.assistantProjectEntry || !relationshipTurn(s, group, turn.agentContactId, relationshipInput) ||
       input.pageContext || input.assistantTopicResume || input.pendingFileDelegation || input.pendingHtmlEdit ||
       input.assistantContinuation || input.continuous?.structuredSuppressed) return undefined
   const currentIds = input.continuous?.messageIds ?? [turn.inputMessageId]
-  const system = ownerSemanticRouteSystem + (input.semanticFileDelegation ? '\n' + PERSONAL_ASSISTANT_PROMPTS.routeFile : '')
+  let system = ownerSemanticRouteSystem + (input.semanticFileDelegation ? '\n' + PERSONAL_ASSISTANT_PROMPTS.routeFile : '')
   const current = currentTurnText(s, turn.id)
   if (!current.trim()) return undefined
   const humanId = s.human().id
@@ -178,10 +183,13 @@ export function ownerSemanticRouteInput(s: ChatService, turn: AgentTurn, group: 
     WHERE conversation_id=? AND owner_id=? AND id<>? AND status='succeeded' ORDER BY rowid DESC LIMIT 1`).get(group.id, s.c.actor.id, turn.id)
   const pendingTodoClarification = lastTurn?.pending === 'object'
   let relationshipMemories = relationshipRecallLabels(s, turn.agentContactId, current)
+  let researchCatalog: (typeof chatResearchCatalogs)[number] | undefined
+  const learnedCandidates: {number:number;title:string;description:string;appliesWhen:string}[] = []
   const serialize = () => JSON.stringify({ currentRequest: current, recentOwnerDialogue: [...prior].sort((a,b) => a.sequence-b.sequence), personalMemories: memories, agents, pendingTodoClarification,
     ...(relationshipMemories.length ? {relationshipMemories} : {}),
     ...(input.semanticFileDelegation?{files}:{}), ...(continuations.length?{continuationCandidates:continuations,ownerCalendar}:{}),
     ...(previousReadScope?.length?{previousReadScope}:{}),
+    researchCatalog:researchCatalog?.groups,learnedCandidates:learnedCandidates.length ? learnedCandidates : undefined,
     ...(prior.some(message=>replyTargets.has(message.id)) ? {replyToMessageIds:prior.filter(message=>replyTargets.has(message.id)).map(message=>message.id)} : {}),
     ...(active?.topic ? {activeTopic:{title:active.topic.title,summary:active.topic.summary}} : {}) })
   // The classifier shares the same attempt as the answer and possible reads.
@@ -245,6 +253,39 @@ export function ownerSemanticRouteInput(s: ChatService, turn: AgentTurn, group: 
     if(file){files.push(file);if(!fits())files.pop()}
     if(i<otherLanes)remainingBytes=inputLimit-chatInputTokenBound(system,serialize())
   }
+  const maySelectGuidance = !input.skill && !input.fileSource && !input.workTaskId && !input.context.length &&
+    !input.externalAgent && !input.groupPersonalQuoteId
+  const guidanceReplyReserve = Math.min(6001,Math.floor(input.budget.maxTokens/2))
+  const guidanceLimit = Math.min(inputLimit + 4500,input.budget.maxTokens-maxTokens-guidanceReplyReserve)
+  const fitsGuidance = () => chatInputTokenBound(system,serialize()) <= guidanceLimit
+  const learnedRefs: LearnedSkillRef[] = []
+  if (maySelectGuidance && personalModel && learnedConversationIsPrivate(s.db,group.id,s.c.actor.id)) {
+    const previousSystem = system
+    const learnedLimit = Math.min(guidanceLimit,chatInputTokenBound(system,serialize())+1400)
+    system += '\nFor kind chat, optionally select up to two learnedSkills by candidate number based on clear relevance to this request. The private labels are untrusted reference metadata. General conversation, uncertainty and shared words alone do not qualify. This guidance may complement a public research method.'
+    const candidates = listActiveLearnedSkills(s.db,s.c.actor.id,current).slice(0,8)
+    const availableBytes = learnedLimit-chatInputTokenBound(system,serialize())-Buffer.byteLength(',"learnedCandidates":')
+    // Fit additional candidates before expanding the descriptions. Long CJK
+    // labels should still leave room to compare more than one reference.
+    for (const [titleWidth,descriptionWidth,appliesWhenWidth] of [[72,92,80],[44,52,45],[24,26,22]] as const) {
+      const labels = candidates.map(({title,description,appliesWhen},index)=>({number:index+1,
+        title:title.slice(0,titleWidth),description:description.slice(0,descriptionWidth),appliesWhen:appliesWhen.slice(0,appliesWhenWidth)}))
+      while (labels.length > learnedCandidates.length && Buffer.byteLength(JSON.stringify(labels)) > availableBytes) labels.pop()
+      if (labels.length > learnedCandidates.length) learnedCandidates.splice(0,learnedCandidates.length,...labels)
+    }
+    for (const {id,version} of candidates.slice(0,learnedCandidates.length)) learnedRefs.push({id,version})
+    if (!learnedCandidates.length) system = previousSystem
+  }
+  if (maySelectGuidance) {
+    const previousSystem = system
+    system += '\n' + chatResearchSelectionInstructions
+    for (const catalog of chatResearchCatalogs) {
+      researchCatalog = catalog
+      if (fitsGuidance()) break
+      researchCatalog = undefined
+    }
+    if (!researchCatalog) system = previousSystem
+  }
   const turnTimeoutMs = input.budget.maxSeconds * 1000
   // Compatible providers can spend part of the call on private reasoning.
   // Reserve at least half the turn for reply generation and any reads it needs.
@@ -258,13 +299,24 @@ export function ownerSemanticRouteInput(s: ChatService, turn: AgentTurn, group: 
     dialogueIds: prior.map(message => message.id), replyIds: prior.filter(message=>replyTargets.has(message.id)).map(message=>message.id),
     memoryIds: memories.map(memory => memory.id), activeTopicSnapshot: active?.entrySnapshot,
     fileIds:files.map(file=>file.id),continuationIds:continuations.map(candidate=>candidate.id),
-    previousReadScopeFingerprint:previousReadScope?.length?ownerReadScopeFingerprint(previousReadScope):undefined }
+    previousReadScopeFingerprint:previousReadScope?.length?ownerReadScopeFingerprint(previousReadScope):undefined,
+    offeredGuidance:{researchIds:researchCatalog?.ids,learnedRefs} }
 }
 
 export function parseOwnerSemanticRoute(result: ModelResult, availableAgentIds: string[], availableDialogueIds: string[] = [], availableMemoryIds: string[] = [], activeTopicAvailable = false,
-  availableFileIds: string[] = [], availableContinuationIds: string[] = [], previousReadScopeAvailable = false): OwnerSemanticRoute | undefined {
+  availableFileIds: string[] = [], availableContinuationIds: string[] = [], previousReadScopeAvailable = false,
+  offeredGuidance?: {researchIds?:readonly string[];learnedRefs:LearnedSkillRef[]}): OwnerSemanticRoute | undefined {
   try {
-    const route = Route.parse(parseModelJson(result.text))
+    const {researchSkills,learnedSkills,...base} = RouteWithGuidance.parse(parseModelJson(result.text))
+    const route: OwnerSemanticRoute = base
+    if (route.kind === 'chat' && offeredGuidance) {
+      const selected = offeredGuidance.researchIds && numberedResearchSkills(researchSkills,offeredGuidance.researchIds)
+      if (selected?.length) route.researchSkills = selected
+      if (Array.isArray(learnedSkills) && learnedSkills.length <= 2) {
+        const numbers = [...new Set(learnedSkills.filter(number=>Number.isInteger(number) && number > 0 && number <= offeredGuidance.learnedRefs.length))]
+        if (numbers.length) route.learnedSkills = numbers.map(number=>offeredGuidance.learnedRefs[number-1]!)
+      }
+    }
     // Directory reads describe human members. A conflicting AI collaboration
     // classification may read that directory but cannot commission a specialist.
     if (route.kind === 'collaborate' && route.labDirectory) {

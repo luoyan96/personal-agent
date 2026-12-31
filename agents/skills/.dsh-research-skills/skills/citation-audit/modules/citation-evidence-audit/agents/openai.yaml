@@ -1,0 +1,4 @@
+interface:
+  display_name: "引文与证据核验"
+  short_description: "逐条核对稿件主张、引文身份、原文支持、适用范围与修订动作"
+  default_prompt: "使用 $citation-evidence-audit审计稿件中的引文，逐条确定原文对主张的支持等级。"

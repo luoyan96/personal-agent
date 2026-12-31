@@ -1,0 +1,4 @@
+interface:
+  display_name: "专利初稿与审阅稿复盘"
+  short_description: "逐条比对初稿与代理审阅稿，记录术语调整、技术影响和待采纳意见。"
+  default_prompt: "使用 $patent-draft-revision 比较初稿和审阅稿，定位关键改动及其确认依据。"

@@ -1,0 +1,4 @@
+interface:
+  display_name: "科研资料整理与溯源"
+  short_description: "按研究问题整理可访问资料，核对权限、版本、实读层级和原文位置"
+  default_prompt: "使用 $research-library-curation整理这批有权使用的科研资料并列出可复查的原文位置。"

@@ -1,0 +1,4 @@
+interface:
+  display_name: "专利技术交底"
+  short_description: "从真实设计和代码整理技术问题、实施方式、效果证据与待确认实现。"
+  default_prompt: "使用 $patent-technical-disclosure 根据所给设计和代码整理技术交底，并标出实现缺口。"

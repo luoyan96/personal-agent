@@ -1,0 +1,4 @@
+interface:
+  display_name: "实验结果统计分析"
+  short_description: "根据研究设计分析实验结果，报告效应、区间与限制，适用于配对、重复测量或独立采样比较。"
+  default_prompt: "用 $statistical-analysis 根据同一批样本在两组方法下的记录，报告配对效应和不确定性。"

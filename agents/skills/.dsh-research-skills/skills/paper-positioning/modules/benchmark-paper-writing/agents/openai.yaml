@@ -1,0 +1,4 @@
+interface:
+  display_name: "基准评测论文写作"
+  short_description: "将已有评测构建过程、指标和实验结果组织为基准论文，准确陈述新增测量能力、数据口径与独立发现。"
+  default_prompt: "使用 $benchmark-paper-writing，用任务构建记录和对照结果梳理基准论文的叙事和贡献。"

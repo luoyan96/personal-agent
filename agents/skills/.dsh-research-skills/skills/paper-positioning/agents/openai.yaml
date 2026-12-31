@@ -1,0 +1,4 @@
+interface:
+  display_name: "论文定位与主张"
+  short_description: "审查论文主张与证据对齐，或为基准论文明确评价协议的贡献，适用于确定论文定位与证据缺口。"
+  default_prompt: "用 $paper-positioning 对照旧指标和表 2，说清新评价协议能区分哪两种行为。"

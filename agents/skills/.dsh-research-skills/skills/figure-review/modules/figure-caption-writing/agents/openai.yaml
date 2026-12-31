@@ -1,0 +1,4 @@
+interface:
+  display_name: "科研图注撰写"
+  short_description: "在图注中说明面板含义、比较条件、统计口径及证据适用范围。"
+  default_prompt: "使用 $figure-caption-writing 为锁定版本的图写可独立读懂且可核查的图注。"

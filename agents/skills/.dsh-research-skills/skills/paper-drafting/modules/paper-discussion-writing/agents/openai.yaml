@@ -1,0 +1,4 @@
+interface:
+  display_name: "论文讨论、限制与结论"
+  short_description: "从已观测结果撰写论文讨论，提出受证据约束的解释、适用范围、限制和后续验证。"
+  default_prompt: "使用 $paper-discussion-writing，把主结果、失败案例和局限整理成讨论段与结论。"

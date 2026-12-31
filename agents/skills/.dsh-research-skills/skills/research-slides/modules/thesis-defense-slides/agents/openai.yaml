@@ -1,0 +1,4 @@
+interface:
+  display_name: "学位论文答辩 PPT"
+  short_description: "将已完成的学位论文压缩为可答辩的研究问题、贡献、证据链和备份材料，并保留结论边界。"
+  default_prompt: "使用 $thesis-defense-slides，从论文终稿组织 20 分钟答辩，突出原创贡献和证据支撑。"

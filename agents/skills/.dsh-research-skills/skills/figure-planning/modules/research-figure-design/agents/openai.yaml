@@ -1,0 +1,4 @@
+interface:
+  display_name: "科研绘图设计"
+  short_description: "确定科研图主信息、图型、阅读顺序、数据来源与可编辑交付形式。"
+  default_prompt: "使用 $research-figure-design 为这项研究设计适合论文版面的图和图注。"

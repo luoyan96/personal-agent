@@ -1,0 +1,4 @@
+interface:
+  display_name: "学术 LaTeX 源稿编辑"
+  short_description: "在原有 LaTeX 工程中修订章节、交叉引用、公式、图表或排版，并按实际编译和渲染核验。"
+  default_prompt: "使用 $academic-latex-editing，按当前主入口在工作副本调整图表与交叉引用并检查生成的 PDF。"
