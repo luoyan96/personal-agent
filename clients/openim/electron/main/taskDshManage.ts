@@ -18,12 +18,11 @@ import { authority, parseIsolatedLocalDocument } from "./localFolderManage";
 import { localLibraryPaths, personalLibraryPaths } from "../utils/localLibrary";
 import type { dshAccount } from "./localDshAccount";
 import { applyAssistantHtmlEdits, isAssistantWorkbenchFormat, literalAssistantWordDocument, readAssistantHtml, renderAssistantWorkbenchOutput, verifyAssistantWorkbenchOutput, type AssistantWorkbenchFormat } from "./assistantWorkbenchOutput";
-import { verifiedAssistantWordSectionSequence } from '../../../../integrations/deepseek-harness/desktop/assistant-word-layout';
 const { taskFileContents, taskFilePreviewLimit, assistantWordMaxFigures, assistantWordMaxFiguresPerPart,
   parseAssistantWordReviewInput, assistantWordReviewParts, assistantWordReviewerPrompt, parseAssistantWordReview,
   conflictingAssistantWordFigures, assistantWordReviewTimeoutMs, assistantWordReviewMaxRequests, assistantWordReviewMaxChanges,
   assistantWordReviewMaxRevisions, assistantWordReviewMaxAttemptsPerRound, AssistantWordReviewValidationError,
-  assistantWordPartLocations, assistantWordReviewReply, assistantWordTemplateTitles, assistantWordCoverageEvidence,
+  assistantWordPartLocations, assistantWordReviewReply, assistantWordTemplateTitles, assistantWordCoverageEvidence, verifiedAssistantWordSectionSequence,
 } = require("./localDshRuntime") as typeof import("../../../../integrations/deepseek-harness/desktop/local-runtime");
 import { taskExecutionConfiguration } from './taskExecutionConfiguration';
 import type { Contact, TaskExecutionConfig } from '@research-agent-platform/contracts';

@@ -213,4 +213,5 @@ export { assistantComposerDraftLimit, assistantDocumentSource, assistantDocument
 export { effectivePersonalPreferences } from '../../../packages/research-core/src/personal-preferences';
 export { nativeTaskContextPlugin, buildNativeTaskContextClient, assistantWordMaxFigures, assistantWordMaxFiguresPerPart } from './native-task-context-plugin';
 export * from './assistant-word-review';
+export { assistantWordFigureNumber, assistantWordGalleryNumbers, assistantWordHeadingKey, verifiedAssistantWordSectionSequence } from './assistant-word-layout';
 export { allowedWorkbenchPanel } from './workbench-panel';

@@ -4,8 +4,8 @@ import path from "node:path";
 import { BrowserWindow } from "electron";
 import { researchPlugin } from "../utils/dshPlugin";
 import { wordMath } from './assistantWordMath';
-import { assistantWordFigureNumber, assistantWordGalleryNumbers, assistantWordHeadingKey } from '../../../../integrations/deepseek-harness/desktop/assistant-word-layout';
-const { assistantWordMaxFigures, workbenchHtmlEditMaxBytes } = require('./localDshRuntime') as typeof import('../../../../integrations/deepseek-harness/desktop/local-runtime');
+const { assistantWordFigureNumber, assistantWordGalleryNumbers, assistantWordHeadingKey,
+  assistantWordMaxFigures, workbenchHtmlEditMaxBytes } = require('./localDshRuntime') as typeof import('../../../../integrations/deepseek-harness/desktop/local-runtime');
 
 const officeParts = {
   pptx: "ppt/presentation.xml",
