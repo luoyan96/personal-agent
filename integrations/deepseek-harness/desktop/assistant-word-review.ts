@@ -217,7 +217,7 @@ function issueArea(value: unknown): Area | undefined {
 }
 
 function sameObservedValue(left: string, right: string) {
-  const measure = (text: string) => text.normalize('NFKC').replace(/\s+/gu, '').replaceAll('−', '-');
+  const measure = (text: string) => text.normalize('NFKC').replace(/\s+/gu, '').replace(/−/gu, '-');
   if (measure(left) === measure(right)) return true;
   const single = /^([+\-−]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+\-]?\d+)?)\s*([\p{L}%°µμ/·²³]*)$/iu;
   const a = single.exec(left.normalize('NFKC').replace('−', '-'));
@@ -226,9 +226,9 @@ function sameObservedValue(left: string, right: string) {
 }
 
 function hasMeasuredQuote(value: string, quote: string) {
-  const token = quote.normalize('NFKC').replace(/\s+/gu, '').replaceAll('−', '-');
+  const token = quote.normalize('NFKC').replace(/\s+/gu, '').replace(/−/gu, '-');
   if (!/^[+\-]?(?:\d|\.\d)/u.test(token)) return hasQuote(value, quote);
-  const source = value.normalize('NFKC').replace(/\s+/gu, '').replaceAll('−', '-');
+  const source = value.normalize('NFKC').replace(/\s+/gu, '').replace(/−/gu, '-');
   for (const match of source.matchAll(new RegExp(token.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'), 'gu'))) {
     const before = source[match.index - 1] ?? '';
     const after = source.slice(match.index + token.length, match.index + token.length + 2);
