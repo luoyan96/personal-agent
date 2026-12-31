@@ -401,7 +401,7 @@ export function apply(ctx, config) {
           if(staged.reviewStatus!=='revise'||(staged.reworked??0)>=maximumRevisions||Object.keys(draft).some(key=>!['action','changes'].includes(key)))
             throw Error('请按当前全文审稿回执执行。');
           const revised=reviseWordDraft(staged,draft.changes,maximumChanges);
-          wordDrafts.set(sessionId,{...revised,reviewStatus:undefined,reworked:(staged.reworked??0)+1,lastStep:step});
+          wordDrafts.set(sessionId,{...revised,reviewStatus:undefined,reviewFailures:0,reworked:(staged.reworked??0)+1,lastStep:step});
           return '已暂存审稿指定段的修订。下一步用 finish 触发全文复审。';
         }
         if(draft.action==='append'){
@@ -448,12 +448,12 @@ export function apply(ctx, config) {
               staged.reviewFailures=(staged.reviewFailures??0)+(review.status==='unavailable'?1:0);
               const steps=wordSteps.get(sessionId)??0;
               staged.reviewStatus=review.status==='revise'&&(staged.reworked??0)<maximumRevisions&&steps+3<=maxTurnSteps?'revise'
-                :review.status==='unavailable'&&staged.reviewFailures===1&&steps+2<=maxTurnSteps?'unavailable':'blocked';
+                :review.status==='unavailable'&&staged.reviewFailures<=2&&steps+2<=maxTurnSteps?'unavailable':'blocked';
               staged.issues=Array.isArray(review.issues)?review.issues:[];
-              const reason=staged.reviewStatus==='unavailable'?'独立全文审稿回执暂不可用。可用 finish 重试一次。'
+              const reason=staged.reviewStatus==='unavailable'?'独立全文审稿回执暂不可用。用 finish 重试，工具会把字段诊断提供给审稿模型。'
                 :nextWordAction(sessionId);
               return JSON.stringify({review:staged.reviewStatus,instructions:reason,...(staged.issues.length?{issues:staged.issues}:{}),
-                ...(review.failure?{failure:review.failure}:{})});
+                ...(review.failure?{failure:review.failure}:{}),...(review.diagnostics?.length?{diagnostics:review.diagnostics}:{})});
             }
           }
           return staged.receipt=await save(value);

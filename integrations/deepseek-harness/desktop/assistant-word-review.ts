@@ -3,8 +3,9 @@ export const assistantWordReviewMaxRequests = 4;
 export const assistantWordReviewMaxChanges = 8;
 export const assistantWordReviewMaxRevisions = 2;
 export type AssistantWordReviewFailure = 'input_size' | 'model_timeout' | 'model_response' | 'report_truncated' | 'report_shape' | 'report_anchor';
+export type AssistantWordReviewDiagnostic = { field: string; problem: string; expected?: number; received?: number };
 export class AssistantWordReviewValidationError extends Error {
-  constructor(readonly failure: 'report_shape' | 'report_anchor') { super(failure); }
+  constructor(readonly failure: 'report_shape' | 'report_anchor', readonly diagnostics: AssistantWordReviewDiagnostic[]) { super(failure); }
 }
 
 type WordSection = { title: string; body: string; group: string };
@@ -36,7 +37,7 @@ export function parseAssistantWordReviewInput(input: unknown): AssistantWordRevi
 }
 const areas = ['scope', 'structure', 'evidence', 'quantitative', 'figures'] as const;
 type Area = typeof areas[number];
-export type AssistantWordReviewIssue = { area: Area; part: number; anchor: string; evidence: string; correction: string };
+export type AssistantWordReviewIssue = { area: Area; part: number; anchor: string; evidence: string; correction: string; anchorRef?: string; evidenceRef?: string };
 type ReviewReport = { parts: { part: number; anchor: string }[]; checks: Record<Area, string>;
   templateHeadings: { title: string; part: number }[]; issues: AssistantWordReviewIssue[] };
 export type AssistantWordReviewRecord = {
@@ -49,6 +50,7 @@ export type AssistantWordReviewRecord = {
   result: 'pass' | 'revise' | 'unavailable';
   report?: ReviewReport;
   failure?: AssistantWordReviewFailure;
+  diagnostics?: AssistantWordReviewDiagnostic[];
 };
 
 export function assistantWordReviewParts(input: AssistantWordReviewInput) {
@@ -80,47 +82,142 @@ export const assistantWordReviewerPrompt = [
   '公式变形仅在逐步可证且适用条件一致时允许。信息不明确时建议保留原式、原数字和限制，或标明待核对。要求明确的内容如果缺失则需返工。对于 PDF 未读到的原图不得声称已核对。',
   '同一图号的内容要一致。其他位置通常引用同一图，原件或模板明确需要再次展示时可复用相同图。图号指向不同内容、缺少实际要求的图、图引用不匹配或虚构图中内容时，提出具体修订。仅有已获授权依据才能补写，不要猜测。',
   '如果提供上次报告，查看原问题是否实际消失并重新审查全部文档。所有未修复问题仍应列出。只输出 JSON，不输出内部推理。',
-  '格式 {"parts":[{"part":1,"anchor":"准确照录每段开头连续 4 至 12 个字"}],"checks":{"scope":"核对结果","structure":"核对结果","evidence":"核对结果","quantitative":"核对结果","figures":"核对结果"},"templateHeadings":[{"title":"适用模板中逐字照录的一级标题","part":1}],"issues":[{"area":"structure","part":1,"anchor":"照录本段正文、标题或图注连续 4 至 12 个字","evidence":"照录支撑问题的授权原文或规则连续 4 至 16 个字，纯内部矛盾时留空","correction":"可执行修改及所要保留的依据"}]}。',
-  'parts 覆盖每段且按段号顺序。checks 写具体核对结果或明确的无适用项原因。templateHeadings 从实际适用的模板规则、摘录和分节页眉逐字列出全部一级标题，并标记正文对应段或预计补写在哪一段。仅当没有明确适用的一级标题才填空数组。issues 只列阻止交付的问题，内容不足以核实时列明。整稿通过时 issues 为空数组。若多处有同类问题，指明各受影响段号。',
+  '只返回一个 JSON 对象。parts 填已检查的全部段号（整数数组，例如 [1,2,3]）。checks 填 scope、structure、evidence、quantitative、figures 五项简短核对结果。',
+  '返回形如 {"parts":[1,2],"checks":{"scope":"核对结果","structure":"核对结果","evidence":"核对结果","quantitative":"核对结果","figures":"核对结果"},"templateHeadings":[],"issues":[{"area":"quantitative","part":2,"anchor":"P2.1","correction":"具体修改"}]}。',
+  'templateHeadings 从本轮适用模板、摘录和分节页眉逐字列出各一级标题，例如 [{"title":"原样标题","part":2}]。确无适用一级标题时填 []。issues 只列阻止交付的问题。整稿通过填 []。',
+  '每个问题的 anchor 优先使用该段 locations 中真实对应的 P段号.位置号。有更精确片段可原样短引。依据可用 evidence 字段填写 E编号，或授权原文短引。纯内部矛盾或缺证据时可省略 evidence。不要自造编号；不要整段复制。',
+  '若输入含 reviewFormatRetry，根据失败字段修正 JSON 表达，继续按同一全文和证据重新提供完整审查。',
 ].join('\n');
 
-export function parseAssistantWordReview(text: string, parts: ReturnType<typeof assistantWordReviewParts>, evidence: string[], templates: string[]) {
-  const json = text.trim().replace(/^```(?:json)?\s*\n([\s\S]+?)\n```$/iu, '$1');
-  let value: unknown;
-  try { value = JSON.parse(json); } catch { throw new AssistantWordReviewValidationError('report_shape'); }
-  if (!onlyKeys(value, ['parts', 'checks', 'templateHeadings', 'issues'])) throw new AssistantWordReviewValidationError('report_shape');
-  const { checks, templateHeadings, issues } = value;
-  if (!Array.isArray(value.parts) || value.parts.length !== parts.length || value.parts.some(item =>
-      !onlyKeys(item, ['part', 'anchor']) || !numberIn(item.part, 1, parts.length) || !line(item.anchor, 140)) ||
-      !onlyKeys(checks, [...areas]) || areas.some(area => !line(checks[area], 240)) ||
-      !Array.isArray(templateHeadings) || templateHeadings.length > 16 || templateHeadings.some(item =>
-        !onlyKeys(item, ['title', 'part']) || !line(item.title, 160) || !numberIn(item.part, 1, parts.length)) ||
-      !Array.isArray(issues) || issues.length > 12 || issues.some(item => !onlyKeys(item, ['area', 'part', 'anchor', 'evidence', 'correction']) ||
-        !areas.some(area => area === item.area) || !numberIn(item.part, 1, parts.length) || !line(item.anchor, 160) ||
-        typeof item.evidence !== 'string' || item.evidence.length > 220 || !line(item.correction, 320))) throw new AssistantWordReviewValidationError('report_shape');
-  const report = value as ReviewReport;
-  const normalize = (value: string) => value.normalize('NFKC').replace(/\s+/gu, '').toLowerCase();
-  const has = (value: string, quote: string) => {
-    const key = normalize(quote);
-    if (normalize(value).includes(key)) return true;
-    const stripped = (text: string) => text.replace(/["'“”‘’「」`\p{Pc}\p{Pd}。；，、]/gu, '');
-    const compact = stripped(key);
-    return compact.length >= 4 && stripped(normalize(value)).includes(compact);
-  };
-  if (report.parts.length !== parts.length || report.parts.some(({ part, anchor }, index) => part !== index + 1 || !has(parts[index]!.body, anchor)))
-    throw new AssistantWordReviewValidationError('report_anchor');
-  if (report.issues.some(({ part, anchor, evidence: quote }) => {
-    const item = parts[part - 1];
-    return !item || ![item.section, item.heading, item.body, ...item.figures.map(({ caption }) => caption)].some(value => has(value, anchor)) ||
-      !!quote && !evidence.some(value => has(value, quote));
-  })) throw new AssistantWordReviewValidationError('report_anchor');
-  for (const { title, part } of report.templateHeadings) {
-    const item = parts[part - 1];
-    if (!item || !templates.some(value => has(value, title))) throw new AssistantWordReviewValidationError('report_anchor');
-    if (!parts.some(value => normalize(value.section) === normalize(title))) report.issues.push({ area: 'structure', part,
-      anchor: item.section, evidence: title, correction: `按适用模板补齐一级标题「${title}」，保留该标题下的子节和原稿其他独立组成部分。` });
+type EvidenceLocation = { id: string; text: string };
+type ReviewedPart = ReturnType<typeof assistantWordReviewParts>[number];
+const normalize = (value: string) => value.normalize('NFKC').replace(/\s+/gu, '').toLowerCase();
+const hasQuote = (value: string, quote: string) => {
+  const key = normalize(quote);
+  if (!key) return false;
+  if (normalize(value).includes(key)) return true;
+  const strip = (text: string) => text.replace(/["'“”‘’「」`_。；，、]/gu, '');
+  const compact = strip(key);
+  return compact.length >= 4 && strip(normalize(value)).includes(compact);
+};
+const clip = (value: unknown, max: number) => typeof value === 'string' ? value.trim().slice(0, max) : '';
+const object = (value: unknown): Record<string, unknown> | undefined =>
+  value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+
+export function assistantWordReviewReply(value: unknown, anthropic: boolean): { text: string } |
+  { failure: 'model_response' | 'report_truncated'; diagnostics: AssistantWordReviewDiagnostic[] } {
+  const response = object(value);
+  const choice = Array.isArray(response?.choices) ? object(response.choices[0]) : undefined;
+  const stop = anthropic ? response?.stop_reason : choice?.finish_reason;
+  if (stop === 'max_tokens' || stop === 'length') return { failure: 'report_truncated', diagnostics: [{ field: 'reply.stop', problem: 'output_limit' }] };
+  if (anthropic ? stop !== 'end_turn' && stop !== 'stop_sequence' : stop !== 'stop')
+    return { failure: 'model_response', diagnostics: [{ field: 'reply.stop', problem: 'incomplete_response' }] };
+  const content = anthropic ? response?.content : object(choice?.message)?.content;
+  const text = typeof content === 'string' ? content : Array.isArray(content) ? content.flatMap(item => {
+    const block = object(item);
+    return block?.type === 'text' && typeof block.text === 'string' ? [block.text] : [];
+  }).join('\n') : '';
+  return text.trim() ? { text } : { failure: 'model_response', diagnostics: [{ field: 'reply.content', problem: 'no_text' }] };
+}
+
+export function assistantWordPartLocations(part: ReviewedPart): EvidenceLocation[] {
+  const locations = [...new Set([part.section, part.heading, ...part.body.split(/\n+/u), ...part.figures.map(({ caption }) => caption)]
+    .map(value => clip(value, 180)).filter(Boolean))];
+  const indexes = locations.length <= 16 ? locations.map((_, index) => index)
+    : Array.from({ length: 16 }, (_, index) => Math.round(index * (locations.length - 1) / 15));
+  return indexes.map((index, position) => ({ id: `P${part.part}.${position + 1}`, text: locations[index]! }));
+}
+
+function jsonReviewObject(text: string) {
+  const clear = text.trim();
+  try { return object(JSON.parse(clear)); } catch { /* accept one JSON object inside prose or a fence */ }
+  const start = clear.indexOf('{');
+  let depth = 0, inString = false, escaped = false;
+  for (let index = start; start !== -1 && index < clear.length; index++) {
+    const char = clear[index];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') inString = true;
+    else if (char === '{') depth++;
+    else if (char === '}' && --depth === 0) {
+      if (clear.slice(index + 1).includes('{')) return;
+      try { return object(JSON.parse(clear.slice(start, index + 1))); } catch { return; }
+    }
   }
-  return report;
+}
+
+export function parseAssistantWordReview(text: string, parts: ReviewedPart[], evidence: EvidenceLocation[], templates: string[]) {
+  const value = jsonReviewObject(text);
+  if (!value) throw new AssistantWordReviewValidationError('report_shape', [{ field: 'reply', problem: 'invalid_json_object' }]);
+  const shape: AssistantWordReviewDiagnostic[] = [], anchors: AssistantWordReviewDiagnostic[] = [];
+  const partId = (input: unknown) => {
+    const id = typeof input === 'string' && /^P?\d{1,2}$/iu.test(input.trim()) ? Number(input.trim().replace(/^P/iu, '')) : input;
+    return numberIn(id, 1, parts.length) ? id : undefined;
+  };
+  const seen = new Map<number, string>();
+  if (!Array.isArray(value.parts)) shape.push({ field: 'parts', problem: 'expected_array' });
+  else {
+    if (value.parts.length !== parts.length) shape.push({ field: 'parts', problem: 'wrong_count', expected: parts.length, received: value.parts.length });
+    for (const [index, item] of value.parts.entries()) {
+      const row = object(item), part = partId(row ? row.part : item);
+      if (!part || seen.has(part)) {
+        shape.push({ field: `parts[${index}]`, problem: part ? 'duplicate_part' : 'invalid_part' });
+        continue;
+      }
+      const itemBody = parts[part - 1]!.body;
+      const quote = clip(row?.anchor, 140);
+      if (quote && !hasQuote(itemBody, quote)) anchors.push({ field: `parts[${index}].anchor`, problem: 'not_in_part' });
+      seen.set(part, quote || clip(itemBody, 100));
+    }
+  }
+  const checks = {} as ReviewReport['checks'];
+  const receivedChecks = object(value.checks);
+  for (const area of areas) {
+    const note = receivedChecks?.[area];
+    checks[area] = clip(object(note)?.note ?? note, 240);
+    if (!checks[area]) shape.push({ field: `checks.${area}`, problem: 'expected_note' });
+  }
+  const templateHeadings: ReviewReport['templateHeadings'] = [], issues: ReviewReport['issues'] = [];
+  if (!Array.isArray(value.templateHeadings)) {
+    if (value.templateHeadings != null || templates.length) shape.push({ field: 'templateHeadings', problem: 'expected_array' });
+  } else if (value.templateHeadings.length > 16) shape.push({ field: 'templateHeadings', problem: 'too_many_items', expected: 16, received: value.templateHeadings.length });
+  else for (const [index, candidate] of value.templateHeadings.entries()) {
+    const item = object(candidate), title = clip(item?.title, 160), part = partId(item?.part);
+    if (!title || !part) shape.push({ field: `templateHeadings[${index}].${title ? 'part' : 'title'}`, problem: title ? 'invalid_part' : 'expected_text' });
+    else if (!templates.some(source => hasQuote(source, title))) anchors.push({ field: `templateHeadings[${index}].title`, problem: 'not_in_templates' });
+    else templateHeadings.push({ title, part });
+  }
+  if (!Array.isArray(value.issues)) shape.push({ field: 'issues', problem: 'expected_array' });
+  else if (value.issues.length > 16) shape.push({ field: 'issues', problem: 'too_many_items', expected: 16, received: value.issues.length });
+  else for (const [index, candidate] of value.issues.entries()) {
+    const row = object(candidate), area = areas.find(area => area === row?.area), part = partId(row?.part);
+    const correction = clip(row?.correction, 500);
+    const submittedAnchor = clip(row?.anchor, 180), submittedEvidence = clip(row?.evidence, 220);
+    if (!area || !part || !correction) {
+      shape.push({ field: `issues[${index}].${!area ? 'area' : !part ? 'part' : 'correction'}`, problem: !area ? 'invalid_area' : !part ? 'invalid_part' : 'expected_text' });
+      continue;
+    }
+    const item = parts[part - 1]!;
+    const location = assistantWordPartLocations(item).find(location => location.id === submittedAnchor.toUpperCase());
+    const anchor = location?.text ?? submittedAnchor;
+    if (!location && ![item.section, item.heading, item.body, ...item.figures.map(({ caption }) => caption)].some(value => hasQuote(value, anchor)))
+      anchors.push({ field: `issues[${index}].anchor`, problem: anchor ? 'not_in_part' : 'missing_location' });
+    const source = evidence.find(location => location.id === submittedEvidence.toUpperCase());
+    if (submittedEvidence && !source && !evidence.some(location => hasQuote(location.text, submittedEvidence)))
+      anchors.push({ field: `issues[${index}].evidence`, problem: 'not_in_authorized_sources' });
+    issues.push({ area, part, anchor, evidence: source ? clip(source.text, 220) : submittedEvidence, correction,
+      ...(location ? { anchorRef: location.id } : {}), ...(source ? { evidenceRef: source.id } : {}) });
+  }
+  if (shape.length || anchors.length) throw new AssistantWordReviewValidationError(shape.length ? 'report_shape' : 'report_anchor', [...shape, ...anchors].slice(0, 8));
+  for (const { title, part } of templateHeadings) {
+    if (!parts.some(value => normalize(value.section) === normalize(title))) issues.push({ area: 'structure', part,
+      anchor: parts[part - 1]!.section, evidence: title, correction: `按适用模板补齐一级标题「${title}」，保留该标题下的子节和原稿其他独立组成部分。` });
+  }
+  return { parts: parts.map(({ part }) => ({ part, anchor: seen.get(part)! })), checks, templateHeadings, issues };
 }
 
 export function conflictingAssistantWordFigures(parts: ReturnType<typeof assistantWordReviewParts>): AssistantWordReviewIssue[] {

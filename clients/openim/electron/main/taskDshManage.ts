@@ -11,7 +11,7 @@ import { app, BrowserWindow, dialog, ipcMain, net, shell } from "electron";
 import type { ArchiveSelection } from '../../../../integrations/deepseek-harness/desktop/material-archive';
 import type { ExecutionScope, PersonalWorkTask, RequestFor, WorkbenchJob, WorkbenchResultReceipt, WorkExecution } from '@research-agent-platform/contracts';
 import type { AssistantDocumentComposer } from "../../../../integrations/deepseek-harness/desktop/assistant-document-composer";
-import type { AssistantWordReviewFailure, AssistantWordReviewRecord } from '../../../../integrations/deepseek-harness/desktop/assistant-word-review';
+import type { AssistantWordReviewDiagnostic, AssistantWordReviewFailure, AssistantWordReviewRecord } from '../../../../integrations/deepseek-harness/desktop/assistant-word-review';
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { authority, parseIsolatedLocalDocument } from "./localFolderManage";
@@ -21,7 +21,7 @@ import { applyAssistantHtmlEdits, isAssistantWorkbenchFormat, literalAssistantWo
 const { taskFileContents, taskFilePreviewLimit, assistantWordMaxFigures, assistantWordMaxFiguresPerPart,
   parseAssistantWordReviewInput, assistantWordReviewParts, assistantWordReviewerPrompt, parseAssistantWordReview,
   conflictingAssistantWordFigures, assistantWordReviewTimeoutMs, assistantWordReviewMaxRequests, assistantWordReviewMaxChanges,
-  assistantWordReviewMaxRevisions, AssistantWordReviewValidationError,
+  assistantWordReviewMaxRevisions, AssistantWordReviewValidationError, assistantWordPartLocations, assistantWordReviewReply,
 } = require("./localDshRuntime") as typeof import("../../../../integrations/deepseek-harness/desktop/local-runtime");
 import { taskExecutionConfiguration } from './taskExecutionConfiguration';
 import type { Contact, TaskExecutionConfig } from '@research-agent-platform/contracts';
@@ -954,7 +954,15 @@ export function registerTaskDshBridge(
       const evidence = { instructions: a.job.instructions, acceptance: a.job.acceptanceCriteria, files,
         guidance: Array.isArray(guidance) ? guidance : [], guidanceUnavailable: guidance === 'unavailable' };
       const templates = evidence.guidance.filter(item => item?.sourceRole === 'template');
-      const userText = JSON.stringify({ ...evidence, title: input.document.title, parts, previousReview: last?.report?.issues });
+      const previousAttempt = entries.at(-1);
+      const reviewFormatRetry = previousAttempt?.result === 'unavailable' && previousAttempt.draft === hash
+        ? { failure: previousAttempt.failure, fields: previousAttempt.diagnostics } : undefined;
+      const sourceLocations = [...new Set(evidenceStrings(evidence).filter(text => text.trim().length >= 4))]
+        .map((text, index) => ({ id: `E${index + 1}`, text }));
+      const userText = JSON.stringify({ ...evidence, title: input.document.title,
+        parts: parts.map(part => ({ ...part, locations: assistantWordPartLocations(part) })),
+        sourceLocations: sourceLocations.map(({ id, text }) => ({ id, excerpt: text.slice(0, 100) })),
+        previousReview: last?.report?.issues, reviewFormatRetry });
       const { metadata } = a.c.account;
       const anthropic = metadata.protocol === 'anthropic-messages';
       const reportInput = anthropic
@@ -963,8 +971,10 @@ export function registerTaskDshBridge(
       const model = metadata.model;
       let report: AssistantWordReviewRecord['report'];
       let failure: AssistantWordReviewFailure | undefined = 'input_size';
+      let diagnostics: AssistantWordReviewDiagnostic[] = [{ field: 'request', problem: 'input_limit', expected: 480_000, received: Buffer.byteLength(userText) }];
       if (Buffer.byteLength(userText) <= 480_000) {
         failure = 'model_response';
+        diagnostics = [{ field: 'reply', problem: 'model_call_failed' }];
         const modelAbort = new AbortController();
         const abort = () => modelAbort.abort();
         const timer = setTimeout(abort, assistantWordReviewTimeoutMs);
@@ -975,20 +985,25 @@ export function registerTaskDshBridge(
             fingerprint: metadata.fingerprint, protocol: metadata.protocol,
             request: { model, stream: false, max_tokens: 4096, ...reportInput },
           }, undefined, false, { rawJson: true, signal: modelAbort.signal });
-          const choice = response?.choices?.[0];
-          if (anthropic ? response?.stop_reason === 'max_tokens' : choice?.finish_reason === 'length') failure = 'report_truncated';
-          const text = anthropic ? response?.stop_reason === 'end_turn' && Array.isArray(response.content) &&
-            response.content.filter((block: { type?: string }) => block?.type === 'text').map((block: { text?: string }) => block.text).join('\n')
-            : choice?.finish_reason === 'stop' && choice.message?.content;
-          if (typeof text === 'string') {
-            report = parseAssistantWordReview(text, parts, evidenceStrings(evidence),
+          const reply = assistantWordReviewReply(response, anthropic);
+          if ('text' in reply) {
+            report = parseAssistantWordReview(reply.text, parts, sourceLocations,
               evidenceStrings(/模板|\btemplate\b/iu.test(a.job.instructions) ? [...templates, ...files] : templates));
             failure = undefined;
+            diagnostics = [];
+          } else {
+            failure = reply.failure;
+            diagnostics = reply.diagnostics;
           }
         } catch (error) {
           signal.throwIfAborted();
-          if (modelAbort.signal.aborted) failure = 'model_timeout';
-          else if (error instanceof AssistantWordReviewValidationError) failure = error.failure;
+          if (modelAbort.signal.aborted) {
+            failure = 'model_timeout';
+            diagnostics = [{ field: 'reply', problem: 'model_timeout' }];
+          } else if (error instanceof AssistantWordReviewValidationError) {
+            failure = error.failure;
+            diagnostics = error.diagnostics;
+          }
         }
         finally { clearTimeout(timer); signal.removeEventListener('abort', abort); }
       }
@@ -1009,9 +1024,9 @@ export function registerTaskDshBridge(
       const result = !report ? 'unavailable' : report.issues.length ? 'revise' : 'pass';
       await a.store.recordAssistantWordReview(scope.target, sessionId, scope.requestId, {
         draft: hash, evidence: digestContext(evidence), model, completedAt: new Date().toISOString(), partDigests, changedParts, result,
-        ...(report ? { report } : { failure }),
+        ...(report ? { report } : { failure, diagnostics }),
       }, verify);
-      if (result === 'unavailable') return { status: failure === 'input_size' || entries.length >= assistantWordReviewMaxRequests - 1 ? 'blocked' : 'unavailable', failure };
+      if (result === 'unavailable') return { status: failure === 'input_size' || entries.length >= assistantWordReviewMaxRequests - 1 ? 'blocked' : 'unavailable', failure, diagnostics };
       if (result === 'pass') return { status: 'pass', reviewedParts: parts.length };
       const issues = report!.issues;
       if (revisionCount >= assistantWordReviewMaxRevisions || new Set(issues.map(issue => issue.part)).size > assistantWordReviewMaxChanges)

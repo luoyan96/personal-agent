@@ -340,6 +340,32 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
 
 const editHeaders = { 'x-acceptcat-workbench-edit': 'html-v1', 'x-acceptcat-workbench-jobs': 'jobs-v1', 'x-acceptcat-task-files': 'files-v1' }
 
+it('rejects missing coverage, unknown evidence and locations in another draft part', () => {
+  const parts = [
+    { part: 1, section: 'Summary', heading: 'Summary', body: 'The first measurement was 8 ms.', figures: [] },
+    { part: 2, section: 'Method', heading: 'Method', body: 'Compare the original records.', figures: [] },
+  ]
+  const checks = { scope: 'Checked', structure: 'Checked', evidence: 'Checked', quantitative: 'Checked', figures: 'No figures' }
+  const parse = (input: unknown) => nativeRuntime.parseAssistantWordReview(JSON.stringify(input), parts,
+    [{ id: 'E1', text: 'The original result was 80 ms.' }], [])
+  const result = parse({ parts: [2, 1], checks, issues: [
+    { area: 'quantitative', part: 1, anchor: 'P1.2', evidence: 'E1', correction: 'Restore the original result.' },
+  ] })
+  expect(result.issues[0]).toMatchObject({ anchorRef: 'P1.2', evidenceRef: 'E1', evidence: 'The original result was 80 ms.' })
+  expect(() => parse({ parts: [1], checks, issues: [] })).toThrow(expect.objectContaining({
+    failure: 'report_shape', diagnostics: [{ field: 'parts', problem: 'wrong_count', expected: 2, received: 1 }],
+  }))
+  expect(() => parse({ parts: [1, 2], checks, issues: [
+    { area: 'quantitative', part: 1, anchor: 'P2.2', evidence: 'not included in evidence', correction: 'Revise.' },
+  ] })).toThrow(expect.objectContaining({ failure: 'report_anchor', diagnostics: [
+    {field:'issues[0].anchor',problem:'not_in_part'}, {field:'issues[0].evidence',problem:'not_in_authorized_sources'},
+  ] }))
+  expect(nativeRuntime.assistantWordReviewReply({ choices: [{ finish_reason: 'stop', message: { content: [{ type: 'text', text: '{}' }] } }] }, false))
+    .toEqual({ text: '{}' })
+  expect(nativeRuntime.assistantWordReviewReply({ stop_reason: 'max_tokens', content: [{ type: 'text', text: '{}' }] }, true))
+    .toEqual({ failure: 'report_truncated', diagnostics: [{ field: 'reply.stop', problem: 'output_limit' }] })
+})
+
 it('loads the matching learned guide before the model writes a fileless private workbench job', async()=>{
   const response=(text:string)=>({text,failure:null,inputTokens:100,outputTokens:12,elapsedMs:1})
   let choices=0
@@ -355,12 +381,16 @@ it('loads the matching learned guide before the model writes a fileless private 
     const payload=JSON.parse(request.messages[0].content)
     expect(payload.guidance[0].references[0].sources[0].excerpt).toBe(evidence)
     expect(payload.instructions).toContain('野外观察简报')
-    const report={ parts:[{part:1,anchor:reviews===1?'This anchor was not in the draft':payload.parts[0].body.slice(0,9)}],
+    if (reviews===2) expect(payload.reviewFormatRetry).toEqual({failure:'report_shape',fields:[{field:'checks.quantitative',problem:'expected_note'}]})
+    if (reviews>=3) expect(payload).not.toHaveProperty('reviewFormatRetry')
+    const report={ parts:[1],
       checks:{scope:'观察简报在要求范围内。',structure:'对照模板一级标题 Observation period。',evidence:'只使用本轮的模板体例。',
-        quantitative:'核对原稿是否写入未经核验的时长。',figures:'委托与稿件均无图示。'},
+        quantitative:reviews===1?null:'核对原稿是否写入未经核验的时长。'.repeat(30),figures:'委托与稿件均无图示。',providerExtra:true},
       templateHeadings:[{title:'Observation period',part:1}],
-      issues:reviews===3?[{area:'quantitative',part:1,anchor:'24 hours',evidence:'',correction:'删除没有任务原件支持的 24 小时时长，注明有待核对。'}]:[]}
-    return Response.json({stop_reason:'end_turn',content:[{type:'text',text:JSON.stringify(report)}]})
+      issues:reviews===3?[{area:'quantitative',part:1,anchor:payload.parts[0].locations.find((loc:{text:string})=>loc.text.includes('24 hours')).id,
+        correction:'删除没有任务原件支持的 24 小时时长，注明有待核对。',explanation:'provider extra field'}]:[], verdict:'report'}
+    return Response.json({stop_reason:'end_turn',content:[{type:'thinking',thinking:'unsaved synthetic private text'},
+      {type:'text',text:'检查结果如下：\n```json\n'+JSON.stringify(report)+'\n```'}]})
   })
   const model=await f.call('me/model-configurations',{name:'Synthetic',provider:'deepseek',model:'deepseek-flash',enabled:true,apiKey:'synthetic'})
   expect(model.statusCode,model.body).toBe(201)
@@ -401,13 +431,17 @@ it('loads the matching learned guide before the model writes a fileless private 
   await stage({action:'start',title:'合成观察简报',outline:[{section:'Intro',goal:'交代地点和观察时段。'}]})
   await stage({action:'review'})
   await stage({action:'append',part:1,body:'An observation took 24 hours.'})
-  expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'unavailable',failure:'report_anchor'})
+  expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'unavailable',failure:'report_shape',
+    diagnostics:[{field:'checks.quantitative',problem:'expected_note'}]})
   expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'revise',issues:[{area:'structure',part:1,evidence:'Observation period'}]})
   await stage({action:'revise',changes:[{part:1,section:'Observation period'}]})
-  expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'revise',issues:[{area:'quantitative',part:1}]})
+  expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'revise',issues:[{area:'quantitative',part:1,anchorRef:'P1.2'}]})
   await stage({action:'revise',changes:[{part:1,patches:[{oldText:'took 24 hours',newText:'has no verified duration'}]}]})
   expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({filename:'合成观察简报.docx',review:{attempts:4,revisedParts:[1]}})
   expect(reviews).toBe(4)
+  const audit = JSON.parse(await readFile(path.join(f.root,'task-workspaces',f.account.identity,`personal-${taskId}.json`),'utf8'))
+  expect(audit.assistantWordReview.entries[0]).toMatchObject({failure:'report_shape',diagnostics:[{field:'checks.quantitative',problem:'expected_note'}]})
+  expect(JSON.stringify(audit)).not.toContain('synthetic private text')
 })
 
 it('requires task-page confirmation for a pending assistant job on a 0.77 service and resumes the same request',async()=>{
