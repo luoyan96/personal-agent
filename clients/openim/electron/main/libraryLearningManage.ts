@@ -4,9 +4,10 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { LearningSource } from "@research-agent-platform/contracts";
 import type { LearningLocalSource } from "../../src/types/libraryLearning";
+import { writingRevisionKey, type WritingOriginal, type WritingRevision } from "../utils/assistantWritingMaterials";
 import {
-  authorizeLearningFolder, extractLearningFile, resolveLearningSourceFile, scanLearningFolder, verifyLearningFiles,
-  type LearningFolder,
+  authorizeLearningFolder, extractLearningFile, readLearningOriginal, resolveLearningSourceFile, scanLearningFolder, verifyLearningFiles,
+  type LearningExcerpt, type LearningFolder,
 } from "../utils/libraryLearningFiles";
 import { planLearningChanges, type LearningFileCheckpoint } from "../utils/libraryLearningSync";
 import { desktopSessionCookie } from "../utils/desktopServer";
@@ -153,6 +154,63 @@ async function loadSources(file: string): Promise<SavedSource[]> {
         typeof source.name !== "string" || !source.files || typeof source.files !== "object"))
     throw new Error("本机的资料学习授权无效。");
   return value;
+}
+
+/** The caller supplies only revisions returned by the active task's learned-guidance
+ * endpoint. This is intentionally a main-process function, with no renderer IPC. */
+export async function readWorkbenchLearningOriginals(
+  account: { identity: string; valid: () => Promise<void> },
+  revisions: readonly WritingRevision[],
+  signal: AbortSignal,
+  validatedExtracts: Map<string, LearningExcerpt>,
+) {
+  const originals = new Map<string, WritingOriginal>();
+  if (!revisions.length) return originals;
+  if (!/^[a-f0-9]{64}$/u.test(account.identity)) throw new Error("工作台资料账号无效。");
+  const load = () => loadSources(path.join(app.getPath("userData"), `learning-sources-${account.identity}.json`));
+  const find = (sources: SavedSource[], { relativePath, revision }: WritingRevision) => {
+    const id = createHash("sha256").update(relativePath).digest("hex");
+    const matches = sources.flatMap(source => {
+      const file = source.files[id];
+      return !source.revoking && file?.relativePath === relativePath && file.revision === revision &&
+        typeof file.stamp === "string" && (file.status === "synced" || file.status === "excerpt")
+        ? [{ source, file: { relativePath, revision, stamp: file.stamp } }] : [];
+    });
+    return matches.length === 1 ? matches[0] : undefined;
+  };
+  await account.valid();
+  const enrolled = await load();
+  const verified = [];
+  // Work through selected originals in small batches to bound utility processes.
+  for (let start = 0; start < revisions.length; start += 2) {
+    const batch = await Promise.all(revisions.slice(start, start + 2).map(async ref => {
+      signal.throwIfAborted();
+      const selected = find(enrolled, ref);
+      if (!selected) return;
+      try {
+        const { text, truncated, sha256, bytes } = await readLearningOriginal(
+          selected.source, selected.file, parseIsolatedLocalDocument, runLearningOcr, signal, validatedExtracts,
+        );
+        const docx = /\.docx$/iu.test(ref.relativePath) && bytes.subarray(0, 4).toString("hex") === "504b0304"
+          ? bytes : undefined;
+        return { ref, selected, original: { text, truncated, sha256, docx } };
+      } catch {
+        signal.throwIfAborted();
+        return undefined;
+      }
+    }));
+    verified.push(...batch.filter(item => item !== undefined));
+  }
+  await account.valid();
+  signal.throwIfAborted();
+  const latest = await load();
+  for (const { ref, selected, original } of verified) {
+    const current = find(latest, ref);
+    if (current?.source.id === selected.source.id && current.source.root === selected.source.root &&
+        current.source.identity === selected.source.identity && current.file.stamp === selected.file.stamp)
+      originals.set(writingRevisionKey(ref), original);
+  }
+  return originals;
 }
 
 function save(account: Account, isCurrent: () => boolean) {

@@ -156,6 +156,7 @@
     "react-router-dom": "^6.11.1",
     "react-use": "^17.4.0",
     "react-virtuoso": "4.3.8",
+    "saxes": "5.0.1",
     "uuid": "^9.0.1",
     "word-extractor": "1.0.4",
     "zustand": "^4.3.3"

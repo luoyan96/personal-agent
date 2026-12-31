@@ -4,6 +4,8 @@ import path from "node:path";
 import { BrowserWindow } from "electron";
 import { researchPlugin } from "../utils/dshPlugin";
 import { wordMath } from './assistantWordMath';
+import { addAssistantWordTemplateImages, assistantWordTemplateLayout, readAssistantWordTemplate, writeAssistantWordTemplate,
+  type AssistantWordTemplateDraft } from './assistantWordTemplate';
 const { assistantWordFigureNumber, assistantWordGalleryNumbers, assistantWordHeadingKey,
   assistantWordMaxFigures, workbenchHtmlEditMaxBytes } = require('./localDshRuntime') as typeof import('../../../../integrations/deepseek-harness/desktop/local-runtime');
 
@@ -91,7 +93,8 @@ export async function verifyAssistantWorkbenchOutput(file: string, format: Assis
 type Section = { title: string; body: string; group?: string };
 type Figure = { caption: string; nodes: string[]; sectionIndex: number };
 type Document = { title: string; body?: string; sections?: Section[]; rows?: string[][]; figures?: unknown };
-type WordOutputOptions = { templateSections?: readonly string[]; templateHeaders?: readonly string[]; validateFigureSections?: boolean };
+type WordOutputOptions = { templateSections?: readonly string[]; templateHeaders?: readonly string[]; validateFigureSections?: boolean;
+  templateDocx?: Buffer; templateDocxSections?: readonly string[] };
 type OfficeExporters = {
   makeDocx: (doc: { title: string; sections: { heading: string; body: string }[] }) => Buffer;
   makePptx: (doc: { title: string; slides: (Section & { layout: string })[] }) => Buffer;
@@ -281,7 +284,7 @@ const wordFigureWidth = 880;
 const wordFigureHeight = (count: number) => 20 + 62 * count + 22 * (count - 1);
 // The renderer reads escaped JSON from an inert DOM element. This fixed code
 // never interpolates labels, file paths, or URLs into executable JavaScript.
-const drawWordFigures = String.raw`JSON.parse(document.getElementById('figure-data').textContent).map(({ nodes, width, height }, index) => {
+const drawWordFigures = String.raw`JSON.parse(document.getElementById('figure-data').textContent).map(({ nodes, width, height, monochrome }, index) => {
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
@@ -296,9 +299,9 @@ const drawWordFigures = String.raw`JSON.parse(document.getElementById('figure-da
     const top = 10 + row * 84;
     context.beginPath();
     context.roundRect(25, top + 1, width - 50, 60, 8);
-    context.fillStyle = 'rgb(' + (234 + index * 3) + ',245,250)';
+    context.fillStyle = monochrome ? '#fff' : 'rgb(' + (234 + index * 3) + ',245,250)';
     context.fill();
-    context.strokeStyle = '#39738f';
+    context.strokeStyle = monochrome ? '#000' : '#39738f';
     context.lineWidth = 2;
     context.stroke();
     const lines = [''];
@@ -307,11 +310,11 @@ const drawWordFigures = String.raw`JSON.parse(document.getElementById('figure-da
       if (lines.length === 2 || context.measureText(lines[last] + character).width <= width - 90) lines[last] += character;
       else lines.push(character);
     }
-    context.fillStyle = '#142a3c';
+    context.fillStyle = monochrome ? '#000' : '#142a3c';
     lines.forEach((text, line) => context.fillText(text, centre, top + 31 + (line - (lines.length - 1) / 2) * 26, width - 90));
     if (row === nodes.length - 1) return;
     const gap = top + 62;
-    context.fillStyle = '#39738f';
+    context.fillStyle = monochrome ? '#000' : '#39738f';
     context.fillRect(centre - 1.5, gap, 3, 13);
     context.beginPath();
     context.moveTo(centre - 6, gap + 12);
@@ -322,11 +325,11 @@ const drawWordFigures = String.raw`JSON.parse(document.getElementById('figure-da
   return canvas.toDataURL('image/png');
 })`;
 
-async function renderWordFigures(figures: Figure[]) {
+async function renderWordFigures(figures: Figure[], monochrome = false) {
   if (!figures.length) return [];
   const stage = new BrowserWindow({ show: false,
     webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false, backgroundThrottling: false } });
-  const inputs = figures.map(({ nodes }) => ({ nodes, width: wordFigureWidth, height: wordFigureHeight(nodes.length) }));
+  const inputs = figures.map(({ nodes }) => ({ nodes, width: wordFigureWidth, height: wordFigureHeight(nodes.length), monochrome }));
   const html = `<!doctype html><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'"><div id="figure-data" hidden>${markup(JSON.stringify(inputs))}</div>`;
   const error = '工作台未能生成完整的示意图。';
   let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -351,8 +354,8 @@ async function renderWordFigures(figures: Figure[]) {
   finally { clearTimeout(timeout); stage.destroy(); }
 }
 
-function inlineFigure(pngName: string, relationship: string, number: number, caption: string, ratio: number) {
-  const cx = 5181600, cy = Math.round(cx * ratio);
+function inlineFigure(pngName: string, relationship: string, number: number, caption: string, ratio: number, cx = 5181600) {
+  const cy = Math.round(cx * ratio);
   return [
     '<w:p><w:pPr><w:keepLines/><w:spacing w:before="160" w:after="180" w:line="240" w:lineRule="auto"/><w:jc w:val="center"/></w:pPr><w:r><w:drawing>',
     '<wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"',
@@ -573,6 +576,58 @@ function writeWordSectionHeaders(zip: {
   return refs;
 }
 
+async function wordOriginalTemplate(document: Document, options: WordOutputOptions) {
+  const template = readAssistantWordTemplate(options.templateDocx!);
+  const sections = document.sections ?? [{ title: document.title, body: document.body! }];
+  const layout = assistantWordTemplateLayout(template, sections, options.templateDocxSections);
+  const submitted = wordFigures(document.figures, document.sections?.length ?? 0);
+  const { figures, images } = wordFigureLayout(submitted);
+  const { bySection, galleries } = wordFigurePlacements(figures, submitted, document.sections, options.validateFigureSections);
+  const rendered = addAssistantWordTemplateImages(template, await renderWordFigures(images, true));
+  const width = Math.min(...template.sections.map(section => section.width)) * 635;
+  const height = Math.min(...template.sections.map(section => section.height)) * 635;
+  const drafts: AssistantWordTemplateDraft[][] = template.sections.map(() => []);
+  let drawing = Math.max(0, ...[...template.xml.entries()].filter(([name]) => /^word\/(?:header|footer)\d+\.xml$/u.test(name))
+    .flatMap(([, xml]) => [...xml.matchAll(/<wp:docPr\b[^>]*\bid="(\d+)"/gu)].map(match => Number(match[1]))));
+  for (const [index, section] of sections.entries()) {
+    const target = layout.targets[index];
+    const position = document.sections ? index + 1 : 0;
+    const local = bySection.get(position) ?? [];
+    let text = section.body;
+    const firstLines = text.trimStart().split(/\r\n?|\n/u);
+    const leading = new Set([section.title, section.group, layout.titles[target], document.title].filter(Boolean).map(assistantWordHeadingKey));
+    while (firstLines.length > 1 && leading.has(assistantWordHeadingKey(firstLines[0].replace(/^#{1,6}\s+/u, '')))) firstLines.shift();
+    if (document.sections) text = firstLines.join('\n').trim();
+    const diagram = local.map(figure => {
+      const { file, id, ratio } = rendered[figure.imageIndex];
+      const cx = Math.floor(Math.min(width, height * 0.8 / ratio, 5181600));
+      if (cx <= 0) throw Error('Word 原始模板没有可用于插图的版面。');
+      return { reference: figure.reference, xml: inlineFigure(file, id, ++drawing, markup(figure.caption), ratio, cx) };
+    });
+    const figurePage = diagramsOnly(text, local) && (galleries.has(position) ||
+      template.sections[target].paragraphs.every(paragraph => !paragraph.text || paragraph.caption));
+    const literal = document.body !== undefined;
+    const blocks = literal ? text.split(/\r\n?|\n/u).map(line => ({ text: line, xml: wordParagraph('BodyText', line) })) :
+      wordSectionBlocks(text, section.group && section.group !== section.title ? 2 : 1);
+    const contents = figurePage ? diagram.map(item => item.xml).join('') : wordBodyWithDiagrams(blocks, diagram, galleries.has(position));
+    if (diagram.some(item => !contents.includes(item.xml))) throw Error('Word 附图未能写入原始模板中的对应章节。');
+    drafts[target].push({ title: section.title, group: section.group, contents, figurePage });
+  }
+  return writeAssistantWordTemplate(template, document.title, drafts);
+}
+
+function diagramsOnly(text: string, figures: LabeledWordFigure[]) {
+  if (!figures.length) return false;
+  const references = new Set(figures.map(figure => figure.reference));
+  const captions = new Set(figures.map(figure => assistantWordHeadingKey(figure.caption)));
+  return text.split(/\r\n?|\n/u).every(line => {
+    const clean = line.trim().replace(/^#{1,6}\s+/u, '').replace(/[。.]$/u, '');
+    const numbers = assistantWordGalleryNumbers(clean);
+    return !clean || captions.has(assistantWordHeadingKey(clean)) ||
+      Boolean(numbers?.length && numbers.every(number => references.has(number)));
+  });
+}
+
 async function wordDocument(document: Document, exporters: OfficeExporters, options: WordOutputOptions) {
   const paragraphs = (style: string, value: string) => value.split(/\r\n?|\n/u).map(line => wordParagraph(style, line, true)).join('');
   // Reuse the verified exporter's package, styles, and page setup. Supply the
@@ -731,6 +786,7 @@ export async function renderAssistantWorkbenchOutput(format: Exclude<AssistantWo
   if (format === 'docx' && !wordText(document.title, 200)) throw Error('Word 标题包含无法保存的字符。');
   if (format === 'docx' && document.body !== undefined) {
     if (!wordText(document.body, wordTextLimit) || document.sections !== undefined) throw Error('请提供有效的 Word 正文，或单独提交自带标题的章节。');
+    if (options.templateDocx !== undefined) return wordOriginalTemplate(document, options);
     return wordDocument(document, await officeExporters(home), options);
   }
   const sections = document.sections;
@@ -740,14 +796,15 @@ export async function renderAssistantWorkbenchOutput(format: Exclude<AssistantWo
     throw Error('请提供每节有标题和正文的有效成果内容。');
   if (format === 'pdf') return printPdf(document.title, sections);
   if (format === 'tex') return typeset(document.title, sections);
-  const exporters = await officeExporters(home);
   if (format === 'docx') {
     if (sections.some(section => !wordText(section.title, 200) || !wordText(section.body, wordTextLimit) ||
         (section.group !== undefined && !wordText(section.group, 200))) ||
         sections.reduce((length, section) => length + section.body.length, 0) > wordTextLimit)
       throw Error('Word 成果正文最多 20000 字，且必须可以完整写入。');
-    return wordDocument(document, exporters, options);
+    if (options.templateDocx !== undefined) return wordOriginalTemplate(document, options);
+    return wordDocument(document, await officeExporters(home), options);
   }
+  const exporters = await officeExporters(home);
   return exporters.makePptx({ title: document.title,
     slides: sections.map((section, index) => ({ ...section, layout: index === 0 && section.body.length < 160 ? 'cover' : 'bullets' })) });
 }

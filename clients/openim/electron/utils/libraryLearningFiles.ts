@@ -175,6 +175,11 @@ export async function extractLearningFile(
   ocr: Ocr,
   signal: AbortSignal,
 ): Promise<LearningExcerpt> {
+  const bytes = await readLearningBytes(folder, file, signal);
+  return extractLearningBytes(folder, file, bytes, parse, ocr, signal);
+}
+
+async function readLearningBytes(folder: LearningFolder, file: LearningFile, signal: AbortSignal) {
   if (file.kind === "legacy") throw new Error("请将这份旧式 Office 资料另存为 DOCX、PPTX 或 XLSX。");
   if (!file.size) throw new Error("文件为空。");
   const byteLimit = file.kind === "learning-pdf" ? learningPdfByteLimit
@@ -203,6 +208,13 @@ export async function extractLearningFile(
   }
   verify(await verifiedPath(folder, absolute));
   signal.throwIfAborted();
+  return bytes;
+}
+
+async function extractLearningBytes(
+  folder: LearningFolder, file: LearningFile, bytes: Buffer, parse: Parse, ocr: Ocr, signal: AbortSignal,
+): Promise<LearningExcerpt> {
+  if (file.kind === "legacy") throw new Error("请将这份旧式 Office 资料另存为 DOCX、PPTX 或 XLSX。");
   let extracted;
   if (file.kind === "text") {
     try {
@@ -226,8 +238,7 @@ export async function extractLearningFile(
       };
     }
   }
-  verify(await verifiedPath(folder, absolute));
-  signal.throwIfAborted();
+  await verifyLearningFiles(folder, [file], signal);
   const text = extracted.text.replace(/\r\n?/g, "\n")
     .replace(/[\x00-\x08\x0b\x0e-\x1f]/g, "")
     .split(folder.root).join("[本地资料目录]")
@@ -241,4 +252,32 @@ export async function extractLearningFile(
     revision: idFor(JSON.stringify([learningExtractionVersion, excerpt, Boolean(truncated)])),
     text: excerpt, ...(truncated ? { truncated } : {}),
   };
+}
+
+/** A learning revision identifies extracted text. The enrolled file stamp also
+ * binds the original package, including layout and images outside that text. */
+export async function readLearningOriginal(
+  folder: LearningFolder,
+  checkpoint: { relativePath: string; revision: string; stamp: string },
+  parse: Parse,
+  ocr: Ocr,
+  signal: AbortSignal,
+  validatedExtracts?: Map<string, LearningExcerpt>,
+) {
+  const { relativePath, revision, stamp } = checkpoint;
+  const kind = fileKind(relativePath);
+  if (!kind) throw new Error("学习资料格式不可用。");
+  const info = await verifiedPath(folder, resolveInRoot(folder.root, relativePath));
+  const file = { id: idFor(relativePath), relativePath, kind, stamp, size: info.size };
+  verifyFileStamp(info, file);
+  const bytes = await readLearningBytes(folder, file, signal);
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  const key = JSON.stringify([folder.root, relativePath, revision, sha256]);
+  const extracted = validatedExtracts?.get(key) ?? await extractLearningBytes(folder, file, bytes, parse, ocr, signal);
+  if (extracted.revision !== revision) throw new Error("学习资料的提取修订已变化。");
+  if (validatedExtracts && !validatedExtracts.has(key)) {
+    if (validatedExtracts.size >= 24) validatedExtracts.delete(validatedExtracts.keys().next().value!);
+    validatedExtracts.set(key, extracted);
+  }
+  return { ...extracted, bytes, sha256 };
 }

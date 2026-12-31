@@ -11,10 +11,16 @@ import { app, BrowserWindow, dialog, ipcMain, net, shell } from "electron";
 import type { ArchiveSelection } from '../../../../integrations/deepseek-harness/desktop/material-archive';
 import type { ExecutionScope, PersonalWorkTask, RequestFor, WorkbenchJob, WorkbenchResultReceipt, WorkExecution } from '@research-agent-platform/contracts';
 import type { AssistantDocumentComposer } from "../../../../integrations/deepseek-harness/desktop/assistant-document-composer";
-import type { AssistantWordCoverageRepair, AssistantWordReviewDiagnostic, AssistantWordReviewFailure, AssistantWordReviewRecord } from '../../../../integrations/deepseek-harness/desktop/assistant-word-review';
+import type { AssistantWordReviewRepair, AssistantWordReviewDiagnostic, AssistantWordReviewFailure, AssistantWordReviewRecord } from '../../../../integrations/deepseek-harness/desktop/assistant-word-review';
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { authority, parseIsolatedLocalDocument } from "./localFolderManage";
+import { readWorkbenchLearningOriginals } from "./libraryLearningManage";
+import {
+  assistantWritingReferenceLocations, enrichAssistantWritingGuidance, selectAssistantWritingDocx, writingOriginalRevisions,
+  type WritingEvidenceRole,
+} from "../utils/assistantWritingMaterials";
+import type { LearningExcerpt } from "../utils/libraryLearningFiles";
 import { localLibraryPaths, personalLibraryPaths } from "../utils/localLibrary";
 import type { dshAccount } from "./localDshAccount";
 import { applyAssistantHtmlEdits, isAssistantWorkbenchFormat, literalAssistantWordDocument, readAssistantHtml, renderAssistantWorkbenchOutput, verifyAssistantWorkbenchOutput, type AssistantWorkbenchFormat } from "./assistantWorkbenchOutput";
@@ -22,7 +28,7 @@ const { taskFileContents, taskFilePreviewLimit, assistantWordMaxFigures, assista
   parseAssistantWordReviewInput, assistantWordReviewParts, assistantWordReviewResponsePrompt, parseAssistantWordReview,
   conflictingAssistantWordFigures, assistantWordReviewTimeoutMs, assistantWordReviewMaxRequests, assistantWordReviewMayRevise,
   assistantWordReviewMaxRevisions, assistantWordReviewMaxAttemptsPerRound, AssistantWordReviewValidationError,
-  assistantWordSubstantiveLocations, assistantWordReviewReply, assistantWordTemplateTitles, assistantWordCoverageEvidence, applyAssistantWordCoverageRepair,
+  assistantWordSubstantiveLocations, assistantWordReviewReply, assistantWordTemplateTitles, assistantWordCoverageEvidence, applyAssistantWordReviewRepair,
   verifiedAssistantWordSectionHeaders, verifiedAssistantWordSectionSequence,
 } = require("./localDshRuntime") as typeof import("../../../../integrations/deepseek-harness/desktop/local-runtime");
 import { taskExecutionConfiguration } from './taskExecutionConfiguration';
@@ -356,6 +362,7 @@ export function registerTaskDshBridge(
         nativeBindings.clear();
         assistantBindings.clear();
         assistantJobIssues.clear();
+        writingExtracts.clear();
         coordinators.set(key, coordinator);
         stores.clear();
         stores.set(key, workspace);
@@ -934,13 +941,85 @@ export function registerTaskDshBridge(
       return { ...info, excerpts: [{ pageNumber: 1, text }], note: '这是原件中读取到的内容。只据此重新生成文件，勿宣称保留原件版式。' };
     }));
   }
-  function evidenceStrings(value: unknown): string[] {
-    if (typeof value === 'string') return [value];
-    if (value && typeof value === 'object') return Object.values(value).flatMap(evidenceStrings);
-    return [];
+  const templateOriginalMessage = '本次采用的资料库 Word 模板原件当前无法核验。可在登记此资料的设备重试，或恢复资料库记录的原件版本。';
+  const writingExtracts = new Map<string, Map<string, LearningExcerpt>>();
+  async function readAssistantWritingMaterials(
+    current: Awaited<ReturnType<typeof currentAssistantSession>>,
+    guidance: Awaited<ReturnType<typeof readAssistantLearnedGuidance>>,
+    signal = AbortSignal.timeout(45000),
+  ) {
+    const learned = Array.isArray(guidance) ? guidance : [];
+    const key = `${current.scope.identity}:${current.scope.lease}:${current.scope.requestId}`;
+    let extracts = writingExtracts.get(key);
+    if (!extracts) {
+      extracts = new Map();
+      if (writingExtracts.size >= 8) writingExtracts.delete(writingExtracts.keys().next().value!);
+      writingExtracts.set(key, extracts);
+    }
+    const originals = await readWorkbenchLearningOriginals(current.a.c.account, writingOriginalRevisions(learned), signal, extracts);
+    const enriched = enrichAssistantWritingGuidance(learned, originals);
+    return { originals, enriched, unavailable: guidance === 'unavailable',
+      fingerprint: digestContext({ enriched, unavailable: guidance === 'unavailable' }) };
+  }
+  function isSingleAttachedTemplate(a: Awaited<ReturnType<typeof readAssistantGrant>>) {
+    return (a.chatSource || a.sources.length === 1) &&
+      /(?:以[^。\n]{1,25}为模板|(?:按|按照|参照|使用)[^。\n]{0,16}(?:附件|附上|所给)[^。\n]{0,10}模板|\b(?:attached|provided) template\b)/iu.test(a.job.instructions);
+  }
+  async function readAttachedTemplateDocx(a: Awaited<ReturnType<typeof readAssistantGrant>>, binding: TaskBinding) {
+    if (!isSingleAttachedTemplate(a)) return;
+    const attachment = a.chatSource;
+    const grant = a.sources[0];
+    const local = binding.sources.find(item => attachment
+      ? item.kind === 'chat' && item.id === attachment.messageId && item.version === 1 && item.sha256 === attachment.sha256
+      : item.kind === 'library' && item.id === grant?.id && item.version === grant.version && item.sha256 === grant.sha256);
+    if (!local || !wordFile.test(local.filename)) return;
+    const { metadata } = await source(a.c, local, a.context);
+    if (metadata.sha256 !== local.sha256 || !wordFile.test(metadata.filename)) throw Error('附件模板版本已变化。');
+    return readAuthorizedCopy(a.store, binding, local, metadata.byteLength, 10 * 1048576);
+  }
+  async function assistantWordEvidence(current: Awaited<ReturnType<typeof currentAssistantSession>>,
+    writing: Awaited<ReturnType<typeof readAssistantWritingMaterials>>,
+  ) {
+    const { a, binding } = current;
+    const attachedTemplate = isSingleAttachedTemplate(a);
+    const files = (await readAssistantSources(a, binding)).map(file =>
+      attachedTemplate ? { ...file, sourceRole: 'template' as const } : file);
+    return { instructions: a.job.instructions, acceptance: a.job.acceptanceCriteria, files,
+      guidance: writing.enriched.guidance, guidanceOriginals: writing.enriched.originals, guidanceUnavailable: writing.unavailable };
+  }
+  function assistantWordEvidenceLocations(evidence: Awaited<ReturnType<typeof assistantWordEvidence>>) {
+    type Location = { text: string; role: WritingEvidenceRole; source?: string; page?: number };
+    const files: Location[] = evidence.files.flatMap(file => {
+      const role = 'sourceRole' in file ? file.sourceRole : 'original';
+      const source = file.filename;
+      if ('text' in file && typeof file.text === 'string') return [{ text: file.text, role, source }];
+      return 'excerpts' in file && Array.isArray(file.excerpts) ? file.excerpts.map(({ text, pageNumber }) =>
+        ({ text, role, source, page: pageNumber })) : [];
+    });
+    const selected: Location[] = [
+      { text: evidence.instructions, role: 'requirement', source: '用户委托' },
+      { text: evidence.acceptance, role: 'requirement', source: '验收要求' },
+      ...files, ...assistantWritingReferenceLocations(evidence.guidance),
+    ];
+    for (const file of files) {
+      if (file.role !== 'original' || file.text.length <= 650) continue;
+      // Original full pages remain addressable. Add exact local passages that
+      // can be cited without indexing a full page or its opening alone.
+      for (let from = 0; from < file.text.length;) {
+        let end = Math.min(file.text.length, from + 600);
+        const line = file.text.lastIndexOf('\n', end - 1);
+        if (end < file.text.length && line > from + 180) end = line + 1;
+        const text = file.text.slice(from, end).trim();
+        if (text.length >= 40) selected.push({ ...file, text });
+        from = end;
+      }
+    }
+    return [...new Map(selected.filter(({ text }) => text.trim().length >= 2).map(location =>
+      [JSON.stringify([location.role, location.source, location.page, location.text]), location])).values()]
+      .map((location, index) => ({ id: `E${index + 1}`, ...location }));
   }
   const reviewFlights = new Set<string>();
-  const reviewCoverageRepairs = new Map<string, { binding: string; repair: AssistantWordCoverageRepair }>();
+  const reviewRepairs = new Map<string, { binding: string; repair: AssistantWordReviewRepair }>();
   async function reviewAssistantWord(sessionId: string, draft: unknown, signal: AbortSignal) {
     if (reviewFlights.has(sessionId)) throw Error('当前全文审稿尚未结束。');
     reviewFlights.add(sessionId);
@@ -954,42 +1033,43 @@ export function registerTaskDshBridge(
       const hash = digestContext((draft as typeof input).document);
       const entries = binding.assistantWordReview?.requestId === scope.requestId ? binding.assistantWordReview.entries : [];
       const last = entries.filter(entry => entry.result !== 'unavailable').at(-1);
-      if (last?.result === 'pass' && last.draft === hash) return { status: 'pass', reviewedParts: parts.length };
       const revisions = entries.filter(entry => entry.result === 'revise');
       const roundAttempts = entries.length - (last ? entries.lastIndexOf(last) + 1 : 0);
-      if (last?.result === 'pass' || entries.length >= assistantWordReviewMaxRequests || roundAttempts >= assistantWordReviewMaxAttemptsPerRound ||
+      if (last?.result === 'pass' && last.draft !== hash ||
+          last?.result !== 'pass' && (entries.length >= assistantWordReviewMaxRequests || roundAttempts >= assistantWordReviewMaxAttemptsPerRound ||
           revisions.length > assistantWordReviewMaxRevisions || last?.result === 'revise' &&
-            !assistantWordReviewMayRevise(revisions.slice(0, -1), last.report?.issues ?? [], last.changedParts))
+            !assistantWordReviewMayRevise(revisions.slice(0, -1), last.report?.issues ?? [], last.changedParts)))
         return { status: 'blocked' };
       const partDigests = parts.map(({ part, ...value }) => digestContext(value));
       const changedParts = last ? partDigests.flatMap((digest, index) => digest === last.partDigests[index] ? [] : [index + 1]) : [];
-      if (last) {
+      if (last?.result === 'revise') {
         const required = new Set(last.report?.issues.map(issue => issue.part));
         if (parts.length !== last.partDigests.length || [...required].some(part => !changedParts.includes(part)) ||
             changedParts.some(part => !required.has(part))) return { status: 'revise', issues: last.report?.issues };
       }
       signal.throwIfAborted();
-      const files = [...await readAssistantSources(a, binding)];
-      const evidence = { instructions: a.job.instructions, acceptance: a.job.acceptanceCriteria, files,
-        guidance: Array.isArray(guidance) ? guidance : [], guidanceUnavailable: guidance === 'unavailable' };
+      const writing = await readAssistantWritingMaterials(current, guidance, signal);
+      const template = selectAssistantWritingDocx(guidance, writing.originals);
+      if (template.required && !template.selected) throw Error(templateOriginalMessage);
+      const evidence = await assistantWordEvidence(current, writing);
+      const { files } = evidence;
       const evidenceDigest = digestContext(evidence);
+      if (last?.result === 'pass') {
+        if (last.evidence !== evidenceDigest) throw Error('审稿使用的资料版本已变化。');
+        return { status: 'pass', reviewedParts: parts.length };
+      }
       const previousAttempt = entries.at(-1);
       const retry = previousAttempt?.result === 'unavailable' && previousAttempt.draft === hash;
       const repairBinding = digestContext({ account: a.c.account.identity, taskId: scope.target.taskId, requestId: scope.requestId,
         draft: hash, parts: input.parts, evidence: evidenceDigest, model: a.c.account.metadata.model, protocol: a.c.account.metadata.protocol });
-      const cachedRepair = reviewCoverageRepairs.get(sessionId);
-      reviewCoverageRepairs.delete(sessionId);
-      const coverageRepair = retry && cachedRepair?.binding === repairBinding ? cachedRepair.repair : undefined;
-      const reviewFormatRetry = retry ? { failure: previousAttempt.failure, fields: previousAttempt.diagnostics,
-        ...(coverageRepair ? { coveragePatchKeys: coverageRepair.keys, previousCoverage: Object.fromEntries(
-          coverageRepair.keys.filter(key => Object.prototype.hasOwnProperty.call(coverageRepair.coverage, key))
-            .map(key => [key, coverageRepair.coverage[key]])) } : {}),
+      const cachedRepair = reviewRepairs.get(sessionId);
+      reviewRepairs.delete(sessionId);
+      const repair = retry && cachedRepair?.binding === repairBinding ? cachedRepair.repair : undefined;
+      const reviewFormatRetry = retry ? { failure: previousAttempt.failure, fields: repair?.diagnostics ?? previousAttempt.diagnostics,
+        ...(repair ? { patchKeys: repair.keys, previousPatch: repair.previous } : {}),
       } : undefined;
-      const sourceLocations = [...new Set(evidenceStrings(evidence).filter(text => text.trim().length >= 4))]
-        .map((text, index) => ({ id: `E${index + 1}`, text }));
-      const singleAttachedTemplate = files.length === 1 &&
-        /(?:以[^。\n]{1,25}为模板|(?:按|按照|参照|使用)[^。\n]{0,16}(?:附件|附上|所给)[^。\n]{0,10}模板|\b(?:attached|provided) template\b)/iu.test(a.job.instructions);
-      const isTemplate = (file: object) => singleAttachedTemplate || ('sourceRole' in file && file.sourceRole === 'template');
+      const sourceLocations = assistantWordEvidenceLocations(evidence);
+      const isTemplate = (file: object) => 'sourceRole' in file && file.sourceRole === 'template';
       const attachedTemplateText = files.filter(isTemplate).flatMap(file => 'text' in file && typeof file.text === 'string' ? [file.text]
         : 'excerpts' in file && Array.isArray(file.excerpts) ? file.excerpts.map(({ text }) => text) : []);
       const templateHeadingEvidence = assistantWordTemplateTitles(evidence.guidance, sourceLocations, attachedTemplateText);
@@ -999,18 +1079,18 @@ export function registerTaskDshBridge(
       const previousTemplateHeadings = last?.report?.templateHeadings;
       const userText = JSON.stringify({ ...evidence, title: input.document.title,
         parts: parts.map(part => ({ ...part, locations: assistantWordSubstantiveLocations(part) })),
-        sourceLocations: sourceLocations.map(({ id, text }) => ({ id, excerpt: text.slice(0, 100) })),
+        sourceLocations: sourceLocations.map(({ text, ...location }) => ({ ...location, excerpt: text.slice(0, 260) })),
         templateHeadingEvidence, previousTemplateHeadings, coverageEvidence,
         previousReview: last?.report?.issues, reviewFormatRetry });
       const { metadata } = a.c.account;
       const anthropic = metadata.protocol === 'anthropic-messages';
-      const system = assistantWordReviewResponsePrompt(coverageEvidence, reviewFormatRetry?.fields, parts.map(({ part }) => part), coverageRepair?.keys);
+      const system = assistantWordReviewResponsePrompt(coverageEvidence, reviewFormatRetry?.fields, parts.map(({ part }) => part), repair?.keys);
       const reportInput = anthropic
         ? { system, messages: [{ role: 'user', content: userText }], thinking: { type: 'disabled' } }
         : { messages: [{ role: 'system', content: system }, { role: 'user', content: userText }] };
       const model = metadata.model;
       let report: AssistantWordReviewRecord['report'];
-      let nextCoverageRepair: AssistantWordCoverageRepair | undefined;
+      let nextRepair: AssistantWordReviewRepair | undefined;
       let failure: AssistantWordReviewFailure | undefined = 'input_size';
       let diagnostics: AssistantWordReviewDiagnostic[] = [{ field: 'request', problem: 'input_limit', expected: 480_000, received: Buffer.byteLength(userText) }];
       if (Buffer.byteLength(userText) <= 480_000) {
@@ -1028,7 +1108,7 @@ export function registerTaskDshBridge(
           }, undefined, false, { rawJson: true, signal: modelAbort.signal });
           const reply = assistantWordReviewReply(response, anthropic);
           if ('text' in reply) {
-            const reviewText = coverageRepair ? applyAssistantWordCoverageRepair(reply.text, coverageRepair) : reply.text;
+            const reviewText = repair ? applyAssistantWordReviewRepair(reply.text, repair) : reply.text;
             report = parseAssistantWordReview(reviewText, parts, sourceLocations, templateHeadingEvidence, previousTemplateHeadings, reviewContext);
             failure = undefined;
             diagnostics = [];
@@ -1044,7 +1124,7 @@ export function registerTaskDshBridge(
           } else if (error instanceof AssistantWordReviewValidationError) {
             failure = error.failure;
             diagnostics = error.diagnostics;
-            nextCoverageRepair = error.coverageRepair;
+            nextRepair = error.reviewRepair;
           }
         }
         finally { clearTimeout(timer); signal.removeEventListener('abort', abort); }
@@ -1058,9 +1138,10 @@ export function registerTaskDshBridge(
       }
       const verify = async () => {
         const next = await currentAssistantSession(sessionId);
-        if (next.scope.requestId !== scope.requestId || next.a.context.version !== a.context.version ||
-            digestContext(next.a.sources) !== digestContext(a.sources) || digestContext(next.a.chatSource ?? null) !== digestContext(a.chatSource ?? null) ||
-            digestContext(await readAssistantLearnedGuidance(next) ?? null) !== digestContext(guidance ?? null))
+        if (next.a.context.version !== a.context.version || stagedWordGrant(next) !== stagedWordGrant(current))
+          throw Error('审稿的任务要求或资料已变化。');
+        const rechecked = await readAssistantWritingMaterials(next, await readAssistantLearnedGuidance(next), signal);
+        if (rechecked.fingerprint !== writing.fingerprint)
           throw Error('审稿的任务要求或资料已变化。');
       };
       const result = !report ? 'unavailable' : report.issues.length ? 'revise' : 'pass';
@@ -1071,9 +1152,9 @@ export function registerTaskDshBridge(
       if (result === 'unavailable') {
         const blocked = failure === 'input_size' || entries.length + 1 >= assistantWordReviewMaxRequests ||
           roundAttempts + 1 >= assistantWordReviewMaxAttemptsPerRound;
-        if (nextCoverageRepair && !blocked) {
-          if (reviewCoverageRepairs.size >= 16) reviewCoverageRepairs.delete(reviewCoverageRepairs.keys().next().value!);
-          reviewCoverageRepairs.set(sessionId, { binding: repairBinding, repair: nextCoverageRepair });
+        if (nextRepair && !blocked) {
+          if (reviewRepairs.size >= 16) reviewRepairs.delete(reviewRepairs.keys().next().value!);
+          reviewRepairs.set(sessionId, { binding: repairBinding, repair: nextRepair });
         }
         return { status: blocked ? 'blocked' : 'unavailable', failure, diagnostics };
       }
@@ -2392,29 +2473,55 @@ export function registerTaskDshBridge(
     },
     taskSources: async (sessionId: string) => {
       const current = await currentAssistantSession(sessionId);
-      const files = await readAssistantSources(current.a, current.binding);
       const learnedGuidance = await readAssistantLearnedGuidance(current);
-      await currentAssistantSession(sessionId);
-      return { files, ...(learnedGuidance === 'unavailable' ? { learnedGuidanceStatus: 'unavailable' } : learnedGuidance?.length ? { learnedGuidance } : {}) };
+      const { a, binding } = current;
+      if (!stagedAssistantWord(a, binding, learnedGuidance)) {
+        const files = await readAssistantSources(a, binding);
+        await currentAssistantSession(sessionId);
+        return { files, ...(learnedGuidance === 'unavailable' ? { learnedGuidanceStatus: 'unavailable' }
+          : learnedGuidance?.length ? { learnedGuidance } : {}) };
+      }
+      const writing = await readAssistantWritingMaterials(current, learnedGuidance, AbortSignal.timeout(90000));
+      const template = selectAssistantWritingDocx(learnedGuidance, writing.originals);
+      const { files, guidance, guidanceOriginals, guidanceUnavailable } = await assistantWordEvidence(current, writing);
+      const rechecked = await currentAssistantSession(sessionId);
+      if (stagedWordGrant(rechecked) !== stagedWordGrant(current) ||
+          digestContext(await readAssistantLearnedGuidance(rechecked) ?? null) !== digestContext(learnedGuidance ?? null))
+        throw Error('工作台的任务要求或资料已变化。');
+      return { files, ...(guidance.length ? { learnedGuidance: guidance, guidanceOriginals } : {}),
+        ...(guidanceUnavailable ? { learnedGuidanceStatus: 'unavailable' } : {}),
+        ...(template.selected ? { templateOriginalStatus: 'verified' } : template.required
+          ? { templateOriginalStatus: 'unavailable', templateOriginalMessage } : {}) };
     },
     taskReview: reviewAssistantWord,
     taskOutput: async (sessionId: string, document: unknown) => {
-      const { a, binding, scope } = await currentAssistantSession(sessionId);
+      const session = await currentAssistantSession(sessionId);
+      const { a, binding, scope } = session;
       const home = path.join(app.getPath('userData'), 'local-dsh', 'accounts', a.c.account.identity);
       const wordDelegation = a.job.delegation && a.format === 'docx';
       const value = wordDelegation && !a.chatSource && !a.sources.length
         ? literalAssistantWordDocument(a.job.instructions, a.job.outputFilename) ?? document
         : document;
-      const guidance = wordDelegation ? await readAssistantLearnedGuidance({ a, binding, scope }) : undefined;
+      const guidance = wordDelegation ? await readAssistantLearnedGuidance(session) : undefined;
       const reviewedDraft = stagedAssistantWord(a, binding, guidance) ? digestContext(value) : undefined;
       const lastReview = binding.assistantWordReview?.entries.at(-1);
       if (reviewedDraft && (binding.assistantWordReview?.requestId !== scope.requestId ||
           lastReview?.result !== 'pass' || lastReview.draft !== reviewedDraft))
         throw Error('最终文档需先通过全文审稿。');
       const confirmedHeadings = lastReview?.report?.templateHeadings?.map(({ title }) => title) ?? [];
+      const writing = reviewedDraft ? await readAssistantWritingMaterials(session, guidance) : undefined;
+      if (writing && digestContext(await assistantWordEvidence(session, writing)) !== lastReview?.evidence)
+        throw Error('审稿使用的原件或任务要求已变化。');
+      const sections = reviewedDraft ? verifiedAssistantWordSectionHeaders(guidance, confirmedHeadings) : undefined;
+      const template = writing ? selectAssistantWritingDocx(guidance, writing.originals, sections) : undefined;
+      if (template?.required && !template.selected) throw Error(templateOriginalMessage);
+      const attachedDocx = reviewedDraft && !template?.required ? await readAttachedTemplateDocx(a, binding) : undefined;
+      const selectedDocx = attachedDocx ?? template?.selected?.bytes;
       const wordOptions = reviewedDraft ? {
         templateSections: verifiedAssistantWordSectionSequence(guidance, confirmedHeadings),
-        templateHeaders: verifiedAssistantWordSectionHeaders(guidance, confirmedHeadings),
+        templateHeaders: sections,
+        templateDocx: selectedDocx,
+        templateDocxSections: attachedDocx ? undefined : template?.selected?.sections,
         validateFigureSections: true,
       } : undefined;
       const bytes = a.format === 'html' ? applyAssistantHtmlEdits((await readAuthorizedHtml(a, binding)).html, document)
@@ -2427,8 +2534,13 @@ export function registerTaskDshBridge(
         if (authorized.a.format !== a.format || authorized.a.job.outputFilename !== a.job.outputFilename ||
             authorized.a.job.instructions !== a.job.instructions)
           throw Error('成果要求已变化。');
-        if (reviewedDraft && digestContext(await readAssistantLearnedGuidance(authorized) ?? null) !== digestContext(guidance ?? null))
-          throw Error('审稿使用的资料库写作规范已变化。');
+        if (writing) {
+          const rechecked = await readAssistantWritingMaterials(authorized, await readAssistantLearnedGuidance(authorized));
+          if (stagedWordGrant(authorized) !== stagedWordGrant(session) || rechecked.fingerprint !== writing.fingerprint)
+            throw Error('审稿使用的资料库写作规范已变化。');
+          if (attachedDocx && !(await readAttachedTemplateDocx(authorized.a, authorized.binding))?.equals(attachedDocx))
+            throw Error('附件模板版本已变化。');
+        }
         await verifyAssistantDirectory(a, current);
       }, wordDelegation, reviewedDraft);
       const reviewEntries = reviewedDraft ? binding.assistantWordReview?.entries : undefined;

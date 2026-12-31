@@ -81,7 +81,7 @@ export function apply(ctx, config) {
     return Math.max(estimate,missingLocalWordFigures(draft.parts[index],figures).length);
   }
   const nextWordPart = draft => (draft?.parts.findIndex((body,index)=>!body||remainingWordFigures(draft,index))??-1)+1;
-  const wordWriteBlocked = id => wordNoProgress.get(id)?.blocked || wordDrafts.get(id)?.lengthRetry?.blocked;
+  const wordWriteBlocked = id => wordNoProgress.get(id)?.blocked || wordDrafts.get(id)?.lengthRetry?.blocked || wordTemplates.get(id)?.unavailable;
   function wordProgress(id) {
     const draft=wordDrafts.get(id), index=nextWordPart(draft)-1;
     const figures=draft?.figures?.[index]??[];
@@ -228,7 +228,7 @@ export function apply(ctx, config) {
     if(!batch.length)return '剩余步骤不足以修订其余指定段并完成全文复审。本轮成果未保存。';
     const example={wordDraft:{action:'revise',changes:batch.map(part=>({part,patches:[{oldText:'本段唯一的原文片段',newText:'修订后的片段'}]}))}};
     return '本步只修第 '+batch.join('、')+' 段。changes 必须与这组段号完全一致，每段只出现一次。用 wordDraft revise，参数示例：'+JSON.stringify(example)
-      +'。只以工作台 currentParts 的最新 body 和 figures 为准。同段问题一起改，局部修改使用可原样复制且唯一的 patches；无法用补丁表达时用 body 提交整段修订，上限 '+maxWordPartText+' 字。改标题用 section/heading。改图时传本段完整 figures，逐张保留未改图。已有同号图的释义优先写入正文或图注；重复展示同一图时引用已有定义或原样复制其节点。';
+      +'。用 currentParts 的最新正文和图示定位，逐条对照回执中的实际引据，修正同段的全部问题。需要补入事实或数值时，以所引原件为准；范文只用于行文与结构。局部修改使用可原样复制且唯一的 patches；无法用补丁表达时用 body 提交整段修订，上限 '+maxWordPartText+' 字。改标题用 section/heading。改图时传本段完整 figures，逐张保留未改图。已有同号图的释义优先写入正文或图注；重复展示同一图时引用已有定义或原样复制其节点。';
   }
   function revisionCurrentParts(draft,batch) {
     return batch.map(part=>{
@@ -249,8 +249,22 @@ export function apply(ctx, config) {
       return issues.length>1?[{part,findings:issues.map(({part,...finding})=>finding)}]:issues;
     });
   }
+  function reviewProblem(review) {
+    const problems={invalid_area:'意见类别无效',invalid_part:'段号无效',not_in_part:'意见定位不在指定段',
+      missing_location:'意见缺少稿件定位',missing_source:'意见缺少原始依据',not_in_authorized_sources:'意见依据无法核实',
+      not_in_authorized_sources_or_draft:'意见所提预期值无法核实',not_in_substantive_draft:'覆盖位置没有可核对的正文或图注',
+      reference_role_does_not_support_issue:'所引资料无法支持该类意见'};
+    const details=[...new Set((review.diagnostics??[]).slice(0,5).map(({field,problem})=>(problems[problem]??'回执字段未通过校验')+'（'+field+'）'))];
+    if(details.length)return details.join('、');
+    const failures={review_bridge:'暂时无法连接独立审稿',input_size:'原稿和资料超出审稿输入容量',model_timeout:'独立审稿超时',
+      model_response:'未取得完整的独立审稿回复',report_truncated:'独立审稿回复被截断',report_shape:'独立审稿回执格式校验失败',
+      report_anchor:'独立审稿回执中的原稿定位或依据无法核实'};
+    return failures[review.failure]??(review.issues?.length?'第 '+[...new Set(review.issues.map(({part})=>part))].join('、')+' 段仍有未解决的审稿意见':'全文审稿未通过');
+  }
   function nextWordAction(id,upcoming=false) {
     if(savedWordOutputs.has(id))return '成果已保存。仅简短说明已交付。';
+    const unavailable=wordTemplates.get(id)?.unavailable;
+    if(unavailable)return unavailable+'。停止写作，并向用户简短说明缺少可核验的模板原件。';
     const retries=wordNoProgress.get(id);
     if(retries?.blocked)return '当前写作步骤连续 '+retries.attempts+' 步未推进，本轮成果未保存。停止工具调用并说明受阻原因。';
     if(!readWordSources.has(id))return '本步只调用 acceptcat_workbench_sources，不起草正文。';
@@ -272,7 +286,7 @@ export function apply(ctx, config) {
     }
     const part=nextWordPart(draft);
     if(!part){
-      if(draft.reviewStatus==='blocked')return '本轮全文审稿仍有未解决问题或重试预算已用完，成果未保存。核对工具回执并向用户简短说明受阻原因。';
+      if(draft.reviewStatus==='blocked')return '全文审稿受阻，成果未保存。'+draft.reviewBlockReason+'。停止调用工具，并向用户说明具体原因。';
       if(draft.reviewStatus==='revise'){
         const batch=revisionBatch(draft,(wordSteps.get(id)??0)+(upcoming?1:0));
         const issues=revisionIssues(draft,batch);
@@ -497,7 +511,7 @@ export function apply(ctx, config) {
     });
     return {...value,sections,...(figures.length?{figures}:{})};
   }
-  const call = async (operation, body, signal, timeoutMs=operation==='task-output'?65000:operation==='task-review'?145000:25000) => {
+  const call = async (operation, body, signal, timeoutMs=operation==='task-output'?65000:operation==='task-sources'?115000:operation==='task-review'?145000:25000) => {
     const timeout=AbortSignal.timeout(timeoutMs);
     const response = await fetch(config.baseURL + '/acceptcat/' + operation, {
       method:'POST', headers:{'content-type':'application/json',authorization:'Bearer '+process.env.ACCEPTCAT_DSH_TOKEN},
@@ -539,13 +553,19 @@ export function apply(ctx, config) {
         ?undefined:'该助理任务只可读取已授权的任务资料并写入指定的一份成果。';
       if(selected) return '这项工具只在服务已授权的助理工作台任务中可用。';
     });
-    const sources=scope.tools.register({name:sourcesTool,description:'读取这次助理工作台任务已授权的原件和可用的写作参考。网页修改时返回原件 HTML 源码。',
+    const sources=scope.tools.register({name:sourcesTool,timeoutMs:125000,description:'读取这次助理工作台任务已授权的原件和可用的写作参考。网页修改时返回原件 HTML 源码。',
       parameters:{type:'object',properties:{},additionalProperties:false},output:toolOutput,
       execute:async(_args,exec)=>{
         const sessionId=exec.agent.session.id;
-        const materials=await call('task-sources',{sessionId});
+        const materials=await call('task-sources',{sessionId},exec.signal);
         if(stagedWordJobs.has(sessionId)&&!readWordSources.has(sessionId)){
           readWordSources.set(sessionId,managedReads.get(sessionId));
+          const unavailable=materials.templateOriginalStatus==='unavailable'?
+            (materials.templateOriginalMessage||'本机无法核验所需模板原件，请在保存已授权原件的设备重试'):'';
+          if(unavailable){
+            wordTemplates.set(sessionId,{unavailable});
+            return JSON.stringify({...materials,instructions:nextWordAction(sessionId)});
+          }
           wordTemplates.set(sessionId,{rules:templateLines(materials),candidates:templateOutlineCandidates(materials),
             required:requiredTemplateSections(materials)});
         }
@@ -750,6 +770,7 @@ export function apply(ctx, config) {
               const batch=revisionBatch(staged,steps+1);
               staged.reviewStatus=review.status==='revise'&&(staged.reworked??0)<maximumRevisions&&batch.length&&staged.pendingRevision.length<=maximumChanges?'revise'
                 :review.status==='unavailable'&&staged.reviewFailures<maximumReviewAttempts&&steps+2<=wordPlanningStepLimit(staged)?'unavailable':'blocked';
+              if(staged.reviewStatus==='blocked')staged.reviewBlockReason=reviewProblem(review);
               const reason=staged.reviewStatus==='unavailable'?'独立全文审稿回执暂不可用。用 finish 重试，工具会把字段诊断提供给审稿模型。'
                 :staged.reviewStatus==='revise'?revisionInstructions(batch):nextWordAction(sessionId);
               return JSON.stringify({review:staged.reviewStatus,instructions:reason,
