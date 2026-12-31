@@ -270,8 +270,9 @@ describe('private folder learning over local HTTP', { timeout:20_000 }, () => {
     const original = '核验 格式前\n先复核示例用法｡'
     const quote = '核验格式前先复核示例用法。'
     const title = '检查交付格式'
+    const exampleEvidence = '示例将格式核验放在交付前，逐项对照要求并标明每项核验结果。'
     const instructions = file('a','private/layout.txt',`C:\\SyntheticUser\\local.md\n${original}`)
-    const sample = file('b','private/example.md',calibration)
+    const sample = file('b','private/example.md',exampleEvidence)
     expect((await s.call('syncLearningSource',{
       expectedVersion:0,name:'Synthetic procedure',upserts:[instructions,sample],removeIds:[],
     },s.sourceId)).status).toBe(200)
@@ -284,7 +285,8 @@ describe('private folder learning over local HTTP', { timeout:20_000 }, () => {
         fragment('Unsupported procedure','Fabricated text from neither file'),
       ] })
       expect(payload.fileName).toBe('example.md')
-      return result({ sourceKind:'worked_example',skills:[{ ...fragment(title,calibration),sourceRole:'worked_example',description:'Illustration only' }] })
+      return result({ sourceKind:'worked_example',skills:[{ ...fragment(title,exampleEvidence),sourceRole:'worked_example',
+        description:'仅作格式核验的示例。',appliesWhen:'复核交付格式时。' }] })
     })
     const worker = new LibraryLearningWorker(s.db,s.config,Date.now,call)
     expect(await worker.tick()).toBe(true)
@@ -296,14 +298,14 @@ describe('private folder learning over local HTTP', { timeout:20_000 }, () => {
     const skills = listActiveLearnedSkills(s.db,owner)
     expect(skills).toHaveLength(1)
     const [skill] = skills
-    expect(skill?.description).not.toBe('Illustration only')
+    expect(skill?.description).not.toBe('仅作格式核验的示例。')
     const detail = getActiveLearnedSkill(s.db,owner,skill!.id,skill!.version)
     expect(detail?.guidelines).toEqual([quote])
-    expect(detail?.sourceExcerpts).toEqual([original,calibration])
+    expect(detail?.sourceExcerpts).toEqual([original,exampleEvidence])
     expect(JSON.parse(workbenchLearnedGuidance([detail!]))[0].references.flatMap((entry: {sources: unknown[]}) => entry.sources))
       .toEqual(expect.arrayContaining([
         expect.objectContaining({relativePath:instructions.relativePath,sourceRole:'checklist',excerpt:original}),
-        expect.objectContaining({relativePath:sample.relativePath,sourceRole:'worked_example',excerpt:calibration}),
+        expect.objectContaining({relativePath:sample.relativePath,sourceRole:'worked_example',excerpt:exampleEvidence}),
       ]))
     const start = instructions.text.indexOf(original)
     expect(detail?.sources[0]).toMatchObject({ start,end:start+original.length })
