@@ -63,6 +63,7 @@ export async function createDshRelay(account: Awaited<ReturnType<typeof dshAccou
   taskContext: (sessionId:string)=>Promise<{content:string; workbenchFormat?: string}>;
   taskFeedback: (value:{sessionId:string;seq:number;messageId:string;text:string})=>Promise<unknown>;
   taskSources?: (sessionId:string)=>Promise<unknown>;
+  taskReview?: (sessionId:string, draft:unknown, signal:AbortSignal)=>Promise<unknown>;
   taskOutput?: (sessionId:string,document:unknown)=>Promise<unknown>;
 }) {
   const secret = randomBytes(32).toString('hex'), pending = new Set<Electron.ClientRequest>();
@@ -79,10 +80,12 @@ export async function createDshRelay(account: Awaited<ReturnType<typeof dshAccou
     const key = req.headers.authorization?.replace(/^Bearer /, '') || req.headers['x-api-key'];
     if (closed || req.headers.origin || typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key) || !timingSafeEqual(Buffer.from(key), Buffer.from(secret))) { failure(401, 'DeepChat session required'); return; }
     if(req.method==='POST'&&['/acceptcat/task-context','/acceptcat/task-feedback','/acceptcat/task-worker-ready',
-      '/acceptcat/task-sources','/acceptcat/task-output'].includes(req.url||'')){
+      '/acceptcat/task-sources','/acceptcat/task-review','/acceptcat/task-output'].includes(req.url||'')){
+      const cancelled = new AbortController();
+      res.once('close', () => cancelled.abort());
       try{
         await account.valid();let length=0;const chunks:Buffer[]=[];
-        const limit = req.url === '/acceptcat/task-output' ? 400000 : 16000;
+        const limit = req.url === '/acceptcat/task-output' || req.url === '/acceptcat/task-review' ? 400000 : 16000;
         for await(const chunk of req){length+=chunk.length;if(length>limit)throw Error('Input too large');chunks.push(Buffer.from(chunk));}
         const value=JSON.parse(Buffer.concat(chunks).toString('utf8'));
         if(req.url==='/acceptcat/task-worker-ready'){
@@ -97,7 +100,10 @@ export async function createDshRelay(account: Awaited<ReturnType<typeof dshAccou
         else if(req.url==='/acceptcat/task-feedback')result=await hooks.taskFeedback(value);
         else {
           if(!workbenchReady||!value.sessionId.startsWith('acceptcat-job-'))throw Error('Workbench worker is unavailable');
-          result=req.url==='/acceptcat/task-sources'?await hooks.taskSources!(value.sessionId):await hooks.taskOutput!(value.sessionId,value.document);
+          if(req.url==='/acceptcat/task-sources')result=await hooks.taskSources!(value.sessionId);
+          else if(req.url==='/acceptcat/task-review'&&hooks.taskReview)result=await hooks.taskReview(value.sessionId,value.draft,cancelled.signal);
+          else if(req.url==='/acceptcat/task-output')result=await hooks.taskOutput!(value.sessionId,value.document);
+          else throw Error('Workbench review is unavailable');
         }
         await account.valid();res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(result));
       }catch{failure(403,'DeepChat task context unavailable');}return;

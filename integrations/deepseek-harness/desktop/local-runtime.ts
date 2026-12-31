@@ -212,4 +212,5 @@ export { verifiedTaskDiscussion, nativePreferenceInput } from './native-task-con
 export { assistantComposerDraftLimit, assistantDocumentSource, assistantDocumentComposer } from './assistant-document-composer';
 export { effectivePersonalPreferences } from '../../../packages/research-core/src/personal-preferences';
 export { nativeTaskContextPlugin, buildNativeTaskContextClient, assistantWordMaxFigures, assistantWordMaxFiguresPerPart } from './native-task-context-plugin';
+export * from './assistant-word-review';
 export { allowedWorkbenchPanel } from './workbench-panel';

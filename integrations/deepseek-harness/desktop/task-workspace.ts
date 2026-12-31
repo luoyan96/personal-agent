@@ -2,6 +2,7 @@ import { localDeviceId } from './device-identity';
 import { isNativeDeepSeekModel } from './account-profile';
 import { packAssistantWorkbenchContext, packWorkContext, validateHandoff, type WorkInputs, type ContextReceipt, type Handoff, type HandoffInput } from './work-memory';
 import { createHash, randomUUID } from "node:crypto";
+import type { AssistantWordReviewRecord } from './assistant-word-review';
 import { setTimeout as wait } from "node:timers/promises";
 import {
   mkdir,
@@ -84,7 +85,8 @@ export type TaskBinding = TaskTarget & {
   assistantManaged?: boolean;
   assistantDelegation?: AssistantDelegation & { title: string; request?: string };
   namedAssistantSessionId?: string;
-  assistantOutput?: { requestId: string; name: string; sha256: string };
+  assistantOutput?: { requestId: string; name: string; sha256: string; reviewedDraft?: string };
+  assistantWordReview?: { requestId: string; entries: AssistantWordReviewRecord[] };
   sessionTitle?: string;
   sessionHistory?: {sessionId:string;title:string;at:string}[];
   assistantComposerDraft?: AssistantComposerDraft;
@@ -892,13 +894,28 @@ export class DshTaskWorkspace {
     if(path.relative(expected,await realpath(workspace.directory)))return false;
     return (await readdir(expected)).every(name=>workspace.inputs.includes(name));
   }
+  async recordAssistantWordReview(target: TaskTarget, sessionId: string, requestId: string, entry: AssistantWordReviewRecord,
+    reauthorize: (binding: TaskBinding) => Promise<void>) {
+    await this.exclusive(target, async () => {
+      const binding = await this.load(target);
+      if (!binding || binding.sessionId !== sessionId || !binding.assistantManaged ||
+          (binding.lastRequestId !== requestId && binding.pending?.requestId !== requestId)) throw Error('工作台执行会话已变化。');
+      await reauthorize(binding);
+      const previous = binding.assistantWordReview?.requestId === requestId ? binding.assistantWordReview.entries : [];
+      binding.assistantWordReview = { requestId, entries: [...previous, entry] };
+      await this.save(binding, () => reauthorize(binding));
+    });
+  }
   async recordAssistantOutput(target: TaskTarget, sessionId: string, requestId: string, name: string, bytes: Buffer,
-    reauthorize: (binding: TaskBinding) => Promise<void>, separateDirectory = false) {
+    reauthorize: (binding: TaskBinding) => Promise<void>, separateDirectory = false, reviewedDraft?: string) {
     return this.exclusive(target, async () => {
       const b = await this.load(target);
       if (!b || b.sessionId !== sessionId || !b.assistantManaged ||
         (b.lastRequestId !== requestId && b.pending?.requestId !== requestId)) throw Error('工作台执行会话已变化。');
       await reauthorize(b);
+      if (reviewedDraft && (b.assistantWordReview?.requestId !== requestId ||
+          b.assistantWordReview.entries.at(-1)?.result !== 'pass' || b.assistantWordReview.entries.at(-1)?.draft !== reviewedDraft))
+        throw Error('最终文档需先通过全文审稿。');
       const sha256 = createHash('sha256').update(bytes).digest('hex');
       const localName = separateDirectory ? path.join(`output-${requestId}`, name) : name;
       if (b.assistantOutput?.requestId === requestId) {
@@ -913,7 +930,7 @@ export class DshTaskWorkspace {
       await this.valid();
       await writeFile(destination, bytes, { flag: 'wx', mode: 0o600 });
       try {
-        b.assistantOutput = { requestId, name: localName, sha256 };
+        b.assistantOutput = { requestId, name: localName, sha256, ...(reviewedDraft ? { reviewedDraft } : {}) };
         await this.save(b, () => reauthorize(b));
       } catch (error) {
         await unlink(destination).catch(() => {});

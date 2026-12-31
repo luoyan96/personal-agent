@@ -183,6 +183,7 @@ export function registerLocalDshBridge() {
           taskContext:sessionId=>taskHooks.taskContext(sessionId),
           taskFeedback:value=>taskHooks.taskFeedback(value),
           taskSources:sessionId=>taskHooks.taskSources(sessionId),
+          taskReview:(sessionId,draft,signal)=>taskHooks.taskReview(sessionId,draft,signal),
           taskOutput:(sessionId,document)=>taskHooks.taskOutput(sessionId,document),
         });
         if (epoch !== generation) { await connection.close(); return; }
