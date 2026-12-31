@@ -39,7 +39,7 @@ app.whenReady().then(async () => {
   const value = {
     title: '图文核对',
     sections: [
-      { group: '处理步骤', title: '校验', body: '图文核对\\n检查输入。见图1。' },
+      { group: '处理步骤', title: '校验', body: '图文核对\\n检查输入。见图1。\\n另行登记输入。' },
       { group: '处理步骤', title: '记录', body: '交回成果。见图2。' },
     ],
     figures: [
@@ -57,6 +57,12 @@ app.whenReady().then(async () => {
   assert.match(xml, /图1　资料处理流程（工作台生成的结构示意）/);
   assert.match(xml, /图2　结果确认流程（工作台生成的结构示意）/);
   assert.ok(xml.indexOf('图1　') < xml.indexOf('交回成果'));
+  assert.ok(xml.indexOf('检查输入。见图1。') < xml.indexOf('图1　') && xml.indexOf('图1　') < xml.indexOf('另行登记输入。'));
+  for (const block of xml.split('<w:p>').filter(block => block.includes('<wp:inline'))) {
+    const paragraph = block.split('</w:p>')[0];
+    assert.match(paragraph, /<w:keepLines\\/>/);
+    assert.match(paragraph, /<\\/w:drawing>.*<w:br\\/>.*工作台生成的结构示意/);
+  }
   const relationships = zip.readAsText('word/_rels/document.xml.rels');
   assert.match(zip.readAsText('[Content_Types].xml'), /Extension="png"/);
   assert.doesNotMatch(relationships, /TargetMode="External"/);
@@ -128,6 +134,7 @@ app.whenReady().then(async () => {
   }, __dirname);
   const numberedZip = new AdmZip(numbered);
   const numberedXML = numberedZip.readAsText('word/document.xml');
+  assert.equal(numberedZip.getEntries().filter(entry => entry.entryName.startsWith('word/media/')).length, 5);
   const numberedCaptions = [
     '图3　未编号的入口示意',
     '图 １　原始流程（同号不同示意，第1幅）',
@@ -137,9 +144,10 @@ app.whenReady().then(async () => {
     '图2　重复引用',
     '图4　未编号的尾部示意',
   ];
+  const imageNumbers = [1, 2, 2, 3, 4, 4, 5];
   let priorCaption = -1;
   for (const [index, caption] of numberedCaptions.entries()) {
-    const drawing = numberedXML.indexOf('r:embed="rIdAssistantFigure' + (index + 1) + '"');
+    const drawing = numberedXML.indexOf('r:embed="rIdAssistantFigure' + imageNumbers[index] + '"', priorCaption + 1);
     const position = numberedXML.indexOf(caption + '（工作台生成的结构示意）', drawing);
     assert.ok(drawing > priorCaption && position > drawing, caption);
     priorCaption = position;
@@ -184,6 +192,27 @@ app.whenReady().then(async () => {
   const literalTableXML = new AdmZip(literalTable).readAsText('word/document.xml');
   assert.ok(!literalTableXML.includes('<w:tbl>'));
   for (const raw of pipeRows.slice(0, 4)) assert.ok(literalTableXML.includes(raw), raw);
+  const slash = String.fromCharCode(92);
+  const unsupported = '$$' + slash + 'unsupported{x}$$';
+  const equationDoc = await renderAssistantWorkbenchOutput('docx', {
+    title: '结构核对', sections: [{ group: '一级说明', title: '二级说明', body: [
+      '### 3.1 统计', '以下有 $x_i^2$，并按原输入保留 $12 到 $18。',
+      '$$', slash + 'frac{a_i}{b^2} = ' + slash + 'sqrt{c}', '$$', unsupported,
+      '$$' + slash + 'left(' + slash + 'sqrt[3]{x}' + slash + 'right)$$',
+      '条件 | 结果', ':--- | ---:', '条件 A | $x^2$', '表格结束。',
+    ].join('\\n') }],
+  }, __dirname);
+  const equationZip = new AdmZip(equationDoc);
+  const equationXML = equationZip.readAsText('word/document.xml');
+  assert.match(equationXML, /w:val="Heading3".*>3\\.1 统计</);
+  assert.match(equationXML, /<m:sSubSup>/);
+  assert.match(equationXML, /<m:oMathPara><m:oMathParaPr><m:jc m:val="centerGroup".*<m:oMath><m:f><m:num>.*<m:den>.*<m:rad>/);
+  assert.match(equationXML, /<m:d><m:dPr>.*<m:rad><m:deg>.*>3<.*<\\/m:deg>/);
+  assert.ok(equationXML.includes(unsupported) && equationXML.includes('$12 到 $18'));
+  assert.match(equationXML, /<w:tbl>.*<w:insideV w:val="single".*<w:tblHeader\\/>.*条件 A.*<m:sSup>.*<\\/w:tbl>/);
+  assert.doesNotMatch(equationXML, /条件 \\| 结果|:--- \\| ---:/);
+  const literalFormula = await renderAssistantWorkbenchOutput('docx', { title: '逐字保留', body: '$x_i^2$' }, __dirname);
+  assert.match(new AdmZip(literalFormula).readAsText('word/document.xml'), />\\$x_i\\^2\\$</);
   app.exit(0);
 }).catch(error => { console.error(error); app.exit(1); });
 `);

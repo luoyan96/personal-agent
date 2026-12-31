@@ -3,6 +3,7 @@ import { open, readFile } from "node:fs/promises";
 import path from "node:path";
 import { BrowserWindow } from "electron";
 import { researchPlugin } from "../utils/dshPlugin";
+import { wordMath } from './assistantWordMath';
 const { assistantWordMaxFigures, workbenchHtmlEditMaxBytes } = require('./localDshRuntime') as typeof import('../../../../integrations/deepseek-harness/desktop/local-runtime');
 
 const officeParts = {
@@ -184,34 +185,69 @@ function explicitFigureNumber(caption: string) {
   const text = caption.normalize('NFKC').replace(/^[\[(【]\s*/u, '');
   const decimal = /^(?:(?:附?图|插图)\s*|fig(?:ure)?(?:\.\s*|\s+))(\d+(?:[.\-‐‑–]\d+)*(?:[a-z](?![a-z]))?)/iu.exec(text)?.[1];
   if (decimal) return decimal.toLowerCase().replace(/[‐‑–]/gu, '-').replace(/(^|[.\-])0+(?=\d)/gu, '$1');
-  const chinese = /^(?:附?图|插图)\s*([零〇一二两三四五六七八九]?十[一二三四五六七八九]?|[零〇一二两三四五六七八九])(?=$|[\s:、.,，)\]】])/u.exec(text)?.[1];
+  const chinese = /^(?:附?图|插图)\s*([零〇一二两三四五六七八九]?十[一二三四五六七八九]?|[零〇一二两三四五六七八九])(?=$|[\s:、.,，。;；)\]】]|所示|中)/u.exec(text)?.[1];
   if (!chinese) return;
   const digit = (value: string) => '零一二三四五六七八九'.indexOf(value === '〇' ? '零' : value === '两' ? '二' : value);
   const [tens, ones] = chinese.split('十');
   return String(ones === undefined ? digit(tens) : (tens ? digit(tens) : 1) * 10 + (ones ? digit(ones) : 0));
 }
 
-function wordFigureCaptions(figures: Figure[]) {
-  const numbers = figures.map(figure => explicitFigureNumber(figure.caption));
-  const variants = new Map<string, Map<string, number>>();
-  for (const [index, figure] of figures.entries()) {
-    const number = numbers[index];
-    if (number === undefined) continue;
-    const nodes = JSON.stringify(figure.nodes);
-    const diagrams = variants.get(number) ?? new Map<string, number>();
-    if (!diagrams.has(nodes)) diagrams.set(nodes, diagrams.size + 1);
-    variants.set(number, diagrams);
-  }
-  let next = 1;
-  return figures.map(({ caption, nodes }, index) => {
-    const number = numbers[index];
-    if (number === undefined) {
-      while (variants.has(String(next))) next++;
-      return `图${next++}　${caption}`;
+type WordDiagram = { reference: string; xml: string };
+function wordBodyWithDiagrams(blocks: WordBlock[], diagrams: WordDiagram[] = []) {
+  if (!diagrams.length) return blocks.map(block => block.xml).join('');
+  const references = /(?:(?:附?图|插图)\s*|\bfig(?:ure)?(?:\.\s*|\s+))\d+(?:[.\-‐‑–]\d+)*(?:[a-z](?![a-z]))?|(?:附?图|插图)\s*[零〇一二两三四五六七八九十]+(?=$|[\s:、.,，。;；)\]】]|所示|中)/giu;
+  const locations = new Map<string, number>();
+  let lastContent = 0;
+  blocks.forEach(({ text }, index) => {
+    if (text !== undefined && !text.trim()) return;
+    lastContent = index;
+    for (const match of (text ?? '').normalize('NFKC').matchAll(references)) {
+      const number = explicitFigureNumber(match[0]);
+      if (number !== undefined && !locations.has(number)) locations.set(number, index);
     }
-    const diagrams = variants.get(number)!;
-    return diagrams.size === 1 ? caption : `${caption}（同号不同示意，第${diagrams.get(JSON.stringify(nodes))}幅）`;
   });
+  const anchored = new Map<number, string>();
+  for (const diagram of diagrams) {
+    const index = locations.get(diagram.reference) ?? lastContent;
+    anchored.set(index, (anchored.get(index) ?? '') + diagram.xml);
+  }
+  return blocks.map(({ xml, text }, index) => {
+    const figure = anchored.get(index);
+    if (!figure) return xml;
+    // A short reference paragraph can travel with its drawing. A long
+    // paragraph may span pages, so only keep the drawing and caption together.
+    const linked = text && text.length <= 160 ? xml.replace('</w:pPr>', '<w:keepNext/></w:pPr>') : xml;
+    return linked + figure;
+  }).join('');
+}
+
+function wordFigureLayout(figures: Figure[]) {
+  const variants = new Map<string, Map<string, { variant: number; imageIndex: number }>>();
+  const images: Figure[] = [];
+  const placements = figures.map(figure => {
+    const number = explicitFigureNumber(figure.caption);
+    if (number === undefined) {
+      const imageIndex = images.push(figure) - 1;
+      return { ...figure, imageIndex };
+    }
+    const diagrams = variants.get(number) ?? new Map<string, { variant: number; imageIndex: number }>();
+    const nodes = JSON.stringify(figure.nodes);
+    const image = diagrams.get(nodes) ?? { variant: diagrams.size + 1, imageIndex: images.push(figure) - 1 };
+    diagrams.set(nodes, image);
+    variants.set(number, diagrams);
+    return { ...figure, reference: number, ...image };
+  });
+  let next = 1;
+  const labeled = placements.map(figure => {
+    if ('reference' in figure && figure.reference !== undefined) {
+      const caption = variants.get(figure.reference)!.size === 1 ? figure.caption : `${figure.caption}（同号不同示意，第${figure.variant}幅）`;
+      return { ...figure, reference: figure.reference, caption };
+    }
+    while (variants.has(String(next))) next++;
+    const reference = String(next++);
+    return { ...figure, reference, caption: `图${reference}　${figure.caption}` };
+  });
+  return { figures: labeled, images };
 }
 
 const wordFigureWidth = 880;
@@ -291,7 +327,7 @@ async function renderWordFigures(figures: Figure[]) {
 function inlineFigure(pngName: string, relationship: string, number: number, caption: string, ratio: number) {
   const cx = 5181600, cy = Math.round(cx * ratio);
   return [
-    '<w:p><w:pPr><w:keepNext/><w:jc w:val="center"/></w:pPr><w:r><w:drawing>',
+    '<w:p><w:pPr><w:keepLines/><w:spacing w:before="160" w:after="180" w:line="240" w:lineRule="auto"/><w:jc w:val="center"/></w:pPr><w:r><w:drawing>',
     '<wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"',
     ' xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"',
     ' xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"',
@@ -302,21 +338,37 @@ function inlineFigure(pngName: string, relationship: string, number: number, cap
     `<pic:blipFill><a:blip r:embed="${relationship}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>`,
     `<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm>`,
     '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic>',
-    '</wp:inline></w:drawing></w:r></w:p>',
-    `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:sz w:val="20"/></w:rPr><w:t>${caption}</w:t></w:r></w:p>`,
+    '</wp:inline></w:drawing></w:r><w:r><w:br/></w:r>',
+    `<w:r><w:rPr><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr><w:t xml:space="preserve">${caption}</w:t></w:r></w:p>`,
   ].join('');
 }
 
-function wordParagraph(style: string, line: string) {
-  return `<w:p><w:pPr><w:pStyle w:val="${style}"/>${style.startsWith('Heading') ? '<w:keepNext/>' : ''}</w:pPr><w:r><w:t xml:space="preserve">${markup(line)}</w:t></w:r></w:p>`;
+function wordTextRun(text: string, bold = false) {
+  return `<w:r>${bold ? '<w:rPr><w:b/></w:rPr>' : ''}<w:t xml:space="preserve">${markup(text)}</w:t></w:r>`;
+}
+
+function wordParagraph(style: string, line: string, keepNext = false, runs = wordTextRun(line)) {
+  return `<w:p><w:pPr><w:pStyle w:val="${style}"/>${keepNext ? '<w:keepNext/>' : ''}</w:pPr>${runs}</w:p>`;
+}
+
+function wordInlineRuns(line: string, bold = false) {
+  const delimiters = /(`+)[^`]*\1|\\\((.+?)\\\)|(?<![\\$])\$(?![\s$])([^$]+?)(?<![\s\\])\$(?![$\d])/gu;
+  let offset = 0, result = '';
+  for (const match of line.matchAll(delimiters)) {
+    const equation = match[1] ? undefined : wordMath(match[2] ?? match[3], markup);
+    if (!equation) continue;
+    if (match.index > offset) result += wordTextRun(line.slice(offset, match.index), bold);
+    result += equation;
+    offset = match.index + match[0].length;
+  }
+  return result + (offset < line.length || !result ? wordTextRun(line.slice(offset), bold) : '');
 }
 
 function pipeTableRow(line: string): string[] | undefined {
   const text = line.trim();
-  if (!text.startsWith('|') || !text.endsWith('|')) return;
   const cells: string[] = [];
   let cell = '';
-  for (let i = 1; i < text.length; i++) {
+  for (let i = text.startsWith('|') ? 1 : 0; i < text.length; i++) {
     const character = text[i], next = text[i + 1];
     if (character === '\\' && (next === '|' || next === '\\')) {
       cell += next === '|' ? '|' : '\\\\';
@@ -327,6 +379,8 @@ function pipeTableRow(line: string): string[] | undefined {
       cell = '';
     } else cell += character;
   }
+  cells.push(cell.trim());
+  if (cells.length >= 2) return cells;
 }
 
 function wordTable(rows: string[][]) {
@@ -337,47 +391,91 @@ function wordTable(rows: string[][]) {
   const contents = rows.map((row, index) => {
     const header = index === 0;
     const cells = row.map(cell => `<w:tc><w:tcPr><w:tcW w:w="${width}" w:type="dxa"/>${header ? '<w:shd w:fill="EAF1F7"/>' : ''}</w:tcPr>` +
-      `<w:p><w:pPr><w:spacing w:after="80" w:before="80"/></w:pPr><w:r>${header ? '<w:rPr><w:b/></w:rPr>' : ''}` +
-      `<w:t xml:space="preserve">${markup(cell)}</w:t></w:r></w:p></w:tc>`).join('');
-    return `<w:tr>${header ? '<w:trPr><w:tblHeader/></w:trPr>' : ''}${cells}</w:tr>`;
+      `<w:p><w:pPr>${header ? '<w:keepNext/><w:keepLines/>' : ''}<w:spacing w:before="80" w:after="80" w:line="270" w:lineRule="auto"/>` +
+      `</w:pPr>${wordInlineRuns(cell, header)}</w:p></w:tc>`).join('');
+    return `<w:tr>${header ? '<w:trPr><w:cantSplit/><w:tblHeader/></w:trPr>' : ''}${cells}</w:tr>`;
   }).join('');
   return `<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/><w:tblBorders>${borders}</w:tblBorders>` +
     `<w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid>${grid}</w:tblGrid>${contents}</w:tbl>`;
 }
 
-function wordSectionBody(text: string) {
+function wordTableAt(lines: string[], index: number) {
+  const header = pipeTableRow(lines[index]);
+  if (!header || header.length < 2) return;
+  const divider = pipeTableRow(lines[index + 1] ?? '');
+  const markdown = divider?.length === header.length && divider.every(cell => /^:?-{3,}:?$/u.test(cell));
+  const framed = (line: string) => line.startsWith('|') && line.endsWith('|');
+  if (!markdown && (lines[index - 1]?.trim() || !framed(lines[index].trim()))) return;
+  const rows = [header];
+  let end = index + (markdown ? 2 : 1);
+  for (; end < lines.length && lines[end].trim(); end++) {
+    if (!markdown && !framed(lines[end].trim())) break;
+    const row = pipeTableRow(lines[end]);
+    if (!row || row.length !== header.length) {
+      if (!markdown || row) return;
+      break;
+    }
+    rows.push(row);
+  }
+  if (rows.length < (markdown ? 2 : 3) || (!markdown && lines[end]?.trim())) return;
+  return { end, xml: wordTable(rows) };
+}
+
+type WordBlock = { xml: string; text?: string };
+
+function wordSectionBlocks(text: string, parentLevel: number): WordBlock[] {
   const lines = text.split(/\r\n?|\n/u);
-  const contents: string[] = [];
+  const contents: WordBlock[] = [];
+  const plain = (line: string) => ({ xml: wordParagraph('BodyText', line) });
   let literalFence: string | undefined;
   for (let i = 0; i < lines.length;) {
     const line = lines[i], trimmed = line.trim();
-    const fence = /^(?:`{3,}|~{3,})/u.exec(trimmed)?.[0] ?? (trimmed === '$$' ? '$$' : undefined);
-    if (literalFence) {
-      if (trimmed.startsWith(literalFence) && trimmed === fence) literalFence = undefined;
-    } else if (fence) literalFence = fence;
-    else if (!lines[i - 1]?.trim() && trimmed.startsWith('|') && trimmed.endsWith('|')) {
-      // Take the entire candidate as a block. A mismatched or ambiguous row
-      // leaves every line intact, including any empty or escaped cell text.
-      let end = i + 1;
-      while (lines[end]?.trim().startsWith('|') && lines[end].trim().endsWith('|')) end++;
-      const block = lines.slice(i, end);
-      const rows = block.map(pipeTableRow);
-      const columns = rows[0]?.length ?? 0;
-      if (rows.length >= 3 && columns >= 2 && !lines[end]?.trim() && rows.every((row): row is string[] => row?.length === columns)) {
-        const divider = rows[1].every(cell => /^:?-{3,}:?$/u.test(cell));
-        contents.push(wordTable(divider ? [rows[0], ...rows.slice(2)] : rows));
-      } else contents.push(...block.map(value => wordParagraph('BodyText', value)));
-      i = end;
+    const fence = /^(?:`{3,}|~{3,})/u.exec(trimmed)?.[0];
+    if (literalFence || fence) {
+      if (literalFence && trimmed === fence && fence.startsWith(literalFence)) literalFence = undefined;
+      else literalFence ??= fence;
+      contents.push(plain(line));
+      i++;
       continue;
     }
-    contents.push(wordParagraph('BodyText', line));
+    const display = /^(\$\$|\\\[)/u.exec(trimmed)?.[0];
+    if (display) {
+      const closing = display === '$$' ? '$$' : '\\]';
+      const first = trimmed.slice(display.length);
+      let end = i;
+      while (end < lines.length && !(end === i ? first : lines[end].trim()).endsWith(closing)) end++;
+      if (end < lines.length) {
+        const expression = [first, ...lines.slice(i + 1, end + 1)].join('\n').trimEnd().slice(0, -closing.length);
+        const equation = wordMath(expression, markup);
+        if (equation) {
+          contents.push({ xml: `<w:p><w:pPr><w:pStyle w:val="BodyText"/><w:keepLines/><w:jc w:val="center"/></w:pPr>` +
+            `<m:oMathPara><m:oMathParaPr><m:jc m:val="centerGroup"/></m:oMathParaPr>${equation}</m:oMathPara></w:p>` });
+          i = end + 1;
+          continue;
+        }
+      }
+      contents.push(...lines.slice(i, end + 1).map(plain));
+      i = end + 1;
+      continue;
+    }
+    const table = wordTableAt(lines, i);
+    if (table) {
+      contents.push({ xml: table.xml });
+      i = table.end;
+      continue;
+    }
+    const heading = /^(#{1,6})[ \t]+(.+)$/u.exec(trimmed);
+    if (heading) {
+      const level = Math.max(parentLevel + 1, heading[1].length);
+      contents.push({ xml: wordParagraph(`Heading${level}`, heading[2]) });
+    } else contents.push({ xml: wordParagraph('BodyText', line, false, wordInlineRuns(line)), text: line });
     i++;
   }
-  return contents.join('');
+  return contents;
 }
 
 async function wordDocument(document: Document, exporters: OfficeExporters) {
-  const paragraphs = (style: string, value: string) => value.split(/\r\n?|\n/u).map(line => wordParagraph(style, line)).join('');
+  const paragraphs = (style: string, value: string) => value.split(/\r\n?|\n/u).map(line => wordParagraph(style, line, style === 'Title')).join('');
   // Reuse the verified exporter's package, styles, and page setup. Supply the
   // actual paragraphs here because its section format always inserts numbers.
   const AdmZip = require("adm-zip");
@@ -386,30 +484,38 @@ async function wordDocument(document: Document, exporters: OfficeExporters) {
   const body = /<w:body>[\s\S]*?(?=<w:sectPr>)/u;
   const main: string = zip.readAsText(part);
   if (!body.test(main)) throw Error('科研插件的 Word 文档结构无法核验。');
-  const figures = wordFigures(document.figures, document.sections?.length ?? 0);
-  const images = await renderWordFigures(figures);
-  if (document.sections?.some(section => section.group)) {
-    const part = 'word/styles.xml';
-    const styles: string = zip.readAsText(part);
-    if (!styles.includes('</w:styles>')) throw Error('Word 章节样式无法核验。');
-    const heading2 = '<w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/><w:next w:val="BodyText"/><w:qFormat/><w:pPr><w:keepNext/><w:spacing w:before="200" w:after="100"/><w:outlineLvl w:val="1"/></w:pPr><w:rPr><w:b/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr></w:style>';
-    if (!styles.includes('w:styleId="Heading2"')) zip.updateFile(part, Buffer.from(styles.replace('</w:styles>', heading2 + '</w:styles>')));
-  }
-  const diagrams = new Map<number, string>();
+  const { figures, images: imageFigures } = wordFigureLayout(wordFigures(document.figures, document.sections?.length ?? 0));
+  const images = await renderWordFigures(imageFigures);
+  const stylesPart = 'word/styles.xml';
+  const styles: string = zip.readAsText(stylesPart);
+  const existingHead = /<w:style w:type="paragraph" w:styleId="Heading1">[\s\S]*?<\/w:style>/u;
+  if (!existingHead.test(styles)) throw Error('Word 章节样式无法核验。');
+  const headings = [30, 26, 24, 22, 22, 22].map((size, index) => {
+    const level = index + 1;
+    return `<w:style w:type="paragraph" w:styleId="Heading${level}"><w:name w:val="heading ${level}"/><w:basedOn w:val="Normal"/><w:next w:val="BodyText"/><w:qFormat/>` +
+      `<w:pPr><w:keepNext/><w:keepLines/><w:spacing w:before="${index ? 140 : 260}" w:after="${index ? 90 : 140}" w:line="280" w:lineRule="auto"/><w:outlineLvl w:val="${index}"/></w:pPr>` +
+      `<w:rPr><w:b/><w:color w:val="${index ? '233D58' : '24569B'}"/><w:sz w:val="${size}"/><w:szCs w:val="${size}"/></w:rPr></w:style>`;
+  }).join('');
+  zip.updateFile(stylesPart, Buffer.from(styles.replace(existingHead, headings)));
+  const diagrams = new Map<number, WordDiagram[]>();
   if (figures.length) {
-    const captions = wordFigureCaptions(figures);
     const relPart = 'word/_rels/document.xml.rels';
     const typesPart = '[Content_Types].xml';
     const relationships: string = zip.readAsText(relPart), types: string = zip.readAsText(typesPart);
     if (!relationships.includes('</Relationships>') || !types.includes('</Types>')) throw Error('Word 图片关系无法核验。');
     let imageLinks = '';
-    figures.forEach((figure, index) => {
-      const { png, ratio } = images[index];
+    const media = images.map(({ png, ratio }, index) => {
       const number = index + 1, id = `rIdAssistantFigure${number}`, file = `assistant-figure-${number}.png`;
       zip.addFile(`word/media/${file}`, png);
       imageLinks += `<Relationship Id="${id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/${file}"/>`;
-      const caption = markup(`${captions[index]}（工作台生成的结构示意）`);
-      diagrams.set(figure.sectionIndex, (diagrams.get(figure.sectionIndex) ?? '') + inlineFigure(file, id, number, caption, ratio));
+      return { id, file, ratio };
+    });
+    figures.forEach((figure, index) => {
+      const { file, id, ratio } = media[figure.imageIndex];
+      const caption = markup(`${figure.caption}（工作台生成的结构示意）`);
+      const existing = diagrams.get(figure.sectionIndex) ?? [];
+      existing.push({ reference: figure.reference, xml: inlineFigure(file, id, index + 1, caption, ratio) });
+      diagrams.set(figure.sectionIndex, existing);
     });
     zip.updateFile(relPart, Buffer.from(relationships.replace('</Relationships>', imageLinks + '</Relationships>')));
     if (!types.includes('Extension="png"')) zip.updateFile(typesPart,
@@ -418,7 +524,7 @@ async function wordDocument(document: Document, exporters: OfficeExporters) {
   let previousGroup: string | undefined;
   const structured = figures.length > 0 || (document.sections?.length ?? 0) > 1 || document.sections?.some(section => section.group);
   const contents = paragraphs('Title', document.title) + (document.body !== undefined
-    ? paragraphs('BodyText', document.body) + (diagrams.get(0) ?? '')
+    ? wordBodyWithDiagrams(document.body.split(/\r\n?|\n/u).map(text => ({ text, xml: wordParagraph('BodyText', text) })), diagrams.get(0))
     : document.sections!.map((section, index) => {
       const group = section.group?.trim();
       const first = index === 0, documentTitle = document.title.trim(), sectionTitle = section.title.trim();
@@ -431,10 +537,11 @@ async function wordDocument(document: Document, exporters: OfficeExporters) {
         const [line, ...later] = text.trimStart().split(/\r\n?|\n/u);
         if (line.trim() === documentTitle && later.join('\n').trim()) text = later.join('\n');
       }
-      const bodyText = structured ? wordSectionBody(text.trimStart()) : paragraphs('BodyText', text);
-      return heading + title + bodyText + (diagrams.get(index + 1) ?? '');
+      const bodyText = wordBodyWithDiagrams(wordSectionBlocks(text, group && group !== sectionTitle ? 2 : 1), diagrams.get(index + 1));
+      return heading + title + bodyText;
     }).join(''));
-  zip.updateFile(part, Buffer.from(main.replace(body, () => '<w:body>' + contents)));
+  const withMath = main.replace('<w:document ', '<w:document xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" ');
+  zip.updateFile(part, Buffer.from(withMath.replace(body, () => '<w:body>' + contents)));
   return zip.toBuffer() as Buffer;
 }
 
