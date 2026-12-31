@@ -114,6 +114,7 @@ function host({
   automaticEdit = false,
   existingSession = true,
   taskReturn,
+  omitted = [],
 } = {}) {
   let index = 0,
     tree;
@@ -127,7 +128,11 @@ function host({
   const service = { origin: "https://business.test" };
   const runtime = { phase: initialPhase };
   const timers = [];
-  const nextSnapshot = () => ({ ...snapshot(), phase: runtime.phase });
+  const nextSnapshot = () => ({
+    ...snapshot(),
+    binding: { ...binding, contextAttachment: { ...receipt, omitted } },
+    phase: runtime.phase,
+  });
   const values = new URLSearchParams(params);
   const navigate = (...args) => calls.push(["navigate", ...args]);
   const bridge = {
@@ -202,7 +207,7 @@ function host({
       }
     },
   };
-  const jsx = (type, props) => ({ type, props });
+  const jsx = (type, props) => typeof type === "function" ? type(props) : { type, props };
   const dependencies = {
     react,
     "react/jsx-runtime": { jsx, jsxs: jsx },
@@ -220,6 +225,7 @@ function host({
       useSearchParams: () => [values],
     },
     "./TaskRevisionWorkbench": { TaskRevisionWorkbench: "TaskRevisionWorkbench" },
+    "./DeliverySummary": loadHelper("DeliverySummary.tsx", { "react/jsx-runtime": { jsx, jsxs: jsx } }),
     "./workbench-links": {
       workbenchTaskTarget: () => ({
         id: values.get("task"),
@@ -484,7 +490,7 @@ test("saved plugin results use explicit native file selection before returning t
   await page.settle();
   const choose = find(
     page.tree,
-    (node) => node.type === "Button" && text(node) === "选择已保存的成果",
+    (node) => node.type === "Button" && text(node) === "取回已保存的成果",
   )[0];
   assert.ok(choose);
   assert.equal(
@@ -509,6 +515,27 @@ test("saved plugin results use explicit native file selection before returning t
       names: [`delivery-${"a".repeat(64)}/edited-result.pptx`] } },
   });
   assert.match(text(page.tree), /保存并下载「工作副本」/);
+});
+
+test("workbench puts result actions and omitted materials ahead of collapsed technical sources", async () => {
+  const page = host({ omitted: ["原资料已撤回"] });
+  page.render();
+  await page.settle();
+  const [showSources] = find(page.tree, node => node.type === "Button" && text(node) === "成果与来源");
+  assert.ok(showSources);
+  showSources.props.onClick();
+  page.render();
+  const [drawer] = find(page.tree, node => node.type === "Drawer" && node.props.title === "任务成果与来源");
+  assert.equal(drawer.props.open, true);
+  const ordered = find(drawer, () => true);
+  const backToTask = ordered.findIndex(node => node.type === "Link" && text(node) === "回任务核对并交付");
+  const retrieve = ordered.findIndex(node => node.type === "Button" && text(node) === "取回已保存的成果");
+  const missing = ordered.findIndex(node => node.type === "Alert" && node.props.description === "原资料已撤回");
+  const sourceDetails = ordered.findIndex(node => node.type === "details");
+  assert.ok(backToTask >= 0 && backToTask < retrieve && retrieve < missing && missing < sourceDetails);
+  assert.match(ordered[backToTask].props.to, /task=task_1.*delivery=1/);
+  assert.equal(ordered[sourceDetails].props.open, undefined);
+  assert.match(text(ordered[sourceDetails]), /SHA256\s+abc123select/);
 });
 
 test("a service change with identical actor IDs cannot attach the previous service's task", async () => {

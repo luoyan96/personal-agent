@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
+import type { LearnedSourceFile } from '@research-agent-platform/contracts'
 import { z } from 'zod'
 import { chatInputTokenBound } from './chat-model-input.js'
 import { fail } from './errors.js'
@@ -330,11 +331,13 @@ export function publishedLearnedProvenance(db: DatabaseSync, owner: string, refs
     ON src.owner_id=s.owner_id AND src.id=s.source_id
     WHERE s.owner_id=? AND s.id=? AND src.revoked_at IS NULL`)
   const file = db.prepare('SELECT 1 FROM library_learning_files WHERE owner_id=? AND source_id=? AND id=?')
+  const provenance: { sourceId:string; sources:LearnedProvenance['sources'] }[] = []
   for (const ref of refs) {
     const grant = ref.owner===owner ? source.get(owner,ref.id) : undefined
     if (!grant || ref.snapshot.sources.some(item=>!file.get(owner,grant.source_id!,item.fileId))) return undefined
+    provenance.push({sourceId:String(grant.source_id),sources:ref.snapshot.sources})
   }
-  return refs.map(ref=>ref.snapshot)
+  return provenance
 }
 
 export function learnedArtifactCurrent(db: DatabaseSync, owner: string, fileId: string, version: number) {
@@ -346,11 +349,20 @@ export function learnedArtifactIsDerived(db: DatabaseSync, fileId: string, versi
   return privateLearnedSkillMessage(db,`workbench-file:${fileId}:${version}`)
 }
 
-export function learnedSkillSourceNote(skills: LearnedProvenance[]) {
-  const display=(value:string)=>value.replace(/[\r\n\p{Cc}]/gu,' ').replace(/[\\`*_[\]<>]/g,'\\$&')
-  const pathLimit = skills.length > 2 ? 80 : 140
-  return '\n\n参考的资料库技能\n'+skills.map(skill=>{
-    const sources=[...new Set(skill.sources.map(source=>`${display(source.relativePath.slice(0,pathLimit))}（版本 ${source.revision.slice(0,8)}，字符 ${source.start}–${source.end}）`))]
-    return `- ${display(skill.title.slice(0,100))}（技能版本 ${skill.version}）${sources.length ? ' · '+sources.join('、') : ''}`
-  }).join('\n')
+export function learnedSourceFiles(skills: NonNullable<ReturnType<typeof publishedLearnedProvenance>>): LearnedSourceFile[] {
+  const files = new Map<string,LearnedSourceFile>()
+  for (const { sourceId, sources } of skills) {
+    for (const { fileId, relativePath, revision, start, end } of sources) {
+      const key = `${sourceId}:${fileId}`
+      let file = files.get(key)
+      if (!file) {
+        file = { sourceId, fileId, relativePath, locations:[] }
+        files.set(key,file)
+      }
+      if (!file.locations.some(location => location.revision===revision && location.start===start && location.end===end)) {
+        file.locations.push({ revision, start, end })
+      }
+    }
+  }
+  return [...files.values()]
 }

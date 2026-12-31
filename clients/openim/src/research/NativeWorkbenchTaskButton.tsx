@@ -95,7 +95,7 @@ export function NativeWorkbenchTaskButton({
           }
         }}
       >
-        {revision ? <>在 DSH 中改稿 <ExportOutlined aria-hidden /></> : label ?? "在工作台继续"}
+        {revision ? <>{label ?? "在 DSH 中改稿"} <ExportOutlined aria-hidden /></> : label ?? "在工作台继续"}
       </Button>
       {error && (
         <span role="alert" className="text-xs text-amber-800">

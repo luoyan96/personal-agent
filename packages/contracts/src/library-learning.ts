@@ -66,6 +66,15 @@ export const LearnedSkillSource = z.strictObject({
   start: count.max(learningTextLimit - 1),
   end: z.int().positive().max(learningTextLimit),
 })
+const LearnedSourceLocation = LearnedSkillSource.pick({ revision:true, start:true, end:true })
+  .refine(location => location.end > location.start)
+export const LearnedSourceFile = LearnedSkillSource.pick({ fileId:true, relativePath:true }).extend({
+  sourceId:id,
+  locations:z.array(LearnedSourceLocation).min(1),
+})
+export type LearnedSourceFile = z.infer<typeof LearnedSourceFile>
+export const LearnedSourceFiles = z.array(LearnedSourceFile).min(1)
+  .describe('Owner-only reference files recorded by the server. Available with X-AcceptCat-Learned-Sources: files-v1.')
 const LearnedSkillExample = z.strictObject({
   input: z.string().trim().min(1).max(500),
   output: z.string().trim().min(1).max(800),

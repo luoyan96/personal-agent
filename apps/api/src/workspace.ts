@@ -151,7 +151,13 @@ export function personalWork(s:ChatService,id:string):PersonalWorkTask{
   const privateTaskOutput=viewer==='owner'&&message.origin==='model'&&(turn?.outputMessageId===message.id||doc.resultMessageId===message.id)&&
    !!s.db.prepare("SELECT 1 FROM chat_conversations WHERE id=? AND scope_key LIKE ?").get(message.conversationId,`assistant-project-execution:personal-work:${id}:%`)
   ownerOnlyResult=privateTaskOutput
-  if((message.conversationId===visibleConversationId||privateTaskOutput)&&summary)result={messageId:message.id,deliverableId:null,summary,accepted:doc.acceptedMessageId===message.id,changesRequested:doc.resultReview?.messageId===message.id&&(doc.resultReview.decision==='request_changes'||returnedId===message.id),sources:doc.resultSources?.messageId===message.id?doc.resultSources.sources:[],reviewComment:doc.resultReview?.messageId===message.id?doc.resultReview.comment:null}
+  if((message.conversationId===visibleConversationId||privateTaskOutput)&&summary)result={
+   messageId:message.id,deliverableId:null,summary,accepted:doc.acceptedMessageId===message.id,
+   changesRequested:doc.resultReview?.messageId===message.id&&(doc.resultReview.decision==='request_changes'||returnedId===message.id),
+   sources:doc.resultSources?.messageId===message.id?doc.resultSources.sources:[],
+   ...(viewer==='owner'&&message.learnedSources?{learnedSources:message.learnedSources}:{}),
+   reviewComment:doc.resultReview?.messageId===message.id?doc.resultReview.comment:null,
+  }
  }catch{/* revoke never discloses a cached result */}}
  const project=s.db.prepare('SELECT id,status,updated_at FROM assistant_projects WHERE work_task_id=? AND owner_id=?').get(id,row.owner_id!)
  const workbenchJob=viewer==='owner'?(doc.workspaceSetup?.automaticEdit?automaticEditJob(s,id):project?assistantWorkbenchJob(s,id):undefined):undefined

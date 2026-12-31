@@ -1,0 +1,21 @@
+.personal-task-delivery-files {
+  display: grid;
+  flex-basis: 100%;
+  gap: 6px;
+
+  .blue-task-attachment {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+
+    > .blue-task-attachment-copy { flex: 1 1 10rem; }
+    > p { flex-basis: 100%; }
+  }
+}
+
+.personal-task-delivery .task-result-review {
+  display: flex;
+  flex-basis: 100%;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}

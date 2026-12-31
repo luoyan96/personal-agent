@@ -54837,6 +54837,66 @@
                                       "additionalProperties": false
                                     }
                                   },
+                                  "learnedSources": {
+                                    "description": "Owner-only reference files recorded by the server. Available with X-AcceptCat-Learned-Sources: files-v1.",
+                                    "minItems": 1,
+                                    "type": "array",
+                                    "items": {
+                                      "type": "object",
+                                      "properties": {
+                                        "fileId": {
+                                          "type": "string",
+                                          "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                                        },
+                                        "relativePath": {
+                                          "type": "string",
+                                          "minLength": 1,
+                                          "maxLength": 512
+                                        },
+                                        "sourceId": {
+                                          "type": "string",
+                                          "format": "uuid",
+                                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                                        },
+                                        "locations": {
+                                          "minItems": 1,
+                                          "type": "array",
+                                          "items": {
+                                            "type": "object",
+                                            "properties": {
+                                              "revision": {
+                                                "type": "string",
+                                                "pattern": "^[a-f0-9]{64}$"
+                                              },
+                                              "start": {
+                                                "type": "integer",
+                                                "minimum": 0,
+                                                "maximum": 23999
+                                              },
+                                              "end": {
+                                                "type": "integer",
+                                                "exclusiveMinimum": 0,
+                                                "maximum": 24000
+                                              }
+                                            },
+                                            "required": [
+                                              "revision",
+                                              "start",
+                                              "end"
+                                            ],
+                                            "additionalProperties": false
+                                          }
+                                        }
+                                      },
+                                      "required": [
+                                        "fileId",
+                                        "relativePath",
+                                        "sourceId",
+                                        "locations"
+                                      ],
+                                      "additionalProperties": false
+                                    }
+                                  },
                                   "reviewComment": {
                                     "default": null,
                                     "anyOf": [
@@ -58809,6 +58869,66 @@
                                     "additionalProperties": false
                                   }
                                 },
+                                "learnedSources": {
+                                  "description": "Owner-only reference files recorded by the server. Available with X-AcceptCat-Learned-Sources: files-v1.",
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "fileId": {
+                                        "type": "string",
+                                        "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                                      },
+                                      "relativePath": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 512
+                                      },
+                                      "sourceId": {
+                                        "type": "string",
+                                        "format": "uuid",
+                                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                                      },
+                                      "locations": {
+                                        "minItems": 1,
+                                        "type": "array",
+                                        "items": {
+                                          "type": "object",
+                                          "properties": {
+                                            "revision": {
+                                              "type": "string",
+                                              "pattern": "^[a-f0-9]{64}$"
+                                            },
+                                            "start": {
+                                              "type": "integer",
+                                              "minimum": 0,
+                                              "maximum": 23999
+                                            },
+                                            "end": {
+                                              "type": "integer",
+                                              "exclusiveMinimum": 0,
+                                              "maximum": 24000
+                                            }
+                                          },
+                                          "required": [
+                                            "revision",
+                                            "start",
+                                            "end"
+                                          ],
+                                          "additionalProperties": false
+                                        }
+                                      }
+                                    },
+                                    "required": [
+                                      "fileId",
+                                      "relativePath",
+                                      "sourceId",
+                                      "locations"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                },
                                 "reviewComment": {
                                   "default": null,
                                   "anyOf": [
@@ -59804,6 +59924,66 @@
                                       "kind",
                                       "locator",
                                       "label"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                },
+                                "learnedSources": {
+                                  "description": "Owner-only reference files recorded by the server. Available with X-AcceptCat-Learned-Sources: files-v1.",
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "fileId": {
+                                        "type": "string",
+                                        "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                                      },
+                                      "relativePath": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 512
+                                      },
+                                      "sourceId": {
+                                        "type": "string",
+                                        "format": "uuid",
+                                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                                      },
+                                      "locations": {
+                                        "minItems": 1,
+                                        "type": "array",
+                                        "items": {
+                                          "type": "object",
+                                          "properties": {
+                                            "revision": {
+                                              "type": "string",
+                                              "pattern": "^[a-f0-9]{64}$"
+                                            },
+                                            "start": {
+                                              "type": "integer",
+                                              "minimum": 0,
+                                              "maximum": 23999
+                                            },
+                                            "end": {
+                                              "type": "integer",
+                                              "exclusiveMinimum": 0,
+                                              "maximum": 24000
+                                            }
+                                          },
+                                          "required": [
+                                            "revision",
+                                            "start",
+                                            "end"
+                                          ],
+                                          "additionalProperties": false
+                                        }
+                                      }
+                                    },
+                                    "required": [
+                                      "fileId",
+                                      "relativePath",
+                                      "sourceId",
+                                      "locations"
                                     ],
                                     "additionalProperties": false
                                   }
@@ -60815,6 +60995,66 @@
                                       "kind",
                                       "locator",
                                       "label"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                },
+                                "learnedSources": {
+                                  "description": "Owner-only reference files recorded by the server. Available with X-AcceptCat-Learned-Sources: files-v1.",
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "fileId": {
+                                        "type": "string",
+                                        "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                                      },
+                                      "relativePath": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 512
+                                      },
+                                      "sourceId": {
+                                        "type": "string",
+                                        "format": "uuid",
+                                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                                      },
+                                      "locations": {
+                                        "minItems": 1,
+                                        "type": "array",
+                                        "items": {
+                                          "type": "object",
+                                          "properties": {
+                                            "revision": {
+                                              "type": "string",
+                                              "pattern": "^[a-f0-9]{64}$"
+                                            },
+                                            "start": {
+                                              "type": "integer",
+                                              "minimum": 0,
+                                              "maximum": 23999
+                                            },
+                                            "end": {
+                                              "type": "integer",
+                                              "exclusiveMinimum": 0,
+                                              "maximum": 24000
+                                            }
+                                          },
+                                          "required": [
+                                            "revision",
+                                            "start",
+                                            "end"
+                                          ],
+                                          "additionalProperties": false
+                                        }
+                                      }
+                                    },
+                                    "required": [
+                                      "fileId",
+                                      "relativePath",
+                                      "sourceId",
+                                      "locations"
                                     ],
                                     "additionalProperties": false
                                   }
@@ -62045,6 +62285,66 @@
                                       "kind",
                                       "locator",
                                       "label"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                },
+                                "learnedSources": {
+                                  "description": "Owner-only reference files recorded by the server. Available with X-AcceptCat-Learned-Sources: files-v1.",
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "fileId": {
+                                        "type": "string",
+                                        "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                                      },
+                                      "relativePath": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 512
+                                      },
+                                      "sourceId": {
+                                        "type": "string",
+                                        "format": "uuid",
+                                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                                      },
+                                      "locations": {
+                                        "minItems": 1,
+                                        "type": "array",
+                                        "items": {
+                                          "type": "object",
+                                          "properties": {
+                                            "revision": {
+                                              "type": "string",
+                                              "pattern": "^[a-f0-9]{64}$"
+                                            },
+                                            "start": {
+                                              "type": "integer",
+                                              "minimum": 0,
+                                              "maximum": 23999
+                                            },
+                                            "end": {
+                                              "type": "integer",
+                                              "exclusiveMinimum": 0,
+                                              "maximum": 24000
+                                            }
+                                          },
+                                          "required": [
+                                            "revision",
+                                            "start",
+                                            "end"
+                                          ],
+                                          "additionalProperties": false
+                                        }
+                                      }
+                                    },
+                                    "required": [
+                                      "fileId",
+                                      "relativePath",
+                                      "sourceId",
+                                      "locations"
                                     ],
                                     "additionalProperties": false
                                   }
@@ -63469,6 +63769,66 @@
                                     "additionalProperties": false
                                   }
                                 },
+                                "learnedSources": {
+                                  "description": "Owner-only reference files recorded by the server. Available with X-AcceptCat-Learned-Sources: files-v1.",
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "fileId": {
+                                        "type": "string",
+                                        "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                                      },
+                                      "relativePath": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 512
+                                      },
+                                      "sourceId": {
+                                        "type": "string",
+                                        "format": "uuid",
+                                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                                      },
+                                      "locations": {
+                                        "minItems": 1,
+                                        "type": "array",
+                                        "items": {
+                                          "type": "object",
+                                          "properties": {
+                                            "revision": {
+                                              "type": "string",
+                                              "pattern": "^[a-f0-9]{64}$"
+                                            },
+                                            "start": {
+                                              "type": "integer",
+                                              "minimum": 0,
+                                              "maximum": 23999
+                                            },
+                                            "end": {
+                                              "type": "integer",
+                                              "exclusiveMinimum": 0,
+                                              "maximum": 24000
+                                            }
+                                          },
+                                          "required": [
+                                            "revision",
+                                            "start",
+                                            "end"
+                                          ],
+                                          "additionalProperties": false
+                                        }
+                                      }
+                                    },
+                                    "required": [
+                                      "fileId",
+                                      "relativePath",
+                                      "sourceId",
+                                      "locations"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                },
                                 "reviewComment": {
                                   "default": null,
                                   "anyOf": [
@@ -64497,6 +64857,66 @@
                                       "kind",
                                       "locator",
                                       "label"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                },
+                                "learnedSources": {
+                                  "description": "Owner-only reference files recorded by the server. Available with X-AcceptCat-Learned-Sources: files-v1.",
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "fileId": {
+                                        "type": "string",
+                                        "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                                      },
+                                      "relativePath": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 512
+                                      },
+                                      "sourceId": {
+                                        "type": "string",
+                                        "format": "uuid",
+                                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                                      },
+                                      "locations": {
+                                        "minItems": 1,
+                                        "type": "array",
+                                        "items": {
+                                          "type": "object",
+                                          "properties": {
+                                            "revision": {
+                                              "type": "string",
+                                              "pattern": "^[a-f0-9]{64}$"
+                                            },
+                                            "start": {
+                                              "type": "integer",
+                                              "minimum": 0,
+                                              "maximum": 23999
+                                            },
+                                            "end": {
+                                              "type": "integer",
+                                              "exclusiveMinimum": 0,
+                                              "maximum": 24000
+                                            }
+                                          },
+                                          "required": [
+                                            "revision",
+                                            "start",
+                                            "end"
+                                          ],
+                                          "additionalProperties": false
+                                        }
+                                      }
+                                    },
+                                    "required": [
+                                      "fileId",
+                                      "relativePath",
+                                      "sourceId",
+                                      "locations"
                                     ],
                                     "additionalProperties": false
                                   }
@@ -65534,6 +65954,66 @@
                                     "additionalProperties": false
                                   }
                                 },
+                                "learnedSources": {
+                                  "description": "Owner-only reference files recorded by the server. Available with X-AcceptCat-Learned-Sources: files-v1.",
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "fileId": {
+                                        "type": "string",
+                                        "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                                      },
+                                      "relativePath": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 512
+                                      },
+                                      "sourceId": {
+                                        "type": "string",
+                                        "format": "uuid",
+                                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                                      },
+                                      "locations": {
+                                        "minItems": 1,
+                                        "type": "array",
+                                        "items": {
+                                          "type": "object",
+                                          "properties": {
+                                            "revision": {
+                                              "type": "string",
+                                              "pattern": "^[a-f0-9]{64}$"
+                                            },
+                                            "start": {
+                                              "type": "integer",
+                                              "minimum": 0,
+                                              "maximum": 23999
+                                            },
+                                            "end": {
+                                              "type": "integer",
+                                              "exclusiveMinimum": 0,
+                                              "maximum": 24000
+                                            }
+                                          },
+                                          "required": [
+                                            "revision",
+                                            "start",
+                                            "end"
+                                          ],
+                                          "additionalProperties": false
+                                        }
+                                      }
+                                    },
+                                    "required": [
+                                      "fileId",
+                                      "relativePath",
+                                      "sourceId",
+                                      "locations"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                },
                                 "reviewComment": {
                                   "default": null,
                                   "anyOf": [
@@ -66536,6 +67016,66 @@
                                     "additionalProperties": false
                                   }
                                 },
+                                "learnedSources": {
+                                  "description": "Owner-only reference files recorded by the server. Available with X-AcceptCat-Learned-Sources: files-v1.",
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "fileId": {
+                                        "type": "string",
+                                        "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                                      },
+                                      "relativePath": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 512
+                                      },
+                                      "sourceId": {
+                                        "type": "string",
+                                        "format": "uuid",
+                                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                                      },
+                                      "locations": {
+                                        "minItems": 1,
+                                        "type": "array",
+                                        "items": {
+                                          "type": "object",
+                                          "properties": {
+                                            "revision": {
+                                              "type": "string",
+                                              "pattern": "^[a-f0-9]{64}$"
+                                            },
+                                            "start": {
+                                              "type": "integer",
+                                              "minimum": 0,
+                                              "maximum": 23999
+                                            },
+                                            "end": {
+                                              "type": "integer",
+                                              "exclusiveMinimum": 0,
+                                              "maximum": 24000
+                                            }
+                                          },
+                                          "required": [
+                                            "revision",
+                                            "start",
+                                            "end"
+                                          ],
+                                          "additionalProperties": false
+                                        }
+                                      }
+                                    },
+                                    "required": [
+                                      "fileId",
+                                      "relativePath",
+                                      "sourceId",
+                                      "locations"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                },
                                 "reviewComment": {
                                   "default": null,
                                   "anyOf": [
@@ -67525,6 +68065,66 @@
                                       "kind",
                                       "locator",
                                       "label"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                },
+                                "learnedSources": {
+                                  "description": "Owner-only reference files recorded by the server. Available with X-AcceptCat-Learned-Sources: files-v1.",
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "fileId": {
+                                        "type": "string",
+                                        "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                                      },
+                                      "relativePath": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 512
+                                      },
+                                      "sourceId": {
+                                        "type": "string",
+                                        "format": "uuid",
+                                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                                      },
+                                      "locations": {
+                                        "minItems": 1,
+                                        "type": "array",
+                                        "items": {
+                                          "type": "object",
+                                          "properties": {
+                                            "revision": {
+                                              "type": "string",
+                                              "pattern": "^[a-f0-9]{64}$"
+                                            },
+                                            "start": {
+                                              "type": "integer",
+                                              "minimum": 0,
+                                              "maximum": 23999
+                                            },
+                                            "end": {
+                                              "type": "integer",
+                                              "exclusiveMinimum": 0,
+                                              "maximum": 24000
+                                            }
+                                          },
+                                          "required": [
+                                            "revision",
+                                            "start",
+                                            "end"
+                                          ],
+                                          "additionalProperties": false
+                                        }
+                                      }
+                                    },
+                                    "required": [
+                                      "fileId",
+                                      "relativePath",
+                                      "sourceId",
+                                      "locations"
                                     ],
                                     "additionalProperties": false
                                   }
@@ -68533,6 +69133,66 @@
                                       "kind",
                                       "locator",
                                       "label"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                },
+                                "learnedSources": {
+                                  "description": "Owner-only reference files recorded by the server. Available with X-AcceptCat-Learned-Sources: files-v1.",
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "fileId": {
+                                        "type": "string",
+                                        "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                                      },
+                                      "relativePath": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 512
+                                      },
+                                      "sourceId": {
+                                        "type": "string",
+                                        "format": "uuid",
+                                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                                      },
+                                      "locations": {
+                                        "minItems": 1,
+                                        "type": "array",
+                                        "items": {
+                                          "type": "object",
+                                          "properties": {
+                                            "revision": {
+                                              "type": "string",
+                                              "pattern": "^[a-f0-9]{64}$"
+                                            },
+                                            "start": {
+                                              "type": "integer",
+                                              "minimum": 0,
+                                              "maximum": 23999
+                                            },
+                                            "end": {
+                                              "type": "integer",
+                                              "exclusiveMinimum": 0,
+                                              "maximum": 24000
+                                            }
+                                          },
+                                          "required": [
+                                            "revision",
+                                            "start",
+                                            "end"
+                                          ],
+                                          "additionalProperties": false
+                                        }
+                                      }
+                                    },
+                                    "required": [
+                                      "fileId",
+                                      "relativePath",
+                                      "sourceId",
+                                      "locations"
                                     ],
                                     "additionalProperties": false
                                   }
@@ -69565,6 +70225,66 @@
                                     "additionalProperties": false
                                   }
                                 },
+                                "learnedSources": {
+                                  "description": "Owner-only reference files recorded by the server. Available with X-AcceptCat-Learned-Sources: files-v1.",
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "fileId": {
+                                        "type": "string",
+                                        "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                                      },
+                                      "relativePath": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 512
+                                      },
+                                      "sourceId": {
+                                        "type": "string",
+                                        "format": "uuid",
+                                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                                      },
+                                      "locations": {
+                                        "minItems": 1,
+                                        "type": "array",
+                                        "items": {
+                                          "type": "object",
+                                          "properties": {
+                                            "revision": {
+                                              "type": "string",
+                                              "pattern": "^[a-f0-9]{64}$"
+                                            },
+                                            "start": {
+                                              "type": "integer",
+                                              "minimum": 0,
+                                              "maximum": 23999
+                                            },
+                                            "end": {
+                                              "type": "integer",
+                                              "exclusiveMinimum": 0,
+                                              "maximum": 24000
+                                            }
+                                          },
+                                          "required": [
+                                            "revision",
+                                            "start",
+                                            "end"
+                                          ],
+                                          "additionalProperties": false
+                                        }
+                                      }
+                                    },
+                                    "required": [
+                                      "fileId",
+                                      "relativePath",
+                                      "sourceId",
+                                      "locations"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                },
                                 "reviewComment": {
                                   "default": null,
                                   "anyOf": [
@@ -70554,6 +71274,66 @@
                                       "kind",
                                       "locator",
                                       "label"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                },
+                                "learnedSources": {
+                                  "description": "Owner-only reference files recorded by the server. Available with X-AcceptCat-Learned-Sources: files-v1.",
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "fileId": {
+                                        "type": "string",
+                                        "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                                      },
+                                      "relativePath": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 512
+                                      },
+                                      "sourceId": {
+                                        "type": "string",
+                                        "format": "uuid",
+                                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                                      },
+                                      "locations": {
+                                        "minItems": 1,
+                                        "type": "array",
+                                        "items": {
+                                          "type": "object",
+                                          "properties": {
+                                            "revision": {
+                                              "type": "string",
+                                              "pattern": "^[a-f0-9]{64}$"
+                                            },
+                                            "start": {
+                                              "type": "integer",
+                                              "minimum": 0,
+                                              "maximum": 23999
+                                            },
+                                            "end": {
+                                              "type": "integer",
+                                              "exclusiveMinimum": 0,
+                                              "maximum": 24000
+                                            }
+                                          },
+                                          "required": [
+                                            "revision",
+                                            "start",
+                                            "end"
+                                          ],
+                                          "additionalProperties": false
+                                        }
+                                      }
+                                    },
+                                    "required": [
+                                      "fileId",
+                                      "relativePath",
+                                      "sourceId",
+                                      "locations"
                                     ],
                                     "additionalProperties": false
                                   }
@@ -71560,6 +72340,66 @@
                                     "additionalProperties": false
                                   }
                                 },
+                                "learnedSources": {
+                                  "description": "Owner-only reference files recorded by the server. Available with X-AcceptCat-Learned-Sources: files-v1.",
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "fileId": {
+                                        "type": "string",
+                                        "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                                      },
+                                      "relativePath": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 512
+                                      },
+                                      "sourceId": {
+                                        "type": "string",
+                                        "format": "uuid",
+                                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                                      },
+                                      "locations": {
+                                        "minItems": 1,
+                                        "type": "array",
+                                        "items": {
+                                          "type": "object",
+                                          "properties": {
+                                            "revision": {
+                                              "type": "string",
+                                              "pattern": "^[a-f0-9]{64}$"
+                                            },
+                                            "start": {
+                                              "type": "integer",
+                                              "minimum": 0,
+                                              "maximum": 23999
+                                            },
+                                            "end": {
+                                              "type": "integer",
+                                              "exclusiveMinimum": 0,
+                                              "maximum": 24000
+                                            }
+                                          },
+                                          "required": [
+                                            "revision",
+                                            "start",
+                                            "end"
+                                          ],
+                                          "additionalProperties": false
+                                        }
+                                      }
+                                    },
+                                    "required": [
+                                      "fileId",
+                                      "relativePath",
+                                      "sourceId",
+                                      "locations"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                },
                                 "reviewComment": {
                                   "default": null,
                                   "anyOf": [
@@ -72559,6 +73399,66 @@
                                     "additionalProperties": false
                                   }
                                 },
+                                "learnedSources": {
+                                  "description": "Owner-only reference files recorded by the server. Available with X-AcceptCat-Learned-Sources: files-v1.",
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "fileId": {
+                                        "type": "string",
+                                        "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                                      },
+                                      "relativePath": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 512
+                                      },
+                                      "sourceId": {
+                                        "type": "string",
+                                        "format": "uuid",
+                                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                                      },
+                                      "locations": {
+                                        "minItems": 1,
+                                        "type": "array",
+                                        "items": {
+                                          "type": "object",
+                                          "properties": {
+                                            "revision": {
+                                              "type": "string",
+                                              "pattern": "^[a-f0-9]{64}$"
+                                            },
+                                            "start": {
+                                              "type": "integer",
+                                              "minimum": 0,
+                                              "maximum": 23999
+                                            },
+                                            "end": {
+                                              "type": "integer",
+                                              "exclusiveMinimum": 0,
+                                              "maximum": 24000
+                                            }
+                                          },
+                                          "required": [
+                                            "revision",
+                                            "start",
+                                            "end"
+                                          ],
+                                          "additionalProperties": false
+                                        }
+                                      }
+                                    },
+                                    "required": [
+                                      "fileId",
+                                      "relativePath",
+                                      "sourceId",
+                                      "locations"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                },
                                 "reviewComment": {
                                   "default": null,
                                   "anyOf": [
@@ -73554,6 +74454,66 @@
                                       "kind",
                                       "locator",
                                       "label"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                },
+                                "learnedSources": {
+                                  "description": "Owner-only reference files recorded by the server. Available with X-AcceptCat-Learned-Sources: files-v1.",
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "fileId": {
+                                        "type": "string",
+                                        "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                                      },
+                                      "relativePath": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 512
+                                      },
+                                      "sourceId": {
+                                        "type": "string",
+                                        "format": "uuid",
+                                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                                      },
+                                      "locations": {
+                                        "minItems": 1,
+                                        "type": "array",
+                                        "items": {
+                                          "type": "object",
+                                          "properties": {
+                                            "revision": {
+                                              "type": "string",
+                                              "pattern": "^[a-f0-9]{64}$"
+                                            },
+                                            "start": {
+                                              "type": "integer",
+                                              "minimum": 0,
+                                              "maximum": 23999
+                                            },
+                                            "end": {
+                                              "type": "integer",
+                                              "exclusiveMinimum": 0,
+                                              "maximum": 24000
+                                            }
+                                          },
+                                          "required": [
+                                            "revision",
+                                            "start",
+                                            "end"
+                                          ],
+                                          "additionalProperties": false
+                                        }
+                                      }
+                                    },
+                                    "required": [
+                                      "fileId",
+                                      "relativePath",
+                                      "sourceId",
+                                      "locations"
                                     ],
                                     "additionalProperties": false
                                   }
@@ -74586,6 +75546,66 @@
                                       "kind",
                                       "locator",
                                       "label"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                },
+                                "learnedSources": {
+                                  "description": "Owner-only reference files recorded by the server. Available with X-AcceptCat-Learned-Sources: files-v1.",
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "fileId": {
+                                        "type": "string",
+                                        "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                                      },
+                                      "relativePath": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 512
+                                      },
+                                      "sourceId": {
+                                        "type": "string",
+                                        "format": "uuid",
+                                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                                      },
+                                      "locations": {
+                                        "minItems": 1,
+                                        "type": "array",
+                                        "items": {
+                                          "type": "object",
+                                          "properties": {
+                                            "revision": {
+                                              "type": "string",
+                                              "pattern": "^[a-f0-9]{64}$"
+                                            },
+                                            "start": {
+                                              "type": "integer",
+                                              "minimum": 0,
+                                              "maximum": 23999
+                                            },
+                                            "end": {
+                                              "type": "integer",
+                                              "exclusiveMinimum": 0,
+                                              "maximum": 24000
+                                            }
+                                          },
+                                          "required": [
+                                            "revision",
+                                            "start",
+                                            "end"
+                                          ],
+                                          "additionalProperties": false
+                                        }
+                                      }
+                                    },
+                                    "required": [
+                                      "fileId",
+                                      "relativePath",
+                                      "sourceId",
+                                      "locations"
                                     ],
                                     "additionalProperties": false
                                   }
@@ -76044,6 +77064,66 @@
                                     "additionalProperties": false
                                   }
                                 },
+                                "learnedSources": {
+                                  "description": "Owner-only reference files recorded by the server. Available with X-AcceptCat-Learned-Sources: files-v1.",
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "fileId": {
+                                        "type": "string",
+                                        "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                                      },
+                                      "relativePath": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 512
+                                      },
+                                      "sourceId": {
+                                        "type": "string",
+                                        "format": "uuid",
+                                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                                      },
+                                      "locations": {
+                                        "minItems": 1,
+                                        "type": "array",
+                                        "items": {
+                                          "type": "object",
+                                          "properties": {
+                                            "revision": {
+                                              "type": "string",
+                                              "pattern": "^[a-f0-9]{64}$"
+                                            },
+                                            "start": {
+                                              "type": "integer",
+                                              "minimum": 0,
+                                              "maximum": 23999
+                                            },
+                                            "end": {
+                                              "type": "integer",
+                                              "exclusiveMinimum": 0,
+                                              "maximum": 24000
+                                            }
+                                          },
+                                          "required": [
+                                            "revision",
+                                            "start",
+                                            "end"
+                                          ],
+                                          "additionalProperties": false
+                                        }
+                                      }
+                                    },
+                                    "required": [
+                                      "fileId",
+                                      "relativePath",
+                                      "sourceId",
+                                      "locations"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                },
                                 "reviewComment": {
                                   "default": null,
                                   "anyOf": [
@@ -77249,6 +78329,66 @@
                                       "kind",
                                       "locator",
                                       "label"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                },
+                                "learnedSources": {
+                                  "description": "Owner-only reference files recorded by the server. Available with X-AcceptCat-Learned-Sources: files-v1.",
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "fileId": {
+                                        "type": "string",
+                                        "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                                      },
+                                      "relativePath": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 512
+                                      },
+                                      "sourceId": {
+                                        "type": "string",
+                                        "format": "uuid",
+                                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                                      },
+                                      "locations": {
+                                        "minItems": 1,
+                                        "type": "array",
+                                        "items": {
+                                          "type": "object",
+                                          "properties": {
+                                            "revision": {
+                                              "type": "string",
+                                              "pattern": "^[a-f0-9]{64}$"
+                                            },
+                                            "start": {
+                                              "type": "integer",
+                                              "minimum": 0,
+                                              "maximum": 23999
+                                            },
+                                            "end": {
+                                              "type": "integer",
+                                              "exclusiveMinimum": 0,
+                                              "maximum": 24000
+                                            }
+                                          },
+                                          "required": [
+                                            "revision",
+                                            "start",
+                                            "end"
+                                          ],
+                                          "additionalProperties": false
+                                        }
+                                      }
+                                    },
+                                    "required": [
+                                      "fileId",
+                                      "relativePath",
+                                      "sourceId",
+                                      "locations"
                                     ],
                                     "additionalProperties": false
                                   }
@@ -100729,6 +101869,66 @@
                                           }
                                         ]
                                       },
+                                      "learnedSources": {
+                                        "description": "Owner-only reference files recorded by the server. Available with X-AcceptCat-Learned-Sources: files-v1.",
+                                        "minItems": 1,
+                                        "type": "array",
+                                        "items": {
+                                          "type": "object",
+                                          "properties": {
+                                            "fileId": {
+                                              "type": "string",
+                                              "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                                            },
+                                            "relativePath": {
+                                              "type": "string",
+                                              "minLength": 1,
+                                              "maxLength": 512
+                                            },
+                                            "sourceId": {
+                                              "type": "string",
+                                              "format": "uuid",
+                                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                                            },
+                                            "locations": {
+                                              "minItems": 1,
+                                              "type": "array",
+                                              "items": {
+                                                "type": "object",
+                                                "properties": {
+                                                  "revision": {
+                                                    "type": "string",
+                                                    "pattern": "^[a-f0-9]{64}$"
+                                                  },
+                                                  "start": {
+                                                    "type": "integer",
+                                                    "minimum": 0,
+                                                    "maximum": 23999
+                                                  },
+                                                  "end": {
+                                                    "type": "integer",
+                                                    "exclusiveMinimum": 0,
+                                                    "maximum": 24000
+                                                  }
+                                                },
+                                                "required": [
+                                                  "revision",
+                                                  "start",
+                                                  "end"
+                                                ],
+                                                "additionalProperties": false
+                                              }
+                                            }
+                                          },
+                                          "required": [
+                                            "fileId",
+                                            "relativePath",
+                                            "sourceId",
+                                            "locations"
+                                          ],
+                                          "additionalProperties": false
+                                        }
+                                      },
                                       "mentions": {
                                         "maxItems": 20,
                                         "type": "array",
@@ -102211,6 +103411,66 @@
                                 }
                               ]
                             },
+                            "learnedSources": {
+                              "description": "Owner-only reference files recorded by the server. Available with X-AcceptCat-Learned-Sources: files-v1.",
+                              "minItems": 1,
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "fileId": {
+                                    "type": "string",
+                                    "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                                  },
+                                  "relativePath": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "maxLength": 512
+                                  },
+                                  "sourceId": {
+                                    "type": "string",
+                                    "format": "uuid",
+                                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                                  },
+                                  "locations": {
+                                    "minItems": 1,
+                                    "type": "array",
+                                    "items": {
+                                      "type": "object",
+                                      "properties": {
+                                        "revision": {
+                                          "type": "string",
+                                          "pattern": "^[a-f0-9]{64}$"
+                                        },
+                                        "start": {
+                                          "type": "integer",
+                                          "minimum": 0,
+                                          "maximum": 23999
+                                        },
+                                        "end": {
+                                          "type": "integer",
+                                          "exclusiveMinimum": 0,
+                                          "maximum": 24000
+                                        }
+                                      },
+                                      "required": [
+                                        "revision",
+                                        "start",
+                                        "end"
+                                      ],
+                                      "additionalProperties": false
+                                    }
+                                  }
+                                },
+                                "required": [
+                                  "fileId",
+                                  "relativePath",
+                                  "sourceId",
+                                  "locations"
+                                ],
+                                "additionalProperties": false
+                              }
+                            },
                             "mentions": {
                               "maxItems": 20,
                               "type": "array",
@@ -103073,6 +104333,66 @@
                                   "type": "null"
                                 }
                               ]
+                            },
+                            "learnedSources": {
+                              "description": "Owner-only reference files recorded by the server. Available with X-AcceptCat-Learned-Sources: files-v1.",
+                              "minItems": 1,
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "fileId": {
+                                    "type": "string",
+                                    "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                                  },
+                                  "relativePath": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "maxLength": 512
+                                  },
+                                  "sourceId": {
+                                    "type": "string",
+                                    "format": "uuid",
+                                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                                  },
+                                  "locations": {
+                                    "minItems": 1,
+                                    "type": "array",
+                                    "items": {
+                                      "type": "object",
+                                      "properties": {
+                                        "revision": {
+                                          "type": "string",
+                                          "pattern": "^[a-f0-9]{64}$"
+                                        },
+                                        "start": {
+                                          "type": "integer",
+                                          "minimum": 0,
+                                          "maximum": 23999
+                                        },
+                                        "end": {
+                                          "type": "integer",
+                                          "exclusiveMinimum": 0,
+                                          "maximum": 24000
+                                        }
+                                      },
+                                      "required": [
+                                        "revision",
+                                        "start",
+                                        "end"
+                                      ],
+                                      "additionalProperties": false
+                                    }
+                                  }
+                                },
+                                "required": [
+                                  "fileId",
+                                  "relativePath",
+                                  "sourceId",
+                                  "locations"
+                                ],
+                                "additionalProperties": false
+                              }
                             },
                             "mentions": {
                               "maxItems": 20,
@@ -113225,6 +114545,66 @@
                               }
                             ]
                           },
+                          "learnedSources": {
+                            "description": "Owner-only reference files recorded by the server. Available with X-AcceptCat-Learned-Sources: files-v1.",
+                            "minItems": 1,
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "fileId": {
+                                  "type": "string",
+                                  "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                                },
+                                "relativePath": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 512
+                                },
+                                "sourceId": {
+                                  "type": "string",
+                                  "format": "uuid",
+                                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                                },
+                                "locations": {
+                                  "minItems": 1,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "revision": {
+                                        "type": "string",
+                                        "pattern": "^[a-f0-9]{64}$"
+                                      },
+                                      "start": {
+                                        "type": "integer",
+                                        "minimum": 0,
+                                        "maximum": 23999
+                                      },
+                                      "end": {
+                                        "type": "integer",
+                                        "exclusiveMinimum": 0,
+                                        "maximum": 24000
+                                      }
+                                    },
+                                    "required": [
+                                      "revision",
+                                      "start",
+                                      "end"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                }
+                              },
+                              "required": [
+                                "fileId",
+                                "relativePath",
+                                "sourceId",
+                                "locations"
+                              ],
+                              "additionalProperties": false
+                            }
+                          },
                           "mentions": {
                             "maxItems": 20,
                             "type": "array",
@@ -113824,6 +115204,66 @@
                                   "type": "null"
                                 }
                               ]
+                            },
+                            "learnedSources": {
+                              "description": "Owner-only reference files recorded by the server. Available with X-AcceptCat-Learned-Sources: files-v1.",
+                              "minItems": 1,
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "fileId": {
+                                    "type": "string",
+                                    "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                                  },
+                                  "relativePath": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "maxLength": 512
+                                  },
+                                  "sourceId": {
+                                    "type": "string",
+                                    "format": "uuid",
+                                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                                  },
+                                  "locations": {
+                                    "minItems": 1,
+                                    "type": "array",
+                                    "items": {
+                                      "type": "object",
+                                      "properties": {
+                                        "revision": {
+                                          "type": "string",
+                                          "pattern": "^[a-f0-9]{64}$"
+                                        },
+                                        "start": {
+                                          "type": "integer",
+                                          "minimum": 0,
+                                          "maximum": 23999
+                                        },
+                                        "end": {
+                                          "type": "integer",
+                                          "exclusiveMinimum": 0,
+                                          "maximum": 24000
+                                        }
+                                      },
+                                      "required": [
+                                        "revision",
+                                        "start",
+                                        "end"
+                                      ],
+                                      "additionalProperties": false
+                                    }
+                                  }
+                                },
+                                "required": [
+                                  "fileId",
+                                  "relativePath",
+                                  "sourceId",
+                                  "locations"
+                                ],
+                                "additionalProperties": false
+                              }
                             },
                             "mentions": {
                               "maxItems": 20,
@@ -116233,6 +117673,66 @@
                                 }
                               ]
                             },
+                            "learnedSources": {
+                              "description": "Owner-only reference files recorded by the server. Available with X-AcceptCat-Learned-Sources: files-v1.",
+                              "minItems": 1,
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "fileId": {
+                                    "type": "string",
+                                    "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                                  },
+                                  "relativePath": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "maxLength": 512
+                                  },
+                                  "sourceId": {
+                                    "type": "string",
+                                    "format": "uuid",
+                                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                                  },
+                                  "locations": {
+                                    "minItems": 1,
+                                    "type": "array",
+                                    "items": {
+                                      "type": "object",
+                                      "properties": {
+                                        "revision": {
+                                          "type": "string",
+                                          "pattern": "^[a-f0-9]{64}$"
+                                        },
+                                        "start": {
+                                          "type": "integer",
+                                          "minimum": 0,
+                                          "maximum": 23999
+                                        },
+                                        "end": {
+                                          "type": "integer",
+                                          "exclusiveMinimum": 0,
+                                          "maximum": 24000
+                                        }
+                                      },
+                                      "required": [
+                                        "revision",
+                                        "start",
+                                        "end"
+                                      ],
+                                      "additionalProperties": false
+                                    }
+                                  }
+                                },
+                                "required": [
+                                  "fileId",
+                                  "relativePath",
+                                  "sourceId",
+                                  "locations"
+                                ],
+                                "additionalProperties": false
+                              }
+                            },
                             "mentions": {
                               "maxItems": 20,
                               "type": "array",
@@ -117608,6 +119108,66 @@
                                   "type": "null"
                                 }
                               ]
+                            },
+                            "learnedSources": {
+                              "description": "Owner-only reference files recorded by the server. Available with X-AcceptCat-Learned-Sources: files-v1.",
+                              "minItems": 1,
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "fileId": {
+                                    "type": "string",
+                                    "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+                                  },
+                                  "relativePath": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "maxLength": 512
+                                  },
+                                  "sourceId": {
+                                    "type": "string",
+                                    "format": "uuid",
+                                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                                  },
+                                  "locations": {
+                                    "minItems": 1,
+                                    "type": "array",
+                                    "items": {
+                                      "type": "object",
+                                      "properties": {
+                                        "revision": {
+                                          "type": "string",
+                                          "pattern": "^[a-f0-9]{64}$"
+                                        },
+                                        "start": {
+                                          "type": "integer",
+                                          "minimum": 0,
+                                          "maximum": 23999
+                                        },
+                                        "end": {
+                                          "type": "integer",
+                                          "exclusiveMinimum": 0,
+                                          "maximum": 24000
+                                        }
+                                      },
+                                      "required": [
+                                        "revision",
+                                        "start",
+                                        "end"
+                                      ],
+                                      "additionalProperties": false
+                                    }
+                                  }
+                                },
+                                "required": [
+                                  "fileId",
+                                  "relativePath",
+                                  "sourceId",
+                                  "locations"
+                                ],
+                                "additionalProperties": false
+                              }
                             },
                             "mentions": {
                               "maxItems": 20,

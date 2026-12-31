@@ -150,7 +150,13 @@ useResearchStore.subscribe((next, previous) => {
   if (next.generation !== previous.generation) useProgress.setState({ entries: [], activeScope: undefined });
 });
 
-function ReplyTurnControls({ entry, active = false, icons = false }: { entry: Entry; active?: boolean; icons?: boolean }) {
+function ReplyTurnControls({ entry, active = false, icons = false, activity, showNextStep = false }: {
+  entry: Entry;
+  active?: boolean;
+  icons?: boolean;
+  activity?: string;
+  showNextStep?: boolean;
+}) {
   const manager = useResearchStore(s => s.actor?.isLabManager || false);
   const turn = entry.turn;
   if (!turn || turn.version < (entry.turnVersion ?? 0) || turn.id !== entry.turnId || turn.conversationId !== entry.conversationId ||
@@ -160,7 +166,8 @@ function ReplyTurnControls({ entry, active = false, icons = false }: { entry: En
   if (entry.progress?.phase === "stopped" && (isPendingAgentReply(turn.status) || turn.status === "succeeded"))
     return <p role="status" className="text-slate-600">本次回复已停止。</p>;
   const pending = active && isPendingAgentReply(turn.status);
-  return <ResearchTurnStatus turn={turn} manager={manager} compact hideLabel={pending} iconActions={icons && pending} onRetried={next => {
+  return <ResearchTurnStatus turn={turn} manager={manager} compact hideLabel={pending} iconActions={icons && pending}
+    activity={activity} showNextStep={showNextStep} onRetried={next => {
     registerAgentProgress(entry.generation, entry.imID, next, { displayName: entry.displayName, inputText: entry.inputText });
     if (next.id !== entry.turnId) useProgress.setState(s => ({ entries: s.entries.map(e => e.turnId === entry.turnId && e.imID === entry.imID && e.generation === entry.generation ? { ...e, progress: e.progress ? { ...e.progress, phase: "superseded", supersededByTurnId: next.id } : e.progress } : e) }));
   }} />;
@@ -424,7 +431,7 @@ export function AgentReplyProgress({ visible, receipts, workCard = false, onResi
         const stickerId = mapping?.kind === "personal" ? getPersonalStickerId(text) : undefined;
         return <div key={item.id} className="chat-acknowledged-input" data-acknowledged-message={item.receipt!.message.id}>
           <div>{stickerId ? <ChatSticker stickerId={stickerId} /> : text}</div>
-          <span role="status">请求已保存 · 等待聊天记录同步</span>
+          <span role="status">{mapping?.kind === "personal" ? "已收到" : "请求已保存 · 等待聊天记录同步"}</span>
         </div>;
       })}
       {visible.filter(entry => entry.generation === generation && entry.imID === imID && entry.conversationId === mapping?.researchConversationId).map(entry => {
@@ -440,11 +447,8 @@ export function AgentReplyProgress({ visible, receipts, workCard = false, onResi
         const activity = mapping?.kind === "personal" ?
           (p?.phase === "streaming" && entry.turn?.status === "running" && entry.turn.fileRead?.ranges.length &&
             (!p.activity || p.activity === "composing") ? "正在处理附件文字" : progressActivityLabel(p)) : undefined;
-        const status = p?.phase === "queued"
-          ? `等待${name}回复`
-          : p?.phase === "streaming"
-            ? `${name}正在回复`
-            : "回复已生成，等待消息同步";
+        const status = p?.phase === "queued" ? "等待回复"
+          : p?.phase === "streaming" ? "正在回复" : "回复已生成";
         return (
         <div
           key={turnId}
@@ -489,11 +493,13 @@ export function AgentReplyProgress({ visible, receipts, workCard = false, onResi
               {text && <SafeMessageMarkdown text={text} />}
               {p!.phase === "stopped" && <ReplyTurnControls entry={entry} />}
             </> : <div className={typing ? "desktop-reply-waiting" : undefined}>
-              {p!.phase !== "stopped" && <div role="status" className={typing && activity ? "desktop-streaming-status" : typing ? "desktop-reply-typing" : !text || p!.phase === "final" ? "desktop-streaming-status" : "sr-only"}>
-                {typing ? <>{activity || <><span className="sr-only">{status}</span><span className="desktop-reply-dots" aria-hidden="true"><i /><i /><i /></span></>}</> : status}
+              {p!.phase !== "stopped" && <div role="status" className={typing ? "desktop-streaming-status desktop-reply-brief" : "sr-only"}>
+                {status}{typing && <span className="desktop-reply-dots" aria-hidden="true"><i /><i /><i /></span>}
               </div>}
               {text && <SafeMessageMarkdown className="desktop-streaming-prose" text={text} streaming={active} />}
-              {(active || p!.phase === "stopped" || entry.turn?.status === "waiting_input") && <ReplyTurnControls entry={entry} active={active} icons={active} />}
+              {(active || p!.phase === "stopped" || entry.turn?.status === "waiting_input") && (
+                <ReplyTurnControls entry={entry} active={active} icons={active} activity={activity} showNextStep />
+              )}
             </div>
           )}
           </div>

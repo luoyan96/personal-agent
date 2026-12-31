@@ -17,11 +17,19 @@ const {createProjectNoticeReader,isProjectNoticeCandidate}=await load('../src/re
 const taskNotice=await load('../src/research/task-notice.ts',{'./workspace-labels':await load('../src/research/workspace-labels.ts')});
 const agentProgressState=await load('../src/research/agent-progress-state.ts');
 const workbenchJobStatus=await load('../src/research/workbench-job-status.ts');
+const deliveryReferences=await load('../src/research/delivery-references.ts');
 const {agentFileReadCoverage}=await load('../src/research/AgentFileReadSummary.tsx',{'react/jsx-runtime':{}});
 const fact={id:'decision',conversationId:'personal',sequence:5,senderContactId:'coordinator',origin:'service',text:'本轮实验数量具体是多少？',turnId:null,resources:[],actionIds:[],mentions:[]};
 const reply={messageId:'owner-request',sequence:1,senderContactId:'owner',text:'持续跟进这次研究',withdrawn:false};
 const notice={projectId:'project',taskId:'work',kind:'decision'};
 const nodes=tree=>Array.isArray(tree)?tree.flatMap(nodes):!tree||typeof tree!=='object'?[]:[tree,...nodes(tree.props?.children)];
+const visibleNodes=tree=>Array.isArray(tree)?tree.flatMap(visibleNodes):!tree||typeof tree!=='object'?[]:[
+ tree,...visibleNodes(tree.type==='details'&&!tree.props.open ? tree.props.children[0] : tree.props.children),
+];
+const jsx=(type,props)=>typeof type==='function'?type(props):({type,props});
+const jsxRuntime={jsx,jsxs:jsx,Fragment:'Fragment'};
+const deliverySummary=await load('../src/research/DeliverySummary.tsx',{'react/jsx-runtime':jsxRuntime,'./delivery-summary.scss':{}});
+const deliveryReferencesUi=await load('../src/research/DeliveryReferences.tsx',{'react/jsx-runtime':jsxRuntime,'./DeliverySummary':deliverySummary});
 
 test('only coordinator service replies with a real source quote request project metadata',()=>{
  assert.equal(isProjectNoticeCandidate(fact,reply,true),true);
@@ -81,6 +89,8 @@ async function renderMessage(projectNotice,messageFact=fact,turn,previousMessage
   './AgentFileReadSummary':{AgentFileReadSummary:'AgentFileReadSummary',agentFileReadCoverage},
   './PersonalReceiptCard':{PersonalReceiptCard:'PersonalReceiptCard',WorkTaskReceipt:'WorkTaskReceipt'},
   './ChatProjectDelivery':{ChatProjectDelivery:'ChatProjectDelivery'},
+  './DeliveryReferences':{DeliveryReferences:'DeliveryReferences'},
+  './delivery-references':deliveryReferences,
   './chat-reply':{
    isCoordinatorChatContact: (id,state) => state.contacts.some(({contact})=>contact.id===id),
    canonicalChatText: (message,coordinator) => message.origin==='model'&&coordinator?assistantReplyText(message.text):message.text,
@@ -263,6 +273,60 @@ test('only an adjacent automatic assistant reply omits its inline source',async(
  }
 });
 
+test('assistant prose stays visible and only authorized reference locations are folded', async () => {
+ const text = '这是一段正常回复。\n\n【参考资料】是正文提到的章节标题。';
+ const first = { sourceId:'folder_a', fileId:'file-a', relativePath:'方法.docx',
+  locations:[{ revision:'a'.repeat(64), start:0, end:10 }] };
+ const second = { ...first, locations:[...first.locations,{ revision:'a'.repeat(64), start:20, end:40 }] };
+ const message = { ...fact, origin:'model', text, learnedSources:[first, second, { ...first, sourceId:'folder_b' }] };
+ const reply = await renderMessage(null,message,undefined,undefined,{replyTo:null});
+ const tree = nodes(reply.tree);
+ assert.deepEqual(reply.readable,[text]);
+ assert.equal(tree.find(node=>node.type==='SafeMessageMarkdown').props.text,text);
+ const groups = tree.find(node=>node.type==='DeliveryReferences').props.groups;
+ assert.equal(groups.length,2);
+ assert.deepEqual(Array.from(groups,group=>[group.key,group.locations.length]),[['folder_a:file-a',2],['folder_b:file-a',1]]);
+ const references = deliveryReferencesUi.DeliveryReferences({groups});
+ assert.deepEqual(visibleNodes(references).filter(node=>node.type==='summary').map(node=>node.props.children),['参考资料（2 份）']);
+ const expanded = {...references,props:{...references.props,open:true}};
+ assert.deepEqual(visibleNodes(expanded).filter(node=>node.type==='summary').map(node=>node.props.children),['参考资料（2 份）','方法.docx','方法.docx']);
+ const perFile = nodes(expanded).find(node=>node.type==='details'&&node!==expanded);
+ assert.equal(visibleNodes(perFile).some(node=>node.type==='ul'),false);
+ assert.ok(nodes(perFile).some(node=>node.type==='span'&&node.props.children==='版本 aaaaaaaa'));
+ assert.ok(nodes(perFile).some(node=>node.type==='li'&&node.props.children[0]==='原文字符 1–10'));
+
+ for(const options of [{withdrawn:true},{readError:'暂时无法核对权限'}]){
+  const restricted=await renderMessage(null,message,undefined,undefined,{...options,replyTo:null});
+  assert.equal(nodes(restricted.tree).some(node=>node.type==='DeliveryReferences'),false);
+ }
+});
+
+test('bound-library references group a file’s pages and keep the exact excerpt request', async () => {
+ const requests=[];
+ let selected;
+ const {ResearchReadSummary}=await load('../src/research/ResearchReadSummary.tsx',{
+  'react/jsx-runtime':jsxRuntime,react:{useState:()=>[selected,value=>{selected=value;}]},
+  antd:{Alert:'Alert',Button:'Button',Modal:'Modal'},'./api':{researchApi:(name,options)=>requests.push([name,options])},
+  './DeliveryReferences':deliveryReferencesUi,'./delivery-references':deliveryReferences,'./research-read.scss':{},
+  './useResearchRead':{useResearchRead(reader,_key,enabled){if(enabled)reader();return {}; }},
+ });
+ const citation={sourceId:'same_file',version:2,pageNumber:1,start:4,end:20};
+ const read={status:'excerpts',sources:[
+  {label:'R1',filename:'材料.pdf',citation},
+  {label:'R2',filename:'材料.pdf',citation:{...citation,pageNumber:3,start:25,end:43}},
+ ]};
+ const summary=ResearchReadSummary({read});
+ assert.deepEqual(visibleNodes(summary).filter(node=>node.type==='summary').map(node=>node.props.children),['参考资料（1 份）']);
+ assert.equal(requests.length,0);
+ nodes(summary).find(node=>node.type==='Button'&&node.props.children==='[R2] 第 3 页 · 字符 26–43').props.onClick();
+ ResearchReadSummary({read});
+ assert.deepEqual(JSON.parse(JSON.stringify(requests)),[['researchFileExcerpt',{
+  params:{id:'same_file'},query:{version:2,pageNumber:3,start:25,end:43},
+ }]]);
+ const missing=visibleNodes(ResearchReadSummary({read:{status:'no_match',sources:[]}}));
+ assert.ok(missing.some(node=>node.props.role==='status'&&node.props.children.includes('资料库中未找到匹配文字。')));
+});
+
 test('a canonical plain work receipt uses the verified task instead of nesting a card in its answer',async()=>{
  const turn={id:'turn',status:'succeeded',outputMessageId:fact.id,assistantReceipt:{kind:'work_task',taskId:'work'}};
  const {tree}=await renderMessage(null,{...fact,origin:'model',turnId:turn.id},turn);
@@ -384,13 +448,13 @@ test('a claimed personal workbench receipt waits for return only for the same ta
  assert.equal(render('awaiting_review','request-two'),'文件已交付，等你查看');
 });
 
-test('delivery card uses its historical text and only offers review for the current eligible result',async()=>{
- const navigations=[],located=[],jsx=(type,props)=>({type,props});
+test('delivery card uses exact historical files, prioritizes review, and folds the process',async()=>{
+ const navigations=[],located=[];
  const window={};
  const task={id:'work',title:'Synthetic report',status:'awaiting_review',summaryOnly:false,allowedActions:['review'],result:{messageId:'delivery',summary:'newer content'}};
  let shouldPoll, loaded=true;
  const imports={
-  'react/jsx-runtime':{jsx,jsxs:jsx,Fragment:'Fragment'},antd:{Button:'Button'},'@ant-design/icons':{RollbackOutlined:'RollbackOutlined'},
+  'react/jsx-runtime':jsxRuntime,antd:{Button:'Button'},'@ant-design/icons':{RollbackOutlined:'RollbackOutlined'},
   'react-router-dom':{useNavigate:()=>path=>navigations.push(path)},'./api':{},
   './NativeWorkbenchTaskButton':{NativeWorkbenchTaskButton:'NativeWorkbenchTaskButton'},
   './SafeMessageMarkdown':{__esModule:true,default:'SafeMessageMarkdown'},
@@ -400,6 +464,8 @@ test('delivery card uses its historical text and only offers review for the curr
    return {data:loaded ? {data:task} : undefined};
   }},
   './workbench-job-status':workbenchJobStatus,
+  './DeliverySummary':deliverySummary,'./DeliveryReferences':deliveryReferencesUi,'./delivery-references':deliveryReferences,
+  './ResearchReadSummary':{ResearchReadSummary:'ResearchReadSummary'},
   './chat-project-delivery.scss':{},'./workbench-links':{workbenchTaskPath:id=>'/workbench/personal/'+id,
    nativeWorkbenchDeliveryPath:(id,message)=>`/dsh?task=${id}&taskKind=personal&deliveryMessage=${message}`},
  };
@@ -408,7 +474,7 @@ test('delivery card uses its historical text and only offers review for the curr
  const all=nodes(ChatProjectDelivery(props));
  assert.equal(shouldPoll(),false);
  assert.equal(all.find(node=>node.type==='h3').props.children,task.title);
- assert.equal(all.find(node=>node.type==='SafeMessageMarkdown').props.text,'原版交付');
+ assert.equal(all.find(node=>node.type==='SafeMessageMarkdown').props.text,props.text);
  const review=all.find(node=>node.type==='Button');
  assert.equal(review.props.children,'查看并验收');
  assert.equal(review.props.type,'primary');
@@ -418,6 +484,7 @@ test('delivery card uses its historical text and only offers review for the curr
  assert.equal(located[0].messageId,reply.messageId);
  assert.equal(located[0].sequence,reply.sequence);
  assert.equal(all.find(node=>node.type==='NativeWorkbenchTaskButton').props.target.taskId,'work');
+ assert.equal(visibleNodes(ChatProjectDelivery(props)).some(node=>['button','NativeWorkbenchTaskButton'].includes(node.type)),false);
 
  const originalSource={kind:'note',locator:`research-library:original:v1:${'a'.repeat(64)}`,label:'原版提交.html'};
  const nextSource={kind:'note',locator:`research-library:next:v2:${'b'.repeat(64)}`,label:'另一版.html'};
@@ -425,37 +492,45 @@ test('delivery card uses its historical text and only offers review for the curr
  const summary='网页主标题已改成「阶段成果」，其余内容保持原样。';
  const receiptProps={...props,kind:'workbench_result',text:'内部日志或模型原文不应出现在卡片',
   receipt:{sources:[originalSource],filesUnavailable:false,summary}};
- const workbench=nodes(ChatProjectDelivery({...receiptProps,receipt:{sources:[originalSource],filesUnavailable:false}}));
+ const workbench=visibleNodes(ChatProjectDelivery({...receiptProps,receipt:{sources:[originalSource],filesUnavailable:false}}));
  assert.equal(workbench[0].props['aria-label'],'工作台交付');
- assert.equal(workbench.find(node=>node.props.className==='chat-project-delivery-summary').props.children,'这份修订稿已经交回来了。');
+ assert.deepEqual(workbench.filter(node=>node.type==='p').map(node=>node.props.children),['待你验收。']);
  assert.equal(workbench.some(node=>node.type==='SafeMessageMarkdown'),false);
  assert.equal(workbench.find(node=>node.type==='TaskDeliveryDownload').props.locator,originalSource.locator);
  assert.equal(workbench.find(node=>node.type==='TaskDeliveryDownload').props.appearance,'receipt');
  assert.equal(workbench.find(node=>node.type==='Button').props.children,'查看并验收');
- assert.equal(workbench.find(node=>node.type==='NativeWorkbenchTaskButton').props.label,'查看执行过程');
+ assert.equal(workbench.some(node=>node.type==='NativeWorkbenchTaskButton'),false);
+ assert.ok(workbench.findIndex(node=>node.type==='TaskDeliveryDownload')<workbench.findIndex(node=>node.type==='p'));
  const older=nodes(ChatProjectDelivery({...receiptProps,messageId:'older',receipt:{sources:[originalSource],filesUnavailable:false}}));
  assert.equal(older.find(node=>node.type==='TaskDeliveryDownload').props.locator,originalSource.locator);
  assert.equal(older.find(node=>node.type==='Button').props.children,'查看任务');
- const withdrawn=nodes(ChatProjectDelivery({...receiptProps,receipt:{sources:[],filesUnavailable:true}}));
+ const fileNameReceipt=`「${originalSource.label}」已交回，可以下载查看。`;
+ const duplicate=nodes(ChatProjectDelivery({...receiptProps,text:fileNameReceipt,receipt:{sources:[originalSource],filesUnavailable:false,summary:fileNameReceipt}}));
+ assert.equal(duplicate.some(node=>node.type==='p'&&node.props.children===fileNameReceipt),false);
+ assert.equal(duplicate.some(node=>node.type==='SafeMessageMarkdown'),false);
+ const withdrawn=nodes(ChatProjectDelivery({...receiptProps,text:fileNameReceipt,receipt:{sources:[],filesUnavailable:true,summary:fileNameReceipt}}));
  assert.equal(withdrawn.some(node=>node.type==='TaskDeliveryDownload'),false);
  assert.equal(withdrawn.find(node=>node.props.role==='status').props.children,'这次提交中有文件暂不可读取。');
+ assert.equal(withdrawn.some(node=> node.type==='SafeMessageMarkdown'||node.props.children===fileNameReceipt),false);
  const legacy=nodes(ChatProjectDelivery({...receiptProps,receipt:undefined}));
  assert.equal(legacy.find(node=>node.type==='TaskDeliveryDownload').props.locator,nextSource.locator);
  const automaticResult=nodes(ChatProjectDelivery({...receiptProps,messageId:'older'}));
- assert.equal(automaticResult.find(node=>node.props.className==='chat-project-delivery-summary').props.children,summary);
+ assert.equal(automaticResult.find(node=>node.type==='p').props.children,summary);
  assert.equal(automaticResult.find(node=>node.type==='TaskDeliveryDownload').props.locator,originalSource.locator);
  const hasTaskActions=items=>items.some(node=>node.type==='Button'||node.type==='NativeWorkbenchTaskButton');
- assert.equal(hasTaskActions(automaticResult),false);
+ assert.equal(automaticResult.find(node=>node.type==='Button').props.children,'查看任务');
  window.electronAPI={localDsh:{taskOpenDeliverySession:()=>{}}};
+ task.workbenchJob={format:'html',status:'awaiting_review'};
  const desktop=nodes(ChatProjectDelivery({...receiptProps,messageId:'older'}));
  desktop.find(node=>node.type==='Button'&&node.props.children==='去工作台查看').props.onClick();
  assert.equal(navigations.at(-1),'/dsh?task=work&taskKind=personal&deliveryMessage=older');
  assert.equal(desktop.find(node=>node.type==='TaskDeliveryDownload').props.locator,originalSource.locator);
  assert.equal(desktop.some(node=>node.type==='NativeWorkbenchTaskButton'),false);
  delete window.electronAPI;
+ delete task.workbenchJob;
  const failed=nodes(ChatProjectDelivery({...props,kind:'workbench_failure',messageId:'failed',text:'这次修改中断了，还没有交付文件。可以打开任务查看原因。'}));
  assert.equal(failed[0].props['aria-label'],'文件委托未完成');
- assert.equal(failed.find(node=>node.props.className==='chat-project-delivery-summary').props.children,'这次修改中断了，还没有交付文件。');
+ assert.equal(failed.find(node=>node.type==='SafeMessageMarkdown').props.text,'这次修改中断了，还没有交付文件。可以打开任务查看原因。');
  assert.equal(failed.some(node=>node.type==='TaskDeliveryDownload'),false);
  assert.equal(failed.find(node=>node.type==='Button').props.children,'查看任务');
 
@@ -468,7 +543,7 @@ test('delivery card uses its historical text and only offers review for the curr
 
  const historical=nodes(ChatProjectDelivery({...props,messageId:'previous',source:{...reply,withdrawn:true}}));
  assert.equal(historical.find(node=>node.type==='Button').props.children,'查看任务');
- assert.equal(historical.find(node=>node.type==='SafeMessageMarkdown').props.text,'原版交付');
+ assert.equal(historical.find(node=>node.type==='SafeMessageMarkdown').props.text,props.text);
  assert.equal(historical.some(node=>node.type==='button'),false);
  for(const result of [{accepted:true,changesRequested:false},{accepted:false,changesRequested:true}]){
   Object.assign(task.result,result);
@@ -500,18 +575,22 @@ test('delivery card uses its historical text and only offers review for the curr
  task.workbenchJob.format='html';
  const dispatchProps={...props,kind:'receipt',messageId:'dispatch',text:'改好后在这里发给你。'};
  const automatic=nodes(ChatProjectDelivery(dispatchProps));
- assert.equal(automatic.find(node=>node.props.className==='chat-project-delivery-summary').props.children,'改好后在这里发给你。');
- assert.equal(automatic.some(node=>node.props.role==='status'),false);
+ assert.equal(automatic.find(node=>node.type==='SafeMessageMarkdown').props.text,'改好后在这里发给你。');
+ assert.equal(automatic.find(node=>node.props.role==='status').props.children,'工作台正在处理。');
  assert.equal(hasTaskActions(automatic),false);
- assert.equal(hasTaskActions(nodes(ChatProjectDelivery({...receiptProps,receipt:undefined}))),false);
+ assert.equal(nodes(ChatProjectDelivery({...receiptProps,receipt:undefined})).find(node=>node.type==='Button').props.children,'查看并验收');
  task.workbenchJob.status='pending_device';
  const waiting=nodes(ChatProjectDelivery({...props,kind:'receipt',messageId:'dispatch'}));
- assert.equal(waiting.find(node=>node.props.role==='status').props.children,'桌面端在线后会开始处理。');
+ assert.equal(waiting.find(node=>node.props.role==='status').props.children,'在等桌面工作台接手');
  assert.equal(hasTaskActions(waiting),false);
+ task.workbenchJob.authorizationRequired=true;
+ const auth=visibleNodes(ChatProjectDelivery(dispatchProps));
+ assert.equal(auth.find(node=>node.props.role==='status').props.children,'等你确认工作台授权');
+ assert.equal(auth.find(node=>node.type==='Button').props.children,'确认授权');
  for (const format of ['docx','pptx','xlsx','pdf','tex']) {
   task.workbenchJob={format,delegation:true,status:'running'};
   const dispatch=nodes(ChatProjectDelivery(dispatchProps));
-  assert.equal(dispatch.find(node=>node.props.className==='chat-project-delivery-summary').props.children,dispatchProps.text);
+  assert.equal(dispatch.find(node=>node.type==='SafeMessageMarkdown').props.text,dispatchProps.text);
   assert.equal(hasTaskActions(dispatch),false);
   const delivered={...receiptProps,receipt:{sources:[{...originalSource,label:`合成成果.${format}`}],filesUnavailable:false,summary:'已交回这份文件。'}};
   window.electronAPI={localDsh:{taskOpenDeliverySession:()=>{}}};
@@ -520,7 +599,7 @@ test('delivery card uses its historical text and only offers review for the curr
   assert.equal(items.some(node=>node.type==='NativeWorkbenchTaskButton'),false);
   items.find(node=>node.type==='Button'&&node.props.children==='去工作台查看').props.onClick();
   assert.equal(navigations.at(-1),'/dsh?task=work&taskKind=personal&deliveryMessage=delivery');
-  assert.deepEqual(items.filter(node=>node.type==='Button').map(node=>node.props.children),['去工作台查看']);
+  assert.deepEqual(items.filter(node=>node.type==='Button').map(node=>node.props.children),['去工作台查看','查看并验收']);
   task.workbenchJob.status='blocked';
   task.workbenchJob.failure='unsupported_input';
   const blocked=nodes(ChatProjectDelivery(dispatchProps));
@@ -530,7 +609,7 @@ test('delivery card uses its historical text and only offers review for the curr
  delete window.electronAPI;
  loaded=false;
  const loading=nodes(ChatProjectDelivery(dispatchProps));
- assert.equal(loading.find(node=>node.props.className==='chat-project-delivery-summary').props.children,dispatchProps.text);
+ assert.equal(loading.find(node=>node.type==='SafeMessageMarkdown').props.text,dispatchProps.text);
  assert.equal(loading.some(node=>node.type==='h3'),false);
  assert.equal(hasTaskActions(loading),false);
  assert.equal(hasTaskActions(nodes(ChatProjectDelivery({...receiptProps,receipt:undefined}))),false);

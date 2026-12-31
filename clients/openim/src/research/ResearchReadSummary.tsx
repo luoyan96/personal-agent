@@ -1,12 +1,16 @@
 import { Alert, Button, Modal } from "antd";
-import { FileTextOutlined } from "@ant-design/icons";
 import { useState } from "react";
 import type { ResearchReadReceipt } from "@research-agent-platform/contracts";
 import { researchApi } from "./api";
+import { DeliveryReferences } from "./DeliveryReferences";
+import { researchDeliveryReferences, type DeliveryReferenceGroup } from "./delivery-references";
 import { useResearchRead } from "./useResearchRead";
 import "./research-read.scss";
 
-export function ResearchReadSummary({ read }: { read: ResearchReadReceipt }) {
+export function ResearchReadSummary({ read, references = [] }: {
+  read: ResearchReadReceipt;
+  references?: readonly DeliveryReferenceGroup[];
+}) {
   const [selected, setSelected] = useState<string>();
   const source = read.sources.find((item) => item.label === selected);
   const citation = source?.citation;
@@ -18,17 +22,14 @@ export function ResearchReadSummary({ read }: { read: ResearchReadReceipt }) {
     citation ? `research-citation:${citation.sourceId}:${citation.version}:${citation.pageNumber}:${citation.start}:${citation.end}` : "research-citation:none",
     !!citation,
   );
+  const groups = [...researchDeliveryReferences(read), ...references];
   return <div className="research-read-summary">
-    <details>
-      <summary><FileTextOutlined /> {read.sources.length ? `参考了 ${read.sources.length} 段资料` : read.status === "no_match" ? "资料库中未找到匹配文字" : "本次预算不足以加入资料片段"}</summary>
-      <p>{read.retrieval === "overview" ? "本次读取了绑定资料的部分开头文字。" : "本次按问题检索了绑定资料。"} {read.sources.length ? "点击来源核对原文。" : "可以补充关键词或指定要阅读的资料。"}</p>
-      {read.omittedSources > 0 && <p>另有 {read.omittedSources} 段未进入本次上下文。</p>}
-      <div className="research-read-sources">
-        {read.sources.map((item) => <Button key={item.label} size="small" onClick={() => setSelected(item.label)}>
-          [{item.label}] {item.filename} · 第 {item.citation.pageNumber} 页
-        </Button>)}
-      </div>
-    </details>
+    <DeliveryReferences groups={groups} renderLocation={(location, group) => group.key.startsWith("research-file:")
+      ? <Button type="link" size="small" onClick={() => setSelected(location.key)}>{location.label}</Button>
+      : location.label}>
+      {read.omittedSources > 0 && <p>另有 {read.omittedSources} 段未用于本次回复。</p>}
+    </DeliveryReferences>
+    {!read.sources.length && <p role="status">{read.status === "no_match" ? "资料库中未找到匹配文字。" : "本次未能加入资料片段。"}可以补充关键词或指定要阅读的资料。</p>}
     <Modal open={!!source} title={source ? `[${source.label}] ${source.filename}` : "资料原文"} onCancel={() => setSelected(undefined)} footer={<Button onClick={() => setSelected(undefined)}>关闭</Button>} width={720} destroyOnClose>
       {citation && <p className="research-read-caption">第 {citation.pageNumber} 页 · 文件 v{citation.version} · 字符 {citation.start + 1}–{citation.end}</p>}
       {excerpt.error && <Alert type="warning" message={excerpt.error} action={<Button onClick={() => void excerpt.refresh()}>重新读取</Button>} />}

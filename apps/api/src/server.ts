@@ -186,6 +186,7 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
       const longChatText = request.headers['x-acceptcat-chat-text'] === 'long-v1'
       const chatBudgetReason = request.headers['x-acceptcat-chat-budget'] === 'reason-v1'
       const chatModelReason = request.headers['x-acceptcat-chat-model'] === 'reason-v1'
+      const learnedSources = request.headers['x-acceptcat-learned-sources'] === 'files-v1'
       if (name === 'chatTurn' || name === 'chatTurnProgress' || name === 'chatTurnLive') {
         const id = (parsed.data.params as {id:string}).id
         const read = <T,>(project: (chat: ChatService) => T) => {
@@ -561,7 +562,7 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
           const personalFileDelegation=request.headers['x-acceptcat-file-delegation']==='files-v1'
           const agentProgressActivity=request.headers['x-acceptcat-agent-progress']==='activity-v1'
           const semanticFileDelegation=personalFileDelegation&&request.headers['x-acceptcat-owner-file-routing']==='semantic-v1'
-          const result=new ChatService(collaboration,config,Date.now,{automaticWorkbenchEdit,personalFileDelegation,semanticFileDelegation,agentProgressActivity,legacyChatText:!longChatText,chatBudgetReason:name==='chatTranscriptSync'&&chatBudgetReason,chatModelReason:name==='chatTranscriptSync'&&chatModelReason,liveGroupSource:request.headers['x-acceptcat-group-source']==='live-v1'}).run(name as ChatCommand,parsed.data as RequestFor<ChatCommand>)
+          const result=new ChatService(collaboration,config,Date.now,{automaticWorkbenchEdit,personalFileDelegation,semanticFileDelegation,agentProgressActivity,legacyChatText:!longChatText,chatBudgetReason:name==='chatTranscriptSync'&&chatBudgetReason,chatModelReason:name==='chatTranscriptSync'&&chatModelReason,learnedSources,liveGroupSource:request.headers['x-acceptcat-group-source']==='live-v1'}).run(name as ChatCommand,parsed.data as RequestFor<ChatCommand>)
           reconcileChat(connection,config)
           const personalTodos = request.headers['x-acceptcat-personal-todo'] === 'todo-v1'
           const todoEditing = personalTodos && request.headers['x-acceptcat-personal-todo-editing'] === 'todo-v2'

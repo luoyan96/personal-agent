@@ -3,6 +3,7 @@ import {SkillSelection} from './skills.js'
 import {ArxivPaperId} from './assistant-literature.js'
 import {ResearchReadReceipt} from './research-chat.js'
 import { PersonalAssistantReceipt,PersonalMemoryReceipt,PersonalFollowupReceipt } from './personal-assistant.js'
+import { LearnedSourceFiles } from './library-learning.js'
 import { Id, Title, Text, Version, Instant, ObjectRef, PublicCapabilityRef, Budget, Schedule, ModelUsage, ErrorResponse, errorStatus, data, page, WorkResultSource } from './models.js'
 
 export const chatProtocolVersion = '1.16.0' as const
@@ -67,7 +68,7 @@ export const AgentTurn = z.strictObject({ id: Id, conversationId: Id, inputMessa
 const AgentTurnCursor = z.string().regex(/^[a-f0-9]{64}$/)
 export const AgentTurnLive = z.strictObject({ turn: AgentTurn, progress: AgentTurnProgress, cursor: AgentTurnCursor })
 export type AgentTurnLive = z.infer<typeof AgentTurnLive>
-export const ChatMessage = z.strictObject({ id: Id, noticeId:Id.optional(), conversationId: Id, sequence: z.number().int().positive(), senderContactId: Id.nullable(), origin: z.enum(['human', 'model', 'service']), files:z.array(AgentFileMetadata).max(1).optional(), text: ModelReplyText.nullable(), mentions: z.array(Mention).max(20), resources: z.array(ChatResource).max(20), actionIds: z.array(Id).max(10), turnId: Id.nullable(), createdAt: Instant }).refine(message => message.origin === 'model' || message.text === null || Text.safeParse(message.text).success, { path: ['text'], message: 'Only model replies may exceed the standard message length' })
+export const ChatMessage = z.strictObject({ id: Id, noticeId:Id.optional(), conversationId: Id, sequence: z.number().int().positive(), senderContactId: Id.nullable(), origin: z.enum(['human', 'model', 'service']), files:z.array(AgentFileMetadata).max(1).optional(), text: ModelReplyText.nullable(), learnedSources:LearnedSourceFiles.optional(), mentions: z.array(Mention).max(20), resources: z.array(ChatResource).max(20), actionIds: z.array(Id).max(10), turnId: Id.nullable(), createdAt: Instant }).refine(message => message.origin === 'model' || message.text === null || Text.safeParse(message.text).success, { path: ['text'], message: 'Only model replies may exceed the standard message length' })
 // A batch has one total budget, divided between at most five explicitly addressed Agents.
 export const SendChatMessage = z.strictObject({ text: Text, replyToMessageId: Id.optional(), mentions: z.array(Mention).max(20).default([]), intent: z.enum(['chat', 'ask_agent']).default('chat'), agentContactId: Id.nullable().default(null), agentContactIds: z.array(Id).min(1).max(5).optional(), budget: Budget.nullable().default(null), context: z.array(ChatResource).max(20).default([]) }).superRefine((v, c) => {
   if (v.intent === 'ask_agent' && (!(v.agentContactId || v.agentContactIds?.length) || !v.budget)) c.addIssue({ code: 'custom', message: 'Explicit agent and bounded budget required' })
