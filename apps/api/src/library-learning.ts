@@ -11,11 +11,12 @@ type Row = Record<string, unknown>
 type Page = { after?: string; limit?: number }
 export const learnedSourceRoles = ['template','instructions','checklist','worked_example'] as const
 export type LearnedSourceRole = typeof learnedSourceRoles[number]
-export const learningMethodVersion = 2
+export const learningMethodVersion = 3
 type Fragment = Pick<LearnedSkill, 'title' | 'description' | 'appliesWhen' | 'guidelines' | 'examples'> & {
   references: Omit<LearnedSkill['references'][number], 'sourceIndexes'>[]
   evidence: string
   sourceRole?: LearnedSourceRole
+  writingSystem?: string
 }
 
 export type LearnedSkillContribution = Fragment & { start: number; end: number }
@@ -137,14 +138,15 @@ function retrySource(db: DatabaseSync, ownerId: string, id: string, expectedVers
   if (result.changes) db.prepare('UPDATE library_learning_sources SET updated_at=? WHERE owner_id=? AND id=?').run(at,ownerId,id)
 }
 
-const catalog = `SELECT s.id,s.source_id,s.version,s.enabled,s.updated_at,c.document,c.file_id
+const catalog = `SELECT s.id,s.source_id,s.version,s.enabled,s.updated_at,c.document,c.file_id,c.rowid primary_record
   FROM learned_skills s
   JOIN library_learning_sources o ON o.owner_id=s.owner_id AND o.id=s.source_id AND o.revoked_at IS NULL
   JOIN auth_accounts a ON a.member_id=s.owner_id AND a.disabled=0
   JOIN learned_skill_contributions c ON c.rowid=(
     SELECT fragment.rowid FROM learned_skill_contributions fragment
     WHERE fragment.owner_id=s.owner_id AND fragment.source_id=s.source_id AND fragment.skill_id=s.id
-    ORDER BY coalesce(json_extract(fragment.document,'$.sourceRole')='worked_example',0), fragment.rowid DESC LIMIT 1
+    ORDER BY CASE json_extract(fragment.document,'$.sourceRole') WHEN 'template' THEN 0 WHEN 'worked_example' THEN 2 ELSE 1 END,
+      CASE WHEN json_extract(fragment.document,'$.sourceRole')='template' THEN fragment.rowid ELSE -fragment.rowid END LIMIT 1
   )
   WHERE s.owner_id=?`
 
@@ -213,7 +215,7 @@ function unique<T>(items: T[], max: number) {
   return [...values.values()].slice(0,max)
 }
 
-function detail(db: DatabaseSync, ownerId: string, skill: LearnedSkillSummary) {
+function detail(db: DatabaseSync, ownerId: string, skill: LearnedSkillSummary, primaryRecord: number) {
   const records = db.prepare(`WITH contributors AS (
     SELECT c.*, f.revision, f.relative_path, c.rowid recent, json_extract(c.document,'$.sourceRole') role,
       row_number() OVER (PARTITION BY c.file_id ORDER BY c.rowid DESC) file_position
@@ -222,16 +224,20 @@ function detail(db: DatabaseSync, ownerId: string, skill: LearnedSkillSummary) {
     WHERE c.owner_id=? AND c.source_id=? AND c.skill_id=?
   ), coverage AS (
     SELECT *, row_number() OVER (PARTITION BY role ORDER BY file_position,recent DESC) role_position FROM contributors
-  ) SELECT * FROM coverage ORDER BY role_position>1,file_position,coalesce(role='worked_example',0),recent DESC LIMIT ?`)
-    .all(ownerId,skill.sourceId,skill.id,evidenceLimit)
+  ) SELECT * FROM coverage ORDER BY recent<>?,role_position>1,
+    CASE role WHEN 'template' THEN 0 WHEN 'worked_example' THEN 2 ELSE 1 END,file_position,recent DESC LIMIT ?`)
+    .all(ownerId,skill.sourceId,skill.id,primaryRecord,evidenceLimit)
   if (!records.length) return undefined
   const fragments = records.map(record => JSON.parse(String(record.document)) as Fragment)
-  const methods = fragments.filter(fragment => fragment.sourceRole !== 'worked_example')
+  const primary = fragments[0]!
+  const sharesWritingSystem = (fragment: Fragment) => !primary.writingSystem || fragment.writingSystem === primary.writingSystem
+  const compatible = fragments.filter(sharesWritingSystem)
+  const methods = compatible.filter(fragment => fragment.sourceRole !== 'worked_example')
   const skillDetail = LearnedSkill.parse({
     ...skill,
-    guidelines: unique((methods.length ? methods : fragments).flatMap(fragment => fragment.guidelines),16),
-    examples: unique(fragments.flatMap(fragment => fragment.examples),8),
-    references: fragments.flatMap((fragment,index) => fragment.references.map(reference => ({
+    guidelines: unique((methods.length ? methods : compatible).flatMap(fragment => fragment.guidelines),16),
+    examples: unique(compatible.flatMap(fragment => fragment.examples),8),
+    references: fragments.flatMap((fragment,index) => !sharesWritingSystem(fragment) ? [] : fragment.references.map(reference => ({
       ...reference, sourceIndexes:[index],
     }))).slice(0,8),
     sources: records.map(record => ({
@@ -248,7 +254,7 @@ export function getActiveLearnedSkill(db: DatabaseSync, ownerId: string, id: str
   // transaction to bind validation to dispatch or to a published artifact.
   const row = catalogRow(db,ownerId,id,expectedVersion,true)
   if (!row) return undefined
-  const skill = detail(db,ownerId,summary(row))
+  const skill = detail(db,ownerId,summary(row),Number(row.primary_record))
   return skill && catalogRow(db,ownerId,id,expectedVersion,true)
     ? { ...skill.skillDetail, sourceExcerpts:skill.sourceExcerpts, sourceRoles:skill.sourceRoles,
       sourceRole:(JSON.parse(String(row.document)) as Fragment).sourceRole }
@@ -259,7 +265,7 @@ function readSkill(db: DatabaseSync, ownerId: string, id: string, full: boolean)
   const row = catalogRow(db,ownerId,id)
   if (!row) fail('NOT_FOUND')
   const skill = summary(row)
-  return full ? detail(db,ownerId,skill)?.skillDetail ?? fail('NOT_FOUND') : skill
+  return full ? detail(db,ownerId,skill,Number(row.primary_record))?.skillDetail ?? fail('NOT_FOUND') : skill
 }
 
 function setEnabled(db: DatabaseSync, ownerId: string, id: string, input: RequestFor<'setLearnedSkillEnabled'>['body']) {

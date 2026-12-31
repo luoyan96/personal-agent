@@ -124,9 +124,13 @@ export function workbenchLearnedGuidance(skills: LearnedSkill[]) {
   }
   const entries = learnedGuidance(skills).map((entry,index)=>{
     const skill = skills[index]!
-    const coverage = new Set(entry.references.flatMap(ref=>ref.sources.map(source=>source.sourceRole)))
+    const included = entry.references.flatMap(ref=>ref.sources)
+    const coverage = new Set(included.map(source=>source.sourceRole))
+    const primary = guidanceSource(skill,0)
+    const missingPrimary = !included.some(source=>source.relativePath===primary.relativePath && source.revision===primary.revision &&
+      source.start===primary.start && source.end===primary.end)
     const missing = skill.sourceRoles.flatMap((role,source)=>{
-      if (coverage.has(role)) return []
+      if (coverage.has(role) && !(source === 0 && missingPrimary)) return []
       coverage.add(role)
       return [source]
     })

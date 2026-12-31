@@ -367,7 +367,7 @@ it('keeps learned private writing references out of a group and another account'
   const evidence='PRIVATE_GUIDANCE_CANARY for formatting a synthetic service retrospective.'
   expect((await t.call('syncLearningSource',{expectedVersion:0,name:'Private references',upserts:[{
     id:'synthetic-guide',revision:'9'.repeat(64),relativePath:'guide.md',text:evidence}],removeIds:[]},randomUUID())).status).toBe(200)
-  const learned=JSON.stringify({skills:[{title:'Private retrospective',description:'Draft a service retrospective.',
+  const learned=JSON.stringify({sourceKind:'guidance',skills:[{sourceRole:'instructions',title:'Private retrospective',description:'Draft a service retrospective.',
     appliesWhen:'Writing a service retrospective.',guidelines:[evidence],examples:[],references:[],evidence}]})
   await new LibraryLearningWorker(t.db,t.config,Date.now,async()=>({text:learned,failure:null,inputTokens:100,outputTokens:100,elapsedMs:10})).tick()
   expect((await t.call('learnedSkills')).data).toHaveLength(1)

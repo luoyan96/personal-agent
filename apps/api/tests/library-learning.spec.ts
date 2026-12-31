@@ -337,7 +337,7 @@ describe('private folder learning over local HTTP', { timeout:20_000 }, () => {
     const oldOptOut = seedLegacy(owner,sample.id,title,0)
     const oldReference = seedLegacy(owner,reference.id,'把排练时间写成指导',1)
     const other = seedLegacy('member_B',sample.id,title,1)
-    const current = (old: typeof sample) => ({...old,revision:createHash('sha256').update(JSON.stringify([3,old.text,false])).digest('hex')})
+    const current = (old: typeof sample) => ({...old,revision:createHash('sha256').update(JSON.stringify([4,old.text,false])).digest('hex')})
     expect((await sync(1,[current(sample)])).data).toMatchObject({version:2,pendingCount:1,skillCount:1})
     expect((await s.call('learnedSkill',undefined,oldOptOut)).status).toBe(404)
     const call = vi.fn<ModelCall>(async input => {
@@ -371,6 +371,65 @@ describe('private folder learning over local HTTP', { timeout:20_000 }, () => {
     expect((await s.call<LearnedSkillSummary[]>('learnedSkills',undefined,undefined,1)).data)
       .toEqual([expect.objectContaining({id:other,enabled:true,version:1})])
     expect((await s.call('learningSource',undefined,source,1)).data).toMatchObject({version:1,skillCount:1})
+  })
+
+  it('retries generated prose in the original writing system and keeps the primary template anchored after grouping', async () => {
+    const s = await setup()
+    await s.configureModel()
+    const templateQuote = 'Обзор, основания, предлагаемое решение и приложения обязательны.'
+    const localQuote = 'В разделе обзора укажите дату события и ответственного сотрудника.'
+    const template = file('a','layout.md',['REPORT TEMPLATE',templateQuote].join('\n'))
+    const notes = file('b','notes.md',localQuote)
+    const primaryTitle = 'Подготовка отчёта по основному шаблону'
+    const sections = ['Обзор','Основания','Предлагаемое решение','Приложения']
+    expect((await s.call('syncLearningSource',{
+      expectedVersion:0,name:'Synthetic bilingual labels',upserts:[template,notes],removeIds:[],
+    },s.sourceId)).status).toBe(200)
+    let time = Date.now(), templateCalls = 0
+    const call = vi.fn<ModelCall>(async input => {
+      const payload = JSON.parse(input.prompt)
+      if (payload.methods) return result({matches:[0]})
+      expect(payload.writingSystem).toBe('Cyrillic')
+      if (payload.fileName === 'layout.md') {
+        templateCalls++
+        if (templateCalls === 1) return result({sourceKind:'guidance',skills:[{
+          ...fragment('Draft the report from its template',templateQuote),sourceRole:'template',
+        }]})
+        return result({sourceKind:'guidance',skills:[{
+          ...fragment(primaryTitle,templateQuote),sourceRole:'template',description:'Обязательные разделы общего отчёта.',
+          appliesWhen:'При подготовке полного отчёта.',guidelines:sections,examples:[],references:[],
+        }]})
+      }
+      return result({sourceKind:'guidance',skills:[{
+        ...fragment('Как начать обзор отчёта',localQuote),description:'Начало раздела обзора.',
+        appliesWhen:'При заполнении раздела обзора.',guidelines:[localQuote],examples:[],
+        references:[{title:'Заполнение обзора',text:localQuote}],
+      }]})
+    })
+    const worker = new LibraryLearningWorker(s.db,s.config,() => time,call)
+    expect(await worker.tick()).toBe(true)
+    expect(listActiveLearnedSkills(s.db,owner)).toEqual([])
+    // Leave the local guide behind the template retry so the regression covers
+    // an explicit template used as the representative before merging a guide.
+    s.db.prepare('UPDATE library_learning_chunks SET available_at=? WHERE owner_id=? AND file_id=?')
+      .run(time+30_000,owner,notes.id)
+    time += 20_000
+    expect(await worker.tick()).toBe(true)
+    time += 20_000
+    expect(await worker.tick()).toBe(true)
+    expect(await worker.tick()).toBe(false)
+    expect(call).toHaveBeenCalledTimes(4)
+    const [skill] = listActiveLearnedSkills(s.db,owner)
+    expect(skill?.title).toBe(primaryTitle)
+    const detail = getActiveLearnedSkill(s.db,owner,skill!.id,skill!.version)!
+    expect(detail.guidelines.slice(0,sections.length)).toEqual(sections)
+    expect(detail.sources[0]).toEqual({fileId:template.id,relativePath:template.relativePath,revision:template.revision,
+      start:template.text.indexOf(templateQuote),end:template.text.length})
+    expect(JSON.parse(workbenchLearnedGuidance([detail]))[0].references.flatMap((ref: {sources: unknown[]}) => ref.sources))
+      .toEqual(expect.arrayContaining([
+        expect.objectContaining({relativePath:template.relativePath,sourceRole:'template',excerpt:templateQuote}),
+        expect.objectContaining({relativePath:notes.relativePath,sourceRole:'instructions',excerpt:localQuote}),
+      ]))
   })
 
   it('requeues an expired claim without interrupting an active one', async () => {
