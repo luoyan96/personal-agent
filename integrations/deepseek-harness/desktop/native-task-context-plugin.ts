@@ -261,15 +261,25 @@ export function apply(ctx, config) {
     });
     return {...value,sections,...(figures.length?{figures}:{})};
   }
-  const call = async (operation, body, signal) => {
-    const timeout=AbortSignal.timeout(operation==='task-output'?65000:operation==='task-review'?145000:25000);
+  const call = async (operation, body, signal, timeoutMs=operation==='task-output'?65000:operation==='task-review'?145000:25000) => {
+    const timeout=AbortSignal.timeout(timeoutMs);
     const response = await fetch(config.baseURL + '/acceptcat/' + operation, {
       method:'POST', headers:{'content-type':'application/json',authorization:'Bearer '+process.env.ACCEPTCAT_DSH_TOKEN},
       body:JSON.stringify(body), signal:signal?AbortSignal.any([signal,timeout]):timeout, redirect:'error',
     });
-    if(!response.ok)throw Error('DeepChat 任务背景当前不可核验，请重新连接任务。');
+    if(!response.ok)throw Object.assign(Error('DeepChat 任务背景当前不可核验，请重新连接任务。'),{status:response.status});
     return response.json();
   };
+  async function readStepContext(id,continuation,signal) {
+    if(!continuation)return call('task-context',{sessionId:id},signal,managedJob(id)&&!htmlJob(id)?60000:25000);
+    const request={sessionId:id,stagedWordContinuation:true};
+    try{return await call('task-context',request,signal,12000);}
+    catch(error){
+      signal?.throwIfAborted();
+      if(error?.name!=='TimeoutError'&&error?.name!=='TypeError'&&error?.status!==503)throw error;
+      return call('task-context',request,signal,35000);
+    }
+  }
   ctx.inject(['systemPrompt'], scope => scope.effect(() => scope.systemPrompt.context({
     name:'acceptcat:task-context', order:70,
     text:assembly=>contexts.get(assembly.scope?.session?.id)||'',
@@ -509,7 +519,7 @@ export function apply(ctx, config) {
       contexts.set(id,[guidance,instruction+status].filter(Boolean).join('\n\n'));
     }};
   });
-  ctx.on('agent/pre-step', async ({agent}, next) => {
+  ctx.on('agent/pre-step', async ({agent,signal}, next) => {
     const id=agent.session.id;
     if(!/^acceptcat-[A-Za-z0-9_-]{1,128}$/.test(id))return next();
     contexts.delete(id);
@@ -517,9 +527,10 @@ export function apply(ctx, config) {
     scopes.delete(id);
     const managed=managedJob(id), read={};
     if(managed)managedReads.set(id,read);
-    const value=await call('task-context',{sessionId:id});
+    const continuation=stagedWordJobs.has(id)&&readWordSources.has(id);
+    const value=await readStepContext(id,continuation,signal);
     if(managed){
-      if(managedReads.get(id)!==read||!value.workbenchFormat||(value.workbenchFormat==='html')!==htmlJob(id))
+      if(managedReads.get(id)!==read||!value.workbenchFormat||(value.workbenchFormat==='html')!==htmlJob(id)||continuation&&!value.stagedWord)
         throw Error('本轮助理工作没有服务端授权。');
       scopes.set(id,value.workbenchFormat);
       if(value.workbenchFormat==='docx'&&value.stagedWord){

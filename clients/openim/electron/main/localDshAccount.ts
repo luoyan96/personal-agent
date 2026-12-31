@@ -60,7 +60,7 @@ export async function dshAccount(event: Electron.IpcMainInvokeEvent) {
 }
 
 export async function createDshRelay(account: Awaited<ReturnType<typeof dshAccount>>, hooks?: {
-  taskContext: (sessionId:string)=>Promise<{content:string; workbenchFormat?: string}>;
+  taskContext: (sessionId:string, continuationSignal?:AbortSignal)=>Promise<{content:string; workbenchFormat?: string}>;
   taskFeedback: (value:{sessionId:string;seq:number;messageId:string;text:string})=>Promise<unknown>;
   taskSources?: (sessionId:string)=>Promise<unknown>;
   taskReview?: (sessionId:string, draft:unknown, signal:AbortSignal)=>Promise<unknown>;
@@ -83,6 +83,7 @@ export async function createDshRelay(account: Awaited<ReturnType<typeof dshAccou
       '/acceptcat/task-sources','/acceptcat/task-review','/acceptcat/task-output'].includes(req.url||'')){
       const cancelled = new AbortController();
       res.once('close', () => cancelled.abort());
+      let continuation = false;
       try{
         await account.valid();let length=0;const chunks:Buffer[]=[];
         const limit = req.url === '/acceptcat/task-output' || req.url === '/acceptcat/task-review' ? 400000 : 16000;
@@ -96,7 +97,10 @@ export async function createDshRelay(account: Awaited<ReturnType<typeof dshAccou
           res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({content:''}));return;
         }
         let result:unknown;
-        if(req.url==='/acceptcat/task-context')result=await hooks.taskContext(value.sessionId);
+        if(req.url==='/acceptcat/task-context'){
+          continuation=value.stagedWordContinuation===true&&value.sessionId.startsWith('acceptcat-job-')&&!value.sessionId.startsWith('acceptcat-job-html-');
+          result=await hooks.taskContext(value.sessionId,continuation?cancelled.signal:undefined);
+        }
         else if(req.url==='/acceptcat/task-feedback')result=await hooks.taskFeedback(value);
         else {
           if(!workbenchReady||!value.sessionId.startsWith('acceptcat-job-'))throw Error('Workbench worker is unavailable');
@@ -106,7 +110,11 @@ export async function createDshRelay(account: Awaited<ReturnType<typeof dshAccou
           else throw Error('Workbench review is unavailable');
         }
         await account.valid();res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(result));
-      }catch{failure(403,'DeepChat task context unavailable');}return;
+      }catch(error){
+        const status = (error as {status?:number})?.status;
+        const temporary = continuation && (status === 429 || typeof status === 'number' && status >= 500 && status <= 599);
+        failure(temporary?503:403,'DeepChat task context unavailable');
+      }return;
     }
     const suffix = account.metadata.protocol === 'anthropic-messages' ? '/v1/messages' : '/v1/chat/completions';
     // The bundled Anthropic SDK uses beta.messages.create(), which adds this

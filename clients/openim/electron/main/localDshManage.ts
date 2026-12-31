@@ -180,7 +180,7 @@ export function registerLocalDshBridge() {
         await runtime.stop();
         if (epoch !== generation) return;
         const connection = await createDshRelay(next,{
-          taskContext:sessionId=>taskHooks.taskContext(sessionId),
+          taskContext:(sessionId,continuationSignal)=>taskHooks.taskContext(sessionId,continuationSignal),
           taskFeedback:value=>taskHooks.taskFeedback(value),
           taskSources:sessionId=>taskHooks.taskSources(sessionId),
           taskReview:(sessionId,draft,signal)=>taskHooks.taskReview(sessionId,draft,signal),
