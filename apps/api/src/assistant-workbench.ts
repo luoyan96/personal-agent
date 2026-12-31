@@ -124,6 +124,7 @@ export function authorizeAssistantWorkbenchExecution(s:ChatService,taskId:string
  const job=assistantWorkbenchJob(s,taskId)
  if(!job||job.requestId!==requestId)fail('FORBIDDEN')
  if(job.status!=='pending_device'&&job.status!=='running')fail('INVALID_STATE')
+ return job
 }
 
 function finishedWorkbench(s:ChatService,taskId:string,requestId:string) {

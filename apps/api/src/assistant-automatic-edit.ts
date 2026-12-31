@@ -95,6 +95,7 @@ export function authorizeAutomaticEditExecution(s: ChatService, taskId: string, 
   const { setup, chat, library, edit } = automaticEditTask(s, taskId)
   if (setup.lease?.deviceId !== deviceId || (chat || library) && !setup.sourceImported || edit.delegation && !setup.workspaceReady ||
       job.format === 'html' && (chat?.metadata.byteLength ?? library?.byteLength ?? 0) > workbenchHtmlEditMaxBytes) fail('FORBIDDEN')
+  return job
 }
 
 export function recordAutomaticEditOutcome(s: ChatService, taskId: string, requestId: string, reason: BlockReason) {

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { TeamWorkItem, WorkExecution, type ExecutionScope, type RequestFor, type teamWorkRoutes } from '@research-agent-platform/contracts'
+import { TeamWorkItem, WorkExecution, type ExecutionScope, type RequestFor, type WorkbenchJob, type teamWorkRoutes } from '@research-agent-platform/contracts'
 import type { ChatService } from './chat.js'
 import { personalWork } from './workspace.js'
 import { isMessageRetracted, linkMessageReply } from './chat-message-actions.js'
@@ -14,6 +14,8 @@ type Command = keyof typeof teamWorkRoutes
 type TeamRow = {id:string;conversation_id:string;source_message_id:string;task_id:string;agent_id:string;owner_id:string;document:string}
 const decode = (v:unknown) => JSON.parse(String(v))
 const active = (phase:string) => ['claimed','running','uncertain','pause_requested','paused','waiting_input','stop_requested'].includes(phase)
+const defaultLeaseMs = 3 * 60_000
+const managedWordLeaseMs = 12 * 60_000
 const labels:Record<string,string> = {awaiting_acceptance:'待负责人承接',ready:'已承接，等待设备开始',in_progress:'任务进行中',in_review:'成果已提交，待验收',completed:'成果已验收',cancelled:'任务已取消',claimed:'设备已领取',running:'本机正在执行',uncertain:'设备中断，结果待核对',finished:'本轮结束，待核对并提交成果',failed:'本轮失败，待处理',stopped:'本轮已停止',pause_requested:'等待设备确认暂停',paused:'本轮已暂停',waiting_input:'等待执行人回答',stop_requested:'等待设备确认停止',revoked:'授权已撤销，等待设备核对',unavailable:'群成员或来源权限已变化'}
 
 function saveExecution(s:ChatService,value:WorkExecution) {
@@ -90,6 +92,7 @@ function authorizeTask(s:ChatService,kind:string,id:string,write=false) {
 
 function authorizeExecution(s:ChatService,kind:string,id:string,requestId:string,deviceId:string,scope?:ExecutionScope,bind=false) {
   const team=authorizeTask(s,kind,id,true)
+  let workbenchJob:WorkbenchJob|undefined
   if(kind==='personal'){
     const saved=s.db.prepare("SELECT json_extract(document,'$.firstExecution') AS execution FROM personal_work_tasks WHERE id=?").get(id)?.execution
     const first=saved?decode(saved) as {requestId:string;taskVersion:number}:undefined
@@ -99,8 +102,8 @@ function authorizeExecution(s:ChatService,kind:string,id:string,requestId:string
       if(!scope||scope.taskVersion!==first.taskVersion||scope.goal!==task.goal||scope.materials.length)
         fail('FORBIDDEN')
     }
-    authorizeAssistantWorkbenchExecution(s,id,requestId)
-    authorizeAutomaticEditExecution(s,id,requestId,deviceId)
+    const assistantJob=authorizeAssistantWorkbenchExecution(s,id,requestId)
+    workbenchJob=authorizeAutomaticEditExecution(s,id,requestId,deviceId)??assistantJob
   }else{
     const task=s.c.task(id)
     s.c.coordination.runnable(task,bind)
@@ -122,15 +125,15 @@ function authorizeExecution(s:ChatService,kind:string,id:string,requestId:string
       }
     }
   }
-  return team
+  return {team,workbenchJob}
 }
 
 function freshExpiry(s:ChatService,expiresAt:string|undefined) {
   if(expiresAt!==undefined&&Date.parse(expiresAt)<=s.clock())fail('VALIDATION_ERROR')
 }
 
-function leaseDeadline(s:ChatService,expiresAt?:string) {
-  return new Date(Math.min(s.clock()+180000,expiresAt ? Date.parse(expiresAt) : Infinity)).toISOString()
+function leaseDeadline(s:ChatService,expiresAt?:string,duration=defaultLeaseMs) {
+  return new Date(Math.min(s.clock()+duration,expiresAt ? Date.parse(expiresAt) : Infinity)).toISOString()
 }
 
 function checkExpiration(s:ChatService,value:WorkExecution) {
@@ -307,7 +310,7 @@ export function runTeamWork(s:ChatService,name:Command,input:RequestFor<Command>
     return {data:value}
   }
   const b=req.body as RequestFor<'claimWorkExecution'>['body']
-  const team=authorizeExecution(s,kind,id,b.requestId,b.deviceId,b.scope)
+  const {team}=authorizeExecution(s,kind,id,b.requestId,b.deviceId,b.scope)
   if(b.scope&&(!s.c.taskExecutionV1||b.scope.taskVersion!==b.expectedVersion))fail('VALIDATION_ERROR')
   if(b.expiresAt&&!b.scope)fail('VALIDATION_ERROR')
   if(b.expectedVersion!==undefined){
@@ -327,8 +330,10 @@ export function runTeamWork(s:ChatService,name:Command,input:RequestFor<Command>
   const rounds=Number(s.db.prepare('SELECT count(*) n FROM work_executions WHERE kind=? AND task_id=?').get(kind,id)!.n)+1
   if(team&&rounds>3)fail('RATE_LIMITED')
   freshExpiry(s,b.expiresAt)
-  authorizeExecution(s,kind,id,b.requestId,b.deviceId,b.scope,true)
-  const value:WorkExecution={id:randomUUID(),requestId:b.requestId,deviceId:b.deviceId,actorId:actor,phase:'claimed',startedAt:now,heartbeatAt:now,deadlineAt:leaseDeadline(s,b.expiresAt),rounds,maxRounds:team?3:100,
+  const {workbenchJob}=authorizeExecution(s,kind,id,b.requestId,b.deviceId,b.scope,true)
+  // Managed Word drafts have several writing and review calls in a single turn.
+  const duration=!b.scope&&workbenchJob?.format==='docx'?managedWordLeaseMs:defaultLeaseMs
+  const value:WorkExecution={id:randomUUID(),requestId:b.requestId,deviceId:b.deviceId,actorId:actor,phase:'claimed',startedAt:now,heartbeatAt:now,deadlineAt:leaseDeadline(s,b.expiresAt,duration),rounds,maxRounds:team?3:100,
     ...(b.scope?{scope:b.scope,...(b.expiresAt?{expiresAt:b.expiresAt}:{}),revision:1,turnId:b.requestId,retries:0}:{})}
   if(rounds>100)fail('RATE_LIMITED')
   s.db.prepare('INSERT INTO work_executions VALUES(?,?,?,?,?,?,?,?)').run(value.id,kind,id,b.requestId,actor,b.deviceId,value.phase,JSON.stringify(value))
