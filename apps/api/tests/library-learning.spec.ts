@@ -33,7 +33,7 @@ const calibration = 'Record both reference readings before adjusting the instrum
 const repeatCalibration = 'Compare readings after adjustment and retain the previous reference.'
 const review = 'Assign a reviewer and log their disposition in the review note.'
 const fragment = (title: string, excerpt: string) => ({
-  title, description:`Method for ${title.toLowerCase()}`, appliesWhen:`The task requires ${title.toLowerCase()}`,
+  sourceRole:'instructions',title, description:`Method for ${title.toLowerCase()}`, appliesWhen:`The task requires ${title.toLowerCase()}`,
   guidelines:[excerpt], examples:[{ input:'An item is ready.', output:'Apply the documented review step.' }],
   references:[{ title:'Source method', text:excerpt }], evidence:excerpt,
 })
@@ -119,11 +119,11 @@ describe('private folder learning over local HTTP', { timeout:20_000 }, () => {
       expect(input.prompt).not.toMatch(/SyntheticUser|PrivateFolder|methods\/instrument\.md|notes\/handoff\.md/)
       const payload = JSON.parse(input.prompt) as { excerpt?: string; methods?: unknown[] }
       if (payload.methods) return result({ matches:[0,null] })
-      if (payload.excerpt?.includes(calibration)) return result({ skills:[fragment('Instrument calibration',calibration)] })
+      if (payload.excerpt?.includes(calibration)) return result({ sourceKind:'guidance',skills:[fragment('Instrument calibration',calibration)] })
       if (payload.excerpt?.includes(review)) return result({
-        skills:[fragment('Reference adjustment',repeatCalibration),fragment('Review handoff',review)],
+        sourceKind:'guidance',skills:[fragment('Reference adjustment',repeatCalibration),fragment('Review handoff',review)],
       })
-      return result({ skills:[] })
+      return result({ sourceKind:'reference_only',skills:[] })
     })
     const worker = new LibraryLearningWorker(s.db,s.config,Date.now,call)
     for (let step = 0; step < 3; step++) expect(await worker.tick()).toBe(true)
@@ -197,7 +197,7 @@ describe('private folder learning over local HTTP', { timeout:20_000 }, () => {
     const key = randomUUID()
     expect((await s.call('syncLearningSource',body,s.sourceId,0,key)).status).toBe(200)
     let time = Date.now()
-    const invalid = vi.fn<ModelCall>(async () => result({ skills:[fragment('Review handoff','fabricated supporting text')] }))
+    const invalid = vi.fn<ModelCall>(async () => result({ sourceKind:'guidance',skills:[fragment('Review handoff','fabricated supporting text')] }))
     const worker = new LibraryLearningWorker(s.db,s.config,() => time,invalid)
     expect(await worker.tick()).toBe(true)
     expect(invalid).not.toHaveBeenCalled()
@@ -228,7 +228,7 @@ describe('private folder learning over local HTTP', { timeout:20_000 }, () => {
     expect((await s.call('learningSource',undefined,s.sourceId)).data.learningStatus).toBe('learning')
     const revoked = await s.call('revokeLearningSource',{ expectedVersion:1 },s.sourceId)
     expect(revoked.data).toMatchObject({ version:2,status:'revoked',learningStatus:'revoked',fileCount:0,skillCount:0 })
-    release.resolve(result({ skills:[fragment('Review handoff',review)] }))
+    release.resolve(result({ sourceKind:'guidance',skills:[fragment('Review handoff',review)] }))
     expect(await inFlight).toBe(true)
     expect(s.db.prepare('SELECT count(*) n FROM library_learning_chunks').get()?.n).toBe(0)
     expect((await s.call<LearnedSkillSummary[]>('learnedSkills')).data).toEqual([])
@@ -250,7 +250,7 @@ describe('private folder learning over local HTTP', { timeout:20_000 }, () => {
     const prompt = vi.fn<ModelCall>(async input => {
       const { excerpt } = JSON.parse(input.prompt) as { excerpt: string }
       expect(excerpt.length).toBeLessThanOrEqual(4000)
-      return result({ skills:excerpt.includes(review)?[fragment('Review handoff',review)]:[] })
+      return result({ sourceKind:'guidance',skills:excerpt.includes(review)?[fragment('Review handoff',review)]:[] })
     })
     const worker = new LibraryLearningWorker(s.db,s.config,Date.now,prompt)
     for (let step = 0; step < 6 && await worker.tick(); step++) { /* drain queued chunks */ }
@@ -278,12 +278,12 @@ describe('private folder learning over local HTTP', { timeout:20_000 }, () => {
       const payload = JSON.parse(input.prompt)
       expect(input.prompt).not.toMatch(/private\/|SyntheticUser/)
       if (payload.methods) return { ...result(null),failure:'OUTPUT_LIMIT',finishReason:'max-tokens' }
-      if (payload.fileName === 'layout.txt') return result({ skills:[
+      if (payload.fileName === 'layout.txt') return result({ sourceKind:'guidance',skills:[
         { ...fragment(title,quote),sourceRole:'checklist' },
         fragment('Unsupported procedure','Fabricated text from neither file'),
       ] })
       expect(payload.fileName).toBe('example.md')
-      return result({ skills:[{ ...fragment(title,calibration),sourceRole:'worked_example',description:'Illustration only' }] })
+      return result({ sourceKind:'worked_example',skills:[{ ...fragment(title,calibration),sourceRole:'worked_example',description:'Illustration only' }] })
     })
     const worker = new LibraryLearningWorker(s.db,s.config,Date.now,call)
     expect(await worker.tick()).toBe(true)

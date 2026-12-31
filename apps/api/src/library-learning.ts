@@ -9,10 +9,13 @@ import { fail } from './errors.js'
 export type LibraryLearningCommand = keyof typeof import('@research-agent-platform/contracts').libraryLearningRoutes
 type Row = Record<string, unknown>
 type Page = { after?: string; limit?: number }
+export const learnedSourceRoles = ['template','instructions','checklist','worked_example'] as const
+export type LearnedSourceRole = typeof learnedSourceRoles[number]
+export const learningMethodVersion = 2
 type Fragment = Pick<LearnedSkill, 'title' | 'description' | 'appliesWhen' | 'guidelines' | 'examples'> & {
   references: Omit<LearnedSkill['references'][number], 'sourceIndexes'>[]
   evidence: string
-  sourceRole?: 'template' | 'instructions' | 'checklist' | 'worked_example'
+  sourceRole?: LearnedSourceRole
 }
 
 export type LearnedSkillContribution = Fragment & { start: number; end: number }
@@ -166,9 +169,10 @@ function queryTerms(query: string) {
 function candidateSkills(db: DatabaseSync, ownerId: string, query = '', sourceId: string | null = null) {
   const terms = queryTerms(query)
   const score = ['0',...terms.map(() => 'min(instr(lower(document),?),1)')].join('+')
-  return db.prepare(`WITH candidate AS (${catalog} AND (? IS NULL OR s.source_id=?) AND (? IS NOT NULL OR s.enabled=1))
+  return db.prepare(`WITH candidate AS (${catalog} AND ((? IS NULL AND s.enabled=1) OR
+      (s.source_id=? AND json_extract(c.document,'$.methodVersion')=?)))
     SELECT *, ${score} score FROM candidate ORDER BY score DESC,updated_at DESC,id LIMIT ?`)
-    .all(ownerId,sourceId,sourceId,sourceId,...terms,candidateLimit).map(summary)
+    .all(ownerId,sourceId,sourceId,learningMethodVersion,...terms,candidateLimit).map(summary)
 }
 
 export function listActiveLearnedSkills(db: DatabaseSync, ownerId: string, query?: string) {
@@ -177,7 +181,8 @@ export function listActiveLearnedSkills(db: DatabaseSync, ownerId: string, query
 
 export function workbenchLearnedSkillCandidates(db: DatabaseSync, ownerId: string, query: string) {
   const terms = queryTerms(query)
-  const score = ['0',...terms.map(() => 'min(instr(lower(document),?),1)')].join('+')
+  const searchable = "lower(json_extract(document,'$.title') || ' ' || json_extract(document,'$.description') || ' ' || json_extract(document,'$.appliesWhen'))"
+  const score = ['0',...terms.map(() => `min(instr(${searchable},?),1)`)].join('+')
   return db.prepare(`WITH candidates AS (${catalog} AND s.enabled=1), scored AS (
     SELECT *, ${score} score, json_extract(document,'$.sourceRole') source_role FROM candidates
   ), files AS (
@@ -186,17 +191,21 @@ export function workbenchLearnedSkillCandidates(db: DatabaseSync, ownerId: strin
   ), roles AS (
     SELECT *, row_number() OVER (PARTITION BY source_role ORDER BY file_position,score DESC,updated_at DESC,id) role_position
     FROM files
-  ) SELECT * FROM roles ORDER BY role_position,score DESC,updated_at DESC,id LIMIT ?`)
-    .all(ownerId,...terms,workbenchLearnedCandidateLimit)
-    .map(row=>({ ...summary(row),sourceRole:(JSON.parse(String(row.document)) as Fragment).sourceRole }))
+  ) SELECT roles.*, (SELECT group_concat(DISTINCT json_extract(c.document,'$.sourceRole'))
+    FROM learned_skill_contributions c WHERE c.owner_id=? AND c.source_id=roles.source_id AND c.skill_id=roles.id) source_roles
+    FROM roles ORDER BY role_position,score DESC,updated_at DESC,id LIMIT ?`)
+    .all(ownerId,...terms,ownerId,workbenchLearnedCandidateLimit)
+    .map(row=>({ ...summary(row),sourceRole:(JSON.parse(String(row.document)) as Fragment).sourceRole,
+      sourceRoles:learnedSourceRoles.filter(role => String(row.source_roles??'').split(',').includes(role)) }))
 }
 
 export function learningSkillCandidates(db: DatabaseSync, ownerId: string, sourceId: string, query: string) {
   return candidateSkills(db,ownerId,query,sourceId)
 }
 
-export function learnedSkillCategoryKey(db: DatabaseSync, title: string) {
-  return digest(db,title.normalize('NFKC').toLowerCase().replace(/\s+/gu,' ').trim())
+export function learnedSkillCategoryKey(db: DatabaseSync, title: string, methodVersion?: number) {
+  const normalized = title.normalize('NFKC').toLowerCase().replace(/\s+/gu,' ').trim()
+  return digest(db,methodVersion ? `${methodVersion}\n${normalized}` : normalized)
 }
 
 function unique<T>(items: T[], max: number) {
@@ -206,12 +215,14 @@ function unique<T>(items: T[], max: number) {
 
 function detail(db: DatabaseSync, ownerId: string, skill: LearnedSkillSummary) {
   const records = db.prepare(`WITH contributors AS (
-    SELECT c.*, f.revision, f.relative_path, c.rowid recent,
+    SELECT c.*, f.revision, f.relative_path, c.rowid recent, json_extract(c.document,'$.sourceRole') role,
       row_number() OVER (PARTITION BY c.file_id ORDER BY c.rowid DESC) file_position
     FROM learned_skill_contributions c
     JOIN library_learning_files f ON f.owner_id=c.owner_id AND f.source_id=c.source_id AND f.id=c.file_id
     WHERE c.owner_id=? AND c.source_id=? AND c.skill_id=?
-  ) SELECT * FROM contributors ORDER BY file_position,coalesce(json_extract(document,'$.sourceRole')='worked_example',0),recent DESC LIMIT ?`)
+  ), coverage AS (
+    SELECT *, row_number() OVER (PARTITION BY role ORDER BY file_position,recent DESC) role_position FROM contributors
+  ) SELECT * FROM coverage ORDER BY role_position>1,file_position,coalesce(role='worked_example',0),recent DESC LIMIT ?`)
     .all(ownerId,skill.sourceId,skill.id,evidenceLimit)
   if (!records.length) return undefined
   const fragments = records.map(record => JSON.parse(String(record.document)) as Fragment)
@@ -228,7 +239,8 @@ function detail(db: DatabaseSync, ownerId: string, skill: LearnedSkillSummary) {
       start:record.evidence_start, end:record.evidence_end,
     })),
   })
-  return { skillDetail, sourceExcerpts:fragments.map(fragment => fragment.evidence) }
+  return { skillDetail, sourceExcerpts:fragments.map(fragment => fragment.evidence),
+    sourceRoles:fragments.map(fragment => fragment.sourceRole) }
 }
 
 export function getActiveLearnedSkill(db: DatabaseSync, ownerId: string, id: string, expectedVersion: number) {
@@ -238,7 +250,8 @@ export function getActiveLearnedSkill(db: DatabaseSync, ownerId: string, id: str
   if (!row) return undefined
   const skill = detail(db,ownerId,summary(row))
   return skill && catalogRow(db,ownerId,id,expectedVersion,true)
-    ? { ...skill.skillDetail, sourceExcerpts:skill.sourceExcerpts, sourceRole:(JSON.parse(String(row.document)) as Fragment).sourceRole }
+    ? { ...skill.skillDetail, sourceExcerpts:skill.sourceExcerpts, sourceRoles:skill.sourceRoles,
+      sourceRole:(JSON.parse(String(row.document)) as Fragment).sourceRole }
     : undefined
 }
 

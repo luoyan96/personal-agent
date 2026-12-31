@@ -13,18 +13,19 @@ const selection = (...uses:number[]) => ({...projectModelResult(JSON.stringify({
 async function grant(t: Awaited<ReturnType<typeof setupAssistantProject>>) {
   const source=randomUUID()
   const evidence='Keep incident reports in the order: impact, containment, then lessons.'
-  const fragment={title:'Incident retrospective',description:'Structure and voice for records of an operational disruption.',
+  const fragment={sourceRole:'instructions',title:'Incident retrospective',description:'Structure and voice for records of an operational disruption.',
     appliesWhen:'Drafting a postmortem after a service incident.',guidelines:['Start with affected services.'],examples:[],
     references:[{title:'Canonical structure',text:evidence}],evidence}
   expect((await t.call('syncLearningSource',{expectedVersion:0,name:'Private style references',
     upserts:[{id:'format-reference',revision,relativePath:'records/postmortem.md',text:evidence}],removeIds:[]},{id:source})).status).toBe(200)
-  expect(await new LibraryLearningWorker(t.db,t.config,Date.now,async()=>projectModelResult(JSON.stringify({skills:[fragment]}))).tick()).toBe(true)
+  expect(await new LibraryLearningWorker(t.db,t.config,Date.now,async()=>projectModelResult(JSON.stringify({sourceKind:'guidance',skills:[fragment]}))).tick()).toBe(true)
   return {source,evidence}
 }
 
 const workbenchTemplate = 'Incident Report Structure'
 const workbenchMethod = '核对记录与时间线'
 const workbenchChecklist = '交付前核查项'
+const workbenchExample = '用时间线呈现复盘过程'
 
 async function seedWorkbenchCoverage(t: Awaited<ReturnType<typeof setupAssistantProject>>, source: string) {
   const templateEvidence = 'Required headings: Summary, Timeline, Impact, Response, Follow-up.'
@@ -32,6 +33,7 @@ async function seedWorkbenchCoverage(t: Awaited<ReturnType<typeof setupAssistant
     {id:'deck',relativePath:'teaching/slides.pdf',text:'Use a concise timeline to explain a service disruption.'},
     {id:'template',relativePath:'templates/report.docx',text:templateEvidence},
     {id:'checklist',relativePath:'review/checklist.md',text:'Verify action owners, due dates, and readers before delivery.'},
+    {id:'example',relativePath:'samples/incident.md',text:'09:00 Detection → 09:20 Diagnosis → 10:05 Recovery'},
   ]
   expect((await t.call('syncLearningSource',{expectedVersion:1,name:'Private style references',removeIds:[],
     upserts:files.map(file=>({...file,revision}))},{id:source})).status).toBe(200)
@@ -50,6 +52,7 @@ async function seedWorkbenchCoverage(t: Awaited<ReturnType<typeof setupAssistant
     record(files[0]!,workbenchMethod,'instructions',['Reconcile record dates before drafting.'])
     record(files[1]!,workbenchTemplate,'template',['Summary','Timeline','Impact','Response','Follow-up'])
     record(files[2]!,workbenchChecklist,'checklist',['Verify action owners and due dates.'])
+    record(files[3]!,workbenchExample,'worked_example',['Pair each milestone with the event and its time.'])
     t.db.prepare("UPDATE library_learning_chunks SET status='completed',text='' WHERE owner_id=? AND source_id=?").run(owner,source)
   })
   return templateEvidence
@@ -112,11 +115,13 @@ it('binds workbench guidance to the exact claimed owner execution and blocks it 
       expect(input.system).toContain('Match across languages')
       expect(input.prompt).not.toMatch(/templates\/report|teaching\/slides|Required headings:/)
       const {candidates}=JSON.parse(input.prompt) as {candidates:{number:number;title:string;sourceRole?:string}[]}
-      expect(candidates).toHaveLength(18)
+      expect(candidates).toHaveLength(19)
       expect(candidates.find(item=>item.title===workbenchTemplate)).toMatchObject({sourceRole:'template'})
-      expect(candidates.slice(0,3).map(item=>item.sourceRole)).toContain('checklist')
-      return selection(...['Incident retrospective',workbenchTemplate,workbenchMethod,workbenchChecklist]
-        .map(title=>candidates.find(item=>item.title===title)!.number))
+      expect(candidates.slice(0,4).map(item=>item.sourceRole)).toContain('checklist')
+      expect(candidates.slice(0,4).map(item=>item.sourceRole)).toContain('worked_example')
+      const candidate = (title:string) => candidates.find(item=>item.title===title)!.number
+      return projectModelResult(JSON.stringify({use:['Incident retrospective',workbenchTemplate].map(candidate),
+        complementary:[workbenchMethod,workbenchChecklist,workbenchExample].map(candidate)}))
     }}), {source,evidence}=await grant(t)
   const templateEvidence=await seedWorkbenchCoverage(t,source)
   const text='请生成一个向团队复盘服务故障的 PPTX 文件。', sent=await t.send(text)
@@ -135,9 +140,11 @@ it('binds workbench guidance to the exact claimed owner execution and blocks it 
   expect(chosen.status).toBe(200)
   const guidance=JSON.parse(chosen.value.data)
   expect(guidance).toHaveLength(4)
+  expect(guidance.map((item:{title:string})=>item.title)).toEqual(['Incident retrospective',workbenchTemplate,workbenchChecklist,workbenchExample])
   expect(guidance[0].references[0].sources[0]).toMatchObject({excerpt:evidence,relativePath:'records/postmortem.md'})
   expect(guidance[1]).toMatchObject({title:workbenchTemplate,sourceRole:'template',guidelines:['Summary','Timeline','Impact','Response','Follow-up']})
   expect(guidance[1].references[0].sources[0]).toMatchObject({excerpt:templateEvidence,relativePath:'templates/report.docx',revision,start:0,end:templateEvidence.length})
+  expect(guidance[3].references[0].sources[0]).toMatchObject({relativePath:'samples/incident.md',sourceRole:'worked_example'})
   expect((await select()).value).toEqual(chosen.value)
   expect(selections).toBe(1)
   const conversation = t.db.prepare('SELECT conversation_id FROM personal_work_tasks WHERE id=?').get(id)!.conversation_id
