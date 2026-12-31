@@ -712,6 +712,48 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     await assert.rejects(finalize(), /成果未保存/);
     assert.equal(finish(pdf,'completed'),undefined);
     assert.equal(requests.filter(request=>/task-(review|output)$/.test(request.url)).length,beforeExhaustion);
+
+    const implicitAppend = fields => writePdfWord({wordDraft:{action:'append',...fields}});
+    const implicitOutline = [longOutline[0], {...longOutline[1],figureCount:1}, longOutline[2]];
+    await beginOutline(implicitOutline);
+    assert.match(taskContext.text({scope:pdf}), /"action":"append","part":1,"body":/);
+    assert.match(await implicitAppend({body:'Unique first paragraph.'}), /已暂存第 1 段/);
+    await assert.rejects(implicitAppend({body:'Next paragraph sent early.'}), /每步只执行一次/);
+    await advancePdf();
+    await assert.rejects(implicitAppend({part:1,body:'Wrong explicit paragraph.'}), /当前第 2 段/);
+    await assert.rejects(implicitAppend({part:null,body:'Null is not omitted.'}), /当前第 2 段/);
+    await assert.rejects(implicitAppend({body:'## Component 1\n\nUnique first paragraph. '}),
+      /与已暂存的前段相同.*当前第 2 段/);
+    assert.match(await implicitAppend({body:'Unique second paragraph.'}), /第 2 段.*正文已暂存.*还缺 1 张/);
+    await advancePdf();
+    assert.match(taskContext.text({scope:pdf}), /"action":"append","part":2,"figures":/);
+    await assert.rejects(implicitAppend({body:'Unique second paragraph.',figures:[figure]}), /正文已暂存.*仅传新增 figures/);
+    await implicitAppend({figures:[figure]});
+    await advancePdf();
+    await implicitAppend({body:'Unique final paragraph.'});
+    await advancePdf();
+    await assert.rejects(implicitAppend({body:'Unplanned extra paragraph.'}), /请仅提交当前段/);
+    reviewOverride=()=>({status:'pass'});
+    await finalize();
+    assert.deepEqual(requests.at(-1).body.document.sections.map(section=>section.body),
+      ['Unique first paragraph.','Unique second paragraph.','Unique final paragraph.']);
+
+    await beginOutline(longOutline.slice(0,2));
+    await implicitAppend({body:'Committed first paragraph.'});
+    await advancePdf();
+    const beforeNoProgress = requests.filter(request=>/task-(review|output)$/.test(request.url)).length;
+    await assert.rejects(implicitAppend({part:1,body:'Wrong explicit paragraph.'}), /当前第 2 段/);
+    await advancePdf();
+    await assert.rejects(implicitAppend({body:'Committed first paragraph.'}), /与已暂存的前段相同/);
+    await advancePdf();
+    await assert.rejects(implicitAppend({body:' '}), /请提供本段正文/);
+    await advancePdf();
+    await assert.rejects(implicitAppend({part:3,body:'Unknown explicit paragraph.'}), /连续 4 步未推进.*成果未保存/);
+    await advancePdf();
+    await assert.rejects(implicitAppend({body:'A last attempt after blocking.'}), /成果未保存/);
+    await assert.rejects(finalize(), /成果未保存/);
+    assert.equal(finish(pdf,'completed'),undefined);
+    assert.equal(requests.filter(request=>/task-(review|output)$/.test(request.url)).length,beforeNoProgress);
   } finally { cleanup.forEach(dispose => dispose?.()); }
 });
 
