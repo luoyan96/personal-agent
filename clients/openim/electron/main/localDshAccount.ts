@@ -63,7 +63,7 @@ export async function createDshRelay(account: Awaited<ReturnType<typeof dshAccou
   taskContext: (sessionId:string, continuationSignal?:AbortSignal)=>Promise<{content:string; workbenchFormat?: string}>;
   taskFeedback: (value:{sessionId:string;seq:number;messageId:string;text:string})=>Promise<unknown>;
   taskSources?: (sessionId:string)=>Promise<unknown>;
-  taskReview?: (sessionId:string, draft:unknown, signal:AbortSignal)=>Promise<unknown>;
+  taskReview?: (sessionId:string, draft:unknown, signal:AbortSignal, objections?:unknown)=>Promise<unknown>;
   taskOutput?: (sessionId:string,document:unknown)=>Promise<unknown>;
 }) {
   const secret = randomBytes(32).toString('hex'), pending = new Set<Electron.ClientRequest>();
@@ -105,7 +105,7 @@ export async function createDshRelay(account: Awaited<ReturnType<typeof dshAccou
         else {
           if(!workbenchReady||!value.sessionId.startsWith('acceptcat-job-'))throw Error('Workbench worker is unavailable');
           if(req.url==='/acceptcat/task-sources')result=await hooks.taskSources!(value.sessionId);
-          else if(req.url==='/acceptcat/task-review'&&hooks.taskReview)result=await hooks.taskReview(value.sessionId,value.draft,cancelled.signal);
+          else if(req.url==='/acceptcat/task-review'&&hooks.taskReview)result=await hooks.taskReview(value.sessionId,value.draft,cancelled.signal,value.objections);
           else if(req.url==='/acceptcat/task-output')result=await hooks.taskOutput!(value.sessionId,value.document);
           else throw Error('Workbench review is unavailable');
         }

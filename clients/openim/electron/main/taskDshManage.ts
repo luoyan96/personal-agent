@@ -29,6 +29,7 @@ const { taskFileContents, taskFilePreviewLimit, assistantWordMaxFigures, assista
   conflictingAssistantWordFigures, assistantWordReviewTimeoutMs, assistantWordReviewMaxRequests, assistantWordReviewMayRevise,
   assistantWordReviewMaxRevisions, assistantWordReviewMaxAttemptsPerRound, AssistantWordReviewValidationError,
   assistantWordSubstantiveLocations, assistantWordReviewReply, assistantWordTemplateTitles, assistantWordCoverageEvidence, applyAssistantWordReviewRepair,
+  validateAssistantWordReviewObjections,
   verifiedAssistantWordSectionHeaders, verifiedAssistantWordSectionSequence,
 } = require("./localDshRuntime") as typeof import("../../../../integrations/deepseek-harness/desktop/local-runtime");
 import { taskExecutionConfiguration } from './taskExecutionConfiguration';
@@ -1020,7 +1021,7 @@ export function registerTaskDshBridge(
   }
   const reviewFlights = new Set<string>();
   const reviewRepairs = new Map<string, { binding: string; repair: AssistantWordReviewRepair }>();
-  async function reviewAssistantWord(sessionId: string, draft: unknown, signal: AbortSignal) {
+  async function reviewAssistantWord(sessionId: string, draft: unknown, signal: AbortSignal, requestedObjections?: unknown) {
     if (reviewFlights.has(sessionId)) throw Error('当前全文审稿尚未结束。');
     reviewFlights.add(sessionId);
     try {
@@ -1030,22 +1031,38 @@ export function registerTaskDshBridge(
       if (!stagedAssistantWord(a, binding, guidance)) throw Error('该会话没有全文审稿授权。');
       const input = parseAssistantWordReviewInput(draft);
       const parts = assistantWordReviewParts(input);
+      const objections = validateAssistantWordReviewObjections(requestedObjections, parts);
       const hash = digestContext((draft as typeof input).document);
       const entries = binding.assistantWordReview?.requestId === scope.requestId ? binding.assistantWordReview.entries : [];
       const last = entries.filter(entry => entry.result !== 'unavailable').at(-1);
       const revisions = entries.filter(entry => entry.result === 'revise');
       const roundAttempts = entries.length - (last ? entries.lastIndexOf(last) + 1 : 0);
-      if (last?.result === 'pass' && last.draft !== hash ||
+      const sameObjections = (entry: AssistantWordReviewRecord) => digestContext(entry.objections ?? []) === digestContext(objections);
+      if (last?.result === 'pass' && (last.draft !== hash || objections.length > 0 && !sameObjections(last)) ||
           last?.result !== 'pass' && (entries.length >= assistantWordReviewMaxRequests || roundAttempts >= assistantWordReviewMaxAttemptsPerRound ||
           revisions.length > assistantWordReviewMaxRevisions || last?.result === 'revise' &&
             !assistantWordReviewMayRevise(revisions.slice(0, -1), last.report?.issues ?? [], last.changedParts)))
         return { status: 'blocked' };
       const partDigests = parts.map(({ part, ...value }) => digestContext(value));
       const changedParts = last ? partDigests.flatMap((digest, index) => digest === last.partDigests[index] ? [] : [index + 1]) : [];
+      const previousAttempt = entries.at(-1);
+      const reviewObjections = objections.map(objection => ({
+        ...objection, issues: last?.report?.issues.filter(issue => issue.part === objection.part) ?? [],
+      }));
+      const decidedParts = new Set(entries.filter(entry => entry.result !== 'unavailable')
+        .flatMap(entry => entry.objections?.map(({ part }) => part) ?? []));
       if (last?.result === 'revise') {
         const required = new Set(last.report?.issues.map(issue => issue.part));
-        if (parts.length !== last.partDigests.length || [...required].some(part => !changedParts.includes(part)) ||
-            changedParts.some(part => !required.has(part))) return { status: 'revise', issues: last.report?.issues };
+        const disputedParts = new Set(objections.map(({ part }) => part));
+        const invalid = parts.length !== last.partDigests.length ||
+          objections.length > 0 && !changedParts.length && hash !== last.draft ||
+          changedParts.some(part => !required.has(part)) ||
+          objections.some(({ part }) => !required.has(part) || changedParts.includes(part) || decidedParts.has(part)) ||
+          [...required].some(part => !changedParts.includes(part) && !disputedParts.has(part));
+        if (invalid) return { status: 'revise', issues: last.report?.issues,
+          ...(decidedParts.size ? { previouslyDisputedParts: [...decidedParts] } : {}) };
+      } else if (last?.result !== 'pass' && objections.length) {
+        return { status: 'blocked' };
       }
       signal.throwIfAborted();
       const writing = await readAssistantWritingMaterials(current, guidance, signal);
@@ -1058,10 +1075,10 @@ export function registerTaskDshBridge(
         if (last.evidence !== evidenceDigest) throw Error('审稿使用的资料版本已变化。');
         return { status: 'pass', reviewedParts: parts.length };
       }
-      const previousAttempt = entries.at(-1);
-      const retry = previousAttempt?.result === 'unavailable' && previousAttempt.draft === hash;
+      if (objections.length && last?.evidence !== evidenceDigest) throw Error('异议涉及的原审稿资料已变化。');
+      const retry = previousAttempt?.result === 'unavailable' && previousAttempt.draft === hash && sameObjections(previousAttempt);
       const repairBinding = digestContext({ account: a.c.account.identity, taskId: scope.target.taskId, requestId: scope.requestId,
-        draft: hash, parts: input.parts, evidence: evidenceDigest, model: a.c.account.metadata.model, protocol: a.c.account.metadata.protocol });
+        draft: hash, parts: input.parts, objections, evidence: evidenceDigest, model: a.c.account.metadata.model, protocol: a.c.account.metadata.protocol });
       const cachedRepair = reviewRepairs.get(sessionId);
       reviewRepairs.delete(sessionId);
       const repair = retry && cachedRepair?.binding === repairBinding ? cachedRepair.repair : undefined;
@@ -1075,16 +1092,19 @@ export function registerTaskDshBridge(
       const templateHeadingEvidence = assistantWordTemplateTitles(evidence.guidance, sourceLocations, attachedTemplateText);
       const coverageEvidence = assistantWordCoverageEvidence({ ...evidence, files: files.filter(file => !isTemplate(file)),
         attachedTemplates: attachedTemplateText }, sourceLocations);
-      const reviewContext = { instructions: evidence.instructions, acceptance: evidence.acceptance, coverageEvidence };
+      const reviewContext = { instructions: evidence.instructions, acceptance: evidence.acceptance, coverageEvidence,
+        ...(reviewObjections.length ? { reviewObjections } : {}) };
       const previousTemplateHeadings = last?.report?.templateHeadings;
       const userText = JSON.stringify({ ...evidence, title: input.document.title,
         parts: parts.map(part => ({ ...part, locations: assistantWordSubstantiveLocations(part) })),
         sourceLocations: sourceLocations.map(({ text, ...location }) => ({ ...location, excerpt: text.slice(0, 260) })),
         templateHeadingEvidence, previousTemplateHeadings, coverageEvidence,
-        previousReview: last?.report?.issues, reviewFormatRetry });
+        previousReview: last?.report?.issues, reviewFormatRetry,
+        ...(reviewObjections.length ? { reviewObjections } : {}) });
       const { metadata } = a.c.account;
       const anthropic = metadata.protocol === 'anthropic-messages';
-      const system = assistantWordReviewResponsePrompt(coverageEvidence, reviewFormatRetry?.fields, parts.map(({ part }) => part), repair?.keys);
+      const system = assistantWordReviewResponsePrompt(coverageEvidence, reviewFormatRetry?.fields, parts.map(({ part }) => part),
+        repair?.keys, objections.map(({ part }) => part));
       const reportInput = anthropic
         ? { system, messages: [{ role: 'user', content: userText }], thinking: { type: 'disabled' } }
         : { messages: [{ role: 'system', content: system }, { role: 'user', content: userText }] };
@@ -1147,6 +1167,7 @@ export function registerTaskDshBridge(
       const result = !report ? 'unavailable' : report.issues.length ? 'revise' : 'pass';
       await a.store.recordAssistantWordReview(scope.target, sessionId, scope.requestId, {
         draft: hash, evidence: evidenceDigest, model, completedAt: new Date().toISOString(), partDigests, changedParts, result,
+        ...(objections.length ? { objections } : {}),
         ...(report ? { report } : { failure, diagnostics }),
       }, verify);
       if (result === 'unavailable') {
@@ -1162,7 +1183,8 @@ export function registerTaskDshBridge(
       const issues = report!.issues;
       if (!assistantWordReviewMayRevise(revisions, issues, changedParts))
         return { status: 'blocked', issues };
-      return { status: 'revise', issues };
+      for (const { part } of objections) decidedParts.add(part);
+      return { status: 'revise', issues, ...(decidedParts.size ? { previouslyDisputedParts: [...decidedParts] } : {}) };
     } finally { reviewFlights.delete(sessionId); }
   }
   function outputName(requestId: string, format: AssistantWorkbenchFormat, originalName?: string, requested?: unknown) {

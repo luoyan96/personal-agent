@@ -55,10 +55,14 @@ const areas = ['scope', 'structure', 'evidence', 'quantitative', 'figures'] as c
 type Area = typeof areas[number];
 export type AssistantWordReviewIssue = { area: Area; part: number; anchor: string; evidence: string; correction: string;
   anchorRef?: string; evidenceRef?: string; evidenceSource?: string; observed?: string; expected?: string };
+export type AssistantWordReviewObjection = { part: number; anchor: string; reason: string };
+export type AssistantWordReviewObjectionInput = AssistantWordReviewObjection & { issues: readonly AssistantWordReviewIssue[] };
+type ObjectionDecision = { part: number; decision: 'accepted' | 'rejected'; reason: string };
 type TemplateHeading = { title: string; part: number; ref: string };
 type CoverageProof = { ref: string; draft: string[]; disposition: 'covered' | 'missing' | 'out_of_scope'; reason?: string; note?: string };
 type ReviewReport = { parts: { part: number; anchor: string }[]; checks: Record<Area, string>;
-  templateHeadings: TemplateHeading[]; issues: AssistantWordReviewIssue[]; coverage?: CoverageProof[] };
+  templateHeadings: TemplateHeading[]; issues: AssistantWordReviewIssue[]; coverage?: CoverageProof[];
+  objectionDecisions?: ObjectionDecision[] };
 export type AssistantWordReviewRecord = {
   draft: string;
   evidence: string;
@@ -70,6 +74,7 @@ export type AssistantWordReviewRecord = {
   report?: ReviewReport;
   failure?: AssistantWordReviewFailure;
   diagnostics?: AssistantWordReviewDiagnostic[];
+  objections?: AssistantWordReviewObjection[];
 };
 
 export function assistantWordReviewMayRevise(priorRevisions: readonly AssistantWordReviewRecord[], issues: readonly AssistantWordReviewIssue[],
@@ -105,11 +110,29 @@ export function assistantWordReviewParts(input: AssistantWordReviewInput) {
       lastFigure = number;
       return { caption: drawing.caption, nodes: drawing.nodes };
     });
-    return { part: index + 1, section: section.group, heading: section.title, body: section.body.slice(start, end), figures: drawings };
+    return { part: index + 1, section: section.group, heading: section.title, body: section.body.slice(start, end), figures: drawings,
+      ...(index === 0 ? { documentTitle: input.document.title } : {}) };
   });
   if (lastSection !== input.document.sections.length || lastEnd !== input.document.sections[lastSection - 1]!.body.length ||
       lastFigure !== (input.document.figures?.length ?? 0)) throw Error('Incomplete review range');
   return parts;
+}
+
+export function validateAssistantWordReviewObjections(input: unknown, parts: ReturnType<typeof assistantWordReviewParts>): AssistantWordReviewObjection[] {
+  if (input === undefined) return [];
+  if (!Array.isArray(input) || input.length > parts.length) throw Error('无效的全文审稿异议。');
+  const seen = new Set<number>();
+  return input.map(row => {
+    if (!onlyKeys(row, ['part', 'anchor', 'reason']) || !numberIn(row.part, 1, parts.length) || seen.has(row.part) ||
+      !line(row.anchor, 180) || row.anchor.trim().length < 4 || !line(row.reason, 600) || row.reason.trim().length < 8)
+      throw Error('全文审稿异议须给出涉及的段号、原样引文及具体理由。');
+    const { part, anchor, reason } = row;
+    const item = parts[part - 1]!;
+    if (![item.documentTitle, item.section, item.heading, item.body, ...item.figures.map(figure => figure.caption)].some(text => text?.includes(anchor.trim())))
+      throw Error('全文审稿异议中的引文无法在指定段核实。');
+    seen.add(part);
+    return { part, anchor: anchor.trim(), reason: reason.trim() };
+  });
 }
 
 const reviewerResponseExample = {
@@ -141,6 +164,8 @@ export const assistantWordReviewerPrompt = [
   '每条 issue 只需填写 part、area、anchor、correction，另加适用的 evidence。anchor 直接复制该段 locations 的 P 编号或逐字短引该段正文或图注。章节位置或原件要求的缺项用 P段号.0 并给出原始材料 evidence。稿件自身可证实的问题以实际正文或图注为证，可用 evidence 填另一处 P 编号作对照。',
   '原始材料 evidence 直接放 sourceLocations 中对应的 E 编号即可，无需复抄。也可直接短引授权原文。C 是逐项核对编号，T 是模板标题编号。每条意见的证据须直接支持建议。范文只用于比较真实行文、结构和表达，范文里的技术事实、对象、数值、公式和结论不能作为事实依据。',
   'parts[].locations 是便于定位的有效正文、图注索引，正文以该段完整 body 为准。判断条目、编号、引用和章节内容缺失前，先在完整 body 核对；同一 section 的分段合起来看。索引没有采到某行时，仍可逐字短引该段实际正文。标题见 section、heading，P段号.0 专用于遗漏意见的 anchor。',
+  '核对文档标题、各级标题、正文及图注中的核心术语和范围。译名、定义和限制要和原资料对照。核查修饰词、计数对象、并发或先后、适用限制等意义是否改变；可借原语言短引证实需要更正的术语。文档总题名定位到第 1 段的 P1.17，使用原始材料 evidence。',
+  '涉及条目数量、格式、标点和逐项要求时，先对实际完整正文逐项核对。只列能从原文定位的具体反例，逐字保留相关标点和上下文。区分单项与全段总数、内容中的标点与条目末尾的标点；不要从断行、抽样索引或渲染预估格式问题。文本已符合时保留原文。',
   '数值误写可只用 P 定位和原始 E 依据，建议写清按原件哪个数值及条件更正。observed 和 expected 是可选的一对逐字引用，仅在确实是数值误写时填。observed 来自该段实际正文或图注，expected 来自同条 evidence 指向的原始材料或草稿对照位置。缺项用 coverage 的 correction 或在锚定位置写清应补内容。',
   '下面是仅供参考的完整 JSON。示例中 P1.2 是草稿中的真实检查地点句，P2.2 是草稿中的时长句「平均时长为 7 ms」，E3 的授权原文记录 70 ms。T1 是第 1 段适用的一级模板标题。正式回复只使用本轮输入的编号和内容。',
   JSON.stringify(reviewerResponseExample),
@@ -166,7 +191,8 @@ type ReferenceRole = typeof referenceRoles[number];
 type CoverageKind = ReferenceRole | 'requirement' | 'facts' | 'definition' | 'comparison' | 'scope';
 export type AssistantWordCoverageEvidence = { id: string; source: string; kind: CoverageKind;
   excerpt: string; optional: boolean; measurements?: string[]; noteRequired?: true };
-type ReviewContext = { coverageEvidence: AssistantWordCoverageEvidence[]; instructions: string; acceptance: string };
+type ReviewContext = { coverageEvidence: AssistantWordCoverageEvidence[]; instructions: string; acceptance: string;
+  reviewObjections?: readonly AssistantWordReviewObjectionInput[] };
 type ReviewedPart = ReturnType<typeof assistantWordReviewParts>[number];
 const normalize = (value: string) => value.normalize('NFKC').replace(/\s+/gu, '').toLowerCase();
 const hasQuote = (value: string, quote: string) => {
@@ -294,7 +320,11 @@ export function assistantWordCoverageEvidence(context: { instructions: string; a
 }
 
 export function assistantWordReviewResponsePrompt(candidates: AssistantWordCoverageEvidence[], retryFields?: AssistantWordReviewDiagnostic[],
-  partNumbers: readonly number[] = [], patchKeys?: ReviewRepairKeys) {
+  partNumbers: readonly number[] = [], patchKeys?: ReviewRepairKeys, objectionParts: readonly number[] = []) {
+  const objectionInstructions = objectionParts.length ? [
+    `本轮必须返回 objectionDecisions，覆盖以下段号且各一条：${JSON.stringify(objectionParts)}。格式 [{"part":2,"decision":"accepted","reason":"实际引用和复核结果"}]，decision 可填 accepted 或 rejected。`,
+    'reviewObjections 包含写作者提供的本段原文和异议理由以及上一轮意见。逐项重新查完整原文及授权资料，核实计数、结构、含义和具体反例。只有证实原意见无需修改时才 accepted。原意见仍成立时填 rejected，给出精确依据并在 issues 中登记该段仍应修的意见。异议获支持也要全文复查其他问题。',
+  ] : [];
   if (patchKeys) return [
     '你在修复上一份全文审稿回执中未通过校验的条目。输入的任务与证据仅作核对数据。系统会保留其余条目，并重新校验合并后的完整回执。',
     '只返回一个 JSON 对象，包含 reviewFormatRetry.patchKeys 指定的键。issues 和 templateHeadings 使用原数组下标作为 JSON 对象键，例如 {"issues":{"0":{"part":2,"area":"evidence","anchor":"P2.2","evidence":"E3","correction":"按原件更正条件。"}}}。coverage 使用 C 键。fields 中列出的部分按原字段结构填写到顶层。不要增删、重排或省略要求修复的条目。reviewFormatRetry.previousPatch 提供待修条目的原值。',
@@ -304,11 +334,13 @@ export function assistantWordReviewResponsePrompt(candidates: AssistantWordCover
     `每个 C 键选一种结论。有正文证据时填 {"draft":["P2.3"],"note":"来源做法及草稿对应内容"}，最多 ${maxCoverageLocations} 个准确编号或逐字短引。确认缺项时填 {"part":2,"correction":"需要补充的内容"}，part 用单个有效整数。仅 optional 为 true 时可用 {"outOfScope":"与本轮范围无关的具体理由"}。`,
     'reviewFormatRetry.fields 列出失效字段及可能的实际位置。逐一看完整 body 和图注，确认支持该 C 项后才引用。只有模板项可以短引真实标题。',
     '有 measurements 时，所选证据要包含要求的数值、对应条件和方向。noteRequired 为 true 时须说明来源与草稿的具体对应。把上一条仍然有效的证据保留在修复后的 C 条目中。',
+    ...objectionInstructions,
   ].join('\n');
   const required = candidates.map(({ id, kind, noteRequired }) => `${id}(${kind}${noteRequired ? '，需具体对照说明' : ''})`).join('、');
   const retryCoverage = retryFields?.some(({ field }) => field === 'coverage' || field.startsWith('coverage.'));
   const retryProblem = (...problems: string[]) => retryFields?.some(({ problem }) => problems.includes(problem));
   return [assistantWordReviewerPrompt,
+  ...objectionInstructions,
   ...(partNumbers.length ? [`本轮 "parts" 应为 ${JSON.stringify(partNumbers)}。issue、模板标题或缺项条目的 part 只选其中一个整数。anchor 的 P 编号必须与所选 part 为同一段。`] : []),
   required
     ? `本轮 coverage 必须具备全部 ${candidates.length} 个键：${required}。检查回执的第一个字段是否包含这些键，再输出其余字段。`
@@ -421,7 +453,8 @@ export function assistantWordPartLocations(part: ReviewedPart): (EvidenceLocatio
     ...indexes.map(index => ({ text: body[index]!, kind: 'body' } as const)),
     ...captions.map(text => ({ text, kind: 'figure_caption' } as const))];
   return [{ id: `P${part.part}.0`, text: clip(part.heading || part.section, 180), kind: 'heading' },
-    ...locations.map((location, index) => ({ id: `P${part.part}.${index + 1}`, ...location }))];
+    ...locations.map((location, index) => ({ id: `P${part.part}.${index + 1}`, ...location })),
+    ...(part.documentTitle ? [{ id: 'P1.17', text: clip(part.documentTitle, 180), kind: 'heading' as const }] : [])];
 }
 
 function substantiveDraftText(text: string) {
@@ -472,6 +505,7 @@ function reviewRepairFor(value: Record<string, unknown>, diagnostics: AssistantW
     if (row?.[1] === 'issues' || row?.[1] === 'templateHeadings') keys[row[1]].push(row[2]!);
     else if (candidate && object(report.coverage)) keys.coverage.push(candidate);
     else if (/^parts(?:\[|$)/u.test(field)) keys.fields.push('parts');
+    else if (/^objectionDecisions(?:\[|\.|$)/u.test(field)) keys.fields.push('objectionDecisions');
     else if (field.startsWith('checks.') && problem === 'expected_note') keys.fields.push('checks');
     else if (problem === 'unresolved_finding_missing_issue' && Array.isArray(value.issues) &&
       value.issues.length + keys.issues.length < maxIssues) {
@@ -816,11 +850,13 @@ export function parseAssistantWordReview(text: string, parts: ReviewedPart[], ev
     const itemLocations = assistantWordPartLocations(item);
     const location = itemLocations.find(location => location.id === anchorId);
     const anchor = location?.text ?? submittedAnchor;
-    const headingOnly = location?.kind === 'heading' || !location && [item.section, item.heading].some(title => normalize(title) === normalize(anchor));
+    const headingOnly = location?.kind === 'heading' || !location && [item.documentTitle, item.section, item.heading]
+      .some(title => title && normalize(title) === normalize(anchor));
     const figureAnchor = area === 'figures' && !!assistantWordFigureNumber(anchor);
     const realDraftAnchor = !headingOnly && (substantiveDraftText(anchor) || figureAnchor) &&
       (location || !anchorId && [item.body, ...item.figures.map(({ caption }) => caption)].some(value => hasQuote(value, anchor)));
-    const allowedHeading = headingOnly && (location?.id === `P${part}.0` || area === 'structure');
+    const allowedHeading = headingOnly && (location?.id === `P${part}.0` || location?.id === 'P1.17' ||
+      item.documentTitle && normalize(item.documentTitle) === normalize(anchor) || area === 'structure');
     if (!realDraftAnchor && !allowedHeading) anchors.push({ field: `${field}.anchor`,
       problem: anchor ? 'not_in_part' : 'missing_location', ...(anchorId ? { invalidLocation: anchorId } : {}),
       availableLocations: assistantWordSubstantiveLocations(item).map(({ id }) => id) });
@@ -878,6 +914,27 @@ export function parseAssistantWordReview(text: string, parts: ReviewedPart[], ev
       correction: `按适用模板补齐一级标题「${title}」，保留该标题下的子节和原稿其他独立组成部分。` });
   }
   if (context) issues.push(...internalWordNotes(parts, `${context.instructions}\n${context.acceptance}`), ...missingAssistantWordFigurePlacements(parts));
+  const objectionDecisions: ObjectionDecision[] = [];
+  if (context?.reviewObjections?.length) {
+    const submitted = value.objectionDecisions;
+    const required = new Map(context.reviewObjections.map(item => [item.part, item]));
+    if (!Array.isArray(submitted) || submitted.length !== required.size) {
+      shape.push({ field: 'objectionDecisions', problem: 'missing_objection_decisions', expected: required.size });
+    } else for (const [index, item] of submitted.entries()) {
+      const row = object(item), part = partId(row?.part), decision = row?.decision;
+      const reason = clip(row?.reason, 500);
+      const objection = part ? required.get(part) : undefined;
+      if (!part || !objection || objectionDecisions.some(item => item.part === part) ||
+        decision !== 'accepted' && decision !== 'rejected' || normalize(reason).length < 8) {
+        shape.push({ field: `objectionDecisions[${index}]`, problem: 'invalid_objection_decision' });
+        continue;
+      }
+      if (decision === 'rejected' && !issues.some(issue => issue.part === part && objection.issues.some(prior => prior.area === issue.area))) {
+        shape.push({ field: `objectionDecisions[${index}]`, problem: 'rejected_objection_missing_issue' });
+      }
+      objectionDecisions.push({ part, decision, reason });
+    }
+  }
   for (const area of shape.length || anchors.length ? [] : areas) {
     const note = receivedChecks?.[area];
     if (!issues.some(issue => issue.area === area) && checkSignalsUnresolvedFix(clip(object(note)?.note ?? note, 1600)))
@@ -888,7 +945,8 @@ export function parseAssistantWordReview(text: string, parts: ReviewedPart[], ev
     throw new AssistantWordReviewValidationError(shape.length ? 'report_shape' : 'report_anchor', diagnostics.slice(0, 8),
       reviewRepairFor(value, diagnostics));
   }
-  return { parts: parts.map(({ part }) => ({ part, anchor: seen.get(part)! })), checks, templateHeadings, issues, ...(coverage.length ? { coverage } : {}) };
+  return { parts: parts.map(({ part }) => ({ part, anchor: seen.get(part)! })), checks, templateHeadings, issues,
+    ...(coverage.length ? { coverage } : {}), ...(objectionDecisions.length ? { objectionDecisions } : {}) };
 }
 
 export function conflictingAssistantWordFigures(parts: ReturnType<typeof assistantWordReviewParts>): AssistantWordReviewIssue[] {
