@@ -126,6 +126,7 @@ const comparisonCue = /\b(?:more|less|higher|lower|versus|outperform\w*|lead|led
 const measurementUnit = /\b(?:pp|points?|percent|milliseconds?|seconds?|minutes?|hours?|kilograms?|gigawatts?|megawatts?|megabytes?)\b|百分点|百分比|毫秒|秒钟|分钟|千克|兆瓦|%|‰/iu;
 const definitionCue = /\b(?:is defined as|are defined as|we define|we measure|is computed as|is calculated as|denotes|is given by)\b|定义为|计算公式|计算如下|称为|记为|se define|est défini|wird definiert/iu;
 const scopeCue = /\b(?:simultaneous|only considers?|restricted to|limited to|we restrict|scenario consists of|scope includes)\b|双重故障|同时发生|仅考虑|适用范围|限定为|限于|se limita|limité à/iu;
+const contentRequirement = /\b(?:include|retain|preserve|explain|compare|specify|define|state|show|list|contain|address|cover)\b|包含|保留|列明|说明|对照|比较|定义|给出|呈现|列出|覆盖|包括/iu;
 
 function reviewMeasurements(text: string, includeIntegers = false) {
   const values = text.normalize('NFKC').replace(/[−–]/gu, '-').matchAll(/(?<![A-Za-z\d.])(?<number>[+-]?(?:\d+\.\d+|\.\d+|\d+))(?!\d|\.\d|[eE][+\-]?\d)/gu);
@@ -144,12 +145,14 @@ export function assistantWordCoverageEvidence(context: { instructions: string; a
   const acceptanceRef = evidenceRefs.get(context.acceptance);
   if (acceptanceRef) for (const criterion of context.acceptance.split(/[。\n；;]+|(?<=[.!?])\s+/u)) {
     // Routine delivery transport is validated by the delivery pipeline.
-    if (/\b(?:include|retain|preserve|explain|compare|specify|define|state|show|list|contain|address|cover)\b|包含|保留|列明|说明|对照|比较|定义|给出|呈现|列出|覆盖|包括/iu.test(criterion))
+    if (contentRequirement.test(criterion))
       add('requirement', acceptanceRef, criterion.trim(), false);
   }
   const instructionRef = evidenceRefs.get(context.instructions);
   if (instructionRef) for (const sentence of context.instructions.split(/[。\n；;]+|(?<=[.!?])\s+/u)) {
-    if (/\b(?:must|shall|required to|make sure to|be sure to|explicitly|do not omit)\b|必须|务必|须包括|不得省略|不得遗漏|请(?:保留|对比|定义|列出|列明|纳入)|明确(?:写出|对照)/iu.test(sentence))
+    const delivery = /\b(?:send|return|deliver|export|save|upload|attach|download)\b.{0,48}\b(?:file|attachment|word|docx)\b|(?:送|发|交|保存|另存|导出|上传|下载)(?:一份|一件|给我|为|到|回)?[^，。；]{0,24}(?:文件|附件|Word|\.docx)|(?:Word|\.docx|文档|文件)[^，。；]{0,18}(?:发给我|传给我|交给我)/iu.test(sentence);
+    if ((!delivery || contentRequirement.test(sentence)) &&
+        /\b(?:must|shall|required to|make sure to|be sure to|explicitly|do not omit)\b|必须|务必|须包括|不得省略|不得遗漏|请(?:保留|对比|定义|列出|列明|纳入)|明确(?:写出|对照)|(?:^|[，,])\s*(?:包含|包括)/iu.test(sentence))
       add('requirement', instructionRef, sentence.trim(), false);
   }
 

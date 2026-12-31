@@ -30,6 +30,7 @@ const nativeRuntime: any = { WorkContext, ScopedMemorySnapshot, TaskExecutionCon
   ...await loadDesktop('device-identity.ts'),
   ...await loadDesktop('native-task-context-plugin.ts'),
   ...await loadDesktop('assistant-word-review.ts'),
+  ...await loadDesktop('assistant-word-layout.ts'),
   ...await loadDesktop('assistant-document-composer.ts'),
   ...await import(pathToFileURL(path.join(repo, 'packages/research-core/src/personal-preferences.ts')).href),
 }
@@ -276,6 +277,7 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
   }
   const output = nativeModule('assistantWorkbenchOutput.ts', {
     electron, './localDshRuntime': nativeRuntime, 'adm-zip': AdmZip,
+    '../../../../integrations/deepseek-harness/desktop/assistant-word-layout': nativeRuntime,
     './assistantWordMath': nativeModule('assistantWordMath.ts', {}),
     '../utils/dshPlugin': { researchPlugin: officePlugin },
   })
@@ -284,6 +286,7 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
   })
   const bridge = nativeModule('taskDshManage.ts', {
     electron, './localDshRuntime': nativeRuntime,
+    '../../../../integrations/deepseek-harness/desktop/assistant-word-layout': nativeRuntime,
     './taskExecutionConfiguration': nativeModule('taskExecutionConfiguration.ts', {}),
     './localFolderManage': { authority: (event: any) => ({ contents: event.sender }),
       ...(localParser ? { parseIsolatedLocalDocument: localParser.parseLocalDocument } : {}) },
@@ -396,6 +399,78 @@ it('uses evidenced primary template headings, keeps child headings separate and 
     .toThrow(expect.objectContaining({failure:'report_shape',diagnostics:[{field:'issues[0].expected',problem:'same_value_not_a_mismatch'}]}))
 })
 
+it('requires substantive draft evidence for the main sourced comparisons and preserves exact definitions for audit', () => {
+  const original = `Abstract—We test two frozen scheduling models. At 12 nominations, model A caught 8.45 and 11.26 percentage points more errors. At 12 confirmed events, it caught 3.12 and 4.25 points less. At a cap of 28 checks, retrospective substitution shifted the paired gap by 1.62 points. We observed 40 work units. Keywords: evaluation.\nWe define a recorded loss as the nonnegative excess above the limit.`
+  const template = 'Abstract—The template detector captured 98.48 and 99.98 percentage points more cases. Keywords: examples.'
+  const instructions = 'Write an evaluation document based on the attached report.'
+  const acceptance = 'Preserve the conditions of each main comparison.'
+  const evidence = [{id:'E1',text:original},{id:'E2',text:template},{id:'E3',text:acceptance}]
+  const context = { instructions, acceptance, coverageEvidence: nativeRuntime.assistantWordCoverageEvidence({ instructions, acceptance,
+    files: [{excerpts:[{pageNumber:1,text:original}]},{sourceRole:'template',text:template}] }, evidence) }
+  const candidates = context.coverageEvidence as {id:string;kind:string;source:string;measurements?:string[]}[]
+  expect(candidates.map(({kind,source,measurements})=>({kind,source,measurements}))).toEqual([
+    {kind:'requirement',source:'E3',measurements:undefined},
+    {kind:'comparison',source:'E1',measurements:['8.45','11.26']},
+    {kind:'comparison',source:'E1',measurements:['3.12','4.25']},
+    {kind:'comparison',source:'E1',measurements:['1.62']},
+    {kind:'definition',source:'E1',measurements:undefined},
+  ])
+  const body='固定比较两种排序。\n同为12次提名时，A多捕获8.45和11.26个百分点。\n同为12个确认事件时，A少捕获3.12和4.25个百分点。\n28次检查上限时，事后替换使差额增加1.624个百分点。\n记录损失为超出限值的非负部分。'
+  const parts=[{part:1,section:'评估结果',heading:'对照结果',body,figures:[]}]
+  const checks={scope:'已核对范围',structure:'已核对组织',evidence:'已核对定义',quantitative:'已核对对照',figures:'无图'}
+  const coverage=[{ref:'C1',draft:['P1.4','P1.5','P1.6']},{ref:'C2',draft:['P1.4']},{ref:'C3',draft:['P1.5']},
+    {ref:'C4',draft:['P1.6']},{ref:'C5',draft:['P1.7']}]
+  const parse=(extra:object,draft=parts)=>nativeRuntime.parseAssistantWordReview(JSON.stringify({parts:[1],checks,issues:[],...extra}),draft,evidence,[],[],context)
+  expect(parse({coverage}).issues).toEqual([])
+  expect(parse({coverage}).coverage).toHaveLength(5)
+  expect(()=>parse({})).toThrow(expect.objectContaining({failure:'report_shape',diagnostics:expect.arrayContaining([
+    {field:'coverage.C2',problem:'missing_coverage_check'},
+  ])}))
+  expect(()=>parse({coverage:[...coverage.slice(0,1),{ref:'C2',draft:['P1.0']},...coverage.slice(2)]}))
+    .toThrow(expect.objectContaining({failure:'report_anchor',diagnostics:[{field:'coverage.C2.draft',problem:'not_in_substantive_draft'}]}))
+  expect(parse({coverage},[{...parts[0],body:body.replace('3.12和4.25','一些')}]).issues)
+    .toEqual([expect.objectContaining({area:'quantitative',part:1,evidenceRef:'E1',correction:expect.stringContaining('3.12、4.25')})])
+  expect(parse({coverage:[...coverage.slice(0,4),{ref:'C5',part:1,correction:'Restore the operational definition from the report.'}]}).issues)
+    .toEqual([expect.objectContaining({area:'evidence',part:1,evidenceRef:'E1'})])
+  expect(()=>parse({coverage:[...coverage.slice(0,1),{ref:'C2',outOfScope:'No explicit request for the main numbers'},...coverage.slice(2)]}))
+    .toThrow(expect.objectContaining({failure:'report_shape',diagnostics:[{field:'coverage.C2',problem:'required_evidence_cannot_be_excluded'}]}))
+  const limited=nativeRuntime.assistantWordCoverageEvidence({ instructions:'Write only the abstract without numerical results.', acceptance:'',
+    files:[{text:original}] },evidence)
+  expect(limited.filter(({kind}:{kind:string})=>kind==='comparison')).toEqual([
+    expect.objectContaining({optional:true}),expect.objectContaining({optional:true}),expect.objectContaining({optional:true}),
+  ])
+})
+
+it('refuses empty findings when checks call for changes, and catches missing template sections, drafting notes and figure placements', () => {
+  const summary='Summary → Conditions → Results → Supporting Figures.'
+  const excerpt='# Summary\n# Conditions\n# Results'
+  const evidence=[{id:'E1',text:summary},{id:'E2',text:excerpt}]
+  const titles=nativeRuntime.assistantWordTemplateTitles([{sourceRole:'template',references:[{summary,sources:[{excerpt}]}]}],evidence)
+  const checks={scope:'Checked scope',structure:'Checked headings',evidence:'Checked evidence',quantitative:'Checked measurements',figures:'Checked drawings'}
+  const report={parts:[1,2,3],checks,templateHeadings:[],issues:[]}
+  const context={instructions:'Produce a full evaluation.',acceptance:'Deliver a readable file.',coverageEvidence:[]}
+  const diagrams=[{caption:'Figure 1 Overall flow',nodes:['Read input','Produce result']},{caption:'Figure 2 Study conditions',nodes:['Select runs','Compare outcomes']}]
+  const draft=[{part:1,section:'Summary',heading:'Summary',body:'A proposed evaluation of scheduling policies.',figures:[diagrams[0]]},
+    {part:2,section:'Results',heading:'Results',body:'Drafting note: add source before release.\nBoth policies were measured.',figures:[]},
+    {part:3,section:'Supporting Figures',heading:'Illustrations',body:'Figures 1–2 show the workflow and study conditions.',figures:[diagrams[1]]}]
+  const parse=(input:unknown,parts=draft)=>nativeRuntime.parseAssistantWordReview(JSON.stringify(input),parts,evidence,titles,[],context)
+  expect(parse(report).issues).toEqual(expect.arrayContaining([
+    expect.objectContaining({area:'structure',evidence:'Conditions'}),
+    expect.objectContaining({area:'evidence',part:2,anchor:'Drafting note: add source before release.'}),
+    expect.objectContaining({area:'figures',part:3,correction:expect.stringContaining('1 号图')}),
+  ]))
+  const repaired=[draft[0]!,{...draft[1]!,section:'Conditions',heading:'Conditions',body:'Both policies were measured under the same conditions.'},
+    {...draft[2]!,heading:'Figures 1–2'}]
+  expect(parse(report,repaired).issues).toEqual([expect.objectContaining({area:'structure',evidence:'Results'})])
+  const misordered=[...repaired.slice(0,2),{...draft[2]!,heading:'Figures 1–2'},
+    {part:4,section:'Results',heading:'Results',body:'The competing policies had different measured outcomes.',figures:[]}]
+  expect(parse({...report,parts:[1,2,3,4]},misordered).issues).toEqual([
+    expect.objectContaining({area:'structure',part:3,evidenceRef:'E1'}),expect.objectContaining({area:'structure',part:4,evidenceRef:'E1'}),
+  ])
+  expect(()=>parse({...report,checks:{...checks,scope:'主体范围符合要求；摘要略超出比较范围，需在摘要中改为对照。'}}))
+    .toThrow(expect.objectContaining({failure:'report_shape',diagnostics:[{field:'checks.scope',problem:'unresolved_finding_missing_issue'}]}))
+})
+
 it('loads the matching learned guide before the model writes a fileless private workbench job', async()=>{
   const response=(text:string)=>({text,failure:null,inputTokens:100,outputTokens:12,elapsedMs:1})
   let choices=0
@@ -504,7 +579,8 @@ it('requires task-page confirmation for a pending assistant job on a 0.77 servic
 const delegationHeaders = { ...editHeaders, 'x-acceptcat-file-delegation': 'files-v1' }
 
 it.skipIf(!desktopPdfInstalled || !existsSync(officeArchive))('reads the full authorized PDF and returns every staged Word paragraph to the original chat', async () => {
-  type ReviewPayload = { instructions: string; acceptance: string; files: unknown[]; parts: { part: number; body: string; section: string; figures: unknown[] }[] }
+  type ReviewPayload = { instructions: string; acceptance: string; files: unknown[]; coverageEvidence: { id: string; kind: string; excerpt: string }[];
+    parts: { part: number; body: string; section: string; figures: unknown[] }[] }
   const reviewed: ReviewPayload[] = []
   const f = await fixture(true, undefined, true, undefined, false, undefined, async (_url, init) => {
     const request = JSON.parse(String(init?.body))
@@ -514,12 +590,14 @@ it.skipIf(!desktopPdfInstalled || !existsSync(officeArchive))('reads the full au
     expect(request.system).toContain('起草批注、审稿对照表、自查记录或交付说明')
     const payload: ReviewPayload = JSON.parse(request.messages[0].content)
     reviewed.push(payload)
+    expect(payload.coverageEvidence).toEqual([expect.objectContaining({kind:'requirement',excerpt:expect.stringContaining('可复核的流程示意图')})])
     const issues = reviewed.length === 1 ? [{ area: 'quantitative', part: 4, anchor: '第四组记录', evidence: 'Synthetic experiment record 4',
       correction: '第四组要与原件记录号四对应，避免不受支持的第七组编号。' }] : []
+    const coverage = payload.coverageEvidence.map(({id}) => ({ref:id,draft:['本报告汇总原件的四组实验记录。','逐页读取编号和记录。','第四组记录','图7　合成流程']}))
     const report = { parts: payload.parts.map(({ part, body }) => ({ part, anchor: body.slice(0, 8) })),
       checks: { scope: '核对摘要、方法、结果和流程图。', structure: '核对方法与结果一级标题及其小节。',
         evidence: '核对了原始四页记录号。', quantitative: '将报告分组编号与原始记录号逐一对应。', figures: '两幅实际图示分别对应图7与图9。' },
-      templateHeadings: [], issues }
+      templateHeadings: [], issues, coverage }
     return Response.json({ stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify(report) }] })
   })
   expect((await f.call('me/model-configurations', { name: 'Synthetic review owner model', provider: 'deepseek', model: 'deepseek-flash', enabled: true, apiKey: 'synthetic' })).statusCode).toBe(201)
@@ -551,6 +629,8 @@ it.skipIf(!desktopPdfInstalled || !existsSync(officeArchive))('reads the full au
     excerpts: Array.from({ length: 4 }, (_, index) => ({ pageNumber: index + 1, text: `Synthetic experiment record ${index + 1}` })) })
   const title = '合成实验报告'
   const paragraphs = Array.from({ length: 5 }, (_, index) => `段落 ${index + 1}。` + '合成正文。'.repeat(360))
+  paragraphs[0] = '本报告汇总原件的四组实验记录。' + paragraphs[0]
+  paragraphs[1] = '逐页读取编号和记录。' + paragraphs[1]
   paragraphs[3] = '第四组记录对应原件记录号四。' + paragraphs[3]
   const stage = async (wordDraft: unknown) => {
     await f.preStep(sessionId)
@@ -629,8 +709,9 @@ it.skipIf(!desktopPdfInstalled || !existsSync(officeArchive))('reads the full au
     expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([880, height])
     expect(relationships).toContain(`Target="media/assistant-figure-${index}.png"`)
     expect(xml.indexOf(`r:embed="rIdAssistantFigure${index}"`)).toBeGreaterThan(xml.indexOf('流程示意'))
-    expect(xml).toContain(`${caption}（工作台生成的结构示意）`)
+    expect(xml).toContain(`>${caption}</w:t>`)
   }
+  expect(xml).not.toContain('工作台生成的结构示意')
   const message = (await f.call(`${conversation}/messages/${completed.result.messageId}/details`)).json().data
   expect(message.replyTo.messageId).toBe(sent.json().data.message.id)
 }, 40000)
