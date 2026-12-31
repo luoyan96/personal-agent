@@ -254,7 +254,7 @@ export function assistantWordCoverageEvidence(context: { instructions: string; a
   }
   for (const item of context.guidance ?? []) {
     const skill = object(item);
-    if (!Array.isArray(skill?.references)) continue;
+    if (!skill || !Array.isArray(skill.references)) continue;
     for (const reference of skill.references) {
       const sources = object(reference)?.sources;
       if (!Array.isArray(sources)) continue;
@@ -395,7 +395,7 @@ export function assistantWordTemplateTitles(guidance: unknown[], evidence: Evide
     if (skill?.sourceRole !== 'template') continue;
     const refs = Array.isArray(skill.references) ? skill.references.map(object).filter(Boolean) : [];
     const primary = refs[0];
-    const sources = refs.flatMap(ref => Array.isArray(ref?.sources) ? ref.sources : []).flatMap(value => {
+    const sources = refs.flatMap(ref => ref && Array.isArray(ref.sources) ? ref.sources : []).flatMap(value => {
       const source = object(value);
       return typeof source?.excerpt === 'string' && (source.sourceRole === undefined || source.sourceRole === 'template') &&
         sourceIds.has(source.excerpt) ? [source.excerpt] : [];
@@ -425,7 +425,8 @@ export function assistantWordTemplateTitles(guidance: unknown[], evidence: Evide
 export function assistantWordReviewReply(value: unknown, anthropic: boolean): { text: string } |
   { failure: 'model_response' | 'report_truncated'; diagnostics: AssistantWordReviewDiagnostic[] } {
   const response = object(value);
-  const choice = Array.isArray(response?.choices) ? object(response.choices[0]) : undefined;
+  const choices = response?.choices;
+  const choice = Array.isArray(choices) ? object(choices[0]) : undefined;
   const stop = anthropic ? response?.stop_reason : choice?.finish_reason;
   if (stop === 'max_tokens' || stop === 'length') return { failure: 'report_truncated', diagnostics: [{ field: 'reply.stop', problem: 'output_limit' }] };
   if (anthropic ? stop !== 'end_turn' && stop !== 'stop_sequence' : stop !== 'stop')
@@ -621,8 +622,10 @@ function hasMeasuredQuote(value: string, quote: string) {
   if (!/^[+\-]?(?:\d|\.\d)/u.test(token)) return hasQuote(value, quote);
   const source = value.normalize('NFKC').replace(/\s+/gu, '').replace(/−/gu, '-');
   for (const match of source.matchAll(new RegExp(token.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'), 'gu'))) {
-    const before = source[match.index - 1] ?? '';
-    const after = source.slice(match.index + token.length, match.index + token.length + 2);
+    const index = match.index;
+    if (index === undefined) continue;
+    const before = source[index - 1] ?? '';
+    const after = source.slice(index + token.length, index + token.length + 2);
     if (!/[\d.+-]/u.test(before) && !/^(?:\d|\.\d)/u.test(after)) return true;
   }
   return false;
