@@ -2,7 +2,7 @@ import { localDeviceId } from './device-identity';
 import { isNativeDeepSeekModel } from './account-profile';
 import { packAssistantWorkbenchContext, packWorkContext, validateHandoff, type WorkInputs, type ContextReceipt, type Handoff, type HandoffInput } from './work-memory';
 import { createHash, randomUUID } from "node:crypto";
-import type { AssistantWordReviewRecord } from './assistant-word-review';
+import { assistantWordReviewMaxAuditBytes, assistantWordReviewMaxRequests, type AssistantWordReviewRecord } from './assistant-word-review';
 import { setTimeout as wait } from "node:timers/promises";
 import {
   mkdir,
@@ -902,7 +902,10 @@ export class DshTaskWorkspace {
           (binding.lastRequestId !== requestId && binding.pending?.requestId !== requestId)) throw Error('工作台执行会话已变化。');
       await reauthorize(binding);
       const previous = binding.assistantWordReview?.requestId === requestId ? binding.assistantWordReview.entries : [];
-      binding.assistantWordReview = { requestId, entries: [...previous, entry] };
+      const review = { requestId, entries: [...previous, entry] };
+      if (review.entries.length > assistantWordReviewMaxRequests || Buffer.byteLength(JSON.stringify(review)) > assistantWordReviewMaxAuditBytes)
+        throw Error('全文审稿记录超过本轮保存上限。');
+      binding.assistantWordReview = review;
       await this.save(binding, () => reauthorize(binding));
     });
   }

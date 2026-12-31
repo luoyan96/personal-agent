@@ -1,5 +1,5 @@
 import { assistantDailySidebar } from "./assistant-daily-sidebar";
-import { assistantWordReviewMaxChanges, assistantWordReviewMaxRevisions } from './assistant-word-review';
+import { assistantWordReviewMaxAttemptsPerRound, assistantWordReviewMaxChanges, assistantWordReviewMaxRevisions } from './assistant-word-review';
 
 export const assistantWordMaxFigures = 8;
 export const assistantWordMaxFiguresPerPart = 4;
@@ -100,9 +100,14 @@ export function apply(ctx, config) {
     if(!batch.length)return '剩余步骤不足以修订其余指定段并完成全文复审。本轮成果未保存。';
     const example={wordDraft:{action:'revise',changes:batch.map(part=>({part,patches:[{oldText:'本段唯一的原文片段',newText:'修订后的片段'}]}))}};
     return '本步只修第 '+batch.join('、')+' 段。changes 必须与这组段号完全一致，每段只出现一次。用 wordDraft revise，参数示例：'+JSON.stringify(example)
-      +'。小改用 patches，oldText 必须在本段唯一；重写才用 body。改标题用 section 或 heading，改图时传该段完整 figures。未传字段保留。正文只放成稿内容，勿加入起草评注或向用户解释改了什么。';
+      +'。同段问题一起改，小改用 patches（oldText 须在本段唯一），重写用 body。改标题用 section/heading，改图时传本段完整 figures。正文只放成稿内容。';
   }
-  const revisionIssues=(draft,batch)=>(draft.issues??[]).filter(issue=>batch.includes(issue.part));
+  function revisionIssues(draft,batch) {
+    return batch.flatMap(part=>{
+      const issues=(draft.issues??[]).filter(issue=>issue.part===part);
+      return issues.length>1?[{part,findings:issues.map(({part,...finding})=>finding)}]:issues;
+    });
+  }
   function nextWordAction(id,upcoming=false) {
     if(savedWordOutputs.has(id))return '成果已保存。仅简短说明已交付。';
     if(!readWordSources.has(id))return '本步只调用 acceptcat_workbench_sources，不起草正文。';
@@ -138,7 +143,7 @@ export function apply(ctx, config) {
     const unwritten=draft.parts.length-part+1;
     const suggested=Math.min(maxWordPartText,Math.max(1,Math.floor(available/unwritten)));
     return '本步只调用一次 acceptcat_workbench_write，提交一个 JSON 对象，wordDraft 只填当前第 '+part+' 段（action 为 append）。当前标题「'+outlineTitle(entry)+'」。本段任务：'+entry.goal+'。'
-      +'从正文直接开始，不重复标题。按文件体例保留可核验的方法、数字及读者查证所需的来源，证据不足按体例标待核验。工具内部的起草评注、改动说明与自查日志留在回执中。还需写 '+unwritten+' 段（含本段），共剩 '+available+' 字。本段通常控制在 '+suggested+' 字以内，留足后续章节的篇幅。'
+      +'直接写成稿，勿重复标题。按文体保留必要依据，不照搬原文。内部起草记录留在回执。剩余 '+unwritten+' 段（含本段）、'+available+' 字，本段通常不超过 '+suggested+' 字。'
       +(entry.figureCount?' 本段须逐一处理 '+entry.figureCount+' 张图。通过 figures 数组每张填 {caption,nodes}，证据不足的那张填 {caption,gap}。':' 如果本段需要新增图示，可直接用 figures 数组逐张提交，不需要返回重写前一段。')
       +' 此步不要添加其他段或发送第二次调用。其余段收到回执后再写。';
   }
@@ -336,6 +341,7 @@ export function apply(ctx, config) {
       }});
     const maximumChanges=${assistantWordReviewMaxChanges};
     const maximumRevisions=${assistantWordReviewMaxRevisions};
+    const maximumReviewAttempts=${assistantWordReviewMaxAttemptsPerRound};
     const anyFigure={type:'object',properties:{caption:text,nodes:{type:'array',minItems:2,maxItems:7,items:text},gap:{type:'string',maxLength:180}},required:['caption'],additionalProperties:false};
     const writer=scope.tools.register({name:writingTool,timeoutMs:225000,description:'保存一份已检查的成果。受管 Word 使用 wordDraft，依次 start 完整目录、review 核对、append 写一段、finish 触发独立全文审稿并在通过后保存。审稿要求返工时按回执 revise 再 finish。'+outlineBudget+' 分段时标题只放在 start 的 wordDraft 内。短 Word 可用 title 与 body 或 sections。PPTX 用 sections，XLSX 用 rows。',
       parameters:{type:'object',properties:{title:text,body:text,sections:{type:'array',items:{type:'object',properties:{title:text,body:text},required:['title','body'],additionalProperties:false}},
@@ -490,7 +496,7 @@ export function apply(ctx, config) {
               staged.pendingRevision=[...new Set(staged.issues.map(issue=>issue.part))].sort((left,right)=>left-right);
               const batch=revisionBatch(staged,steps+1);
               staged.reviewStatus=review.status==='revise'&&(staged.reworked??0)<maximumRevisions&&batch.length&&staged.pendingRevision.length<=maximumChanges?'revise'
-                :review.status==='unavailable'&&staged.reviewFailures<=2&&steps+2<=maxWordPlanningSteps?'unavailable':'blocked';
+                :review.status==='unavailable'&&staged.reviewFailures<maximumReviewAttempts&&steps+2<=maxWordPlanningSteps?'unavailable':'blocked';
               const reason=staged.reviewStatus==='unavailable'?'独立全文审稿回执暂不可用。用 finish 重试，工具会把字段诊断提供给审稿模型。'
                 :staged.reviewStatus==='revise'?revisionInstructions(batch):nextWordAction(sessionId);
               return JSON.stringify({review:staged.reviewStatus,instructions:reason,
