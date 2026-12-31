@@ -21,7 +21,7 @@ export function apply(ctx, config) {
   function managedToolRegistry(id) {
     const allowed=new Set(allowedTools(id)), registrations=new Map(), included=new Set();
     const get=(name,viewer)=>{
-      if(!allowed.has(name)||name===writingTool&&wordDrafts.get(id)?.lengthRetry?.blocked)return;
+      if(!allowed.has(name)||name===writingTool&&wordWriteBlocked(id))return;
       const found=new Set([registrations.get(name),...[...included].map(registry=>registry.get(name,viewer))].filter(Boolean));
       if(found.size>1)throw Error('助理工作台工具存在同名注册。');
       return found.values().next().value;
@@ -42,6 +42,7 @@ export function apply(ctx, config) {
   const managedReads = new Map();
   const wordSteps = new Map();
   const wordDrafts = new Map();
+  const wordNoProgress = new Map();
   const wordRecovery = new Set();
   const savedWordOutputs = new Set();
   const stagedWordJobs = new Set();
@@ -58,6 +59,7 @@ export function apply(ctx, config) {
   const maxWordPartText = ${assistantWordMaxPartText};
   const maxLegacyWordPartText = 2400;
   const maxWordLengthAttempts = 3;
+  const maxWordNoProgressSteps = 4;
   const outlineOverflows = new Map();
   const maxWordFigures = ${assistantWordMaxFigures};
   const maxWordFiguresPerPart = ${assistantWordMaxFiguresPerPart};
@@ -65,6 +67,26 @@ export function apply(ctx, config) {
   const remainingWordFigures=(draft,index)=>draft.outline?Math.max(0,Math.max(draft.outline[index].figureCount,
     ownFigurePointer.test(draft.parts[index])?1:0)-(draft.figures?.[index]?.length??0)):0;
   const nextWordPart = draft => (draft?.parts.findIndex((body,index)=>!body||remainingWordFigures(draft,index))??-1)+1;
+  const wordWriteBlocked = id => wordNoProgress.get(id)?.blocked || wordDrafts.get(id)?.lengthRetry?.blocked;
+  function wordProgress(id) {
+    const draft=wordDrafts.get(id), index=nextWordPart(draft)-1;
+    const figures=draft?.figures?.[index]??[];
+    return [draft,draft?.reviewed,draft?.reviewStatus,draft?.reviewFailures,index,!!draft?.parts?.[index],
+      figures.length,figures.filter(figure=>figure.nodes).length];
+  }
+  function trackWordProgress(id,step,before) {
+    if(managedReads.get(id)!==step||wordWriteBlocked(id)||savedWordOutputs.has(id)||wordDrafts.get(id)?.reviewStatus==='blocked')return;
+    if(wordProgress(id).some((value,index)=>value!==before[index])){
+      wordNoProgress.delete(id);
+      return;
+    }
+    const previous=wordNoProgress.get(id);
+    if(previous?.step===step)return;
+    const attempts=(previous?.attempts??0)+1;
+    const blocked=attempts>=maxWordNoProgressSteps;
+    wordNoProgress.set(id,{step,attempts,blocked});
+    if(blocked)throw Error(nextWordAction(id));
+  }
   const blank = value => value == null || typeof value==='string'&&!value.trim() || Array.isArray(value)&&!value.length;
   const wordHeading = text => text.trim().replace(/^#{1,6}\s+(.+?)(?:\s+#+)?$/u,'$1').replace(/^\*\*(.+)\*\*$/u,'$1').trim();
   const headingKey = text => wordHeading(text).normalize('NFKC').replace(/^(?:第[一二三四五六七八九十百零0-9]+(?:章|节|篇|部分)\s*|\d+(?:\.\d+)+\s+|\(?[一二三四五六七八九十百零0-9]+(?:[)、]|\.(?!\d))\s*)/u,'').replace(/:\s*$/u,'').trim();
@@ -204,6 +226,8 @@ export function apply(ctx, config) {
   }
   function nextWordAction(id,upcoming=false) {
     if(savedWordOutputs.has(id))return '成果已保存。仅简短说明已交付。';
+    const retries=wordNoProgress.get(id);
+    if(retries?.blocked)return '当前写作步骤连续 '+retries.attempts+' 步未推进，本轮成果未保存。停止工具调用并说明受阻原因。';
     if(!readWordSources.has(id))return '本步只调用 acceptcat_workbench_sources，不起草正文。';
     const draft=wordDrafts.get(id);
     if(draft?.lengthRetry?.blocked)return draft.lengthRetry.instructions;
@@ -234,13 +258,16 @@ export function apply(ctx, config) {
         +(draft.reworked?'这是返工后的全文复审。':'');
     }
     const entry=draft.outline[part-1];
-    if(draft.parts[part-1])return '第 '+part+' 段「'+outlineTitle(entry)+'」正文已暂存，不要重写。还缺 '+remainingWordFigures(draft,part-1)+' 张图示。只调用一次 wordDraft append，填写 part:'+part+' 和新增 figures，不传 body。已收的图不要重发；确无依据的图用 {caption,gap} 逐张说明。'+lengthFeedback;
+    if(draft.parts[part-1])return '第 '+part+' 段「'+outlineTitle(entry)+'」正文已暂存，不要重写。还缺 '+remainingWordFigures(draft,part-1)+' 张图示。只调用一次 wordDraft append，仅传新增 figures，不传 body。参数示例：'
+      +JSON.stringify({wordDraft:{action:'append',part,figures:[{caption:'实际图题',nodes:['实际步骤一','实际步骤二']}]}})
+      +'。已收的图不要重发；确无依据的图用 {caption,gap} 逐张说明。'+lengthFeedback;
     const used=draft.parts.reduce((total,body,index)=>total+body.length+gapLength(draft.figures[index]??[]),0);
     const available=maxWordText-used-draft.parts.length+1;
     const unwritten=draft.parts.length-part+1;
     const suggested=Math.min(maxWordPartText,Math.max(1,Math.floor(available/unwritten)));
     const limit=wordPartBudget(draft,part-1,draft.figures.reduce((total,items)=>total+gapLength(items??[]),0),true);
     return '本步只调用一次 acceptcat_workbench_write，提交一个 JSON 对象，wordDraft 只填当前第 '+part+' 段（action 为 append）。当前标题「'+outlineTitle(entry)+'」。本段任务：'+entry.goal+'。'
+      +'参数示例：'+JSON.stringify({wordDraft:{action:'append',part,body:'此处填写本段实际正文'}})+'。受管写作中只有一个待写段时，可以省略 part。'
       +'直接写成稿，勿重复标题。按文体写出本段适用的原文定义、数值、单位、比较对象和条件；定量结果用有依据的具体数值表达。核对适用清单，模板例文仅供体例参考，起草过程及验收说明留在回执。剩余 '+unwritten+' 段（含本段）、'+available+' 字，本段建议不超过 '+suggested+' 字，当前上限 '+limit+' 字。'+lengthFeedback
       +(entry.figureCount?' 本段须逐一处理 '+entry.figureCount+' 张图。通过 figures 数组每张填 {caption,nodes}，证据不足的那张填 {caption,gap}。':' 如果本段需要新增图示，可直接用 figures 数组逐张提交，不需要返回重写前一段。')
       +' 此步不要添加其他段或发送第二次调用。其余段收到回执后再写。';
@@ -450,7 +477,7 @@ export function apply(ctx, config) {
     const maximumRevisions=${assistantWordReviewMaxRevisions};
     const maximumReviewAttempts=${assistantWordReviewMaxAttemptsPerRound};
     const anyFigure={type:'object',properties:{caption:text,nodes:{type:'array',minItems:2,maxItems:7,items:text},gap:{type:'string',maxLength:180}},required:['caption'],additionalProperties:false};
-    const writer=scope.tools.register({name:writingTool,timeoutMs:225000,description:'保存一份已检查的成果。受管 Word 使用 wordDraft，依次 start 完整目录、review 核对、append 写一段、finish 触发独立全文审稿并在通过后保存。审稿要求返工时按回执 revise 再 finish。'+outlineBudget+' 分段时标题只放在 start 的 wordDraft 内。短 Word 可用 title 与 body 或 sections。PPTX 用 sections，XLSX 用 rows。',
+    const writerDefinition={name:writingTool,timeoutMs:225000,description:'保存一份已检查的成果。受管 Word 使用 wordDraft，依次 start 完整目录、review 核对、append 写一段、finish 触发独立全文审稿并在通过后保存。审稿要求返工时按回执 revise 再 finish。'+outlineBudget+' 分段时标题只放在 start 的 wordDraft 内。短 Word 可用 title 与 body 或 sections。PPTX 用 sections，XLSX 用 rows。',
       parameters:{type:'object',properties:{title:text,body:text,sections:{type:'array',items:{type:'object',properties:{title:text,body:text},required:['title','body'],additionalProperties:false}},
         rows:{type:'array',items:{type:'array',items:text}},wordDraft:{type:'object',properties:{
           action:{type:'string',enum:['start','review','append','revise','finish']},title:text,partCount:{type:'integer',minimum:1,maximum:maxLegacyWordParts},
@@ -471,7 +498,7 @@ export function apply(ctx, config) {
         const staged=wordDrafts.get(sessionId);
         const required=stagedWordJobs.has(sessionId);
         if(required&&!readWordSources.has(sessionId))throw Error('先用 acceptcat_workbench_sources 读取授权资料。');
-        if(staged?.lengthRetry?.blocked)throw Error(staged.lengthRetry.instructions);
+        if(wordWriteBlocked(sessionId))throw Error(nextWordAction(sessionId));
         if(required&&draft?.action==='start'&&staged?.reviewStatus==='revise')
           throw Error('返工须沿用已确认目录，不能重新 start。'+nextWordAction(sessionId));
         if(required&&!draft)throw Error('本次受管 Word 写作需先用 wordDraft start 建立完整目录，再逐段提交。');
@@ -575,15 +602,23 @@ export function apply(ctx, config) {
           return '本轮指定段已全部修订（最后一批：'+batch.join('、')+'）。下一步只调用 finish 触发全文复审。';
         }
         if(draft.action==='append'){
-          const {part,body,figure,figureGap,figures}=draft;
+          const currentPart=nextWordPart(staged);
+          const implicit=required&&!Object.hasOwn(document.wordDraft,'part');
+          const part=implicit?currentPart:draft.part;
+          const {body,figure,figureGap,figures}=draft;
           const plan=staged.outline?.[part-1];
-          if(required&&part!==nextWordPart(staged))throw Error('请仅提交当前段，不需要重写上一段。'+nextWordAction(sessionId));
+          if(required&&(!currentPart||part!==currentPart||staged.reviewStatus))throw Error('请仅提交当前段，不需要重写上一段。'+nextWordAction(sessionId));
           if(!Number.isInteger(part)||part<1||part>staged.parts.length)throw Error('请提交正确的当前段号。');
           const existing=required?staged.parts[part-1]:'';
+          if(implicit&&existing&&body!==undefined)throw Error('第 '+part+' 段正文已暂存。补图时仅传新增 figures。'+nextWordAction(sessionId));
           if(Object.keys(draft).some(key=>!['action','part','body',...(plan?['figure','figureGap','figures']:[])].includes(key)))
             throw Error('本步仅接受当前段正文及图示字段。');
           const titles=plan?[plan.section,...(plan.heading?[plan.heading]:[])]:staged.headings?.[part-1]?[wordHeading(staged.headings[part-1])]:[];
           const content=existing||wordPartBody(body,titles);
+          if(implicit&&!existing&&staged.parts.slice(0,part-1).some((previous,index)=>{
+            const earlier=staged.outline[index];
+            return previous&&captionKey(stripDuplicateHeading(content,[earlier.section,earlier.heading]))===captionKey(previous);
+          }))throw Error('这份正文与已暂存的前段相同。请填写当前第 '+part+' 段的内容。确需重复时明确填写 "part":'+part+'。');
           if(figures!==undefined&&(figure!==undefined||figureGap!==undefined)||figure!==undefined&&figureGap!==undefined)
             throw Error('请只用 figures 数组逐张提交绘图或缺项，不要混用旧图示字段。');
           const submitted=figures??(figure!==undefined?[figure]:figureGap!==undefined?[{caption:plan.heading||plan.section,gap:figureGap}]:[]);
@@ -635,7 +670,14 @@ export function apply(ctx, config) {
           }
           return staged.receipt=await save(value);
         }finally{staged.saving=false;}
-      }});
+      }};
+    const writer=scope.tools.register({...writerDefinition,execute:async(document,exec)=>{
+      const id=exec.agent.session.id;
+      if(!stagedWordJobs.has(id)||exec.signal.aborted||wordWriteBlocked(id))return writerDefinition.execute(document,exec);
+      const step=managedReads.get(id), before=wordProgress(id);
+      try{return await writerDefinition.execute(document,exec);}
+      finally{if(!exec.signal.aborted)trackWordProgress(id,step,before);}
+    }});
     const editor=scope.tools.register({name:editTool,description:'按顺序替换原 HTML 内准确且仅出现一处的片段，核对后保存一份修订稿。每处修改外的字节原样保留。',
       parameters:{type:'object',properties:{replacements:{type:'array',items:{type:'object',properties:{oldText:text,newText:text},required:['oldText','newText'],additionalProperties:false}}},required:['replacements'],additionalProperties:false},output:toolOutput,
       execute:async(document,exec)=>{
@@ -669,7 +711,7 @@ export function apply(ctx, config) {
   ctx.on('agent/request-finish', ({agent,reason,signal}, next) => {
     const id=agent?.session?.id;
     const draft=wordDrafts.get(id);
-    if(draft?.lengthRetry?.blocked)return next();
+    if(wordWriteBlocked(id))return next();
     const malformed=stagedWordJobs.has(id)&&reason.kind==='error'&&reason.failure?.code==='INVALID_TOOL_ARGUMENTS'&&
       reason.failure.message?.startsWith('Tool call "'+writingTool+'":');
     const early=stagedWordJobs.has(id)&&reason.kind==='completed'&&!savedWordOutputs.has(id)&&draft?.reviewStatus!=='blocked';
@@ -722,6 +764,7 @@ export function apply(ctx, config) {
         wordSteps.delete(session.id);
         contexts.delete(session.id);
         wordDrafts.delete(session.id);
+        wordNoProgress.delete(session.id);
         wordRecovery.delete(session.id);
         savedWordOutputs.delete(session.id);
         stagedWordJobs.delete(session.id);
@@ -739,7 +782,7 @@ export function apply(ctx, config) {
     feedback.set(session.id,pending);
     void pending.finally(()=>{if(feedback.get(session.id)===pending)feedback.delete(session.id);});
   });
-  ctx.effect(()=>()=>{contexts.clear();scopes.clear();managedReads.clear();wordSteps.clear();wordDrafts.clear();wordRecovery.clear();savedWordOutputs.clear();stagedWordJobs.clear();readWordSources.clear();wordTemplates.clear();outlineOverflows.clear();});
+  ctx.effect(()=>()=>{contexts.clear();scopes.clear();managedReads.clear();wordSteps.clear();wordDrafts.clear();wordNoProgress.clear();wordRecovery.clear();savedWordOutputs.clear();stagedWordJobs.clear();readWordSources.clear();wordTemplates.clear();outlineOverflows.clear();});
 }
 `;
 
