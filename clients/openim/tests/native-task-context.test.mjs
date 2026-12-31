@@ -214,7 +214,7 @@ test("the pinned DSH client binds the draft and original list to the exact edita
 
 test('the native task plugin denies arbitrary tools in managed jobs and only exposes the scoped writer and sources', async () => {
   const events = new Map(), registered = new Map(), requests = [], cleanup = [], masks = [], roots = [];
-  let guard, taskContext, workflowContext, reviewCalls=0, timeoutContextOnce=false;
+  let guard, taskContext, workflowContext, reviewCalls=0, timeoutContextOnce=false, reviewOverride;
   const ctx = {
     tools: {
       guard: callback => { guard = callback; return () => {}; },
@@ -238,9 +238,10 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
         ...(body.sessionId==='acceptcat-job-fixture'?{content:'{"learnedGuidance":[{"title":"Synthetic writing conventions"}]}'}:{}) }
       : url.endsWith('task-sources') ? {files:[],learnedGuidance:body.sessionId==='acceptcat-job-pdf-fixture'
         ? [{title:'Synthetic template',sourceRole:'template',guidelines:['将“Summary”和“Evidence”分别列为两个独立部分。', '用准确单位。']}]
-        : [{title:'Synthetic writing conventions'}]} : url.endsWith('task-review') && ++reviewCalls===1
-        ? {status:'revise',issues:[{part:3,area:'quantitative',anchor:'7 ms',evidence:'70 ms',correction:'Use the source value.'}]}
-        : url.endsWith('task-review') ? {status:'pass'} : {} };
+        : [{title:'Synthetic writing conventions'}]} : url.endsWith('task-review')
+        ? reviewOverride ? reviewOverride(body) : ++reviewCalls===1
+          ? {status:'revise',issues:[{part:3,area:'quantitative',anchor:'7 ms',evidence:'70 ms',correction:'Use the source value.'}]}
+          : {status:'pass'} : {} };
   };
   const code = nativeTaskContextPlugin.replace(/export (const|function)/g, '$1');
   vm.runInNewContext(code + "\napply(ctx,{baseURL:'http://test'});", { ctx, fetch, process, AbortSignal, setTimeout, clearTimeout });
@@ -401,7 +402,7 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     assert.deepEqual(figures,[]);
     await advancePdf();
     await assert.rejects(finalize(),/独立全文审稿要求返工/);
-    await assert.rejects(writePdfWord({wordDraft:{action:'revise',changes:[{part:4,body:'Out of scope'}]}}),/指定的段号/);
+    await assert.rejects(writePdfWord({wordDraft:{action:'revise',changes:[{part:4,body:'Out of scope'}]}}),/本步只修第 3 段/);
     await writePdfWord({wordDraft:{action:'revise',changes:[{part:3,body:'The measured duration was 70 ms on page 3.'}]}});
     await advancePdf();
     await finalize();
@@ -448,6 +449,49 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     }
     await writePdfWord({ wordDraft: { action: 'finish' } });
     assert.deepEqual(requests.at(-1).body.document.sections.map(section => section.title), completeOutline.map(entry => entry.section));
+
+    await restartPdf();
+    const nine=completeOutline.slice(0,9);
+    await writePdfWord({wordDraft:{action:'start',title,outline:nine}});
+    await advancePdf();
+    await writePdfWord({wordDraft:{action:'review'}});
+    await advancePdf();
+    for(const [index] of nine.entries()){
+      await append(index+1,'Initial content '+(index+1));
+      await advancePdf();
+    }
+    for(let step=14;step<=19;step++)await advancePdf();
+    const affected=[1,2,3,4,5,7,9];
+    let auditCalls=0;
+    reviewOverride=({draft})=>{
+      auditCalls++;
+      if(auditCalls===1)return {status:'revise',issues:affected.map(part=>({part,area:'evidence',correction:'Issue for part '+part}))};
+      assert.deepEqual(draft.document.sections.map(({body},index)=>body.startsWith('Revised')?index+1:0).filter(Boolean),affected);
+      return {status:'pass'};
+    };
+    const firstBatch=JSON.parse(await finalize());
+    assert.deepEqual(firstBatch.nextParts,[1,2,3]);
+    assert.deepEqual(firstBatch.issues.map(({part})=>part),[1,2,3]);
+    assert.doesNotMatch(JSON.stringify(firstBatch),/Issue for part 9/);
+    const change=part=>({part,patches:[{oldText:'Initial',newText:'Revised'}]});
+    const revise=(...parts)=>writePdfWord({wordDraft:{action:'revise',changes:parts.map(change)}});
+    await advancePdf();
+    assert.match(taskContext.text({scope:pdf}),/本步只修第 1、2、3 段/);
+    assert.doesNotMatch(taskContext.text({scope:pdf}),/Issue for part 9/);
+    await assert.rejects(revise(1,1,3),/本步只修第 1、2、3 段/);
+    await assert.rejects(revise(1,2,9),/本步只修第 1、2、3 段/);
+    assert.deepEqual(JSON.parse(await revise(1,2,3)).nextParts,[4,5]);
+    await advancePdf();
+    await assert.rejects(finalize(),/本步只修第 4、5 段/);
+    assert.equal(auditCalls,1);
+    assert.deepEqual(JSON.parse(await revise(4,5)).nextParts,[7,9]);
+    await advancePdf();
+    assert.match(await revise(7,9),/指定段已全部修订/);
+    await advancePdf();
+    await finalize();
+    assert.equal(auditCalls,2);
+    await advancePdf();
+    assert.match(taskContext.text({scope:pdf}),/成果已保存/);
   } finally { cleanup.forEach(dispose => dispose?.()); }
 });
 
