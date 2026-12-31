@@ -14,7 +14,7 @@ const archive = path.join(client, 'tools/plugins/dsh-research-workbench-0.7.2-de
 const available = await stat(archive).then(value => value.isFile(), () => false);
 
 test('Word layout uses source-backed complete reviewed sequences and explicit gallery headings', () => {
-  const reference = { summary: 'Overview → Methods → Figures', sources: [{ sourceRole: 'template', excerpt: 'Overview\nMethods' }] };
+  const reference = { summary: 'Overview → Methods → Figures.', sources: [{ sourceRole: 'template', excerpt: 'Overview\nMethods' }] };
   const selected = [{ sourceRole: 'template', references: [reference] }];
   assert.deepEqual(verifiedAssistantWordSectionSequence(selected, ['methods', 'Overview', 'FIGURES']), ['Overview', 'Methods', 'Figures']);
   assert.equal(verifiedAssistantWordSectionSequence(selected, ['Overview', 'Methods']), undefined);

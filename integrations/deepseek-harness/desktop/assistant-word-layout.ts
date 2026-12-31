@@ -39,7 +39,7 @@ export function verifiedAssistantWordSectionSequence(guidance: unknown, reviewed
           typeof source?.excerpt === 'string' && source.excerpt.trim() &&
           (source.sourceRole === undefined || source.sourceRole === 'template'))) continue;
     const names = reference.summary.trim().replace(/^[「『“]+|[」』”]+$/gu, '')
-      .replace(/^一级(?:标题|章节|栏目)\s*[:：]\s*/u, '').replace(/[。；;]+$/u, '').split(/[→⇒]/u).map(name => name.trim());
+      .replace(/^一级(?:标题|章节|栏目)\s*[:：]\s*/u, '').replace(/[。；;.]+$/u, '').split(/[→⇒]/u).map(name => name.trim());
     if (names.length < 2 || names.length > 16 || names.some(name => !name || name.length > 160 || /[\r\n。；!?！？]/u.test(name))) continue;
     if (sequence && names.length <= sequence.length) continue;
     const keys = names.map(assistantWordHeadingKey);

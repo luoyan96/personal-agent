@@ -110,7 +110,7 @@ export function apply(ctx, config) {
       (source.sourceRole===undefined||source.sourceRole==='template'));
     if(!excerpts.length)return [];
     const rows=reference.summary.trim().replace(/^[「『“]+|[」』”]+$/gu,'')
-      .replace(/^一级(?:标题|章节|栏目)\s*[:：]\s*/u,'').replace(/[。；;]+$/u,'').split(/[→⇒]/u).map(row=>row.trim());
+      .replace(/^一级(?:标题|章节|栏目)\s*[:：]\s*/u,'').replace(/[。；;.]+$/u,'').split(/[→⇒]/u).map(row=>row.trim());
     if(rows.length<2||rows.length>maxOutlineParts||rows.some(row=>!row||row.length>160||/[\r\n。；!?！？]/u.test(row)))return [];
     const children=new Set(excerpts.flatMap(({excerpt})=>excerpt.split(/\r?\n/u).flatMap(row=>{
       const child=/^\s{0,3}#{2,6}\s+(.+?)(?:\s+#+)?$/u.exec(row);
