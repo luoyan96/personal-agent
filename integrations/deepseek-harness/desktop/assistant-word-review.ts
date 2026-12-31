@@ -231,8 +231,8 @@ function hasMeasuredQuote(value: string, quote: string) {
   const source = value.normalize('NFKC').replace(/\s+/gu, '').replaceAll('−', '-');
   for (const match of source.matchAll(new RegExp(token.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'), 'gu'))) {
     const before = source[match.index - 1] ?? '';
-    const after = source[match.index + token.length] ?? '';
-    if (!/[\d.+-]/u.test(before) && !/[\d.]/u.test(after)) return true;
+    const after = source.slice(match.index + token.length, match.index + token.length + 2);
+    if (!/[\d.+-]/u.test(before) && !/^(?:\d|\.\d)/u.test(after)) return true;
   }
   return false;
 }
