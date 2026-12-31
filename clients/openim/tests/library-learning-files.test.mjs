@@ -1,5 +1,6 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -65,10 +66,17 @@ test("learning reads linked Word headers in section order and reprocesses old ch
   const plan = previous => planLearningChanges(files, previous,
     file => extractLearningFile(folder, file, parseLocalDocument, noOcr, signal), genericError, signal);
   const [file] = files;
-  const before = { [file.id]: { stamp:file.stamp, relativePath:file.relativePath, revision:"old", status:"synced" } };
+  const [initial] = (await plan({})).upserts;
+  const oldRevision = createHash("sha256").update(JSON.stringify([2, initial.text, false])).digest("hex");
+  const before = { [file.id]: {
+    stamp:file.stamp, relativePath:file.relativePath, revision:oldRevision, extractionVersion:2, status:"synced",
+  } };
   const updated = await plan(before);
   assert.equal(updated.upserts.length, 1);
+  assert.equal(updated.upserts[0].id, file.id);
+  assert.equal(updated.upserts[0].text, initial.text);
   assert.notEqual(updated.upserts[0].revision, before[file.id].revision);
+  assert.deepEqual(updated.removeIds, []);
   assert.match(updated.upserts[0].text, /^First section title\nFirst section body\s+Second section title\nSecond section body$/);
   assert.equal((await plan(updated.next)).upserts.length, 0);
   const generic = await parseLocalDocument(await fs.readFile(path.join(root, "layout.docx")), "docx");

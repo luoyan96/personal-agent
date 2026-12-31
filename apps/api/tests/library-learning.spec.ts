@@ -8,7 +8,8 @@ import { provisionTestAccounts } from '../src/auth.js'
 import { readConfig } from '../src/config.js'
 import { migrate, openDatabase, seed } from '../src/database.js'
 import type { ModelCall } from '../src/execution-worker.js'
-import { getActiveLearnedSkill, listActiveLearnedSkills } from '../src/library-learning.js'
+import { workbenchLearnedGuidance } from '../src/learned-skill-context.js'
+import { getActiveLearnedSkill, learnedSkillCategoryKey, listActiveLearnedSkills } from '../src/library-learning.js'
 import { LibraryLearningWorker } from '../src/library-learning-worker.js'
 import { createServer } from '../src/server.js'
 
@@ -299,8 +300,77 @@ describe('private folder learning over local HTTP', { timeout:20_000 }, () => {
     const detail = getActiveLearnedSkill(s.db,owner,skill!.id,skill!.version)
     expect(detail?.guidelines).toEqual([quote])
     expect(detail?.sourceExcerpts).toEqual([original,calibration])
+    expect(JSON.parse(workbenchLearnedGuidance([detail!]))[0].references.flatMap((entry: {sources: unknown[]}) => entry.sources))
+      .toEqual(expect.arrayContaining([
+        expect.objectContaining({relativePath:instructions.relativePath,sourceRole:'checklist',excerpt:original}),
+        expect.objectContaining({relativePath:sample.relativePath,sourceRole:'worked_example',excerpt:calibration}),
+      ]))
     const start = instructions.text.indexOf(original)
     expect(detail?.sources[0]).toMatchObject({ start,end:start+original.length })
+  })
+
+  it('refreshes a prior extract without carrying old groups or changing another account', async () => {
+    const s = await setup()
+    await s.configureModel()
+    const source = s.sourceId, name = '合成资料'
+    const exampleQuote = '按「主张、依据、结论」排列每段，让读者逐项核对。'
+    const caseFact = '灯光设为淡蓝色，延时两秒后播放结束。'
+    const sample = file('a','实例.md',['Sample excerpt',caseFact,exampleQuote].join('\n'))
+    const reference = file('b','背景.md','周一上午举行了第六次节目排练。')
+    const title = '用依据支撑每段主张'
+    const sync = (expectedVersion: number, upserts: ReturnType<typeof file>[], actor = 0) => s.call('syncLearningSource',{
+      expectedVersion,name,upserts,removeIds:[],
+    },source,actor)
+    expect((await sync(0,[sample,reference])).status).toBe(200)
+    expect((await sync(0,[sample],1)).status).toBe(200)
+    const at = new Date().toISOString()
+    const seedLegacy = (account: string, fileId: string, label: string, enabled: number) => {
+      const id = randomUUID()
+      s.db.prepare('INSERT INTO learned_skills VALUES (?,?,?,?,1,?)').run(account,id,source,enabled,at)
+      s.db.prepare('INSERT INTO learned_skill_categories VALUES (?,?,?,?)')
+        .run(account,source,learnedSkillCategoryKey(s.db,label),id)
+      s.db.prepare('INSERT INTO learned_skill_contributions VALUES (?,?,?,0,?,0,?,?)')
+        .run(account,source,fileId,id,caseFact.length,JSON.stringify(fragment(label,caseFact)))
+      s.db.prepare("UPDATE library_learning_chunks SET status='completed',text='' WHERE owner_id=? AND file_id=?").run(account,fileId)
+      return id
+    }
+    const oldOptOut = seedLegacy(owner,sample.id,title,0)
+    const oldReference = seedLegacy(owner,reference.id,'把排练时间写成指导',1)
+    const other = seedLegacy('member_B',sample.id,title,1)
+    const current = (old: typeof sample) => ({...old,revision:createHash('sha256').update(JSON.stringify([3,old.text,false])).digest('hex')})
+    expect((await sync(1,[current(sample)])).data).toMatchObject({version:2,pendingCount:1,skillCount:1})
+    expect((await s.call('learnedSkill',undefined,oldOptOut)).status).toBe(404)
+    const call = vi.fn<ModelCall>(async input => {
+      expect(input.system).toContain('dominant prose language')
+      const payload = JSON.parse(input.prompt)
+      expect(payload.methods).toBeUndefined()
+      if (payload.fileName === '背景.md') return result({sourceKind:'reference_only',skills:[fragment('排练时间指导',reference.text)]})
+      return result({sourceKind:'worked_example',skills:[fragment('设置灯光和延时',caseFact),{
+        ...fragment(title,exampleQuote),sourceRole:'worked_example',description:'示例以依据支撑每段主张。',
+        appliesWhen:'需要让读者逐项核对主张时。',guidelines:[exampleQuote],examples:[],references:[],
+      }]})
+    })
+    const worker = new LibraryLearningWorker(s.db,s.config,Date.now,call)
+    expect(await worker.tick()).toBe(true)
+    expect((await s.call<LearnedSkillSummary[]>('learnedSkills')).data).toEqual(expect.arrayContaining([
+      expect.objectContaining({id:oldReference}),expect.objectContaining({title,enabled:false}),
+    ]))
+    expect((await sync(2,[current(reference)])).data).toMatchObject({version:3,pendingCount:1,skillCount:1})
+    expect(await worker.tick()).toBe(true)
+    expect(await worker.tick()).toBe(false)
+    expect(call).toHaveBeenCalledTimes(2)
+    const ownSkills = (await s.call<LearnedSkillSummary[]>('learnedSkills')).data
+    expect(ownSkills).toHaveLength(1)
+    const [fresh] = ownSkills
+    expect(fresh).toMatchObject({title,enabled:false})
+    expect(fresh?.id).not.toBe(oldOptOut)
+    const published = (await s.call<LearnedSkill>('learnedSkill',undefined,fresh!.id)).data
+    expect(published.guidelines).toEqual([exampleQuote])
+    expect(published.sources).toEqual([{fileId:sample.id,relativePath:sample.relativePath,revision:current(sample).revision,
+      start:sample.text.indexOf(exampleQuote),end:sample.text.length}])
+    expect((await s.call<LearnedSkillSummary[]>('learnedSkills',undefined,undefined,1)).data)
+      .toEqual([expect.objectContaining({id:other,enabled:true,version:1})])
+    expect((await s.call('learningSource',undefined,source,1)).data).toMatchObject({version:1,skillCount:1})
   })
 
   it('requeues an expired claim without interrupting an active one', async () => {
