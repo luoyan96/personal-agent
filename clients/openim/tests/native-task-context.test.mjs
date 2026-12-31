@@ -214,7 +214,7 @@ test("the pinned DSH client binds the draft and original list to the exact edita
 
 test('the native task plugin denies arbitrary tools in managed jobs and only exposes the scoped writer and sources', async () => {
   const events = new Map(), registered = new Map(), requests = [], cleanup = [], masks = [], roots = [];
-  let guard, taskContext, workflowContext;
+  let guard, taskContext, workflowContext, reviewCalls=0;
   const ctx = {
     tools: {
       guard: callback => { guard = callback; return () => {}; },
@@ -234,7 +234,9 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
         ...(body.sessionId==='acceptcat-job-fixture'?{content:'{"learnedGuidance":[{"title":"Synthetic writing conventions"}]}'}:{}) }
       : url.endsWith('task-sources') ? {files:[],learnedGuidance:body.sessionId==='acceptcat-job-pdf-fixture'
         ? [{title:'Synthetic template',sourceRole:'template',guidelines:['将“Summary”和“Evidence”分别列为两个独立部分。', '用准确单位。']}]
-        : [{title:'Synthetic writing conventions'}]} : {} };
+        : [{title:'Synthetic writing conventions'}]} : url.endsWith('task-review') && ++reviewCalls===1
+        ? {status:'revise',issues:[{part:3,area:'quantitative',anchor:'7 ms',evidence:'70 ms',correction:'Use the source value.'}]}
+        : url.endsWith('task-review') ? {status:'pass'} : {} };
   };
   const code = nativeTaskContextPlugin.replace(/export (const|function)/g, '$1');
   vm.runInNewContext(code + "\napply(ctx,{baseURL:'http://test'});", { ctx, fetch, process, AbortSignal, setTimeout, clearTimeout });
@@ -380,10 +382,22 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     await assert.rejects(append(5, '详见下图。', { figureGap: 'Source contains no readable image.' }), /指向插图的一句说明不算正文/);
     await append(5, 'Reference requires verification.', { figureGap: 'Source contains no readable image.' });
     await advancePdf();
-    await writePdfWord({ title, sections: [], wordDraft: { action: 'finish', title, body: '' } });
+    const finalize=()=>writePdfWord({ title, sections: [], wordDraft: { action: 'finish', title, body: '' } });
+    assert.equal(JSON.parse(await finalize()).review,'revise');
+    assert.match(requests.at(-1).url,/task-review$/);
+    const reviewDraft=requests.at(-1).body.draft;
+    const {sectionIndex,start,end,figures}=reviewDraft.parts[2];
+    assert.equal(reviewDraft.document.sections[sectionIndex-1].body.slice(start,end),'The measured duration was 7 ms on page 3.');
+    assert.deepEqual(figures,[]);
+    await advancePdf();
+    await assert.rejects(finalize(),/独立全文审稿要求返工/);
+    await assert.rejects(writePdfWord({wordDraft:{action:'revise',changes:[{part:4,body:'Out of scope'}]}}),/指定的段号/);
+    await writePdfWord({wordDraft:{action:'revise',changes:[{part:3,body:'The measured duration was 70 ms on page 3.'}]}});
+    await advancePdf();
+    await finalize();
     assert.deepEqual(requests.at(-1).body.document, { title, sections: [
       { group: 'Summary', title: 'Summary', body: 'Verified result.' },
-      { group: 'Evidence', title: 'Measurement', body: 'Run each trial three times.\nThe measured duration was 7 ms on page 3.' },
+      { group: 'Evidence', title: 'Measurement', body: 'Run each trial three times.\nThe measured duration was 70 ms on page 3.' },
       { group: 'Flow', title: 'Flow', body: completeBody },
       { group: 'Missing evidence', title: 'Missing evidence', body: 'Reference requires verification.\n图示待补：Source contains no readable image.' },
     ], figures: [{ ...surprise, sectionIndex: 1 }, ...measurements.map(item => ({ ...item, sectionIndex: 2 })),

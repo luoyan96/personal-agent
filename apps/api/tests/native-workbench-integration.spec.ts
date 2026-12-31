@@ -29,6 +29,7 @@ const nativeRuntime: any = { WorkContext, ScopedMemorySnapshot, TaskExecutionCon
   ...await loadDesktop('task-file-preview.ts'),
   ...await loadDesktop('device-identity.ts'),
   ...await loadDesktop('native-task-context-plugin.ts'),
+  ...await loadDesktop('assistant-word-review.ts'),
   ...await loadDesktop('assistant-document-composer.ts'),
   ...await import(pathToFileURL(path.join(repo, 'packages/research-core/src/personal-preferences.ts')).href),
 }
@@ -130,14 +131,14 @@ function nativeModule(file: string, dependencies: Record<string, unknown>, timer
     compilerOptions: { module: ts.ModuleKind.Node16, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
   }).outputText
   vm.runInNewContext(source, {
-    module, exports: module.exports, process, Buffer, ReadableStream, TextEncoder, TextDecoder, URL, URLSearchParams, AbortSignal, setTimeout, clearTimeout,
+    module, exports: module.exports, process, Buffer, ReadableStream, TextEncoder, TextDecoder, URL, URLSearchParams, AbortSignal, AbortController, setTimeout, clearTimeout,
     setInterval: (fn: () => void, ms: number) => { const timer = setInterval(fn, ms); timers.push(timer); return timer }, clearInterval,
     require: (name: string) => name in dependencies ? dependencies[name] : require(name),
   }, { importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER })
   return module.exports
 }
 
-async function fixture(advertiseScopedMemory = true, renderWord?: (title: string, body: string) => Buffer, bundledOffice = false, contractVersion?:string, workspaceAlias = false, learnedGuidanceModel?:NonNullable<Parameters<typeof createServer>[1]>['learnedGuidanceModel']) {
+async function fixture(advertiseScopedMemory = true, renderWord?: (title: string, body: string) => Buffer, bundledOffice = false, contractVersion?:string, workspaceAlias = false, learnedGuidanceModel?:NonNullable<Parameters<typeof createServer>[1]>['learnedGuidanceModel'], dshTransport?:NonNullable<Parameters<typeof createServer>[1]>['dshTransport']) {
   const root = mkdtempSync(path.join(tmpdir(), 'native-workbench-integration-'))
   cleanup.push(() => rmSync(root, { recursive: true, force: true }))
   let userData = root
@@ -150,14 +151,14 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
   const master = path.join(root, 'synthetic-master.key')
   writeFileSync(master, randomBytes(32).toString('hex'), { mode: 0o600 })
   const config = readConfig({ NODE_ENV: 'test', DATABASE_PATH: path.join(root, 'platform.sqlite'), BLOB_ROOT: path.join(root, 'blobs'), APP_ORIGIN: 'http://127.0.0.1:4498', LAB_CREDENTIAL_KEY_FILE: master,
-    ...(learnedGuidanceModel ? {B3_AI_ENABLED:'1'} : {}) })
+    ...(learnedGuidanceModel || dshTransport ? {B3_AI_ENABLED:'1'} : {}) })
   mkdirSync(config.blobRoot)
   const db = openDatabase(config.databasePath, true)
   cleanup.push(() => db.close())
   migrate(db); seed(db, 'test')
   const password = randomBytes(24).toString('hex')
   await provisionTestAccounts(db, 'test', ['A', 'B'].map(letter => ({ memberId: `member_${letter}`, username: `native_${letter}`, password })))
-  const app = createServer(config,{learnedGuidanceModel})
+  const app = createServer(config,{learnedGuidanceModel,dshTransport})
   cleanup.push(() => app.close())
   const clients: Array<{ cookie: string; csrf: string }> = []
   for (const letter of ['A', 'B']) {
@@ -243,7 +244,7 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
         routableProviders: ['deepseek-official'],
         groups: [{ id: 'deepseek-official', models: [{ id: account.metadata.model, name: 'Synthetic test model' }] }],
       }
-      if (method === 'session/selectModel') value = { selected: { provider: args.provider, model: args.model } }
+      if (method === 'session/selectModel') value = { selected: { provider: args.provider, model: args.model, reasoningEffort: args.reasoningEffort } }
       if (method === 'workspace/create') value = { workspace: { workspaceId: args.path, title: path.basename(args.path) } }
       if (method === 'session/create') { sessions.set(args.sessionId, args.workspaceId); value = { sessionId: args.sessionId } }
       if (method === 'session/projections') value = sessions.has(args.sessionId) ? { kind: 'sequenced', asOfSeq: Math.max(0, ...events.map(event => event.seq)), values: { permissions: { currentValue: permissionMode }, workingDirectory: sessions.get(args.sessionId) } } : null
@@ -268,6 +269,7 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
   }
   const output = nativeModule('assistantWorkbenchOutput.ts', {
     electron, './localDshRuntime': nativeRuntime, 'adm-zip': AdmZip,
+    './assistantWordMath': nativeModule('assistantWordMath.ts', {}),
     '../utils/dshPlugin': { researchPlugin: officePlugin },
   })
   const localParser = (renderWord || bundledOffice) && nativeModule('../utils/localFolderParser.ts', {
@@ -306,10 +308,10 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
   cleanup.push(() => relay.close())
   const listeners: Record<string, (...args: any[]) => any> = {}, registrations: any[] = [], plugin: any = {}, warnings: string[] = []
   const tools = new Map<string, any>(); let toolGuard: (input: unknown) => string | undefined
-  vm.runInNewContext(nativeRuntime.nativeTaskContextPlugin.replace(/export const name/, 'const name').replace(/export function apply/, 'function apply') + '\nplugin.apply=apply;', { plugin, Map, Promise, AbortSignal, process: { env: { ACCEPTCAT_DSH_TOKEN: relay.secret } }, fetch })
+  vm.runInNewContext(nativeRuntime.nativeTaskContextPlugin.replace(/export const name/, 'const name').replace(/export function apply/, 'function apply') + '\nplugin.apply=apply;', { plugin, Map, Promise, AbortSignal, setTimeout, clearTimeout, process: { env: { ACCEPTCAT_DSH_TOKEN: relay.secret } }, fetch })
   plugin.apply({ inject: (names: string[], callback: any) => {
     if (names.includes('systemPrompt')) callback({ effect: (fn: any) => fn(), systemPrompt: { context: (entry: any) => registrations.push(entry) } })
-    if (names.includes('tools')) callback({ effect: () => {}, tools: {
+    if (names.includes('tools')) callback({ effect: (fn: () => () => void) => cleanup.push(fn()), tools: {
       guard: (guard: typeof toolGuard) => { toolGuard = guard; return () => {} },
       register: (tool: any) => { tools.set(tool.name, tool); return () => {} },
     } })
@@ -341,20 +343,34 @@ const editHeaders = { 'x-acceptcat-workbench-edit': 'html-v1', 'x-acceptcat-work
 it('loads the matching learned guide before the model writes a fileless private workbench job', async()=>{
   const response=(text:string)=>({text,failure:null,inputTokens:100,outputTokens:12,elapsedMs:1})
   let choices=0
-  const f=await fixture(true,undefined,false,undefined,false,async()=>{
+  let reviews=0
+  const evidence='Begin fieldwork summaries with the location and observation period. The first section heading is Observation period.'
+  const f=await fixture(true,wordDocument,false,undefined,false,async()=>{
     choices++
     if (choices === 1) return {...response(''), failure:'OUTPUT_LIMIT', finishReason:'max-tokens'}
-    return response('{"use":[1]}')
+    return response('{"use":[1],"complementary":[]}')
+  }, async (_url, init)=>{
+    reviews++
+    const request=JSON.parse(String(init?.body))
+    const payload=JSON.parse(request.messages[0].content)
+    expect(payload.guidance[0].references[0].sources[0].excerpt).toBe(evidence)
+    expect(payload.instructions).toContain('野外观察简报')
+    const report={ parts:[{part:1,anchor:reviews===1?'This anchor was not in the draft':payload.parts[0].body.slice(0,9)}],
+      checks:{scope:'观察简报在要求范围内。',structure:'对照模板一级标题 Observation period。',evidence:'只使用本轮的模板体例。',
+        quantitative:'核对原稿是否写入未经核验的时长。',figures:'委托与稿件均无图示。'},
+      templateHeadings:[{title:'Observation period',part:1}],
+      issues:reviews===3?[{area:'quantitative',part:1,anchor:'24 hours',evidence:'',correction:'删除没有任务原件支持的 24 小时时长，注明有待核对。'}]:[]}
+    return Response.json({stop_reason:'end_turn',content:[{type:'text',text:JSON.stringify(report)}]})
   })
   const model=await f.call('me/model-configurations',{name:'Synthetic',provider:'deepseek',model:'deepseek-flash',enabled:true,apiKey:'synthetic'})
   expect(model.statusCode,model.body).toBe(201)
-  const evidence='Begin fieldwork summaries with the location and observation period.'
+  Object.assign(f.account.metadata,(await f.call('local-dsh/configuration')).json().data)
   const source=await f.call(`library-learning/sources/${randomUUID()}/sync`,{expectedVersion:0,name:'Synthetic writing guide',
     upserts:[{id:'fieldwork',revision:'a'.repeat(64),relativePath:'fieldwork.md',text:evidence}],removeIds:[]})
   expect(source.statusCode,source.body).toBe(200)
-  const learner=new LibraryLearningWorker(f.db,f.config,Date.now,async()=>response(JSON.stringify({skills:[{
-    title:'Fieldwork summary',description:'Outline an observation summary.',appliesWhen:'Preparing a fieldwork report.',
-    guidelines:['Give the location and period first.'],examples:[],references:[{title:'Approved opening',text:evidence}],evidence,
+  const learner=new LibraryLearningWorker(f.db,f.config,Date.now,async()=>response(JSON.stringify({sourceKind:'guidance',skills:[{
+    sourceRole:'template',title:'Fieldwork summary',description:'Outline an observation summary.',appliesWhen:'Preparing a fieldwork report.',
+    guidelines:['Give the location and period first under Observation period.'],examples:[],references:[{title:'Approved opening',text:evidence}],evidence,
   }]})))
   expect(await learner.tick()).toBe(true)
   const sent=await f.call(`chat/conversations/${f.conversation.id}/agent-messages`,{
@@ -377,6 +393,21 @@ it('loads the matching learned guide before the model writes a fileless private 
   expect(tools.files).toEqual([])
   expect(tools.learnedGuidance[0].references[0].sources[0]).toMatchObject({excerpt:evidence})
   expect(choices).toBe(2)
+  const exec={agent:{session:{id:sessionId}},signal:new AbortController().signal}
+  const stage=async(wordDraft:unknown)=>{
+    await f.preStep(sessionId)
+    return f.tools.get('acceptcat_workbench_write').execute({wordDraft},exec)
+  }
+  await stage({action:'start',title:'合成观察简报',outline:[{section:'Intro',goal:'交代地点和观察时段。'}]})
+  await stage({action:'review'})
+  await stage({action:'append',part:1,body:'An observation took 24 hours.'})
+  expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'unavailable',failure:'report_anchor'})
+  expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'revise',issues:[{area:'structure',part:1,evidence:'Observation period'}]})
+  await stage({action:'revise',changes:[{part:1,section:'Observation period'}]})
+  expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'revise',issues:[{area:'quantitative',part:1}]})
+  await stage({action:'revise',changes:[{part:1,patches:[{oldText:'took 24 hours',newText:'has no verified duration'}]}]})
+  expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({filename:'合成观察简报.docx',review:{attempts:4,revisedParts:[1]}})
+  expect(reviews).toBe(4)
 })
 
 it('requires task-page confirmation for a pending assistant job on a 0.77 service and resumes the same request',async()=>{
@@ -404,7 +435,24 @@ it('requires task-page confirmation for a pending assistant job on a 0.77 servic
 const delegationHeaders = { ...editHeaders, 'x-acceptcat-file-delegation': 'files-v1' }
 
 it.skipIf(!desktopPdfInstalled || !existsSync(officeArchive))('reads the full authorized PDF and returns every staged Word paragraph to the original chat', async () => {
-  const f = await fixture(true, undefined, true)
+  type ReviewPayload = { instructions: string; acceptance: string; files: unknown[]; parts: { part: number; body: string; section: string; figures: unknown[] }[] }
+  const reviewed: ReviewPayload[] = []
+  const f = await fixture(true, undefined, true, undefined, false, undefined, async (_url, init) => {
+    const request = JSON.parse(String(init?.body))
+    expect(request).toMatchObject({ stream: false, thinking: { type: 'disabled' } })
+    expect(request).not.toHaveProperty('tools')
+    const payload: ReviewPayload = JSON.parse(request.messages[0].content)
+    reviewed.push(payload)
+    const issues = reviewed.length === 1 ? [{ area: 'quantitative', part: 4, anchor: '第四组记录', evidence: 'Synthetic experiment record 4',
+      correction: '第四组要与原件记录号四对应，避免不受支持的第七组编号。' }] : []
+    const report = { parts: payload.parts.map(({ part, body }) => ({ part, anchor: body.slice(0, 8) })),
+      checks: { scope: '核对摘要、方法、结果和流程图。', structure: '核对方法与结果一级标题及其小节。',
+        evidence: '核对了原始四页记录号。', quantitative: '将报告分组编号与原始记录号逐一对应。', figures: '两幅实际图示分别对应图7与图9。' },
+      templateHeadings: [], issues }
+    return Response.json({ stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify(report) }] })
+  })
+  expect((await f.call('me/model-configurations', { name: 'Synthetic review owner model', provider: 'deepseek', model: 'deepseek-flash', enabled: true, apiKey: 'synthetic' })).statusCode).toBe(201)
+  Object.assign(f.account.metadata, (await f.call('local-dsh/configuration')).json().data)
   const conversation = `chat/conversations/${f.conversation.id}`
   const sent = await f.call(conversation + '/agent-files', {
     filename: 'experiment-input.pdf', mediaType: 'application/pdf', contentBase64: fourPagePdf().toString('base64'),
@@ -432,6 +480,7 @@ it.skipIf(!desktopPdfInstalled || !existsSync(officeArchive))('reads the full au
     excerpts: Array.from({ length: 4 }, (_, index) => ({ pageNumber: index + 1, text: `Synthetic experiment record ${index + 1}` })) })
   const title = '合成实验报告'
   const paragraphs = Array.from({ length: 5 }, (_, index) => `段落 ${index + 1}。` + '合成正文。'.repeat(360))
+  paragraphs[3] = '第四组记录对应原件记录号四。' + paragraphs[3]
   const stage = async (wordDraft: unknown) => {
     await f.preStep(sessionId)
     return f.tools.get('acceptcat_workbench_write').execute({ title, wordDraft }, exec)
@@ -447,13 +496,31 @@ it.skipIf(!desktopPdfInstalled || !existsSync(officeArchive))('reads the full au
   await stage({ action: 'review' })
   for (const [index, body] of paragraphs.entries()) {
     const item = outline[index]!
-    await stage({ action: 'append', part: index + 1, body: `## ${item.heading ?? item.section}\n\n${body}`,
+    await stage({ action: 'append', part: index + 1, body: `## ${item.heading ?? item.section}\n\n${index === 3 ? body.replace('记录号四', '记录号七') : body}`,
       ...(index===outline.length-1 ? { figures: [
         { caption: '图7　合成流程', nodes: ['原件数据', '核对依据', '形成记录'] },
       ] } : {}) })
   }
   await stage({ action: 'append', part: outline.length, figures: [{ caption: '图9　复核流程', nodes: ['读取记录', '检查原件'] }] })
-  expect(JSON.parse(await stage({ action: 'finish' }))).toEqual({ filename: title + '.docx' })
+  const first = JSON.parse(await stage({ action: 'finish' }))
+  expect(first).toMatchObject({ review: 'revise', issues: [{ area: 'quantitative', part: 4 }] })
+  const readBinding = async () => JSON.parse(await readFile(path.join(f.root,'task-workspaces',f.account.identity,`personal-${taskId}.json`),'utf8'))
+  const before = await readBinding()
+  expect(before).not.toHaveProperty('assistantOutput')
+  expect(before.assistantWordReview.entries[0]).toMatchObject({ draft: expect.stringMatching(/^[a-f0-9]{64}$/), result: 'revise' })
+  await expect(f.hooks.taskOutput(sessionId, { title, body: 'Unreviewed bypass' })).rejects.toThrow('全文审稿')
+  await stage({ action: 'revise', changes: [{ part: 4, patches: [{oldText:'记录号七',newText:'记录号四'}] }] })
+  expect(JSON.parse(await stage({ action: 'finish' }))).toEqual({ filename: title + '.docx', review: { attempts: 2, revisedParts: [4], sections: 4 } })
+  expect(reviewed).toHaveLength(2)
+  expect(reviewed[0]!.instructions).toContain('实验报告')
+  expect(reviewed[0]!.files).toEqual(result.files)
+  expect(reviewed[0]!.parts[3]!.body).toContain('记录号七')
+  expect(reviewed[1]!.parts[3]!.body).toContain('记录号四')
+  expect(reviewed[1]!.parts.filter(item => item.part !== 4)).toEqual(reviewed[0]!.parts.filter(item => item.part !== 4))
+  const after = await readBinding()
+  expect(after.assistantWordReview.entries.map((entry: {result: string}) => entry.result)).toEqual(['revise', 'pass'])
+  expect(after.assistantOutput.reviewedDraft).toBe(after.assistantWordReview.entries[1].draft)
+  expect(after.assistantWordReview.entries[1].draft).not.toBe(after.assistantWordReview.entries[0].draft)
   f.events.push({ type: 'turn/start', seq: 1, data: { turn: 1 } },
     { type: 'user/message', seq: 2, data: { source: { kind: 'user-rpc', rpcId: requestId } } },
     { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } })
@@ -482,7 +549,7 @@ it.skipIf(!desktopPdfInstalled || !existsSync(officeArchive))('reads the full au
   }
   const message = (await f.call(`${conversation}/messages/${completed.result.messageId}/details`)).json().data
   expect(message.replyTo.messageId).toBe(sent.json().data.message.id)
-}, 15000)
+}, 40000)
 
 it.each([false, true])('previews the exact native authorization, starts on the task route and reopens the same session (workspace alias: %s)', async workspaceAlias => {
   const f = await fixture(true, undefined, false, undefined, workspaceAlias)
