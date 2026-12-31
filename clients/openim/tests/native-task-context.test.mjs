@@ -35,9 +35,11 @@ const {
   assistantWordPartLocations,
   assistantWordSubstantiveLocations,
   assistantWordReviewResponsePrompt,
+  assistantWordReviewParts,
   parseAssistantWordReview,
   applyAssistantWordReviewRepair,
   assistantWordReviewMayRevise,
+  validateAssistantWordReviewObjections,
 } = module.exports;
 
 test("extra Word revisions require actual changes and previously unseen findings within the ceiling", () => {
@@ -209,6 +211,30 @@ test("a figure-only body cannot prove coverage, while a full caption keeps its o
   assert.equal(parse(locations[0].id).coverage[0].disposition,'covered');
   for(const draft of ['P1.0',body.id,'图 12'])
     assert.throws(()=>parse(draft),error=>error.diagnostics[0].problem==='not_in_substantive_draft');
+});
+
+test("the first part has auditable document title evidence and a review objection needs a decision", () => {
+  const title='Measured time in the whole facility';
+  const body='Each completed check was recorded.';
+  const doc={document:{title,sections:[{title:'Findings',group:'Findings',body}]},
+    parts:[{sectionIndex:1,start:0,end:body.length,figures:[]}]};
+  const parts=assistantWordReviewParts(doc), evidence=[{id:'E1',role:'original',text:'Checks cover the west unit.'}];
+  const titleIssue={area:'scope',part:1,anchor:'P1.17',evidence:'E1',correction:'Limit the title to the west unit.'};
+  const report={parts:[1],checks:{scope:'Checked',structure:'Checked',evidence:'Checked',quantitative:'Checked',figures:'Checked'},
+    templateHeadings:[],issues:[titleIssue]};
+  const objection={part:1,anchor:title,reason:'Recheck the stated title against the source scope.'};
+  assert.equal(validateAssistantWordReviewObjections([objection],parts)[0].anchor,title);
+  assert.throws(()=>validateAssistantWordReviewObjections([{...objection,anchor:'Invented quote'}],parts),/无法在指定段核实/);
+  const initial=parseAssistantWordReview(JSON.stringify(report),parts,evidence,[]);
+  assert.equal(initial.issues[0].evidenceRef,'E1');
+  const context={instructions:'Report the checked units.',acceptance:'',coverageEvidence:[],
+    reviewObjections:[{...objection,issues:initial.issues}]};
+  const parse=value=>parseAssistantWordReview(JSON.stringify(value),parts,evidence,[],[],context);
+  assert.throws(()=>parse(report),error=>error.diagnostics[0].problem==='missing_objection_decisions');
+  const rejected={part:1,decision:'rejected',reason:'The authorized record limits the area to the west unit.'};
+  assert.throws(()=>parse({...report,issues:[],objectionDecisions:[rejected]}),
+    error=>error.diagnostics[0].problem==='rejected_objection_missing_issue');
+  assert.equal(parse({...report,objectionDecisions:[rejected]}).objectionDecisions[0].decision,'rejected');
 });
 
 const task = {
@@ -392,7 +418,7 @@ test("the pinned DSH client binds the draft and original list to the exact edita
 
 test('the native task plugin denies arbitrary tools in managed jobs and only exposes the scoped writer and sources', async () => {
   const events = new Map(), registered = new Map(), requests = [], cleanup = [], masks = [], roots = [];
-  let guard, taskContext, workflowContext, reviewCalls=0, timeoutContextOnce=false, reviewOverride, physicalTemplateScope;
+  let guard, taskContext, workflowContext, reviewCalls=0, timeoutContextOnce=false, reviewOverride, physicalTemplateScope, pagedMaterials;
   const ctx = {
     tools: {
       guard: callback => { guard = callback; return () => {}; },
@@ -414,7 +440,7 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
       ? { workbenchFormat: body.sessionId.startsWith('acceptcat-job-html-') ? 'html' : 'docx',
         ...(body.sessionId==='acceptcat-job-pdf-fixture'?{stagedWord:true,content:'Synthetic scoped guidance'}:{}),
         ...(body.sessionId==='acceptcat-job-fixture'?{content:'{"learnedGuidance":[{"title":"Synthetic writing conventions"}]}'}:{}) }
-      : url.endsWith('task-sources') ? {files:[],
+      : url.endsWith('task-sources') && pagedMaterials ? pagedMaterials : url.endsWith('task-sources') ? {files:[],
         ...(body.sessionId==='acceptcat-job-pdf-fixture'&&physicalTemplateScope==='unavailable'
           ? {templateOriginalStatus:'unavailable',templateOriginalMessage:'本机无法读取已授权模板原件'} : {}),
         learnedGuidance:body.sessionId==='acceptcat-job-pdf-fixture'
@@ -1001,6 +1027,61 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     }
     await finalize();
     assert.equal(extendedReviews,5);
+
+    pagedMaterials={files:[{filename:'Synthetic source',excerpts:[{pageNumber:1,text:'核验全部材料👋。'.repeat(9200)}]}],
+      learnedGuidance:[{title:'Synthetic reference',references:[{sources:[{excerpt:'原始范文中的实际行文。'}]}]}]};
+    events.get('session/event')(pdf.session,{type:'turn/end'});
+    await advancePdf();
+    const readPage=async args=>JSON.parse(await registered.get('acceptcat_workbench_sources').execute(args,{agent:pdf,signal}));
+    const firstPage=await readPage({});
+    assert.equal(firstPage.page,1);
+    await advancePdf();
+    assert.match(taskContext.text({scope:pdf}), /读取 1 页.*"page":2/);
+    await assert.rejects(writePdfWord({wordDraft:{action:'start',title,outline:separateSections}}),/"page":2/);
+    await assert.rejects(readPage({page:3}),/"page":2/);
+    const pages=[firstPage.material];
+    for(let next=firstPage.nextPage;next;){
+      const page=await readPage({page:next});
+      pages.push(page.material);
+      assert.ok(JSON.stringify(page).length<48000);
+      next=page.nextPage;
+      await advancePdf();
+    }
+    assert.deepEqual(JSON.parse(pages.join('')),pagedMaterials);
+    assert.match(await writePdfWord({wordDraft:{action:'start',title,outline:separateSections}}),/已/);
+    pagedMaterials=undefined;
+
+    await beginOutline([{section:'Verified findings',goal:'Record the confirmed scope.'}]);
+    const exactDraft='The finding ends with one period.';
+    await append(1,exactDraft);
+    await advancePdf();
+    let disputedReviews=0;
+    reviewOverride=({draft,objections})=>{
+      disputedReviews++;
+      assert.equal(draft.document.sections[0].body,exactDraft);
+      if(disputedReviews===1)return {status:'revise',issues:[{part:1,area:'structure',correction:'Remove the purported repeated period.'}]};
+      if(disputedReviews===2){
+        assert.deepEqual(objections,[{part:1,anchor:exactDraft,reason:'There is exactly one period at the end of the sentence.'}]);
+        return {status:'revise',previouslyDisputedParts:[1],issues:[{part:1,area:'scope',anchorRef:'P1.17',correction:'Clarify the title scope.'}]};
+      }
+      assert.equal(draft.document.title,'Scoped findings');
+      assert.equal(objections,undefined);
+      return {status:'pass'};
+    };
+    const revised=()=>writePdfWord({wordDraft:{action:'finish'}});
+    assert.equal(JSON.parse(await revised()).review,'revise');
+    await advancePdf();
+    await assert.rejects(writePdfWord({wordDraft:{action:'revise',changes:[{part:1,
+      objection:{anchor:'An invented excerpt',reason:'Confirm the exact punctuation inside the draft.'}}]}}),/逐字提供/);
+    assert.match(await writePdfWord({wordDraft:{action:'revise',changes:[{part:1,
+      objection:{anchor:exactDraft,reason:'There is exactly one period at the end of the sentence.'}}]}}),/有据异议已暂存/);
+    await advancePdf();
+    assert.equal(JSON.parse(await revised()).review,'revise');
+    await advancePdf();
+    assert.match(await writePdfWord({wordDraft:{action:'revise',changes:[{part:1,title:'Scoped findings'}]}}),/复审/);
+    await advancePdf();
+    await revised();
+    assert.equal(disputedReviews,3);
   } finally { cleanup.forEach(dispose => dispose?.()); }
 });
 
