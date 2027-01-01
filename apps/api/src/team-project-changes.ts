@@ -1,6 +1,7 @@
 import { ChangeProposal, Deliverable, TaskEvent, type ScheduleModel, type TaskModel, type TeamProjectChange } from '@research-agent-platform/contracts'
 import type { ChatService } from './chat.js'
 import { groupPlanSourceCurrent } from './group-sharing-sources.js'
+import { currentTeamParticipant } from './task-progress.js'
 import { linkedProjectTasks } from './team-project-membership.js'
 
 const membershipLimit = 1200
@@ -41,8 +42,8 @@ function readTaskChanges(chat: ChatService, task: TaskModel, projects: string[],
     break
   }
 
-  const note = db.prepare(`SELECT id,text,version,updated_at FROM task_progress_entries WHERE team_task_id=?
-    ORDER BY updated_at DESC,id DESC LIMIT 1`).get(task.id)
+  const note = currentTeamParticipant(task,c.actor.id) ? db.prepare(`SELECT id,text,version,updated_at FROM task_progress_entries
+    WHERE team_task_id=? ORDER BY updated_at DESC,id DESC LIMIT 1`).get(task.id) : undefined
   if (note) {
     const at = String(note.updated_at)
     record(at)

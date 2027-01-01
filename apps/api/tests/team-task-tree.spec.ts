@@ -29,6 +29,7 @@ type CallOptions = {
   body?: unknown
   query?: Record<string, string | number>
   key?: string
+  progress?: boolean
 }
 
 async function setup(teamTreeModel?: ModelCall, projectInsightModel?: ModelCall, learnedGuidanceModel?: ModelCall) {
@@ -64,6 +65,7 @@ async function setup(teamTreeModel?: ModelCall, projectInsightModel?: ModelCall,
       headers: {
         origin: config.origin, 'idempotency-key': options.key ?? randomUUID(),
         ...(client && { cookie: client.cookie, 'x-csrf-token': client.csrf }),
+        ...(options.progress && { 'x-acceptcat-task-progress': 'progress-v1' }),
         ...(route.method !== 'GET' && { 'content-type': 'application/json' }),
       },
       ...(route.method !== 'GET' && { payload: JSON.stringify(options.body ?? {}) }),
@@ -188,6 +190,53 @@ it('keeps one source task, deduplicates project progress and leaves the accepted
   expect(s.db.prepare('SELECT version FROM deliverables WHERE id=?').get(accepted.id)?.version).toBe(accepted.version)
 })
 
+it('keeps progress private while a legacy handoff gives the former lead full task access', async () => {
+  const s = await setup()
+  const project = await s.create('project', '项目交接', null)
+  const node = await s.create('task', '待交接的研究任务', project.id)
+  const draft = await s.edit(node.id, { expectedVersion: node.version, draft: {
+    memberId: 'member_B', deliverable: '对照记录', acceptanceCriteria: '核对实验条件',
+  } })
+  const { data: activated } = await s.ok('activateTeamTaskNode', {
+    params: { ...lab, nodeId: node.id }, body: { expectedVersion: draft.version },
+  })
+  const params = { id: activated.taskId! }
+  const pending = (await s.ok('task', { actor: 'B', params })).data
+  if (!('projection' in pending) || !pending.pendingInvitation) throw new Error('Expected an invitation')
+  await s.ok('invitationDecision', { actor: 'B', params: { id: pending.pendingInvitation.id }, body: {
+    expectedVersion: pending.pendingInvitation.version, expectedTaskVersion: pending.version, decision: 'accepted', comment: null,
+  } })
+  const current = (await s.ok('task', { actor: 'B', params })).data
+  if (!('task' in current)) throw new Error('Expected full task access')
+  await s.ok('withdraw', { actor: 'B', params, body: {
+    expectedVersion: current.task.version, transferToMemberId: 'member_C', remainingScope: '交接实验条件', reason: '合成交接',
+  } })
+  const requested = (await s.ok('task', { params })).data
+  if (!('task' in requested)) throw new Error('Expected a replacement proposal')
+  const proposal = requested.changes.find(change => change.status === 'pending')!
+  await s.ok('decideChange', { params: { id: proposal.id }, body: { expectedVersion: proposal.version, decision: 'accepted' } })
+
+  // Older handoffs relinquished the lead immediately but retained full task access while the offer was pending.
+  s.db.prepare(`UPDATE assignments SET status='withdrawn',
+    document=json_set(document,'$.status','withdrawn','$.transferToMemberId','member_C') WHERE id=?`)
+    .run(pending.pendingInvitation.id)
+  s.db.prepare(`UPDATE tasks SET lead_id=NULL,status='awaiting_acceptance',
+    document=json_set(document,'$.leadId',NULL,'$.status','awaiting_acceptance') WHERE id=?`).run(params.id)
+
+  const progress = '仅当前参与人可读的合成进展'
+  await s.ok('createTeamTaskProgress', { params, body: { text: progress } })
+  const formerLead = (await s.ok('task', { actor: 'B', params, progress: true })).data
+  expect(formerLead).toHaveProperty('task.leadId', null)
+  expect(formerLead).not.toHaveProperty('progressEntries')
+  const query = { projectId: project.id }
+  const hidden = (await s.ok('teamProjectChanges', { actor: 'B', params: lab, query })).data
+  expect(hidden.changes).toEqual([])
+  expect(hidden.projects).toMatchObject([{ id: project.id, progress: 'unknown' }])
+  const visible = (await s.ok('teamProjectChanges', { params: lab, query })).data
+  expect(visible.changes).toMatchObject([{ detail: progress, source: { kind: 'progress_entry' } }])
+  expect(visible.projects).toMatchObject([{ id: project.id, progress: 'recorded' }])
+})
+
 it('scopes project group links and group-derived evidence to the current group membership', async () => {
   const s = await setup()
   const projects = [await s.create('project','项目一',null),await s.create('project','项目二',null)]
@@ -225,7 +274,17 @@ it('scopes project group links and group-derived evidence to the current group m
     action:'publish',kind:'decision',text:'合成决定',sourceMessageIds:[message.id],
   } })).data
   s.db.prepare('INSERT INTO group_shared_plan_sources(plan_id,entry_id,entry_version) VALUES (?,?,1)').run(planId,shared.id)
-  s.db.prepare("INSERT INTO task_access VALUES (?,?,'full')").run(taskId,'member_B')
+  const source = (await s.ok('task', { params: taskParams })).data
+  if (!('task' in source)) throw new Error('Expected full task access')
+  const { data: offers } = await s.ok('dispatchTeamAssignments', { params: lab, body: { tasks: [{
+    taskId, expectedVersion: source.task.version,
+    invitations: [{ memberId: 'member_B', role: 'collaborator', scope: '核对群讨论进展', schedule }],
+  }] } })
+  const invite = (await s.ok('task', { actor: 'B', params: taskParams })).data
+  if (!('projection' in invite)) throw new Error('Expected an invitation')
+  await s.ok('invitationDecision', { actor: 'B', params: { id: offers.assignments[0]!.id }, body: {
+    expectedVersion: offers.assignments[0]!.version, expectedTaskVersion: invite.version, decision: 'accepted', comment: null,
+  } })
   const reference = { params:taskParams,body:{ kind:'project',targetId:projects[1]!.id,linked:true } }
   await s.ok('changeTaskResearchReference',reference)
   await s.ok('createTeamTaskProgress',{ params:taskParams,body:{ text:'源群任务的自有进展' } })
