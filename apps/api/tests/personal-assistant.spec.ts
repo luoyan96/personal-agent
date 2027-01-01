@@ -1556,11 +1556,19 @@ describe('personal assistant actual HTTP/SQLite; model callbacks are synthetic',
   expect(await workers[0]!.tick()).toBe(false);expect(s.count('chat_messages')).toBe(1);expect(s.count('chat_turns')).toBe(0)
  })
  it('keeps quiet-hour deliveries pending and stops cancelled reminders',async()=>{
-  const s=await setup(false),due=Date.parse('2027-01-01T15:00:00Z'),body={title:'夜间提醒',body:'只一次',dueAt:new Date(due).toISOString(),timeZone:'Asia/Shanghai',task:null,quietHours:{start:'22:00',end:'08:00'}}
-  const created=(await s.call('createPersonalFollowup',body)).value.data
-  expect(created.nextDeliveryAt).toBe('2027-01-02T00:00:00.000Z');expect(await new PersonalFollowupWorker(s.db,s.config,()=>due+1).tick()).toBe(false)
-  expect((await s.call('changePersonalFollowup',{expectedVersion:created.version,action:'cancel'},{id:created.id})).status).toBe(200)
-  expect(await new PersonalFollowupWorker(s.db,s.config,()=>Date.parse(created.nextDeliveryAt)+1).tick()).toBe(false);expect(s.count('chat_messages')).toBe(0)
+  vi.useFakeTimers({toFake:['Date']})
+  try {
+   vi.setSystemTime(new Date('2027-01-01T14:00:00Z'))
+   const s=await setup(false),due=Date.parse('2027-01-01T15:00:00Z'),body={title:'夜间提醒',body:'只一次',dueAt:new Date(due).toISOString(),timeZone:'Asia/Shanghai',task:null,quietHours:{start:'22:00',end:'08:00'}}
+   const response=await s.call('createPersonalFollowup',body)
+   expect(response.status,response.text).toBe(201)
+   const created=response.value.data
+   expect(created.nextDeliveryAt).toBe('2027-01-02T00:00:00.000Z');expect(await new PersonalFollowupWorker(s.db,s.config,()=>due+1).tick()).toBe(false)
+   expect((await s.call('changePersonalFollowup',{expectedVersion:created.version,action:'cancel'},{id:created.id})).status).toBe(200)
+   expect(await new PersonalFollowupWorker(s.db,s.config,()=>Date.parse(created.nextDeliveryAt)+1).tick()).toBe(false);expect(s.count('chat_messages')).toBe(0)
+  } finally {
+   vi.useRealTimers()
+  }
  })
  it.each([0,1,2,3].flatMap(variant=>[false,true].map(constitutionRules=>({variant,constitutionRules}))))('dispatches default4000 with five complete existing profiles and preferences, and updates the parent receipt after child retry $variant (rules=$constitutionRules)',async({variant,constitutionRules})=>{
   const s=await setup(true,{constitutionRules}),own=await s.own(),targets:{id:string}[]=[]
@@ -1608,7 +1616,7 @@ describe('personal assistant actual HTTP/SQLite; model callbacks are synthetic',
   expect(other.conversation.kind).toBe('personal')
  })
  it('stops a recorded but pending IM reminder after cancellation while retaining its canonical record',async()=>{
-  const s=await setup(false),due=Date.now()+1000,result=await s.call('createPersonalFollowup',{title:'取消提醒',body:'仅一次',dueAt:new Date(due).toISOString(),timeZone:'Asia/Shanghai',task:null,quietHours:null}),id=result.value.data.id
+  const s=await setup(false),due=Date.now()+60000,result=await s.call('createPersonalFollowup',{title:'取消提醒',body:'仅一次',dueAt:new Date(due).toISOString(),timeZone:'Asia/Shanghai',task:null,quietHours:null}),id=result.value.data.id
   await new PersonalFollowupWorker(s.db,s.config,()=>due+1).tick();const follow=(await s.call('personalFollowup',null,{id})).value.data
   await s.call('changePersonalFollowup',{expectedVersion:follow.version,action:'cancel'},{id})
   expect((await s.call('personalFollowup',null,{id})).value.data).toMatchObject({status:'cancelled',delivery:'im_denied',messageId:follow.messageId});expect(s.db.prepare('SELECT id FROM chat_messages WHERE id=?').get(follow.messageId)).toBeDefined();expect(await new PersonalFollowupWorker(s.db,s.config,()=>due+1).tick()).toBe(false)
@@ -1629,7 +1637,7 @@ describe('personal assistant actual HTTP/SQLite; model callbacks are synthetic',
   const s=await setup(false),labId=String(s.db.prepare('SELECT lab_id FROM members WHERE id=?').get(s.clients[0]!.id)!.lab_id),schedule={suggested:null,hardDeadline:null,committed:null,estimatedHumanHours:null,checkpoint:null}
   const plan=(await s.call('createPlan',{labId,goal:'合成跟进任务',proposedItems:[{id:'work',title:'整理',goal:'整理文字',deliverable:'清单',acceptanceCriteria:'能检查',allocation:{kind:'self'},dependencies:[],schedule,inputArtifactIds:[],budget:null}],unresolvedQuestions:[]})).value.data
   const confirmed=await s.call('confirmPlan',{expectedVersion:plan.version},{id:plan.id}),taskId=confirmed.value.data.taskIds[0],read=async()=>(await s.call('task',null,{id:taskId})).value.data.task
-  const task=await read(),due=Date.now()+1000,body={title:'任务跟进',body:'查看验收',dueAt:new Date(due).toISOString(),timeZone:'Asia/Shanghai',task:{id:taskId,version:task.version},quietHours:null}
+  const task=await read(),due=Date.now()+60000,body={title:'任务跟进',body:'查看验收',dueAt:new Date(due).toISOString(),timeZone:'Asia/Shanghai',task:{id:taskId,version:task.version},quietHours:null}
   expect((await s.call('createPersonalFollowup',body,{},1)).status).toBe(404)
   expect((await s.call('createPersonalFollowup',{...body,task:{id:taskId,version:task.version+1}})).status).toBe(409)
   const reminder=(await s.call('createPersonalFollowup',body)).value.data
@@ -1965,12 +1973,18 @@ describe('model-driven project entry from the actual personal chat',{timeout:300
   expect(await s.tick(async()=>modelResult('不应重复'))).toBe(false)
  })
  it('preserves an explicit local date as a checkpoint without inventing the meeting time',async()=>{
-  const s=await setup(),own=await s.own(),text='2027年1月8日组会稿交给你持续跟进',sent=await s.send(own.conversation.id,text)
-  await s.tick(async()=>modelResult(JSON.stringify(project(text,sent.message.id,{dueDate:'2027-01-08'}))))
-  expect(await s.turn(sent.turn.id)).toMatchObject({status:'succeeded'})
-  const row=s.db.prepare('SELECT due_at,document FROM assistant_projects').get()!,doc=JSON.parse(String(row.document))
-  expect(doc).toMatchObject({dueAt:null,dueDate:'2027-01-08',timeZone:'Asia/Shanghai'})
-  expect(row.due_at).toBe('2027-01-08T15:59:00.000Z')
+  vi.useFakeTimers({toFake:['Date']})
+  try {
+   vi.setSystemTime(new Date('2027-01-01T06:00:00Z'))
+   const s=await setup(),own=await s.own(),text='2027年1月8日组会稿交给你持续跟进',sent=await s.send(own.conversation.id,text)
+   await s.tick(async()=>modelResult(JSON.stringify(project(text,sent.message.id,{dueDate:'2027-01-08'}))))
+   expect(await s.turn(sent.turn.id)).toMatchObject({status:'succeeded'})
+   const row=s.db.prepare('SELECT due_at,document FROM assistant_projects').get()!,doc=JSON.parse(String(row.document))
+   expect(doc).toMatchObject({dueAt:null,dueDate:'2027-01-08',timeZone:'Asia/Shanghai'})
+   expect(row.due_at).toBe('2027-01-08T15:59:00.000Z')
+  } finally {
+   vi.useRealTimers()
+  }
  })
  it('keeps ordinary discussion as conversation and rejects unprovided sources and evidence',async()=>{
   const s=await setup(),own=await s.own()
