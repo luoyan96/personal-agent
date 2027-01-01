@@ -91,11 +91,11 @@ test("the task menu offers both creation paths and existing plan links still res
     new URL("../src/research/DesktopWorkbench.tsx", import.meta.url),
     "utf8",
   );
-  assert.match(page, /label: "我的任务"/);
-  assert.match(page, /label: "课题组项目"/);
-  assert.match(page, /label: "四象限"/);
-  assert.match(page, /label: "已结束"/);
-  assert.doesNotMatch(page, /label: "计划记录"/);
+  const primary = page.match(/aria-label="任务视图"[\s\S]*?options=\{\[([\s\S]*?)\]\}/)?.[1] ?? "";
+  assert.deepEqual(Array.from(primary.matchAll(/label: "([^"]+)"/g), match => match[1]), ["我的任务", "课题组项目", "四象限"]);
+  assert.match(page, /key: "archive", label: "全部已结束任务"/);
+  assert.match(page, /key: "week", label: "周安排"/);
+  assert.match(page, /key: "plans", label: "计划记录"/);
   assert.match(page, /<PlanningHistory/);
   assert.doesNotMatch(page, /label: "计划"/);
   assert.doesNotMatch(page, /label: "定时"/);

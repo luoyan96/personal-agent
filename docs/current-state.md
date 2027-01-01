@@ -1,5 +1,11 @@
 # DeepChat 当前状态
 
+## 2027-01-01 · DeepChat 1.3.0 第三批任务与委托（本地开发）
+
+第二批已提交 [PR #458](https://github.com/luoyan96/personal-agent/pull/458)，远端四项检查通过。第三批分支 `feat/1.3.0-task-flow` 基于 6eb84dd1。接口 0.85.0，数据库 077。安装版和线上服务未变。
+
+任务首页保留三个主视图。私人文件委托可直接制作副本，原会话能按版本继续修改或重试。协作邀请可从原消息处理。独立工作台保留原入口。详见[助理规则](development/assistant-rules.md)和[验证记录](project-log.md)。
+
 ## 2027-01-01 · DeepChat 1.3.0 第二批主动跟进（本地开发）
 
 第一批已提交 [PR #457](https://github.com/luoyan96/personal-agent/pull/457)。第二批在其提交 f746028e 上另开 `feat/1.3.0-proactive-followup`。接口 0.85.0，数据库 077。现有安装和线上服务保持原样。

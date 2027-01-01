@@ -1091,7 +1091,7 @@ export function TaskWorkPage({
               </span>
             )}
             {teamTask?.completionMode === "direct" && <span className="workspace-status">直接办结</span>}
-            {cancelAction}
+            {!(workbenchJob?.authorizationRequired || legacyWorkbenchConfirm) && cancelAction}
           </div>
           {latestAccepted && (
             <p className="task-work-accepted-note">
@@ -1127,11 +1127,12 @@ export function TaskWorkPage({
       </>}
       {workbenchJob && (workbenchJob.authorizationRequired || legacyWorkbenchConfirm) && version !== undefined && <div className="task-work-handoff">
         <Button type="primary" disabled={busy} onClick={()=>modal.confirm({
-          title:"确认工作台委托",okText:"授权执行",cancelText:"返回任务",
+          title:"确认工作台委托",okText:"只生成个人副本",cancelText:"返回任务",
           content:<>
             <p>{workbenchJob.instructions}</p>
             <p>交付要求　{workbenchJob.acceptanceCriteria}</p>
             <p>执行设备　已连接的个人桌面工作台</p>
+            <p>执行范围　仅本人可见，在原私聊交回。外发、共享及覆盖原件需要单独操作。</p>
             {workbenchJob.chatSource && <p>聊天原件　{workbenchJob.chatSource.filename}</p>}
             {workbenchJob.sourceFiles?.map(source=><p key={source.id}>资料版本　{source.id} · v{source.version}</p>)}
           </>,
@@ -1142,6 +1143,7 @@ export function TaskWorkPage({
             await onChanged();
           },true),
         })}>预览并确认执行</Button>
+        {canCancel && <Button danger disabled={busy} onClick={cancelTask}>不执行</Button>}
       </div>}
       {canOpenWorkbench && !personalResult && (
         <div className="task-work-handoff">

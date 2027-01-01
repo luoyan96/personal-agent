@@ -1,5 +1,5 @@
 import { Alert, Button, Drawer, Dropdown, Input, Modal, Segmented, Select } from "antd";
-import { ArrowLeftOutlined, CalendarOutlined, EllipsisOutlined, PlusOutlined, SearchOutlined, SettingOutlined } from "@ant-design/icons";
+import { ArrowLeftOutlined, EllipsisOutlined, PlusOutlined, SettingOutlined } from "@ant-design/icons";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link, Navigate, useLocation, useSearchParams } from "react-router-dom";
 import type { PersonalFollowup, TeamTaskNodeModel, WorkbenchCard } from "@research-agent-platform/contracts";
@@ -344,18 +344,17 @@ export function DesktopWorkbench() {
     (personalRecord?.personalTodo || !personalRecord && requestedCard?.personalTodo));
   const pendingPersonalRecord = requestedValid && requestedKind === "personal" && !personalRecord && !requestedCard;
   const priorities = usePersonalPriorities(tab === "tasks" && availability.supports(71) &&
-    (layout === "matrix" || openPersonalRecord || selectedTeamTask || availability.supports(78)),
+    (layout === "matrix" || requestedValid || availability.supports(78)),
     `${classificationMode ?? ""}|${allCards.map((card) => `${card.id}:${card.version}:${card.updatedAt}`).sort().join("|")}`,
     availability.supports(78) ? classificationMode ?? "off" : "automatic");
   useLayoutEffect(() => {
     if (teamTaskOpen) returnToList.current?.focus();
   }, [teamTaskOpen, requestedTask]);
   const cards = allCards
-    .filter((card) => taskHasEnded(card) === completed &&
-      (!query || [card.title, card.goal, card.owner.displayName, ...card.participants.map((person) => person.displayName),
+    .filter((card) => !query || [card.title, card.goal, card.owner.displayName, ...card.participants.map((person) => person.displayName),
         card.source === "research_task" ? "团队任务" : card.source === "followup" ? "定时安排" :
           card.todoSource === "assistant" ? "个人助理" : card.personalTodo ? "个人待办" : "个人协作"]
-        .join(" ").toLocaleLowerCase().includes(query)))
+        .join(" ").toLocaleLowerCase().includes(query))
     .sort((a, b) => taskSort === "title" ? a.title.localeCompare(b.title, "zh-CN") :
       taskSort === "oldest" ? Date.parse(a.updatedAt) - Date.parse(b.updatedAt) :
       Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
@@ -418,16 +417,17 @@ export function DesktopWorkbench() {
     setTaskSearchOpen(false);
     setParams(new URLSearchParams({
       view: value,
-      ...(value !== "team" && layout === "week" ? { layout } : {}),
-      ...(value === "history" ? { returnTo: tab === "team" ? "team" : "tasks" } : {}),
+      ...(value === "history" ? { returnTo: tab === "team" ? "team" : layout === "matrix" ? "matrix" : "tasks" } : {}),
     }));
   };
-  const setLayout = (layout: WorkbenchLayout) => {
+  const setLayout = (nextLayout: WorkbenchLayout) => {
     setTaskSearch("");
     setTaskSearchOpen(false);
     const next = new URLSearchParams(params);
-    if (layout === "week" || tab === "tasks") next.set("layout", layout);
+    if (nextLayout === "week" || tab === "tasks") next.set("layout", nextLayout);
     else next.delete("layout");
+    if (nextLayout === "week" && layout === "matrix") next.set("returnLayout", "matrix");
+    else next.delete("returnLayout");
     next.delete("detail");
     setParams(next);
   };
@@ -496,8 +496,8 @@ export function DesktopWorkbench() {
     setParams(next, { replace: true });
     requestAnimationFrame(() => {
       const trigger = selectionTrigger.current;
-      if (trigger?.isConnected) trigger.focus();
-      else collectionRef.current?.querySelector<HTMLElement>("button:not([disabled]), input:not([disabled])")?.focus();
+      if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+      else collectionRef.current?.querySelector<HTMLElement>("button:not([disabled]), input:not([disabled])")?.focus({ preventScroll: true });
       selectionTrigger.current = undefined;
     });
   };
@@ -606,6 +606,13 @@ export function DesktopWorkbench() {
   };
   const creationMenu = {
     items: [
+      ...(tab === "tasks" && layout !== "week" ? [
+        { key: "search", label: taskSearchOpen ? "收起搜索" : "搜索任务" },
+        { key: "archive", label: "全部已结束任务", disabled: completed },
+      ] : []),
+      { key: "week", label: "周安排", disabled: layout === "week" || completed },
+      { key: "plans", label: "计划记录" },
+      { type: "divider" as const },
       { key: "personal", label: "新建个人协作任务", disabled: !actor },
       { key: "research", label: "新建课题组任务", disabled: !teamCreationAvailable },
       ...(tab === "team" && teamTreeAvailable ? [
@@ -614,12 +621,19 @@ export function DesktopWorkbench() {
       ] : []),
       ...(tab === "tasks" && availability.supports(78) ? [{key:"personal-workspace",label:"新建个人工作",disabled:!actor}] : []),
       { key: "task-chains", label: tab === "team" ? "团队任务链" : "个人任务链", disabled: !actor || !availability.supports(70) },
+      { key: "assistant-settings", label: <Link to="/me?view=assistant-settings"><SettingOutlined aria-hidden /> 个人助理设置</Link> },
     ],
     onClick: ({ key }: { key: string }) => {
       if (key === "personal" || key === "research") startTask(key);
       else if (key === "personal-workspace") setCreatingPersonalWorkspace(true);
       else if (key === "direction" || key === "project") startTeamNode(key);
       else if (key === "task-chains") setChainBrowser(chainBrowserKey);
+      else if (key === "search") {
+        if (taskSearchOpen) setTaskSearch("");
+        setTaskSearchOpen(!taskSearchOpen);
+      } else if (key === "archive") setPersonalTaskView("completed");
+      else if (key === "week") setLayout("week");
+      else if (key === "plans") setTab("history");
     },
   };
   const taskDetail = openPersonalRecord ? null : pendingPersonalRecord ? (
@@ -679,9 +693,12 @@ export function DesktopWorkbench() {
     }}
     onClose={clearSelection} inline={layout !== "week"}
   />;
+  const priorityCard = selectedTeamTask ? requestedTeamCard : !openPersonalRecord && !requestedCard?.summaryOnly ? requestedCard : undefined;
+  const taskPriority = priorityCard && <TaskPriorityDialog key={`${generation}:${priorityCard.id}`} card={priorityCard}
+    priority={priorities.data?.entries.get(priorityCard.id)} deadline={deadlineLabel(priorityCard)}
+    available={availability.supports(71)} onRefresh={priorities.reload} />;
   const matrixHeader = tab === "tasks" && layout === "matrix" && supported;
-  const matrixMenu = { ...creationMenu, items: [...creationMenu.items,
-    { key: "assistant-settings", label: <Link to="/me?view=assistant-settings"><SettingOutlined aria-hidden /> 个人助理设置</Link> }] };
+  const primaryView = tab === "team" ? "team" : layout === "matrix" ? "matrix" : "list";
   return (
     <div className={`social-workspace workspace-workbench blue-task-page${matrixHeader ? " personal-matrix-page" : ""}`}>
       {creatingPersonalWorkspace && actor && <CreatePersonalWorkspace key={generation} selectedTask={requestedTask??undefined}
@@ -694,52 +711,43 @@ export function DesktopWorkbench() {
       <header className="workspace-heading">
         <h1>任务</h1>
         <div className="workspace-heading-actions">
-          {tab === "history" ? <strong>计划记录</strong> : <Segmented
+          <Segmented
             className="blue-task-scope-control"
             aria-label="任务视图"
-            value={tab === "team" ? "team" : completed ? "completed" : layout === "matrix" ? "matrix" : "list"}
+            value={tab === "history" ? "history" : primaryView}
             onChange={(value) => {
               if (value === "team") setTab("team");
-              else setPersonalTaskView(value as PersonalTaskHome | "completed");
+              else setPersonalTaskView(value as PersonalTaskHome);
             }}
             options={[
               { label: "我的任务", value: "list" },
               { label: "课题组项目", value: "team" },
               { label: "四象限", value: "matrix" },
-              { label: "已结束", value: "completed" },
             ]}
-          />}
-          {matrixHeader && <>
-            <Button icon={<CalendarOutlined aria-hidden />} onClick={() => setLayout("week")}>周安排</Button>
-            <Button className="personal-matrix-search-button" icon={<SearchOutlined />} aria-label="搜索任务" aria-pressed={taskSearchOpen}
-              onClick={() => { if (taskSearchOpen) setTaskSearch(""); setTaskSearchOpen(!taskSearchOpen); }} />
-          </>}
-          {(tab === "team" || tab === "tasks" && layout === "week") && (
-            <Button icon={<CalendarOutlined aria-hidden />} aria-pressed={layout === "week"}
-              onClick={() => setLayout(layout === "week" ? tab === "tasks" ? defaultTaskHome : "list" : "week")}>
-              {layout === "week" ? tab === "team" && teamTreeAvailable ? "任务树" : tab === "tasks" ? "返回任务" : "返回列表" : "周安排"}
+          />
+          {(layout === "week" || completed && tab === "tasks") && (
+            <Button icon={<ArrowLeftOutlined aria-hidden />} onClick={() => {
+              if (completed) setPersonalTaskView("list");
+              else setLayout(params.get("returnLayout") === "matrix" ? "matrix" : "list");
+            }}>
+              {completed ? "返回我的任务" : tab === "team" ? "返回课题组项目" : "返回任务"}
             </Button>
           )}
-          {tab === "team" && (
+          {tab === "team" && (!teamTreeAvailable || layout === "week") && (
             <Button type="primary" icon={<PlusOutlined aria-hidden />} disabled={!teamCreationAvailable}
               onClick={() => startTask("research")}>新建任务</Button>
           )}
-          {tab !== "history" && !matrixHeader && (
+          {tab !== "history" && (
             <Dropdown trigger={["click"]} menu={creationMenu}>
               <Button aria-label="更多任务操作" icon={<EllipsisOutlined />} disabled={!supported} />
             </Dropdown>
-          )}
-          {tab === "tasks" && !matrixHeader && (
-            <Link className="blue-task-settings-link" to="/me?view=assistant-settings">
-              <SettingOutlined aria-hidden />个人助理设置
-            </Link>
           )}
         </div>
       </header>
       <div className="workbench-content">
         {!supported ? (
           <WorkspaceUnavailable
-            feature="工作台"
+            feature="任务"
             pending={!availability.data && !availability.error}
             error={availability.error}
             onRetry={availability.refresh}
@@ -748,7 +756,12 @@ export function DesktopWorkbench() {
           <PlanningHistory
             planId={planId}
             requestId={requestId}
-            onBack={() => setTab(params.get("returnTo") === "team" ? "team" : "tasks")}
+            onBack={() => {
+              const origin = params.get("returnTo");
+              if (origin === "team") setTab("team");
+              else if (origin === "matrix") setPersonalTaskView("matrix");
+              else setTab("tasks");
+            }}
             onOpenTask={(taskId) => {
               setParams(new URLSearchParams(workbenchTaskPath(taskId, "research").split("?")[1]));
             }}
@@ -810,9 +823,7 @@ export function DesktopWorkbench() {
           {teamTaskOpen && <section className="personal-teams-task-workspace">
             <div>
               <Button ref={returnToList} icon={<ArrowLeftOutlined />} onClick={clearSelection}>返回任务列表</Button>
-              {requestedTeamCard && <TaskPriorityDialog key={`${generation}:${requestedTeamCard.id}`} card={requestedTeamCard}
-                priority={priorities.data?.entries.get(requestedTeamCard.id)} deadline={deadlineLabel(requestedTeamCard)}
-                available={availability.supports(71)} onRefresh={priorities.reload} />}
+              {taskPriority}
             </div>
             {requestedTeamCard?.hasPrivateHistory && <Link to={workbenchTaskPath(requestedTeamCard.taskId!)}>查看原私人记录</Link>}
             {taskDetail}
@@ -845,23 +856,15 @@ export function DesktopWorkbench() {
             deadline={deadline}
             deadlineLabel={deadlineLabel}
             searchOpen={taskSearchOpen}
-            externalMatrixHeader={matrixHeader}
-            showPriorityInspector={!openPersonalRecord && !selectedTeamTask}
-            detailActions={selectedTeamTask && !teamTaskOpen && <>
+            detailActions={selectedTeamTask && !teamTaskOpen ? <>
               {requestedTeamCard?.hasPrivateHistory && <Link to={workbenchTaskPath(requestedTeamCard.taskId!)}>查看原私人记录</Link>}
-              {requestedTeamCard && <TaskPriorityDialog key={`${generation}:${requestedTeamCard.id}`} card={requestedTeamCard}
-                priority={priorities.data?.entries.get(requestedTeamCard.id)} deadline={deadlineLabel(requestedTeamCard)}
-                available={availability.supports(71)} onRefresh={priorities.reload} />}
+              {taskPriority}
               <Button size="small" onClick={() => {
                 const next = new URLSearchParams(params);
                 next.set("detail", "1");
                 setParams(next);
               }}>展开完整页面</Button>
-            </>}
-            matrixToolbarExtra={<Dropdown trigger={["click"]} menu={matrixMenu}>
-              <Button aria-label="更多任务操作" icon={<EllipsisOutlined />} disabled={!supported} />
-            </Dropdown>}
-            truncated={Boolean(read.data?.truncated)}
+            </> : taskPriority}
             completed={completed}
             writable={!!actor && availability.supports(70)}
             loading={read.loading}
@@ -882,17 +885,10 @@ export function DesktopWorkbench() {
             memberName={cardMemberName}
             onSearch={setTaskSearch}
             onSort={setTaskSort}
-            onOpenWeek={() => setLayout("week")}
             onCloseDetail={clearSelection}
             onSelect={select}
             onRefresh={refreshCards}
-            onCreated={(id) => {
-              setTaskSearch("");
-              setSelected(undefined);
-              const next = new URLSearchParams(workbenchTaskPath(id).split("?")[1]);
-              next.set("layout", layout);
-              setParams(next);
-            }}
+            onCreated={() => setTaskSearch("")}
             onStateChanged={(card) => { if (matches(card)) clearSelection(); }}
           >
             {!teamTaskOpen && (personalRecordDetail || taskDetail)}
@@ -904,7 +900,7 @@ export function DesktopWorkbench() {
               <TaskWeekSchedule
                 onClearSelection={clearSelection}
                 items={[
-                  ...cards.filter((card) => card.source !== "followup" || !reminders.data)
+                  ...cards.filter((card) => taskHasEnded(card) === completed && (card.source !== "followup" || !reminders.data))
                     .map((card) => ({
                       id: card.id,
                       title: card.title,

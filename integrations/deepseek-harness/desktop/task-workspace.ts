@@ -699,10 +699,10 @@ export class DshTaskWorkspace {
       await this.rotate(b,context);
     });
   }
-  async abandonPending(context:TaskContext) {
+  async abandonPending(context:TaskContext, expectedRequestId?:string) {
     return this.exclusive(context,async()=>{
       const state=await this.status(context),b=state?.binding;
-      if(!b?.pending)return;
+      if(!b?.pending || expectedRequestId && b.pending.requestId!==expectedRequestId)return;
       if(state?.phase==='running')throw Error('请先停止并核对原运行。');
       b.lastRequestId=b.pending.requestId;delete b.pending;await this.save(b);
       await this.rotate(b,context);

@@ -29,6 +29,13 @@
     border-bottom: 1px solid #dbe5ef;
     h2 { margin: 0 0 13px; font-size: clamp(23px, 3vw, 29px); line-height: 1.4; font-weight: 720; color: #142c4d; overflow-wrap: anywhere; }
   }
+  > .personal-record-simple-title {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding-bottom: 8px;
+    h2 { margin: 0; }
+  }
   .ant-collapse { border-color: #cfdeee; background: #fafcfe; }
   .ant-collapse-header { font-weight: 650; color: #193750; font-size: 16px; }
   .task-progress-timeline { gap: 15px; }

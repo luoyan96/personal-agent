@@ -3,16 +3,22 @@ import type { ChatMessage } from "@research-agent-platform/contracts";
 type ChatResource = ChatMessage["resources"][number];
 
 /**
- * A service notice whose only payload is one task reference is the invitation
- * itself: the sentence and the action belong in one card, not in a sentence
- * plus a repeated task title. Anything else (model replies, group creation with
- * shared material, multi-task decisions) keeps the plain message body.
+ * An invitation combines the task reference and its bound offer in one card.
+ * A historical task-only notice remains readable, as does an invitation whose
+ * task reference was removed when the recipient lost task access.
  */
 export function isTaskNotice(
-  fact: Pick<ChatMessage, "origin" | "turnId" | "resources"> | undefined,
+  fact: (Pick<ChatMessage, "origin" | "turnId" | "resources"> & Partial<Pick<ChatMessage, "text">>) | undefined,
 ) {
   if (!fact || fact.origin !== "service" || fact.turnId) return false;
-  return fact.resources.length === 1 && fact.resources[0]?.kind === "task";
+  if (fact.resources.length === 1 && fact.resources[0]?.kind === "task") return true;
+  return !!invitationTitle(fact.text) && fact.resources.length <= 2 &&
+    fact.resources.filter(resource => resource.kind === "assignment").length === 1 &&
+    fact.resources.every(resource => resource.kind === "task" || resource.kind === "assignment");
+}
+
+export function invitationTitle(text?: string | null) {
+  return text?.match(/邀请你(?:承接|协作处理)任务「([^」]+)」/u)?.[1];
 }
 
 /** Task references become cards; everything else stays in the material list. */

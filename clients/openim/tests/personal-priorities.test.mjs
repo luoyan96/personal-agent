@@ -248,10 +248,10 @@ test("personal home groups current decisions once, keeps blockers out of the mat
   assert.equal(entries.find(entry => entry.card.id === blocked.id).waiting, "等待数据");
   const groups = home.taskHomeSections(entries, "2026-12-29", new Set([home.personalTaskKey(todo)]), card => card.dueDate);
   assert.deepEqual(groups.map(group => [group.label, group.items.map(entry => entry.card.id)]), [
-    ["等我处理", [invite.id]], ["今天要做", [todo.id]], ["正在推进", [blocked.id]], ["其他待办", [later.id]],
+    ["待我决定", [invite.id]], ["今天", [todo.id]], ["接下来", [later.id]], ["正在进行", [blocked.id]],
   ]);
   assert.deepEqual(home.taskHomeSections(entries.filter(entry => entry.actionable), "2026-12-29", new Set(), () => undefined)
-    .map(group => group.label), ["其他待办"]);
+    .map(group => group.label), ["接下来"]);
   assert.deepEqual(home.taskHomeEntries(cards, researchRows, undefined, true).map(entry => entry.card.id), [ended.id]);
 });
 
@@ -274,33 +274,46 @@ test("default home and today plans are isolated by account and date", () => {
   assert.equal(item.dueDate, "2027-01-05");
 });
 
-test("list sections collapse and personal planning sends a separate dated assignment", async () => {
+test("a simple list row shows the title and checkbox, and its details can schedule it without changing the deadline", async () => {
   const plans = [];
   const ui = priorityComponentFixture("PersonalTaskList", {
     "./personal-task-home": home,
     "./usePersonalOperation": {usePersonalOperation: () => ({
       scope: "member", actorId: "member", capture: () => ({isCurrent: () => true}),
     })},
-  });
+  }, { window: { matchMedia: () => ({matches: false, addEventListener() {}, removeEventListener() {}}) } });
   const card = {...personalCard, source: "personal_task", dueDate: "2027-01-05", version: 1, progress: {label: "待办"}};
+  const finished = {...card, id: "done", taskId: "done", title: "已完成的任务", status: "completed", allowedActions: ["reopen"]};
+  const cancelled = {...card, id: "cancelled", taskId: "cancelled", title: "已取消的任务", status: "cancelled", allowedActions: []};
+  let selected;
   const props = {
-    layout: "list", cards: [card], today: "2026-12-29", planned: new Set(), priorities: {},
-    deadline: card => card.dueDate, loaded: true, search: "", sort: "recent", matches: () => false,
+    layout: "list", cards: [card, finished, cancelled], today: "2026-12-29", planned: new Set(), priorities: {},
+    deadline: card => card.dueDate, loaded: true, search: "", sort: "recent", matches: card => selected === card,
     memberName: () => "本人",
+    onSelect: card => {selected = card;},
     onPlan: async (id, planned) => {plans.push({id, planned});},
   };
-  const view = () => walkPriority(ui.render(props));
+  const view = () => walkPriority(ui.render({...props, children: selected ? { type: "TaskDetail", props: {} } : undefined}));
   let nodes = view();
-  const section = "personal-task-section-other";
+  const section = "personal-task-section-next";
   const toggle = nodes.find(node => node.props["aria-controls"] === section);
   assert.ok(toggle);
   assert.equal(toggle.props["aria-expanded"], true);
+  const completed = nodes.find(node => node.props.id === "personal-task-section-completed");
+  assert.equal(completed.props.hidden, true);
+  assert.match(priorityText(completed), /已完成的任务/);
+  assert.doesNotMatch(priorityText(completed), /已取消的任务/);
+  assert.ok(!nodes.some(node => node.props.id === "personal-task-section-progress"));
   toggle.props.onClick();
   assert.equal(view().find(node => node.props.id === section).props.hidden, true);
   view().find(node => node.props["aria-controls"] === section).props.onClick();
   nodes = view();
-  assert.equal(nodes.find(node => node.props.id === section).props.hidden, false);
-  nodes.find(node => node.props["aria-label"] === `安排到今天：${card.title}`).props.onClick();
+  const next = nodes.find(node => node.props.id === section);
+  assert.equal(next.props.hidden, false);
+  assert.equal(priorityText(next), card.title);
+  assert.ok(walkPriority(next).some(node => node.props["aria-label"] === `完成：${card.title}`));
+  walkPriority(next).find(node => node.props.className === "personal-task-row-main").props.onClick();
+  view().find(node => node.props["aria-label"] === `安排到今天：${card.title}`).props.onClick();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(plans, [{id: "personal_task:paper", planned: true}]);
   props.planned = new Set(plans.map(plan => plan.id));
@@ -430,13 +443,14 @@ test("adjusting selected priority sends only the chosen field and retains the fo
   assert.equal(button("保存"), undefined);
 });
 
-test("selecting a matrix item with legacy details retains its inspector and narrow focus-isolated panel", () => {
+test("closing matrix details restores focus and scroll while keeping the filter", () => {
   let focused, inert = false;
   class TestElement {
     isConnected = true;
     focus() { focused = this; }
   }
   const row = new TestElement(), close = new TestElement();
+  const scroller = { scrollTop: 170 };
   const media = { matches: true, addEventListener() {}, removeEventListener() {} };
   const viewport = {
     document: { activeElement: row }, HTMLElement: TestElement, window: { matchMedia: () => media },
@@ -447,12 +461,12 @@ test("selecting a matrix item with legacy details retains its inspector and narr
           removeAttribute: name => { assert.equal(name, "inert"); inert = false; },
         };
         if (node.props.className === "personal-task-detail-tools") node.props.ref.current = { querySelector: () => close };
+        if (node.props.className === "personal-task-groups priority-matrix-scroll") node.props.ref.current = scroller;
       }
     },
   };
   const fixture = priorityComponentFixture("PersonalTaskList", {
     "./PersonalPriorityMatrix": { PersonalPriorityMatrix: "Matrix" },
-    "./PersonalPriorityInspector": { PersonalPriorityInspector: "Inspector" },
     "./personal-task-home": home,
     "./usePersonalOperation": { usePersonalOperation: () => ({ scope: "member" }) },
     "./api": {},
@@ -462,7 +476,7 @@ test("selecting a matrix item with legacy details retains its inspector and narr
     layout: "matrix", priorityAvailable: true, cards: [personalCard, teamCard], groups: [],
     priorities: { data: { entries: new Map([[personalCard.id, aiPriority]]) } },
     today: "2026-12-29", planned: new Set(),
-    loaded: true, writable: true, completed: false, loading: false, search: "", sort: "recent",
+    loaded: true, writable: true, completed: false, loading: false, search: "合成", sort: "recent",
     deadline: () => undefined, deadlineLabel: () => "今天",
     matches: card => card === selected, memberName: () => "合成成员",
     onSelect: card => { selected = card; }, onCloseDetail: () => { selected = undefined; },
@@ -471,25 +485,19 @@ test("selecting a matrix item with legacy details retains its inspector and narr
     ...props, children: selected ? { type: "TaskDetail", props: { card: selected } } : undefined,
   }));
   let view = draw();
-  assert.equal(view.some(node => node.type === "Inspector"), false);
+  assert.equal(view.some(node => node.type === "TaskDetail"), false);
   view.find(node => node.type === "Matrix").props.onSelect(personalCard);
   view = draw();
-  const inspector = view.find(node => node.type === "Inspector");
-  assert.equal(inspector.props.card, personalCard);
-  assert.equal(inspector.props.priority, aiPriority);
-  assert.equal(inspector.props.deadline, "今天");
   assert.equal(view.find(node => node.type === "TaskDetail").props.card, personalCard);
   assert.equal(inert, true);
   assert.equal(focused, close);
+  scroller.scrollTop = 100;
   view.find(node => node.props["aria-label"] === "关闭任务详情").props.onClick();
-  assert.equal(draw().some(node => node.type === "Inspector" || node.type === "TaskDetail"), false);
+  assert.equal(draw().some(node => node.type === "TaskDetail"), false);
   assert.equal(inert, false);
   assert.equal(focused, row);
-  // A lightweight record or team work page can be selected without creating a second inspector.
-  view.find(node => node.type === "Matrix").props.onSelect(personalCard);
-  const detached = walkPriority(fixture.render({ ...props, children: undefined }));
-  assert.equal(detached.some(node => node.type === "Inspector" || node.type === "TaskDetail"), false);
-  assert.equal(inert, false);
+  assert.equal(scroller.scrollTop, 170);
+  assert.equal(draw().find(node => node.props["aria-label"] === "查找我的任务").props.value, "合成");
 });
 
 test("an assigned team task can open and update its private priority inspector from the work page", async () => {

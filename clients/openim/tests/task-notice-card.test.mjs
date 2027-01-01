@@ -31,7 +31,7 @@ async function load(file, imports = {}) {
   return module.exports;
 }
 
-const { isTaskNotice, splitTaskResources, taskStatusLabel, legacyTaskInvitation, serviceNoticePreview } =
+const { isTaskNotice, splitTaskResources, taskStatusLabel, legacyTaskInvitation, invitationTitle, serviceNoticePreview } =
   await load("../src/research/task-notice.ts", { "./workspace-labels": await load("../src/research/workspace-labels.ts") });
 
 const task = (id, version = 1) => ({ kind: "task", ref: { id, version } });
@@ -57,7 +57,10 @@ test("a historical text-only invitation shows the original and opens even a canc
     } },
     "./AssistantProgressSettings": { useProjectInsights: () => true },
     "./usePersonalOperation": { usePersonalOperation: () => ({ capture: () => ({ isCurrent: () => true }) }) },
-    "./task-notice": { legacyTaskInvitation, taskStatusLabel },
+    "./task-notice": { legacyTaskInvitation, invitationTitle, taskStatusLabel },
+    "./store": {},
+    "./useResearchRead": {},
+    "./task-invitation-decision": {},
     "./NativeWorkbenchTaskButton": { NativeWorkbenchTaskButton: "NativeWorkbenchTaskButton" },
     "./SafeMessageMarkdown": { default: "SafeMessageMarkdown" },
     "./workbench-links": { workbenchTaskPath: (id, kind) => `/${kind}/${id}` },
@@ -106,6 +109,100 @@ test("only a service notice that carries one task reference becomes a card", () 
   );
   assert.equal(isTaskNotice(undefined), false);
   assert.equal(isTaskNotice({ origin: "service", turnId: null, resources: [] }), false);
+});
+
+test("the original notice binds its task and invitation, including after loss of task access", () => {
+  const fact = { origin: "service", turnId: null, text: "甲邀请你协作处理任务「复核图例」。" };
+  const invitation = { kind: "assignment", ref: { id: "offer-b", version: 1 } };
+  assert.equal(isTaskNotice({ ...fact, resources: [task("task-a"), invitation] }), true);
+  assert.equal(isTaskNotice({ ...fact, resources: [invitation] }), true);
+  assert.equal(isTaskNotice({ ...fact, origin: "human", resources: [task("task-a"), invitation] }), false);
+  assert.equal(isTaskNotice({ ...fact, text: "已建立课题组任务", resources: [task("task-a"), invitation] }), false);
+});
+
+test("invitation actions require the actor's still-pending offer and use the versions on the current projection", async () => {
+  const requests = [];
+  const { readOwnInvitation, decideTaskInvitation } = await load("../src/research/task-invitation-decision.ts", {
+    "./api": { researchApi: async (name, args) => { requests.push(JSON.stringify({ name, ...args })); } },
+  });
+  const offer = { id: "offer-b", version: 1, status: "pending", memberId: "member-b" };
+  const notice = { taskVersion: 2, offer: { id: offer.id, version: offer.version } };
+  const detail = { task: { version: 3, status: "in_progress" }, assignments: [offer] };
+  assert.equal(readOwnInvitation(detail, "member-a", notice), undefined);
+  assert.equal(readOwnInvitation(detail, "member-b", { taskVersion: 2 }), undefined);
+  assert.equal(readOwnInvitation({ ...detail, assignments: [{ ...offer, id: "new-invite" }] }, "member-b", notice), undefined);
+  assert.equal(readOwnInvitation({ ...detail, assignments: [{ ...offer, version: 2 }] }, "member-b", notice), undefined);
+  assert.equal(readOwnInvitation({ ...detail, assignments: [{ ...offer, status: "accepted" }] }, "member-b", notice), undefined);
+  const current = readOwnInvitation(detail, "member-b", notice);
+  await decideTaskInvitation(current, "declined");
+  assert.deepEqual(JSON.parse(requests[0]), {
+    name: "invitationDecision", params: { id: "offer-b" },
+    body: { expectedVersion: 1, expectedTaskVersion: 3, decision: "declined", comment: null },
+  });
+  const summary = { version: 3, visibleStatus: "in_progress", allowedActions: ["decide"], pendingInvitation: { ...offer, scope: "检查图例" } };
+  assert.equal(readOwnInvitation(summary, "member-b", notice).scope, "检查图例");
+});
+
+test("the original card submits a decision once and refreshes a stale invitation", async () => {
+  const events = [];
+  const title = "复核图例", offer = { id: "offer-b", version: 1, scope: title };
+  let taskDetail = { title, version: 2, visibleStatus: "awaiting_acceptance", allowedActions: ["decide"], pendingInvitation: offer };
+  let resolveDecision;
+  const researchApi = async (name, input) => {
+    if (name === "task") return { data: taskDetail };
+    assert.equal(name, "invitationDecision");
+    events.push(input.body.decision);
+    return new Promise(resolve => { resolveDecision = resolve; });
+  };
+  const decisions = await load("../src/research/task-invitation-decision.ts", { "./api": { researchApi } });
+  const values = [], jsx = (type, props) => ({ type, props });
+  let index, facts, read;
+  const { ResearchTaskCard } = await load("../src/research/ResearchTaskCard.tsx", {
+    react: {
+      useEffect() {},
+      useRef() { return values[index++] ??= {}; },
+      useState() {
+        const slot = index++;
+        return [values[slot], value => { values[slot] = value; }];
+      },
+    },
+    "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
+    "react-router-dom": { useNavigate: () => () => {} },
+    antd: { Button: "Button" },
+    "./api": { researchApi },
+    "./store": { useResearchStore: select => select({ actor: { member: { id: "member-b" } } }) },
+    "./task-notice": { invitationTitle, taskStatusLabel },
+    "./task-invitation-decision": decisions,
+    "./useResearchRead": { useResearchRead(reader, identity, enabled, options) {
+      assert.equal(enabled, true);
+      read = async () => { facts = await reader(new AbortController().signal); };
+      assert.equal(typeof options.poll, "function");
+      return { data: facts, refresh: read, invalidate() { facts = undefined; } };
+    } },
+    "./AssistantProgressSettings": { useProjectInsights: () => true },
+    "./usePersonalOperation": { usePersonalOperation: () => ({ scope: "session-a", capture: () => ({ isCurrent: () => true }) }) },
+    "./NativeWorkbenchTaskButton": { NativeWorkbenchTaskButton: "NativeWorkbenchTaskButton" },
+    "./SafeMessageMarkdown": { default: "SafeMessageMarkdown" },
+    "./workbench-links": { workbenchTaskPath: () => "/task" },
+  });
+  const flatten = node => Array.isArray(node) ? node.flatMap(flatten) : node && typeof node === "object"
+    ? [node, ...flatten(node.props?.children)] : [];
+  const shell = ResearchTaskCard({ resource: task("task-a", 2), invitationOffer: offer, text: `甲邀请你承接任务「${title}」。` });
+  const body = flatten(shell).find(node => typeof node.type === "function");
+  const render = () => { index = 0; return flatten(body.type(body.props)); };
+  render();
+  await read();
+  const buttons = render();
+  const button = name => buttons.find(node => node.type === "Button" && node.props.children === name);
+  button("接受任务").props.onClick();
+  button("拒绝邀请").props.onClick();
+  assert.deepEqual(events, ["accepted"]);
+  taskDetail = { task: { title, version: 3, status: "ready" }, assignments: [{ ...offer, version: 2, memberId: "member-b", status: "accepted" }] };
+  resolveDecision({ data: taskDetail.assignments[0] });
+  await new Promise(setImmediate);
+  const refreshed = render();
+  assert.ok(refreshed.some(node => node.props.children === "已接受邀请"));
+  assert.ok(!refreshed.some(node => node.props.children === "接受任务" || node.props.children === "拒绝邀请"));
 });
 
 test("task references leave the material list and keep their order", () => {

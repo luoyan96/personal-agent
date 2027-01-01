@@ -7,7 +7,7 @@ import { ApiError, fail } from './errors.js'
 import { ResearchLibraryService } from './research-library.js'
 import { sendProjectDecision } from './assistant-project-actions.js'
 import { workbenchRequestedMaterials, workbenchRequiresGroupTemplate } from './assistant-workbench-intent.js'
-import {assistantExecutionAwaitingApproval} from './assistant-workbench-authority.js'
+import { assistantExecutionAwaitingApproval } from './assistant-workbench-authority.js'
 import { publishedLearnedProvenance, recordedLearnedSkillUses, workbenchLearnedSkillsCurrent } from './learned-skill-context.js'
 
 type Row = Record<string, SQLOutputValue>

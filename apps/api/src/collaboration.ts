@@ -644,6 +644,7 @@ export class Collaboration {
       const row = this.taskRow(assignment.taskId); this.checkVersion(Number(row.version), body.expectedTaskVersion)
       if (assignment.role === 'collaborator') {
         if (assignment.status !== 'pending' || ['completed','cancelled'].includes(String(row.status))) fail('INVALID_STATE')
+        if (this.db.prepare("SELECT 1 FROM assignments WHERE task_id=? AND member_id=? AND role='lead' AND status='pending'").get(assignment.taskId,this.actor.id)) fail('INVALID_STATE')
         const task = Task.parse(JSON.parse(String(this.db.prepare('SELECT document FROM tasks WHERE id=?').get(assignment.taskId)!.document)))
         this.db.prepare('INSERT INTO invitation_decisions VALUES (?,?,?,?,?,?,?)').run(assignment.id,this.actor.id,assignment.version,task.version,body.decision,body.comment,now())
         assignment.status = body.decision

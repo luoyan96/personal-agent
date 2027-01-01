@@ -1,6 +1,6 @@
-import { Alert, Button, Drawer, Input, Segmented, Select } from "antd";
+import { Alert, Button, Drawer, Dropdown, Input, Segmented, Select } from "antd";
 import type { TeamTaskNodeModel } from "@research-agent-platform/contracts";
-import { ArrowLeftOutlined, DownOutlined, ExpandOutlined, FilterOutlined, ReloadOutlined, RightOutlined, TeamOutlined } from "@ant-design/icons";
+import { ArrowLeftOutlined, DownOutlined, EllipsisOutlined, ExpandOutlined, FilterOutlined, RightOutlined } from "@ant-design/icons";
 import { useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
 import { researchApi, ResearchApiError } from "./api";
 import { useResearchStore } from "./store";
@@ -20,7 +20,7 @@ import {
   WorkspaceTaskDetail,
 } from "./TaskWorkspace";
 import { transientReadFailure } from "./read-errors";
-import { TaskWeekSchedule, taskDate, taskDeadline, taskSchedule } from "./TaskWeekSchedule";
+import { TaskWeekSchedule, taskDeadline, taskSchedule } from "./TaskWeekSchedule";
 import { TeamTaskTree } from "./TeamTaskTree";
 import type { TeamProjectView } from "./workbench-view";
 import { collectTeamTaskTree, teamParentOptions } from "./team-task-tree";
@@ -264,17 +264,26 @@ export function ResearchTeamWorkbench({
       )}
     </div>
   );
-  const today = taskDate(new Date());
+  const teamTools = {
+    items: [
+      { key: "refresh", label: "刷新" },
+      { key: "members", label: "成员分工", disabled: !read.data },
+      ...(supportsTeamCoordination() ? [{ key: "batch", label: "批量分派", disabled: !read.data }] : []),
+    ],
+    onClick: ({ key }: { key: string }) => {
+      if (key === "refresh") void read.refresh();
+      else if (key === "members") setMembersOpen(true);
+      else if (key === "batch") setBatchOpen(true);
+    },
+  };
   const toolbar = (quickCreate?: ReactNode, previewing = false) => (
     <div className="blue-team-tools">
-      {quickCreate && <h2>课题组项目</h2>}
+      {quickCreate}
       <Button type="text" icon={<FilterOutlined />} disabled={previewing} aria-expanded={!previewing && filtersOpen}
         onClick={() => setFiltersOpen(!filtersOpen)}>筛选{scope === "mine" || stage !== "all" || filter !== "all" || query || projectMember ? "（已启用）" : ""}</Button>
-      <Button type="text" icon={<ReloadOutlined />} loading={read.loading} onClick={() => void read.refresh()}>刷新</Button>
-      {read.data && <Button type="text" icon={<TeamOutlined />} onClick={() => setMembersOpen(true)}>成员分工</Button>}
-      {read.data && supportsTeamCoordination() && <Button type="text" disabled={previewing} onClick={() => setBatchOpen(true)}>批量分派</Button>}
-      {quickCreate}
-      <time dateTime={today}>{today}</time>
+      <Dropdown trigger={["click"]} menu={teamTools}>
+        <Button icon={<EllipsisOutlined />} aria-label="更多课题组操作" disabled={previewing} loading={read.loading} />
+      </Dropdown>
     </div>
   );
   const filters = filtersOpen && (

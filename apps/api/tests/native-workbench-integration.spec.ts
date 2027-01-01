@@ -1359,7 +1359,7 @@ it.each([
   await expect(f.htmlSource(sessionId, 2, true)).rejects.toMatchObject({ status: 403 })
 })
 
-it('an interrupted automatic edit returns one short failure receipt without a submitted file', async () => {
+it('an interrupted automatic edit reports once and retries the same task without overwriting the earlier file', async () => {
   const f = await fixture()
   const sent = await f.call(`chat/conversations/${f.conversation.id}/agent-files`, {
     filename: '进度.html', mediaType: 'text/html', contentBase64: Buffer.from('<h1>项目进度</h1>').toString('base64'),
@@ -1372,6 +1372,13 @@ it('an interrupted automatic edit returns one short failure receipt without a su
   await expect.poll(() => f.relay.workbenchReady()).toBe(true)
   await f.poll()
   expect(f.prompts).toHaveLength(1)
+  const firstSession = f.prompts[0].sessionId
+  const directory = f.sessions.get(firstSession)!
+  const editor = f.tools.get('acceptcat_workbench_edit')
+  const signal = new AbortController().signal
+  await editor.execute({ replacements: [{ oldText: '项目进度', newText: '阶段成果' }] }, { agent: { session: { id: firstSession } }, signal })
+  const previousOutput = path.join(directory, '修订稿-进度.html')
+  expect(await readFile(previousOutput, 'utf8')).toBe('<h1>阶段成果</h1>')
   const { execution } = (await f.call(executionPath)).json().data
   const failure = { phase: 'failed', requestId, executionId: execution.id, deviceId: execution.deviceId }
   expect((await f.call(`${executionPath}/report`, failure, 1)).statusCode).toBe(404)
@@ -1383,12 +1390,35 @@ it('an interrupted automatic edit returns one short failure receipt without a su
   const stored = f.db.prepare("SELECT json_extract(document,'$.workspaceSetup.automaticEdit.failureMessageId') failureId FROM personal_work_tasks WHERE id=?").get(taskId)!
   const failurePath = `chat/conversations/${f.conversation.id}/messages/${stored.failureId}`
   const detail = (await f.call(`${failurePath}/details`)).json().data
-  expect(detail).toMatchObject({ message: { text: '这次修改中断了，还没有交付文件。可以打开任务查看原因。' },
+  expect(detail).toMatchObject({ message: { text: '这次处理没有完成，还没有交付文件。回复「重试」可以在原任务再试。' },
     replyTo: { messageId: sent.json().data.message.id } })
   expect((await f.call(`${failurePath}/project-notice?workbench=result-v2`)).json().data).toEqual({ taskId, kind: 'workbench_failure' })
   expect(f.db.prepare("SELECT COUNT(*) count FROM chat_messages WHERE conversation_id=? AND json_extract(document,'$.text')=?")
     .get(f.conversation.id, detail.message.text)?.count).toBe(1)
   expect(f.businessCalls.filter(call => call.url.endsWith(`/work/tasks/${taskId}/result`))).toHaveLength(0)
+
+  f.set({ running: false })
+  const retry = await f.call(`chat/conversations/${f.conversation.id}/agent-messages`, {
+    text: '重试。', replyToMessageId: stored.failureId,
+  }, 0, editHeaders)
+  expect(retry.statusCode, retry.body).toBe(201)
+  expect(retry.json().data.turn.assistantReceipt.taskId).toBe(taskId)
+  const [{ requestId: newRequestId }] = (await f.call('me/workbench-jobs?edit=html-v1')).json().data
+  expect(newRequestId).not.toBe(requestId)
+  await f.poll()
+  expect(f.prompts).toHaveLength(2)
+  const secondSession = f.prompts[1].sessionId
+  await editor.execute({ replacements: [{ oldText: '项目进度', newText: '阶段成果' }] }, { agent: { session: { id: secondSession } }, signal })
+  expect(await readFile(previousOutput, 'utf8')).toBe('<h1>阶段成果</h1>')
+  expect(await readFile(path.join(directory, `output-${newRequestId}`, '修订稿-进度.html'), 'utf8')).toBe('<h1>阶段成果</h1>')
+  f.events.push({ type: 'turn/start', seq: 1, data: { turn: 1 } },
+    { type: 'user/message', seq: 2, data: { source: { kind: 'user-rpc', rpcId: newRequestId } } },
+    { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } })
+  f.set({ running: false })
+  await expect.poll(async () => (await f.call(executionPath)).json().data.execution.phase, { interval: 250, timeout: 7_500 }).toBe('finished')
+  await f.poll()
+  const result = (await f.call(`work/tasks/${taskId}`, undefined, 0, editHeaders)).json().data
+  expect(result.result.sources).toMatchObject([{ label: '修订稿-进度.html' }])
 })
 
 it('automatic native attachment reaches the real pre-step hook with verified discussion, material path and applicable private habit', async () => {

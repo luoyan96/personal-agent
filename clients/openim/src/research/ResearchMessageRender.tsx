@@ -64,6 +64,7 @@ export default function ResearchMessageRender({
   previousMessage,
   onReadableText,
   onReplyAgent,
+  onReply,
   onDetails,
 }: IMessageItemProps) {
   const { messageIds, latestOwnId, handoff: pendingHandoff } = useContext(AgentProgressHistory);
@@ -132,6 +133,7 @@ export default function ResearchMessageRender({
     read.data?.fact.resources || [],
   );
   const taskNotice = isTaskNotice(read.data?.fact);
+  const invitationOffer = taskNotice && read.data?.fact.resources.find(resource => resource.kind === "assignment")?.ref;
   const coordinatorSender = useResearchStore((state) =>
     isCoordinatorChatContact(read.data?.fact.senderContactId, state),
   );
@@ -301,6 +303,7 @@ export default function ResearchMessageRender({
           source={source || undefined}
           learnedSources={learnedSources}
           libraryRead={libraryRead}
+          onRevise={onReply}
           onLocateSource={(locator) =>
             locateMessage(timelineScope(actorGeneration, imID || ""), locator)
           }
@@ -408,9 +411,10 @@ export default function ResearchMessageRender({
               )}
             </>
           )}
-          {taskNotice && read.data.fact.resources[0] ? (
+          {taskNotice ? (
             <ResearchTaskCard
-              resource={read.data.fact.resources[0]}
+              resource={taskResources[0]}
+              invitationOffer={invitationOffer || undefined}
               text={read.data.fact.text || undefined}
               source={{ conversationId: read.data.fact.conversationId, messageId: read.data.fact.id }}
             />
@@ -458,7 +462,7 @@ export default function ResearchMessageRender({
               messageId={fileRead.messageId}
             />
           )}
-          {!!otherResources.length && (
+          {!taskNotice && !!otherResources.length && (
             <details className="mt-2 text-xs">
               <summary>相关材料</summary>
               {otherResources.map((resource) => (

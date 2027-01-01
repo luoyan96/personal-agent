@@ -531,6 +531,18 @@ test('delivery card uses exact historical files, prioritizes review, and folds t
  assert.equal(navigations.at(-1),'/dsh?task=work&taskKind=personal&deliveryMessage=older');
  assert.equal(desktop.find(node=>node.type==='TaskDeliveryDownload').props.locator,originalSource.locator);
  assert.equal(desktop.some(node=>node.type==='NativeWorkbenchTaskButton'),false);
+ let selectedVersion;
+ const revisable={...receiptProps,messageId:'older',onRevise:()=>{selectedVersion='older';}};
+ const versionActions=visibleNodes(ChatProjectDelivery(revisable));
+ versionActions.find(node=>node.type==='Button'&&node.props.children==='继续修改').props.onClick();
+ assert.equal(selectedVersion,'older');
+ assert.equal(versionActions.find(node=>node.type==='TaskDeliveryDownload').props.locator,originalSource.locator);
+ assert.equal(visibleNodes(ChatProjectDelivery({...revisable,receipt:{sources:[],filesUnavailable:true}}))
+  .some(node=>node.props.children==='继续修改'),false);
+ task.result.reviewComment='按最新审阅意见补充结论。';
+ assert.equal(visibleNodes(ChatProjectDelivery(receiptProps)).some(node=>node.props.text===task.result.reviewComment),false);
+ assert.equal(nodes(ChatProjectDelivery(receiptProps)).some(node=>node.props.text===task.result.reviewComment),true);
+ delete task.result.reviewComment;
  delete window.electronAPI;
  delete task.workbenchJob;
  const failed=nodes(ChatProjectDelivery({...props,kind:'workbench_failure',messageId:'failed',text:'这次修改中断了，还没有交付文件。可以打开任务查看原因。'}));
@@ -591,7 +603,7 @@ test('delivery card uses exact historical files, prioritizes review, and folds t
  task.workbenchJob.authorizationRequired=true;
  const auth=visibleNodes(ChatProjectDelivery(dispatchProps));
  assert.equal(auth.find(node=>node.props.role==='status').props.children,'等你确认工作台授权');
- assert.equal(auth.find(node=>node.type==='Button').props.children,'确认授权');
+ assert.equal(auth.find(node=>node.type==='Button').props.children,'预览并决定');
  for (const format of ['docx','pptx','xlsx','pdf','tex']) {
   task.workbenchJob={format,delegation:true,status:'running'};
   const dispatch=nodes(ChatProjectDelivery(dispatchProps));

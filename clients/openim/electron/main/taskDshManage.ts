@@ -59,6 +59,15 @@ type Connection = {
 };
 type ChatOriginalsProtocol = "chat-v2" | "chat-v1";
 type FileDelegationProtocol = "files-v1" | "html-v1";
+type RunnerScope = {
+  event: Electron.IpcMainInvokeEvent;
+  target: TaskTarget;
+  identity: string;
+  lease: string;
+  requestId: string;
+  expectedVersion?: number;
+  retryOutput?: true;
+};
 const { executionRequestForPath } = require("./localDshRuntime") as typeof import("../../../../integrations/deepseek-harness/desktop/local-runtime");
 const workId = /^[A-Za-z0-9_-]{1,128}$/;
 const executionInProgress = (phase?: string) => phase === 'claimed' || phase === 'running' || phase === 'uncertain';
@@ -106,7 +115,7 @@ export function registerTaskDshBridge(
   const stores = new Map<string, InstanceType<typeof DshTaskWorkspace>>();
   const startingStores = new Map<string, Promise<{ store: InstanceType<typeof DshTaskWorkspace>; coordinator: InstanceType<typeof TeamExecution> }>>();
   const nativeBindings=new Map<string,{event:Electron.IpcMainInvokeEvent;target:TaskTarget;identity:string;lease:string}>();
-  const assistantBindings = new Map<string, { event: Electron.IpcMainInvokeEvent; target: TaskTarget; identity: string; lease: string; requestId: string }>();
+  const assistantBindings = new Map<string, RunnerScope>();
   const assistantJobIssues = new Map<string, { requestId: string; message: string }>();
   async function business(
     c: Connection,
@@ -794,7 +803,6 @@ export function registerTaskDshBridge(
   });
 
   type Authorized = Awaited<ReturnType<typeof authorized>>;
-  type RunnerScope = { event: Electron.IpcMainInvokeEvent; target: TaskTarget; identity: string; lease: string; requestId: string; expectedVersion?: number };
   const stagedWordAdmissions = new Map<string, string>();
   function assistantDirectory(a: Authorized) {
     return path.join(a.store.root, 'assistant-jobs', a.context.taskId);
@@ -1478,7 +1486,7 @@ export function registerTaskDshBridge(
     const latest = await business(a.c, executionUrl);
     const execution = latest?.execution;
     // Only the installation that claimed this generation may resume or return its output.
-    const previous = await a.store.load(a.context);
+    let previous = await a.store.load(a.context);
     if (execution?.requestId === scope.requestId && (!previous || execution.deviceId !== previous.deviceId ||
       execution.actorId !== a.c.account.metadata.memberId)) return false;
     if (execution?.requestId !== scope.requestId && executionInProgress(execution?.phase)) return false;
@@ -1495,9 +1503,16 @@ export function registerTaskDshBridge(
     const protocol = fileDelegationProtocol(a.job);
     const htmlEdit = a.format === 'html';
     const wordDelegation = a.job.delegation && a.format === 'docx';
+    const retryOutput = execution && (execution.rounds > 1 || execution.requestId !== scope.requestId);
+    if (retryOutput) scope = { ...scope, retryOutput: true };
     if (protocol && execution?.requestId !== scope.requestId) {
       const deviceId = await localDeviceId(a.store.root);
       if (!await runAssistantWorkspaceSetup(scope, deviceId, 'chat-v2', protocol)) return false;
+    }
+    if (execution && execution.requestId !== scope.requestId && ['failed', 'stopped', 'finished'].includes(execution.phase)) {
+      await readAssistantGrant(scope);
+      if (!await a.coordinator.reconcileAssistantRetry(a.context, execution.requestId)) return false;
+      previous = await a.store.load(a.context);
     }
     if (htmlEdit && a.chatSource && a.chatSource.byteLength > workbenchHtmlEditMaxBytes) return reportBlocked('unsupported_input');
     const defaultName = outputName(scope.requestId, a.format, a.chatSource?.filename, a.job.outputFilename);
@@ -1515,9 +1530,10 @@ export function registerTaskDshBridge(
       const receipt = binding.assistantOutput;
       const savedName = receipt?.requestId === scope.requestId ? receipt.name : undefined;
       let name = defaultName;
-      if (wordDelegation && typeof savedName === 'string' && path.dirname(savedName) === `output-${scope.requestId}`) {
+      if ((wordDelegation || retryOutput) && typeof savedName === 'string' && path.dirname(savedName) === `output-${scope.requestId}`) {
         const filename = path.basename(savedName);
-        if (!validOutputName(filename, a.format) || (a.job.outputFilename && a.job.outputFilename !== filename))
+        const derivedWordName = wordDelegation && !a.job.outputFilename;
+        if (!validOutputName(filename, a.format) || (!derivedWordName && filename !== defaultName))
           return reportBlocked('invalid_output');
         name = path.join(path.dirname(savedName), filename);
       }
@@ -1559,7 +1575,7 @@ export function registerTaskDshBridge(
     }
     if (binding.lastRequestId === scope.requestId) return false;
     if (!binding.pending) {
-      if (!wordDelegation) {
+      if (!wordDelegation && !retryOutput) {
         const output = await a.store.filePath(binding, defaultName, true);
         if (await lstat(output).then(() => true, (error: NodeJS.ErrnoException) => {
           if (error.code !== 'ENOENT') throw error;
@@ -2822,7 +2838,7 @@ export function registerTaskDshBridge(
             throw Error('通过审稿的 Word 草稿或使用的原件、任务要求已变化。');
         }
         await verifyAssistantDirectory(a, current);
-      }, wordDelegation, reviewedDraft);
+      }, wordDelegation || scope.retryOutput === true, reviewedDraft);
       const reviewEntries = reviewedDraft ? binding.assistantWordReview?.entries : undefined;
       return { filename: name, ...(reviewEntries ? { review: { attempts: reviewEntries.length,
         revisedParts: [...new Set(reviewEntries.flatMap(entry => entry.changedParts))], sections: (value as {sections: unknown[]}).sections.length } } : {}) };

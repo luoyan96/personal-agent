@@ -56,8 +56,9 @@ import { recordLiteratureRecommendations, resolveLiteratureDirections } from './
 import { assistantAttachmentDelegation, assistantWorkbenchProjectSystem, permitsFileDelegationProposal, unquotedOwnerText, usesFileCollaborationPath, workbenchArtifactRequest } from './assistant-workbench-intent.js'
 import { assistantFileDelegationChat, FileDelegationProposal, fileDelegationSystem } from './assistant-file-delegation.js'
 import { assistantWorkspaceChat } from './assistant-workspace-setup.js'
+import { assistantExecutionAwaitingApproval, assistantRiskApprovalReply } from './assistant-workbench-authority.js'
 import { isMessageRetracted, linkMessageReply } from './chat-message-actions.js'
-import { applyTodoOutput, explicitTodoDestination, isTodoProposalConfirmation, PersonalTodoOutput, personalTodoCompactSystem, personalTodoSystem, prioritizeTodoInventory, todoInventory } from './assistant-todos.js'
+import { applyTodoOutput, directTodoReceipt, explicitTodoDestination, isTodoProposalConfirmation, PersonalTodoOutput, personalTodoCompactSystem, personalTodoSystem, prioritizeTodoInventory, todoInventory } from './assistant-todos.js'
 import { fitScopedChatMemory, scopedMemoryMessageRefs, scopedMemoryReferencesCurrent } from './scoped-memory-context.js'
 import { fitLongMemory } from './assistant-long-memory.js'
 import { mainAssistantConversation, topicSourceSuppressed } from './topic-control-state.js'
@@ -498,19 +499,22 @@ export class ChatWorker {
       selectedScope = { ownerId: String(row.owner_id), conversationId: String(row.conversation_id) }
       const s = service(this.db, String(row.owner_id), this.config,String(row.id)), { turn, input, group } = s.checkTurnInputRow(row)
       const workbenchText = input.assistantProjectEntry ? currentTurnText(s, turn.id) : ''
-      if (!routePhase && isTodoProposalConfirmation(workbenchText)) {
+      let todoReceipt = !routePhase ? directTodoReceipt(s, group, turn, input, workbenchText) : undefined
+      if (!routePhase && !todoReceipt && isTodoProposalConfirmation(workbenchText)) {
         const confirmation = todoInventory(s, group, turn, input, workbenchText)
         if (confirmation?.pending?.proposal) {
           input.personalTodos = { ...confirmation, tasks: confirmation.tasks.map(({id,version})=>({id,version})), sources: confirmation.sources.map(({id})=>id) }
-          const receipt = applyTodoOutput(s, turn, input, {kind:'personal_todo', action:'clarify', intent:confirmation.pending.intent,
+          todoReceipt = applyTodoOutput(s, turn, input, {kind:'personal_todo', action:'clarify', intent:confirmation.pending.intent,
             authority:{messageId:turn.inputMessageId,quote:workbenchText.trim()} })
-          if (receipt.taskId) turn.assistantReceipt = {kind:'work_task', taskId:receipt.taskId, conversationId:group.id, status:'ready'}
-          const message=s.message(group.id,{senderContactId:turn.agentContactId,origin:'service',text:receipt.text,mentions:[],resources:[],actionIds:[],turnId:turn.id})
-          if(receipt.replyTo&&!isMessageRetracted(s,receipt.replyTo))linkMessageReply(s,message.id,receipt.replyTo)
-          turn.status='succeeded';turn.failure=null;turn.outputMessageId=message.id;turn.version++;turn.updatedAt=instant();s.saveTurn(turn)
-          finishedLocally = true
-          return null
         }
+      }
+      if (todoReceipt) {
+        if (todoReceipt.taskId) turn.assistantReceipt = {kind:'work_task', taskId:todoReceipt.taskId, conversationId:group.id, status:'ready'}
+        const message=s.message(group.id,{senderContactId:turn.agentContactId,origin:'service',text:todoReceipt.text,mentions:[],resources:[],actionIds:[],turnId:turn.id})
+        if(todoReceipt.replyTo&&!isMessageRetracted(s,todoReceipt.replyTo))linkMessageReply(s,message.id,todoReceipt.replyTo)
+        turn.status='succeeded';turn.failure=null;turn.outputMessageId=message.id;turn.version++;turn.updatedAt=instant();s.saveTurn(turn)
+        finishedLocally = true
+        return null
       }
       if (!routePhase && this.semanticCall && !input.groupPersonalQuoteId) {
         const selected = personalModelRuntime(this.db, s.c.actor, this.config)
@@ -1794,7 +1798,8 @@ export class ChatWorker {
             const pageOnlyMaterials = job.input.pageContext && (job.input.pageContext.evidence.length || ['research_file','research_collection','arxiv'].includes(job.input.pageContext.reference?.kind ?? ''))
             const desktopJob = project.workbenchJob
             if (artifact && !desktopJob) throw new Error('Missing workbench job')
-            const reply = desktopJob
+            const reply = desktopJob && assistantExecutionAwaitingApproval(s, project.workTaskId) && !desktopJob.failure
+              ? assistantRiskApprovalReply : desktopJob
               ? `已建立“${p.title}”的 ${desktopJob.format.toUpperCase()} 文件任务。${desktopJob.failure === 'missing_input' ? '资料或模板还没确认，执行尚未开始。打开任务详情可以查看待补项。' : '可在任务详情查看工作台状态。'}`
               : `已建立“${project.title}”。${project.dueDate?`日期为 ${project.dueDate}（${project.timeZone}），按当天结束检查进度，具体时刻未指定。`:project.dueAt?`约定时间为 ${project.dueAt}。`:'尚未指定日期。'}${assignments.length?'\n'+assignments.join('\n'):''}\n可在任务详情查看当前状态。${p.commitments.some(c=>c.kind==='human')?'真人分工待本人接受，未向他人发送消息。':''}${pageOnlyMaterials?' 如需执行时使用本页资料，请把实际文件加入任务工作区或在聊天中附上。':''}`
             const message=s.message(group.id,{senderContactId:turn.agentContactId,origin:'service',text:reply,mentions:[],resources:[],actionIds:[],turnId:turn.id})

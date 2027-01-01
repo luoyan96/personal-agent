@@ -4,7 +4,9 @@ import { Id, type AgentTurn, type Conversation } from '@research-agent-platform/
 import type { ChatService, TurnInput } from './chat.js'
 import { isMessageRetracted } from './chat-message-actions.js'
 import { unquotedOwnerText } from './assistant-workbench-intent.js'
-import { completePersonalTodo, createWork, reopenPersonalTodo } from './workspace.js'
+import { completePersonalTodo, createWork, reopenPersonalTodo, workspaceHandle } from './workspace.js'
+import { personalTaskTime } from './personal-time.js'
+import { priorityCalendarDay } from './priority-ai.js'
 import { ApiError } from './errors.js'
 import { currentTurnText } from './continuous-chat.js'
 import { readableDialogueMessage, relatedScore } from './dialogue-context.js'
@@ -63,6 +65,18 @@ const advisoryQuestion = /(?:是不是|是否|要不要|该不该|应不应该|�
 const discussion = /^(?:比如|例如|举(?:个)?例(?:子)?|假设|假如|(?:如果)?只是举例|(?:我|你|他|她|老师|同事)(?:刚才|之前|曾经|只是|正在|在)*(?:考虑|想问|想知道|想了解|想讨论|讨论|说|问|建议)|(?:请问|请教|(?:请|帮我)?(?:告诉我|讲讲|解释|说明))\s*(?:如何|怎么|怎样|是否|能否|能不能)|(?:for example|suppose|hypothetically|what if|I was considering|I am considering|I wonder|should I|do you think)\b)|(?:只是|仅是|仅仅是)(?:个|一个)?(?:例子|示例|举例)|\b(?:just|only) (?:an? )?example\b/iu
 const negativeOperation = /(?:别|不要|不用|不必|无需|不需要|不想|不打算|暂不|先不)\s*(?:(?:再|去|先|现在|马上|暂时)\s*)*(?:把|将|帮我|替我|给我|记|存|添|加|列|建|标|改|设|打勾|勾|创建|完成|操作)|\b(?:don't|do not|never|no need to|need not)\s+(?:add|put|save|log|create|record|mark|complete|check|cross|close)\b/iu
 const cancelledRequest = /^(?:(?:但|不过|其实|请|先|暂时|现在)\s*)*(?:算了|不用了|别了|先不(?:了|做了)?|暂时先?别|取消(?:吧|这次|这个|这条)?|never mind|no thanks|cancel)\s*[。！？!?]*$|(?:暂时|先|现在)\s*(?:取消|别做了|不用了)\s*[。！？!?]*$/iu
+
+function dateReminder(text: string) {
+  const match = /^(?:请(?:你)?\s*)?((?:今天|明天|后天)(?:早上|上午|中午|下午|晚上)?|(?:下周|本周|这周|周|星期)[一二三四五六日天])\s*记得\s*([^，,。；;！？!?\n]{1,200})[。！!]*$/u.exec(text.trim())
+  if (!match || disclaimsTodoWrite(text) || advisoryQuestion.test(text)) return
+  const title = match[2]!.trim()
+  if (!title || /^(?:别|不|提醒|可能|或许|考虑)|的话|再说$/u.test(title)) return
+  return { title, timeExpression: match[1]! }
+}
+
+const cancelNamedTodo = /^(?:请|帮我)?\s*(?:取消|撤销)\s*(?:个人)?待办[：:]\s*([^。！？!?]{1,200})[。！!]*$/u
+const cancelNamedTodoAtEnd = /^(?:请|帮我)?\s*把\s*([^。！？!?]{1,200}?)(?:这|那)(?:条|项)(?:个人)?待办\s*(?:取消|撤销)(?:掉|吧)?[。！!]*$/u
+const cancelReferencedTodo = /^(?:请|帮我)?\s*(?:取消|撤销)\s*((?:刚才(?:添加|记录|记下|新增)?的?|刚(?:加|记)的)(?:这|那)?|上一|这|那)(?:个|条|项)?(?:个人)?待办[。！!]*$/u
 
 const chineseList = '(?:我的|个人)?(?:待办(?:清单|列表|事项)?|任务清单|任务列表|备忘清单|清单)'
 const addVerb = '(?:记(?:下|住)?|添加|增加|加|添|写|列|录|保存|放|收|登记|新建|新增|创建|建|加入|纳入)'
@@ -134,6 +148,7 @@ export function prioritizeTodoInventory(text: string, inventory: Pick<PersonalTo
 // Let explicit list commands reach the model when the task description itself
 // happens to mention a file. This is routing only, and never authorizes a write.
 export function explicitTodoDestination(text: string) {
+  if (dateReminder(text)) return true
   text = unquotedOwnerText(text)
   if (nonInstruction.test(text) || withdrew.test(text)) return false
   return /(?:记下?|记住|新增|添加|创建|保存)(?:一下|一条|一项|一?个|这条|那条|这个|那个)?\s*(?:我的|个人)?待办|(?:到|进|入)\s*(?:我的|个人)?待办|(?:我的|个人)待办(?:里|中|清单|列表)?[^。！？\n]{0,20}(?:添加|增加|添|加)|\b(?:add|put|save)\b[^\n]{0,100}\b(?:my\s+(?:task\s+)?list|to[ -]?do list)\b/iu.test(text)
@@ -176,14 +191,73 @@ function priorClarification(s: ChatService, turn: AgentTurn, sequence: number): 
     ownerMessage.senderContactId === s.human().id) return pending
 }
 
-export function todoInventory(s: ChatService, group: Conversation, turn: AgentTurn, input: TurnInput, currentText: string, semanticTodo = false) {
+function allowsTodo(s: ChatService, group: Conversation, turn: AgentTurn, input: TurnInput) {
   if (group.kind !== 'personal' || group.ownerMemberId !== s.c.actor.id || !input.assistantProjectEntry ||
     input.pageContext || input.fileSource || input.workTaskId || input.scheduledFollowupId || input.projectExecution ||
     input.intakeOutputLimitRecovery || input.continuous?.structuredSuppressed || input.skill || input.purpose ||
     input.externalAgent || input.context.length) return
   const agent = s.joinedAgent(group, turn.agentContactId)
-  if (agent.identity.kind !== 'personal_agent' || agent.identity.ownerMemberId !== s.c.actor.id ||
-    agent.profile.role !== 'coordinator' || agent.agentRuntime) return
+  return agent.identity.kind === 'personal_agent' && agent.identity.ownerMemberId === s.c.actor.id &&
+    agent.profile.role === 'coordinator' && !agent.agentRuntime
+}
+
+function saveTodoAddition(s: ChatService, turn: AgentTurn, sourceMessageId: string, goal: string, title: string, timeExpression?: string) {
+  const now = s.clock()
+  const range = timeExpression ? personalTaskTime(timeExpression, priorityCalendarDay(s.db, s.c.actor.id, now).timeZone, now).range : undefined
+  const existing = s.db.prepare(`SELECT task.id
+    FROM personal_work_tasks task
+      JOIN chat_messages source ON source.id=json_extract(task.document,'$.sourceMessageId')
+      JOIN chat_messages request ON request.id=? AND request.conversation_id=source.conversation_id
+    WHERE task.owner_id=? AND source.conversation_id=? AND task.status='active'
+      AND json_extract(task.document,'$.personalTodo')=1 AND json_extract(task.document,'$.expandedTeamTaskId') IS NULL
+      AND json_extract(task.document,'$.goal')=? AND json_extract(task.document,'$.title')=?
+      AND json_extract(source.document,'$.text')=json_extract(request.document,'$.text')
+      AND (? IS NULL OR json_extract(task.document,'$.timeWindow.range.start')=?)
+    LIMIT 1`).get(sourceMessageId, s.c.actor.id, turn.conversationId, goal, title, range?.start ?? null, range?.start ?? null)
+  if (existing) return { text: `个人待办“${title}”已经记下。`, taskId: String(existing.id) }
+  const task = createWork(s, { title, goal, contactIds: [], agentContactId: null }, {
+    turnId: turn.id, conversationId: turn.conversationId, messageId: sourceMessageId, personalTodo: true, timeExpression,
+  })
+  return { text: `已添加个人待办“${task.title}”。`, taskId: task.id }
+}
+
+export function directTodoReceipt(s: ChatService, group: Conversation, turn: AgentTurn, input: TurnInput, currentText: string):
+  { text: string; taskId?: string; replyTo?: string } | undefined {
+  // The text here is the current owner messages, checked by currentTurnText.
+  // Identical submissions may arrive as one continuous input batch.
+  const submissions = currentText.split('\n').map(text => text.trim())
+  const text = submissions[0]!
+  if (!text || text.length > 260 || submissions.some(submission => submission !== text)) return
+  const reminder = dateReminder(text)
+  const named = (cancelNamedTodo.exec(text) ?? cancelNamedTodoAtEnd.exec(text))?.[1]
+  const reference = cancelReferencedTodo.exec(text)?.[1]
+  const clauses = todoClauses(text)
+  const abandon = clauses.length > 0 && clauses.every(({ body }) => cancelledRequest.test(body) || negativeOperation.test(body))
+  if ((!reminder && !named && !reference && !abandon) || !allowsTodo(s, group, turn, input)) return
+  const source = s.projectedMessage(turn.inputMessageId)
+  if (source.origin !== 'human' || source.senderContactId !== s.human().id || !source.text || isMessageRetracted(s, source.id)) return
+  if (reminder) return saveTodoAddition(s, turn, source.id, text, reminder.title, reminder.timeExpression)
+  if (abandon && priorClarification(s, turn, source.sequence)) return { text: '已取消这次待办操作。' }
+  if (!named && !reference) return
+  const rows = todos(s, group.id)
+  let task: TodoRow | undefined
+  if (named) {
+    const title = normalized(named.replace(/^[“「]|[”」]$/gu, ''))
+    const matches = rows.filter(row => normalized(row.title) === title)
+    if (matches.length > 1) return { text: '找到多条同名待办。请在任务清单中选择，或引用要取消的那条待办消息。' }
+    if (matches.length === 1) task = matches[0]
+  } else {
+    const reply = quotedMessage(s, turn)
+    if (reply) task = rows.find(row => row.sourceSequence !== null && (row.receiptMessageId === reply || row.sourceMessageId === reply))
+    else if (reference !== '这' && reference !== '那') task = recentTodo(rows, source.sequence)
+  }
+  if (task?.status !== 'active') return { text: '没有找到可以取消的待办。请告诉我待办的完整标题。' }
+  workspaceHandle(s, 'cancelPersonalWorkTask', { params: { id: task.id }, query: {}, headers: {}, body: { expectedVersion: task.version } })
+  return { text: `已取消个人待办“${task.title}”。`, replyTo: task.sourceSequence !== null ? task.receiptMessageId ?? undefined : undefined }
+}
+
+export function todoInventory(s: ChatService, group: Conversation, turn: AgentTurn, input: TurnInput, currentText: string, semanticTodo = false) {
+  if (!allowsTodo(s, group, turn, input)) return
 
   const currentIds = input.continuous?.messageIds ?? [turn.inputMessageId]
   const pending = priorClarification(s, turn, s.projectedMessage(currentIds[0]!).sequence)
@@ -255,12 +329,7 @@ export function applyTodoOutput(s: ChatService, turn: AgentTurn, input: TurnInpu
   const proposing = semanticTodo && !explicit && !continuing &&
     todoClauses(command).some(({ body }) => directiveBody(body) !== undefined)
   const confirmation = intent === 'add' ? addConfirmation : intent === 'reopen' ? reopenConfirmation : completeConfirmation
-  const saveAddition = (content: string) => {
-    const task = createWork(s, { title: content.replace(/\s+/gu, ' ').slice(0, 200), goal: content, contactIds: [], agentContactId: null }, {
-      turnId: turn.id, conversationId: turn.conversationId, messageId: output.authority.messageId, personalTodo: true,
-    })
-    return { text: `已添加个人待办“${task.title}”。`, taskId: task.id }
-  }
+  const saveAddition = (content: string) => saveTodoAddition(s, turn, output.authority.messageId, content, content.replace(/\s+/gu, ' ').slice(0, 200))
   if (continuing && pending.proposal && confirmation.test(command) && quote && command.includes(quote) && !disclaimsTodoWrite(currentTurnText(s, turn.id))) {
     const proposal = pending.proposal
     if (proposal.action === 'add') {

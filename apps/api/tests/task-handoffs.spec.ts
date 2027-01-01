@@ -53,7 +53,22 @@ async function setup(){
    await ok('change-proposals/'+proposal.id+'/decision',{expectedVersion:proposal.version,decision:'accepted'})
   }
  }
- return {db,config,call,ok,task,create,decide,transfer,execution}
+ const httpClients=async()=>{
+  const host=await app.listen({host:'127.0.0.1',port:0})
+  return async(actor:number)=>{
+   const request=(path:string,init?:RequestInit)=>fetch(`${host}/api/v1/${path}`,init)
+   const {username,password}=accounts[actor]!
+   const login=await request('auth/login',{method:'POST',headers:{origin:config.origin,'content-type':'application/json'},body:JSON.stringify({username,password})})
+   expect(login.status).toBe(200)
+   const cookie=login.headers.get('set-cookie')!.split(';')[0]!
+   const session=await request('auth/session',{headers:{cookie}})
+   const csrf=(await session.json()).data.csrfToken
+   return (path:string,body?:unknown)=>request(path,{headers:{origin:config.origin,cookie,'x-csrf-token':csrf,
+    'content-type':'application/json','idempotency-key':randomUUID(),'x-acceptcat-task-execution':'v1'},
+    ...(body===undefined?{}:{method:'POST',body:JSON.stringify(body)})})
+  }
+ }
+ return {db,config,call,ok,task,create,decide,transfer,execution,httpClients}
 }
 
 describe('reviewed handoff integration',{timeout:30000},()=>{
@@ -304,6 +319,32 @@ describe('reviewed handoff integration',{timeout:30000},()=>{
   expect(result.leadId).toBe('member_B');expect(result.status).toBe('ready')
   expect(s.db.prepare("SELECT from_member_id FROM task_handoffs WHERE task_id=? AND status='cancelled'").get(id)!.from_member_id).toBe('member_B')
  })
+ it('binds replacement to a new offer and supersedes only an unanswered invitation to that member',async()=>{
+  const s=await setup(),id=await s.create(),path='tasks/'+id,worker=new TaskInvitationWorker(s.db,s.config)
+  const offers=await s.execution('labs/lab_synthetic/team-assignments/dispatch',{tasks:[{taskId:id,expectedVersion:1,
+   invitations:['member_B','member_C'].map(memberId=>({memberId,role:'collaborator',scope:'Review synthetic notes',schedule}))}]})
+  const [oldOffer,acceptedCollaborator]=offers.assignments
+  await s.ok('invitations/'+acceptedCollaborator.id+'/decision',{
+   expectedVersion:acceptedCollaborator.version,expectedTaskVersion:2,decision:'accepted',comment:null,
+  },2)
+  while(await worker.tick()){}
+  const cardOffers=()=>s.db.prepare("SELECT json_extract(document,'$.resources[1].ref.id') id FROM chat_messages WHERE json_extract(document,'$.resources[0].ref.id')=? ORDER BY rowid").all(id).map(row=>row.id)
+  expect(cardOffers()).toEqual([oldOffer.id])
+  await s.transfer(id,0,'member_B')
+  while(await worker.tick()){}
+  const pending=await s.execution(path,undefined,1),replacement=pending.pendingInvitation
+  expect(replacement.id).not.toBe(oldOffer.id)
+  expect(replacement).toMatchObject({scope:'Remaining synthetic scope',role:'lead',version:1})
+  expect(cardOffers()).toEqual([oldOffer.id,replacement.id])
+  const detail=await s.ok(path)
+  expect(detail.assignments.find((assignment:any)=>assignment.id===oldOffer.id)).toMatchObject({status:'cancelled',version:2})
+  expect(detail.assignments.find((assignment:any)=>assignment.id===acceptedCollaborator.id)).toMatchObject({status:'accepted',version:2})
+  const decision={expectedVersion:oldOffer.version,expectedTaskVersion:pending.version,decision:'accepted',comment:null}
+  expect((await s.call('invitations/'+oldOffer.id+'/decision',decision,1)).statusCode).toBe(409)
+  expect((await s.ok('labs/lab_synthetic/action-items?kind=invitation_response',undefined,1)).map((entry:any)=>entry.task.pendingInvitation.id)).toEqual([replacement.id])
+  await s.ok('invitations/'+replacement.id+'/decision',{...decision,expectedVersion:replacement.version},1)
+  expect(await s.task(id,1)).toMatchObject({leadId:'member_B',participantIds:['member_C']})
+ })
  it('successor acceptance ends the former lead access; explicit revocation never gets undone by cancellation',async()=>{
   const s=await setup(),id=await s.create(true);await s.decide(id,1);await s.transfer(id,1,'member_C');await s.decide(id,2)
   expect((await s.call('tasks/'+id,undefined,1)).statusCode).toBe(404);expect((await s.task(id,2)).leadId).toBe('member_C')
@@ -349,14 +390,70 @@ describe('reviewed handoff integration',{timeout:30000},()=>{
   // The notice carries the task reference so the invitee's client can render one
   // clickable card; it must not smuggle the goal or materials into the message.
   const noticeDocument=JSON.parse(String(s.db.prepare("SELECT document FROM chat_messages WHERE json_extract(document,'$.origin')='service' AND json_extract(document,'$.text') LIKE '%邀请你承接任务%'").get()!.document))
-  expect(noticeDocument.resources).toHaveLength(1)
-  expect(noticeDocument.resources[0]).toMatchObject({kind:'task',ref:{id}})
-  expect(noticeDocument.resources[0].ref.version).toBe(1)
+  const assignment=s.db.prepare("SELECT id FROM assignments WHERE task_id=? AND status='pending'").get(id)!
+  expect(noticeDocument.resources).toEqual([{kind:'task',ref:{id,version:1}},{kind:'assignment',ref:{id:assignment.id,version:1}}])
   expect(noticeDocument.text).not.toContain('Compare synthetic materials')
   await s.decide(id,1);await s.transfer(id,1,'member_C');await s.ok('tasks/'+id+'/invitations/cancel',{expectedVersion:(await s.task(id,1)).version},1)
   while(await worker.tick()){}
   expect(s.db.prepare("SELECT count(*) n FROM chat_messages WHERE json_extract(document,'$.origin')='service' AND json_extract(document,'$.text') LIKE '%邀请你承接任务%'").get()!.n).toBe(1)
  })
+ it.each([['accepted','accepted'],['accepted','declined'],['declined','declined']] as const)(
+  'shares one original invitation across independent sessions submitting %s and %s', async (first,second)=>{
+   const s=await setup(),id=await s.create(true),worker=new TaskInvitationWorker(s.db,s.config)
+   while(await worker.tick()){}
+   const newClient=await s.httpClients()
+   const [desktop,mobile,unrelated]=await Promise.all([newClient(1),newClient(1),newClient(2)])
+   const conversation=async(client:typeof desktop)=>(await (await client('chat/personal-conversation',{})).json()).data.conversation.id as string
+   const inbox=`chat/conversations/${await conversation(desktop)}/messages`
+   expect(await conversation(mobile)).toBe(inbox.split('/')[2])
+   const readNotice=async(client:typeof desktop,path=inbox)=>{
+    const response=await client(path+'?limit=100');expect(response.status).toBe(200)
+    const {data}=await response.json()
+    return data.filter((message:any)=>message.origin==='service'&&message.text?.includes('邀请你承接任务'))
+   }
+   const [notice]=await readNotice(desktop)
+   expect(await readNotice(mobile)).toEqual([notice])
+   expect(await readNotice(unrelated,`chat/conversations/${await conversation(unrelated)}/messages`)).toHaveLength(0)
+   expect((await unrelated(inbox)).status).toBe(404)
+   const taskPath=`tasks/${id}`, actionPath='labs/lab_synthetic/action-items?kind=invitation_response'
+   const pendingTaskIds=async(client:typeof desktop)=>{
+    const response=await client('me/workbench?category=awaiting_me&limit=100')
+    expect(response.status).toBe(200)
+    return (await response.json()).data.map((card:any)=>card.taskId)
+   }
+   const preview=await (await mobile(taskPath)).json()
+   const offer=notice.resources.find((resource:any)=>resource.kind==='assignment').ref
+   const taskRef=notice.resources.find((resource:any)=>resource.kind==='task').ref
+   expect(preview.data.pendingInvitation).toMatchObject(offer)
+   expect(preview.data.version).toBe(taskRef.version)
+   expect((await (await desktop(actionPath)).json()).data.map((entry:any)=>entry.task.id)).toEqual([id])
+   expect((await (await unrelated(actionPath)).json()).data).toEqual([])
+   expect(await pendingTaskIds(mobile)).toEqual([id])
+   expect(await pendingTaskIds(unrelated)).toEqual([])
+   const decide=(client:typeof desktop,decision:string)=>client(`invitations/${offer.id}/decision`,{
+    expectedVersion:offer.version,expectedTaskVersion:taskRef.version,decision,comment:null,
+   })
+   expect((await decide(unrelated,'accepted')).status).toBe(404)
+   const responses=await Promise.all([decide(desktop,first),decide(mobile,second)])
+   expect(responses.map(response=>response.status).sort()).toEqual([200,409])
+   const winner=(await responses.find(response=>response.ok)!.json()).data.status
+   expect([first,second]).toContain(winner)
+   expect(s.db.prepare('SELECT member_id,decision FROM invitation_decisions WHERE assignment_id=?').all(offer.id))
+    .toEqual([{member_id:'member_B',decision:winner}])
+   expect((await (await desktop(actionPath)).json()).data).toEqual([])
+   expect((await (await mobile(actionPath)).json()).data).toEqual([])
+   expect(await pendingTaskIds(desktop)).toEqual([])
+   expect(await pendingTaskIds(mobile)).toEqual([])
+   const updated=await mobile(taskPath)
+   if(winner==='accepted')expect((await updated.json()).data.task).toMatchObject({leadId:'member_B',version:taskRef.version+1})
+   else expect(updated.status).toBe(404)
+   while(await worker.tick()){}
+   const refreshed=await readNotice(mobile)
+   expect(refreshed).toHaveLength(1)
+   expect(refreshed[0].id).toBe(notice.id)
+   expect(refreshed[0].resources).toContainEqual({kind:'assignment',ref:offer})
+   expect(await readNotice(unrelated,`chat/conversations/${await conversation(unrelated)}/messages`)).toHaveLength(0)
+  })
  it('migration031 restores current blocked tasks once and preserves all prior versions, events and account rows',async()=>{
   const s=await setup(),id=await s.create();await s.ok('tasks/'+id+'/start',{expectedVersion:1})
   s.db.exec(rewindCompanionMigrations+'DROP TABLE IF EXISTS agent_consultations; DELETE FROM schema_migrations WHERE version=43; DROP TABLE IF EXISTS assistant_greetings; DELETE FROM schema_migrations WHERE version=42; DROP TABLE IF EXISTS assistant_topic_curator_jobs; DROP TABLE IF EXISTS assistant_topic_revisions; DROP TABLE IF EXISTS assistant_topics; DELETE FROM schema_migrations WHERE version=41; DROP TABLE IF EXISTS assistant_project_events; DROP TABLE IF EXISTS assistant_project_commitments; DROP TABLE IF EXISTS assistant_projects; DELETE FROM schema_migrations WHERE version=40; DROP VIEW IF EXISTS assistant_memory_index; DROP TABLE IF EXISTS assistant_memory_compression_jobs; DROP TABLE IF EXISTS assistant_memory_revisions; DROP TABLE IF EXISTS assistant_memories; DELETE FROM schema_migrations WHERE version>=37; DROP TABLE IF EXISTS assistant_feedback; DROP TABLE IF EXISTS group_dialogue_preferences; DELETE FROM schema_migrations WHERE version=36; DROP TABLE IF EXISTS group_notices; DROP TABLE IF EXISTS group_governance_events; DROP TABLE IF EXISTS group_retired_agents; DELETE FROM schema_migrations WHERE version=35; DROP TABLE IF EXISTS personal_work_rule_revisions; DROP TABLE IF EXISTS personal_work_rules; DELETE FROM schema_migrations WHERE version=34; DROP TABLE IF EXISTS team_library_repositories; DELETE FROM schema_migrations WHERE version=33; DROP TABLE IF EXISTS library_index_entries; DELETE FROM schema_migrations WHERE version=32; DROP TABLE task_handoffs; DELETE FROM schema_migrations WHERE version=31')

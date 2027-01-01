@@ -8,7 +8,7 @@ import { readableDialogueMessage } from './dialogue-context.js'
 import { ResearchLibraryService } from './research-library.js'
 import { planningModelRuntime } from './planning-model.js'
 import { createActiveAssistantWork, type StoredWork } from './workspace.js'
-import {assistantExecutionAwaitingApproval} from './assistant-workbench-authority.js'
+import { assistantExecutionAwaitingApproval, assistantRiskApprovalReply } from './assistant-workbench-authority.js'
 import { assistantHtmlEditCancelled, assistantHtmlEditSelection, assistantPrivateHtmlEditRequest, assistantWorkspaceContinuation, assistantWorkspaceNamesLibraryOriginal, assistantWorkspaceOriginalName, assistantWorkspaceRequest, isAssistantHtmlFilename } from './assistant-workbench-intent.js'
 import { adjacentAssistantChatUpload, assistantChatOriginal, assistantEditChatUploads, assistantEditNamesFile, isRecentAssistantChatMessage, readAssistantChatOriginal } from './assistant-chat-originals.js'
 
@@ -25,7 +25,8 @@ export type AssistantWorkspaceSetup = {
   lease?: { deviceId: string; token: string; until: number; htmlOriginals?: true }
   workspaceReady?: boolean
   sourceImported?: boolean
-  automaticEdit?: { authorityMessageIds: string[]; resultMessageId?: string; failureMessageId?: string; failure?: 'missing_output' | 'invalid_output' | 'unsupported_input';
+  automaticEdit?: { authorityMessageIds: string[]; resultMessageId?: string; failureMessageId?: string; priorFailureMessageIds?: string[];
+    failure?: 'missing_output' | 'invalid_output' | 'unsupported_input';
     delegation?: { format: WorkbenchJob['format']; outputFilename?: string; contextMessageIds?: string[]; chatPageNumbers?: number[] } }
 }
 
@@ -219,8 +220,9 @@ export function assistantWorkspaceResultNotice(s: ChatService, message: ChatMess
     if (!includeReceipt) return null
     const failed = s.db.prepare(`SELECT id FROM personal_work_tasks WHERE owner_id=? AND conversation_id=?
       AND json_extract(document,'$.sourceConversationId')=? AND json_extract(document,'$.agentContactId')=?
-      AND json_extract(document,'$.workspaceSetup.automaticEdit.failureMessageId')=?`)
-      .get(s.c.actor.id, message.conversationId, message.conversationId, message.senderContactId, message.id)
+      AND (json_extract(document,'$.workspaceSetup.automaticEdit.failureMessageId')=? OR EXISTS(
+        SELECT 1 FROM json_each(document,'$.workspaceSetup.automaticEdit.priorFailureMessageIds') WHERE value=?))`)
+      .get(s.c.actor.id, message.conversationId, message.conversationId, message.senderContactId, message.id, message.id)
     return failed ? { taskId: String(failed.id), kind: 'workbench_failure' as const } : null
   }
   const notice = { taskId: String(task.id), kind: 'workbench_result' as const }
@@ -550,7 +552,7 @@ export function assistantPrivateHtmlEditChat(s: ChatService, message: ChatMessag
     title: `网页修改 · ${original.filename}`.slice(0, 200), goal: source.text!,
     contactIds: [agentId], agentContactId: agentId,
   }, { turnId: turn.id, conversationId: source.conversationId, messageId: source.id }, setup)
-  const response = assistantExecutionAwaitingApproval(s,task.id) ? '修改要求和原件已记下。请在对应任务预览并确认执行。' : planningModelRuntime(s.db, s.c.actor, s.config).enabled
+  const response = assistantExecutionAwaitingApproval(s,task.id) ? assistantRiskApprovalReply : planningModelRuntime(s.db, s.c.actor, s.config).enabled
     ? '这份网页已排队，改好后把修订稿发在这里。'
     : '修改要求和原件已记下。请先在「我的 → 模型设置」启用默认模型。'
   return { taskId: task.id, turn, response }

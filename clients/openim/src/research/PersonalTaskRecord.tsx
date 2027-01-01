@@ -209,25 +209,53 @@ export function PersonalTaskRecord({ taskId, task, loading, error, progressAvail
     {complete && <Button type="primary" icon={<CheckOutlined />} disabled={!!edit} loading={busy} onClick={() => changeStatus("completePersonalTodo")}>标记完成</Button>}
     {reopen && <Button type="primary" icon={<RedoOutlined />} loading={busy} onClick={() => changeStatus("reopenPersonalTodo")}>重新打开</Button>}
   </>;
+  const simpleInline = inline && task && !task.personalWorkspace && !task.expandedTeamTaskId && !task.result && task.status !== "cancelled";
+  const taskInformation = task && <div className="personal-record-meta">
+      <span className="personal-record-deadline"><CalendarOutlined /> {task.dueDate ? <time dateTime={task.dueDate}>{task.dueDate}</time> : task.timeWindow?.text ?? "未设置期限"}</span>
+      <Select<PriorityQuadrant | "auto"> aria-label="优先级" bordered={false} className="personal-record-quadrant"
+        data-tone={quadrant?.tone} disabled={!priorityAvailable || !priority || busy}
+        value={priority?.quadrant ?? "auto"}
+        options={[{ value: "auto", label: classificationMode && classificationMode !== "automatic" ? "清除手动分类" : "由 AI 自动分类" }, ...quadrants.map(({ key, title }) => ({ value: key, label: title }))]}
+        onChange={(value) => updatePriority({ quadrant: value === "auto" ? null : value })} />
+      {priority?.suggestedQuadrant && <Button size="small" disabled={busy} onClick={() => updatePriority({quadrant:priority.suggestedQuadrant})}>
+        采用建议 · {quadrants.find(({key}) => key === priority.suggestedQuadrant)?.title}
+      </Button>}
+      {!simpleInline && <span className="personal-record-status" data-completed={task.status === "completed"}>{task.expandedTeamTaskId ? "已扩展为团队任务" : task.status === "completed" ? "已完成" : task.status === "cancelled" ? "已取消" : "进行中"}</span>}
+  </div>;
+  const expandTask = task && expansionOptions && canEdit && (!task.personalWorkspace || expansionOptions.labId) &&
+    <Button onClick={() => {setFailure(""); setExpanding(true);}} disabled={busy || !!edit}>{task.personalWorkspace ? "扩展为团队任务" : "扩展任务"}</Button>;
+  const supplementaryDetails = task && <>
+    {progressAvailable && <DeliveryDetails label="进展记录"><TaskProgressTimeline entries={task.progressEntries ?? []} busy={busy || !!edit}
+      onCreate={canEdit ? recordProgress : undefined} onUpdate={canEdit ? editProgress : undefined} onDelete={canEdit ? deleteProgress : undefined} /></DeliveryDetails>}
+    <Collapse expandIconPosition="end" items={[{ key: "details", label: <span className="personal-record-details-label"><FileTextOutlined /> 计划、期限与参考资料</span>, children: details }]} />
+    {task.personalTodo && <>
+      <TaskExploration taskId={taskId} />
+      <DeliveryDetails label="助理通知设置"><AssistantProgressScope kind="personal_task" id={taskId} /></DeliveryDetails>
+    </>}
+    <TaskExecutionRecords taskId={taskId} scope="personal" label="查看任务链" showChain
+      refreshKey={`${task.version}:${task.progressEntries?.map(entry => `${entry.id}:${entry.version}`).join("|") ?? ""}`} />
+    {task.sourceConversationId && task.sourceMessageId && <section className="personal-record-source">
+      <strong><StarOutlined /> 来源 · 个人助理</strong>
+      <Button size="small" disabled={busy} onClick={() => perform(() => openConversation(task.sourceConversationId!, operation.capture().isCurrent, "personal"))}>返回个人助理</Button>
+      {source.data?.data.withdrawn || source.error ? <p>{source.data?.data.withdrawn ? "原消息已撤回" : "原消息暂不可用"}</p> :
+        <DeliveryDetails label="查看原消息摘录"><p>{source.data?.data.message.text?.slice(0, 500) ||
+          (source.data ? "原消息没有文字摘录" : "正在读取原消息…")}</p></DeliveryDetails>}
+    </section>}
+  </>;
   const content = <>
     {error && <Alert type="error" message="暂时无法读取任务" description={error} action={<Button size="small" onClick={() => void onRefresh()}>重试</Button>} />}
     {failure && <Alert type="error" showIcon message={failure} />}
     {!task && !error && <Spin spinning={loading || !task} />}
     {task && <div className="personal-record-body">
-      <header>
+      <header className={simpleInline ? "personal-record-simple-title" : undefined}>
+        {simpleInline && <button className="personal-task-check" type="button" data-completed={task.status === "completed"}
+          disabled={busy || !!edit || !(complete || reopen)}
+          aria-label={`${reopen ? "重新打开" : "完成"}：${task.title}`}
+          onClick={() => changeStatus(reopen ? "reopenPersonalTodo" : "completePersonalTodo")}>
+          {task.status === "completed" && <CheckOutlined aria-hidden />}
+        </button>}
         <h2>{task.title}</h2>
-        <div className="personal-record-meta">
-          <span className="personal-record-deadline"><CalendarOutlined /> {task.dueDate ? <time dateTime={task.dueDate}>{task.dueDate}</time> : task.timeWindow?.text ?? "未设置期限"}</span>
-          <Select<PriorityQuadrant | "auto"> aria-label="优先级" bordered={false} className="personal-record-quadrant"
-            data-tone={quadrant?.tone} disabled={!priorityAvailable || !priority || busy}
-            value={priority?.quadrant ?? "auto"}
-            options={[{ value: "auto", label: classificationMode && classificationMode !== "automatic" ? "清除手动分类" : "由 AI 自动分类" }, ...quadrants.map(({ key, title }) => ({ value: key, label: title }))]}
-            onChange={(value) => updatePriority({ quadrant: value === "auto" ? null : value })} />
-          {priority?.suggestedQuadrant && <Button size="small" disabled={busy} onClick={() => updatePriority({quadrant:priority.suggestedQuadrant})}>
-            采用建议 · {quadrants.find(({key}) => key === priority.suggestedQuadrant)?.title}
-          </Button>}
-          <span className="personal-record-status" data-completed={task.status === "completed"}>{task.expandedTeamTaskId ? "已扩展为团队任务" : task.status === "completed" ? "已完成" : task.status === "cancelled" ? "已取消" : "进行中"}</span>
-        </div>
+        {!simpleInline && taskInformation}
       </header>
       {task.expandedTeamTaskId && <Link to={workbenchTaskPath(task.expandedTeamTaskId, "research")}>打开团队任务</Link>}
       {task.result && !task.summaryOnly && <PersonalTaskDelivery taskId={taskId} result={task.result} title="交付成果" />}
@@ -243,35 +271,21 @@ export function PersonalTaskRecord({ taskId, task, loading, error, progressAvail
         {!task.expandedTeamTaskId && <TaskExecutionStatus target={target} compact showReceipt={Boolean(task.result)} />}
         {task.goal && <DeliveryDetails label="工作目标"><p>{task.goal}</p></DeliveryDetails>}
       </section>}
-      {expansionOptions && canEdit && (!task.personalWorkspace || expansionOptions.labId) &&
-        <Button onClick={() => {setFailure(""); setExpanding(true);}} disabled={busy || !!edit}>{task.personalWorkspace ? "扩展为团队任务" : "扩展任务"}</Button>}
       {expansionOptions && expanding && <PersonalTaskExpansion task={task} options={expansionOptions} busy={busy} failure={failure}
         onClose={() => setExpanding(false)} onConfirm={body => perform(
           () => researchApi("expandPersonalTodo", {params: {id: taskId}, body}), () => setExpanding(false),
         )} />}
-      {progressAvailable ? <DeliveryDetails label="进展记录"><TaskProgressTimeline entries={task.progressEntries ?? []} busy={busy || !!edit}
-        onCreate={canEdit ? recordProgress : undefined} onUpdate={canEdit ? editProgress : undefined} onDelete={canEdit ? deleteProgress : undefined} /></DeliveryDetails> :
-        <Alert type="info" message="服务更新后即可记录进展、计划及参考链接。" />}
-      <Collapse expandIconPosition="end" items={[{ key: "details", label: <span className="personal-record-details-label"><FileTextOutlined /> 计划、期限与参考资料</span>, children: details }]} />
-      {task.personalTodo && <>
-        <TaskExploration taskId={taskId} />
-        <DeliveryDetails label="助理通知设置"><AssistantProgressScope kind="personal_task" id={taskId} /></DeliveryDetails>
-      </>}
-      <TaskExecutionRecords taskId={taskId} scope="personal" label="查看任务链" showChain
-        refreshKey={`${task.version}:${task.progressEntries?.map(entry => `${entry.id}:${entry.version}`).join("|") ?? ""}`} />
-      {task.sourceConversationId && task.sourceMessageId && <section className="personal-record-source">
-        <strong><StarOutlined /> 来源 · 个人助理</strong>
-        <Button size="small" disabled={busy} onClick={() => perform(() => openConversation(task.sourceConversationId!, operation.capture().isCurrent, "personal"))}>返回个人助理</Button>
-        {source.data?.data.withdrawn || source.error ? <p>{source.data?.data.withdrawn ? "原消息已撤回" : "原消息暂不可用"}</p> :
-          <DeliveryDetails label="查看原消息摘录"><p>{source.data?.data.message.text?.slice(0, 500) ||
-            (source.data ? "原消息没有文字摘录" : "正在读取原消息…")}</p></DeliveryDetails>}
-      </section>}
+      {simpleInline ? <DeliveryDetails label="待办详情">
+        {taskInformation}
+        {expandTask}
+        {supplementaryDetails}
+      </DeliveryDetails> : <>{expandTask}{supplementaryDetails}</>}
     </div>}
   </>;
   if (inline) return <section className="personal-record-inline">
-    {privacy}
+    {!simpleInline && privacy}
     {content}
-    {(complete || reopen) && <div className="personal-record-inline-actions">{actions}</div>}
+    {!simpleInline && (complete || reopen) && <div className="personal-record-inline-actions">{actions}</div>}
   </section>;
   return <Modal open centered width={740} rootClassName="personal-task-record-overlay" className="personal-task-record-dialog" title={privacy}
     onCancel={onClose} closable={!busy} keyboard={!busy} maskClosable={!busy}

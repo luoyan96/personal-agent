@@ -219,12 +219,12 @@ function taskInvitationContact(s:ChatService,id:string){
  if(contact.identity.kind!=='human'&&(contact.identity.kind!=='personal_agent'||contact.identity.ownerMemberId!==s.c.actor.id||contact.agentRuntime))fail('FORBIDDEN')
  return contact
 }
-export function createWork(s:ChatService,body:RequestFor<'createPersonalWorkTask'>['body'],source?:{turnId:string;conversationId:string;messageId:string;personalTodo?:true}|{personalTodo:true;turnId?:never;conversationId?:never;messageId?:never},workspace?:RequestFor<'createPersonalTodo'>['body']['workspace']){
+export function createWork(s:ChatService,body:RequestFor<'createPersonalWorkTask'>['body'],source?:{turnId:string;conversationId:string;messageId:string;personalTodo?:true;timeExpression?:string}|{personalTodo:true;turnId?:never;conversationId?:never;messageId?:never;timeExpression?:never},workspace?:RequestFor<'createPersonalTodo'>['body']['workspace']){
  validateContacts(s,body.contactIds)
  if(body.agentContactId&&!body.contactIds.includes(body.agentContactId))fail('VALIDATION_ERROR')
  if(body.agentContactId&&s.contact(body.agentContactId).identity.kind==='human')fail('VALIDATION_ERROR')
  if(source?.turnId){const old=s.db.prepare('SELECT id FROM personal_work_tasks WHERE source_turn_id=? AND owner_id=?').get(source.turnId,s.c.actor.id);if(old)return personalWork(s,String(old.id))}
- const timeExpression=source?.personalTodo?quotedTaskTime(body.goal):undefined
+ const timeExpression=source?.personalTodo?source.timeExpression??quotedTaskTime(body.goal):undefined
  const now=s.clock()
  const timeWindow=timeExpression?personalTaskTime(timeExpression,priorityCalendarDay(s.db,s.c.actor.id,now).timeZone,now):undefined
  const id=randomUUID(),at=instant(),doc:StoredWork={title:body.title,goal:body.goal,contactIds:body.contactIds,agentContactId:body.agentContactId??null,sourceConversationId:source?.conversationId??null,sourceMessageId:source?.messageId??null,messageId:null,turnId:null,resultMessageId:null,acceptedMessageId:null,...(source?.personalTodo?{personalTodo:true,timeWindow}:{}),...(workspace?{personalWorkspace:true}:{}),
@@ -257,9 +257,35 @@ export function reopenPersonalTodo(s:ChatService,id:string,expectedVersion:numbe
 }
 export function createActiveAssistantWork(s:ChatService,body:RequestFor<'createPersonalWorkTask'>['body'],
  source:{turnId:string;conversationId:string;messageId:string},workspaceSetup:AssistantWorkspaceSetup){
+ const previous=s.db.prepare('SELECT id FROM personal_work_tasks WHERE source_turn_id=? AND owner_id=?')
+  .get(source.turnId,s.c.actor.id)
+ if(previous)return personalWork(s,String(previous.id))
+ const edit=workspaceSetup.automaticEdit
+ if(edit){
+  const original=workspaceSetup.original
+  const originalScope=original?JSON.stringify(original.resultTaskId?original:{...original,messageId:undefined}):null
+  const same=s.db.prepare(`SELECT id FROM personal_work_tasks WHERE owner_id=? AND conversation_id=? AND status='active'
+   AND json_extract(document,'$.agentContactId')=? AND json_extract(document,'$.goal')=?
+   AND json_extract(document,'$.resultMessageId') IS NULL
+   AND json_type(document,'$.workspaceSetup.automaticEdit')='object'
+   AND json_extract(document,'$.workspaceSetup.chatOriginal') IS ?
+   AND CASE WHEN json_extract(document,'$.workspaceSetup.original.resultTaskId') IS NULL
+    THEN json_remove(json_extract(document,'$.workspaceSetup.original'),'$.messageId')
+    ELSE json_extract(document,'$.workspaceSetup.original') END IS ?
+   AND json_extract(document,'$.workspaceSetup.automaticEdit.delegation') IS ?
+   ORDER BY updated_at DESC,id`).all(s.c.actor.id,source.conversationId,body.agentContactId??null,body.goal,
+    workspaceSetup.chatOriginal ? JSON.stringify(workspaceSetup.chatOriginal) : null,
+    originalScope,
+    edit.delegation ? JSON.stringify(edit.delegation) : null)
+  for(const match of same){
+   const id=String(match.id)
+   const job=automaticEditJob(s,id)
+   if(job&&job.failure!=='authority_changed')return personalWork(s,id)
+  }
+ }
  const work=createWork(s,body,source),row=workRow(s,work.id),doc=decode(row.document) as StoredWork
  row.status='active';row.conversation_id=source.conversationId;doc.workspaceSetup=workspaceSetup
- if(workspaceSetup.automaticEdit&&requiresAssistantExecutionApproval(s,source.turnId))doc.assistantExecutionPending=true
+ if(edit&&edit.authorityMessageIds.some(id=>requiresAssistantExecutionApproval(s.projectedMessage(id).text??'')))doc.assistantExecutionPending=true
  save(s,row,doc)
  s.db.prepare("UPDATE personal_work_participants SET status='accepted' WHERE task_id=?").run(work.id)
  recordPersonalTaskActivation(s,work.id)

@@ -67,6 +67,73 @@ export async function setup(models=true,{constitutionRules=false}={}){
 }
 
 describe('personal assistant actual HTTP/SQLite; model callbacks are synthetic',{timeout:30000},()=>{
+ it('records a one-line dated reminder once, skips ambiguous discussion, and cancels the named item without starting work', async () => {
+  const s=await setup(), {conversation:{id}}=await s.own()
+  const ambiguous='可能要做'
+  const discussion=await s.send(id,ambiguous)
+  await s.tick(async()=>modelResult(JSON.stringify({kind:'personal_todo',action:'add',
+   authority:{messageId:discussion.message.id,quote:ambiguous},content:{messageId:discussion.message.id,quote:ambiguous}})))
+  expect(s.count('personal_work_tasks')).toBe(0)
+
+  const noModel=vi.fn(async()=>{throw new Error('a short reminder or explicit cancellation should use the task service')})
+  const reminder='周五记得检查图例', key=randomUUID()
+  const created=await s.send(id,reminder,0,key)
+  await s.tick(noModel)
+  const receipt=(await s.turn(created.turn.id)).assistantReceipt
+  expect(receipt).toMatchObject({kind:'work_task',status:'ready'})
+  const taskId=receipt.taskId
+  const params={id:taskId}
+  const headers={'x-acceptcat-personal-todo':'todo-v1','x-acceptcat-personal-todo-editing':'todo-v2','x-acceptcat-task-execution':'v1'}
+  const task=(await s.call('personalWorkTask',null,params,0,'',randomUUID(),headers)).value.data
+  expect(task).toMatchObject({title:'检查图例',status:'ready',todoSource:'assistant',sourceMessageId:created.message.id,agentContactId:null,
+   timeWindow:{text:'周五',range:{start:expect.any(String),end:expect.any(String)}}})
+  expect(new Date(`${task.timeWindow.range.start}T00:00:00Z`).getUTCDay()).toBe(5)
+  expect(task.timeWindow.range.end).toBe(task.timeWindow.range.start)
+  expect((await s.send(id,reminder,0,key)).message.id).toBe(created.message.id)
+  const repeat=await s.send(id,reminder)
+  await s.tick(noModel)
+  expect((await s.turn(repeat.turn.id)).assistantReceipt.taskId).toBe(taskId)
+  expect(s.count('personal_work_tasks')).toBe(1)
+  const manualKey=randomUUID()
+  const manual=await s.call('createPersonalTodo',{title:'整理纸质记录'},{},0,'',manualKey,headers)
+  expect(manual.value.data).toMatchObject({title:'整理纸质记录',todoSource:'manual',status:'ready',dueDate:null,notes:''})
+  expect((await s.call('createPersonalTodo',{title:'整理纸质记录'},{},0,'',manualKey,headers)).value.data.id).toBe(manual.value.data.id)
+  expect(s.count('personal_work_tasks')).toBe(2)
+
+  const cancelled=await s.send(id,'取消刚才那条待办')
+  await s.tick(noModel)
+  const cancellation=await s.turn(cancelled.turn.id)
+  expect(cancellation.status).toBe('succeeded')
+  expect(cancellation.assistantReceipt).toBeUndefined()
+  expect((await s.call('personalWorkTask',null,params)).value.data).toMatchObject({status:'cancelled',version:2})
+  expect((await s.call('personalWorkTask',null,{id:manual.value.data.id})).value.data.status).toBe('ready')
+  expect((await s.call('taskChain',null,params,0,'?taskScope=personal&view=chain')).value.data.route.points)
+   .toMatchObject([{action:'created',toStatus:'ready'},{action:'cancelled',toStatus:'cancelled'}])
+  const namedCancellation=await s.send(id,'把整理纸质记录这条待办取消')
+  await s.tick(noModel)
+  expect((await s.turn(namedCancellation.turn.id)).status).toBe('succeeded')
+  expect((await s.call('personalWorkTask',null,{id:manual.value.data.id})).value.data.status).toBe('cancelled')
+  for(const table of ['work_executions','execution_jobs','assistant_projects','personal_followups'])expect(s.count(table),table).toBe(0)
+  expect(noModel).not.toHaveBeenCalled()
+ })
+
+ it('cancels a pending natural-language addition without treating the next title as approval', async () => {
+  const s=await setup(), {conversation:{id}}=await s.own()
+  const command='帮我记一条个人待办'
+  const request=await s.send(id,command)
+  await s.tick(async()=>modelResult(JSON.stringify({kind:'personal_todo',action:'clarify',intent:'add',
+   authority:{messageId:request.message.id,quote:command}})))
+  const cancelled=await s.send(id,'算了，不用添加')
+  const noModel=vi.fn(async()=>{throw new Error('cancelling the current clarification is a local operation')})
+  await s.tick(noModel)
+  expect((await s.turn(cancelled.turn.id)).status).toBe('succeeded')
+  expect(noModel).not.toHaveBeenCalled()
+  const title='检查其他图例'
+  const next=await s.send(id,title)
+  await s.tick(async()=>modelResult(JSON.stringify({kind:'personal_todo',action:'add',
+   authority:{messageId:next.message.id,quote:title},content:{messageId:next.message.id,quote:title}})))
+  expect(s.count('personal_work_tasks')).toBe(0)
+ })
  it('offers the older active to-do ahead of nine completed items and confirms a semantic alias before writing', async () => {
   const s = await setup(true, { constitutionRules: true }), { conversation: { id } } = await s.own()
   const active = (await s.call('createPersonalTodo', { title: '调整招标文档版式' })).value.data
@@ -3006,19 +3073,56 @@ describe('personal file delegation from private chat', () => {
   expect((await s.call('personalWorkTask',null,{id:taskId},0,'',randomUUID(),{'x-acceptcat-workbench-jobs':'jobs-v1','x-acceptcat-workbench-edit':'html-v1'})).value.data).not.toHaveProperty('workbenchJob')
  })
 
- it('holds a supported private file commission until the owner confirms its exact workbench request',async()=>{
+ it('queues a private copy once across client protocols, without extra execution confirmation',async()=>{
   const s=await setup(),{conversation:{id}}=await s.own()
   const executionHeaders={...headers,'x-acceptcat-task-execution':'v1'}
   const sent=await s.call('agentChatMessage',{text:docRequest,continuous:true},{id},0,'',randomUUID(),executionHeaders)
+  const taskId=sent.value.data.turn.assistantReceipt.taskId
+  expect(await answer(s,id,sent.value.data.turn.outputMessageId)).toContain('已排队')
+  const {data:task}=(await s.call('personalWorkTask',null,{id:taskId},0,'',randomUUID(),executionHeaders)).value
+  expect(task.workbenchJob).toMatchObject({status:'pending_device',instructions:docRequest})
+  expect(task.workbenchJob).not.toHaveProperty('authorizationRequired')
+  expect((await send(s,id,docRequest)).value.data.turn.assistantReceipt.taskId).toBe(taskId)
+  expect((await s.call('assistantWorkbenchJobs',null,{},0,'?edit=files-v1')).value.data).toEqual([{taskId,requestId:task.workbenchJob.requestId}])
+  expect(s.count('personal_work_tasks')).toBe(1)
+ })
+
+ it('deduplicates a repeated file request against the same selected library version',async()=>{
+  const s=await setup(),own=await s.own(),id=own.conversation.id
+  const collection=(await s.call('createResearchCollection',{name:'私人底稿',scope:'owner_private'})).value.data
+  const filename='星图底稿.txt'
+  const imported=await s.call('importResearchFile',{filename,mediaType:'text/plain',expectedCollectionVersion:collection.version,
+   contentBase64:Buffer.from('这是一份私人底稿。').toString('base64')},{id:collection.id})
+  expect(imported.status,imported.text).toBe(201)
+  expect((await s.call('bindAgentResearchCollections',{collectionIds:[collection.id],expectedVersion:1},{id:own.agent.id})).status).toBe(200)
+  const instruction=`请把资料库里的 ${filename} 做成 Word 文件。`
+  const first=(await send(s,id,instruction)).value.data.turn
+  const second=(await send(s,id,instruction)).value.data.turn
+  expect(first.assistantReceipt.taskId).toBe(second.assistantReceipt.taskId)
+  expect(s.count('personal_work_tasks')).toBe(1)
+  const material=imported.value.data
+  expect((await getTask(s,first.assistantReceipt.taskId)).value.data.workbenchJob).toMatchObject({
+   sourceFiles:[{id:material.id,version:material.version,sha256:material.sha256}],
+  })
+ })
+
+ it('holds a file commission requesting external delivery regardless of client protocol',async()=>{
+  const s=await setup(),{conversation:{id}}=await s.own()
+  const executionHeaders={...headers,'x-acceptcat-task-execution':'v1'}
+  const instruction=docRequest+'做好后也转发给课题组群。'
+  const sent=await send(s,id,instruction)
   const {turn}=sent.value.data
   const taskId=turn.assistantReceipt.taskId,params={id:taskId}
-  expect(await answer(s,id,turn.outputMessageId)).toContain('确认执行')
+  expect(await answer(s,id,turn.outputMessageId)).toContain('只生成个人副本或取消')
   const {data:task}=(await s.call('personalWorkTask',null,params,0,'',randomUUID(),executionHeaders)).value
-  expect(task.workbenchJob).toMatchObject({authorizationRequired:true,instructions:docRequest})
+  expect(task.workbenchJob).toMatchObject({authorizationRequired:true,instructions:instruction})
   const {requestId}=task.workbenchJob
   const queued=async()=>(await s.call('assistantWorkbenchJobs',null,{},0,'?edit=files-v1')).value.data
   expect(await queued()).toEqual([])
   expect((await s.call('updateAssistantWorkbenchSetup',{action:'claim',deviceId:randomUUID(),requestId},params,0,'?edit=files-v1')).status).toBe(403)
+  expect((await s.call('claimWorkExecution',{deviceId:randomUUID(),requestId},{kind:'personal',id:taskId})).status).toBe(403)
+  expect((await s.call('confirmAssistantWorkbenchJob',{expectedVersion:task.version,requestId},params)).status).toBe(403)
+  expect((await s.call('agentChatMessage',{text:instruction,continuous:true},{id},0,'',randomUUID(),{...executionHeaders,'x-acceptcat-owner-file-routing':'semantic-v1'})).value.data.turn.assistantReceipt.taskId).toBe(taskId)
   const confirm=(version:number,key=randomUUID())=>s.call('confirmAssistantWorkbenchJob',{expectedVersion:version,requestId},params,0,'',key,executionHeaders)
   expect((await confirm(task.version+1)).status).toBe(409)
   const key=randomUUID()

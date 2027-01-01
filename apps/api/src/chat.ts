@@ -3,6 +3,7 @@ import { assistantPageRuleScope, validateAssistantPageReference } from './assist
 import { assistantAdjacentAttachmentReference, assistantAttachmentDelegation, assistantPrivateHtmlEditRequest, assistantWorkspaceDiscussion, assistantWorkspaceRequest, isAssistantHtmlFilename, personalFileDelegationRequest, usesFileCollaborationPath, workbenchArtifactRequest } from './assistant-workbench-intent.js'
 import { assistantPrivateHtmlEditChat, assistantWorkspaceChat } from './assistant-workspace-setup.js'
 import { assistantFileDelegationChat, type FileDelegationProposal } from './assistant-file-delegation.js'
+import { requiresAssistantExecutionApproval } from './assistant-workbench-authority.js'
 import { adjacentAssistantChatUpload, nativeChatOriginalRevokeKey, retainAssistantChatOriginal } from './assistant-chat-originals.js'
 import { assistantProactiveSettings } from './assistant-greetings.js'
 import { progressDeferredReplyCurrent } from './assistant-progress-events.js'
@@ -90,7 +91,6 @@ export type TurnInput = DialogueSelection & {
   pendingFileDelegation?: { sourceMessageId: string; selectedFile?: string; replyTo?: string; awaitingFilename?: true; awaitingConfirmation?: true; proposal?: z.infer<typeof FileDelegationProposal>; semanticIntent?: import('./owner-semantic-route.js').OwnerSemanticRoute; semanticAuthorityMessageIds?: string[] }
   personalFileDelegation?: true
   semanticFileDelegation?: true
-  taskExecutionV1?: true
   personalTodos?: PersonalTodoInventory
   personalTodoClarification?: PersonalTodoClarification
   delegationSelection?: { messageId: string; pageNumbers?: number[] }
@@ -1024,7 +1024,6 @@ export class ChatService {
       const nextInput:TurnInput={...(pageContext?{pageContext}:{}),...(skill?{skill}:{}),...workContext,budget:input.budget!,context:input.context,conversationVersion:group.version,inputSequence:message.sequence,dailyChat:!!consultation||name!=='sendChatMessage'||isSocialGroup(this,group.id)||addressedGroupChat(group,input),...(consultation?{consultationVersion:consultationPolicy(this,consultation.id).version}:{}),...(external?{externalConsent:true}:{}),...(purpose?{purpose}:{}),...(!todoDestination&&!pageContext&&name==='agentChatMessage'&&!skill&&!purpose&&!fileSource&&!artifactRequest&&group.kind==='personal'&&agent?.profile.role==='coordinator'&&personalWorkRequest(input.text)?{personalAssistant:true,assistantMode:'coordinate' as const}:{}),...(fileDocument?{fileDocument}:{}),...(fileSource?{fileSource,fileRead:fileReadMetadata(fileDocument??this.fileDocument(fileSource.messageId,group.id))}:{})}
       if(inlineAttachmentChat||semanticFileMode){nextInput.assistantMode=undefined;nextInput.personalAssistant=undefined}
       if(semanticFileMode)nextInput.semanticFileDelegation=true
-      if(this.c.taskExecutionV1)nextInput.taskExecutionV1=true
       if(inlineAttachmentChat && currentFile && fileSource?.messageId === currentFile.messageId)
         nextInput.workbenchReviewSource = currentFile.messageId
       if (fileDelegationCapable && !workspaceRequest && !purpose && !replyUnavailable && (name !== 'agentFileMessage' || (b as {text?:string}).text)) {
@@ -1050,7 +1049,8 @@ export class ChatService {
         }
         if (fileDelegationCapable && !workspaceRequest) {
           workspace = assistantFileDelegationChat(this, message, agent.id, {
-            selectedFile: selectedFile?.messageId, selectedPages: selectedFile?.pageNumbers, replyTo, replyUnavailable, pendingOnly: semanticFileMode,
+            selectedFile: selectedFile?.messageId, selectedPages: selectedFile?.pageNumbers, replyTo, replyUnavailable,
+            pendingOnly: semanticFileMode && !requiresAssistantExecutionApproval(input.text),
             ...(fileDocument ? { attached: { filename: fileDocument.metadata.filename, withoutText: !(b as { text?: string }).text } } : {}),
           }, () => startTurn(true))
         }

@@ -416,7 +416,7 @@ export function TeamTaskTree({
     }}>
       <Input
         aria-label="快速新建任务（仅标题）"
-        placeholder="快速新建任务（仅标题）"
+        placeholder="输入任务标题"
         value={quickTitle}
         prefix={<PlusOutlined aria-hidden />}
         suffix={quickTitle.trim() ? (
@@ -582,13 +582,14 @@ export function TeamTaskTree({
             </>}
             {projectInsights && <Link to="/contact?view=research-group">课题组通讯录</Link>}
           </div>
-          {statusCounts.size > 0 && <div className="team-project-progress" aria-label="读到的任务状态">
+          {statusCounts.size > 0 && <details className="team-project-progress" aria-label="读到的任务状态">
+            <summary>项目进度</summary>
             {total > 0 && <span className="team-project-completed">已完成 {completed} 项，共 {total} 项正式任务</span>}
             {Array.from(statusCounts, ([label, count]) => label !== "已完成" && <span key={label}>{label} {count}</span>)}
-          </div>}
+          </details>}
         </div>
       )}
-      {currentView !== "dependencies" && data && (!parentId || overlay) && (!data.truncated && !rowsTruncated || unclassified.length > 0) && (
+      {currentView !== "dependencies" && data && (!parentId || overlay) && unclassified.length > 0 && (
         <section className="team-canvas-unclassified" aria-label="未归类任务">
           <div className="team-canvas-unclassified-head">
             <button
@@ -601,7 +602,7 @@ export function TeamTaskTree({
             >
               未归类 <span>{unclassified.length}</span>
             </button>
-            {!displayUnclassified && unclassified.length > 0 && renderUnclassified(unclassified[0])}
+            {!displayUnclassified && renderUnclassified(unclassified[0])}
             <button
               type="button"
               className="team-canvas-icon team-canvas-unclassified-toggle"
@@ -616,7 +617,7 @@ export function TeamTaskTree({
           </div>
           {displayUnclassified && (
             <div className="team-canvas-unclassified-list" id={unclassifiedId}>
-              {unclassified.length ? unclassified.map(renderUnclassified) : <p>暂无未归类任务</p>}
+              {unclassified.map(renderUnclassified)}
             </div>
           )}
         </section>

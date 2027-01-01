@@ -31,6 +31,7 @@ export function ChatProjectDelivery({
   source,
   learnedSources,
   libraryRead,
+  onRevise,
   onLocateSource,
 }: {
   taskId: string;
@@ -41,6 +42,7 @@ export function ChatProjectDelivery({
   source?: NonNullable<ChatMessageDetails["replyTo"]>;
   learnedSources?: LearnedSourceFile[];
   libraryRead?: ResearchReadReceipt;
+  onRevise?: () => void;
   onLocateSource: (source: { messageId: string; sequence: number }) => void;
 }) {
   const navigate = useNavigate();
@@ -142,6 +144,10 @@ export function ChatProjectDelivery({
       recordedSummary === `「${label.slice(0, 125)}」已交回，可以下载查看。`,
   );
   const unavailableFiles = receipt?.filesUnavailable === true;
+  const canRevise =
+    onRevise && isWorkbenchResult && files.length === 1 && !unavailableFiles &&
+    /\.(?:docx|pptx|xlsx|pdf|tex|html?)$/iu.test(files[0]!.label) &&
+    task?.status !== "cancelled";
   const summary =
     fileDelivery && !unavailableFiles && !filenameOnlySummary
       ? recordedSummary
@@ -192,6 +198,7 @@ export function ChatProjectDelivery({
           去工作台查看
         </Button>
       )}
+      {canRevise && <Button onClick={onRevise}>继续修改</Button>}
       {draft && (
         <Button
           onClick={async () => {
@@ -213,7 +220,7 @@ export function ChatProjectDelivery({
           {canReview
             ? "查看并验收"
             : job?.authorizationRequired && kind === "receipt"
-            ? "确认授权"
+            ? "预览并决定"
             : "查看任务"}
         </Button>
       )}
@@ -252,6 +259,11 @@ export function ChatProjectDelivery({
         {showDeliveryDetails && (
           <DeliveryDetails label="交付说明">
             <SafeMessageMarkdown text={text} />
+          </DeliveryDetails>
+        )}
+        {result?.reviewComment && (
+          <DeliveryDetails label="验收意见">
+            <SafeMessageMarkdown text={result.reviewComment} />
           </DeliveryDetails>
         )}
         {libraryRead ? (

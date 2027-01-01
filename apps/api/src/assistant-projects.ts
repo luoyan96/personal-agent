@@ -336,7 +336,7 @@ export function createAssistantProject(s:ChatService,raw:unknown,source:{turnId:
  const work=createWork(s,{title:input.title,goal:input.goal,contactIds:[coordinator],agentContactId:coordinator},{turnId:source.turnId,conversationId:source.conversationId,messageId:source.messageId})
  const workRow=s.db.prepare('SELECT document FROM personal_work_tasks WHERE id=?').get(work.id)!
  const workDoc=decode<Record<string,unknown>>(workRow.document)
- if(input.workbench&&requiresAssistantExecutionApproval(s,source.turnId))workDoc.assistantExecutionPending=true
+ if(input.workbench&&requiresAssistantExecutionApproval(ownerText))workDoc.assistantExecutionPending=true
  s.db.prepare("UPDATE personal_work_tasks SET status='active',conversation_id=?,document=?,version=version+1,updated_at=? WHERE id=?").run(group.id,JSON.stringify(workDoc),at,work.id)
  s.db.prepare("UPDATE personal_work_participants SET status='accepted' WHERE task_id=?").run(work.id)
  recordPersonalTaskActivation(s,work.id)
@@ -482,7 +482,18 @@ export class AssistantProjectWorker {
  async tick(){return transaction(this.db,()=>{
   const now=this.clock(),at=new Date(now).toISOString()
   const relayed=reconcileDelegatedAssistantTurns(this.db,this.config)
-  const row=this.db.prepare("SELECT p.* FROM assistant_projects p JOIN personal_work_tasks w ON w.id=p.work_task_id WHERE p.status IN ('active','awaiting_review','blocked') AND (p.next_at<=? OR w.status IN ('completed','cancelled') OR EXISTS(SELECT 1 FROM assistant_project_commitments c JOIN chat_turns t ON t.id=c.turn_id WHERE c.project_id=p.id AND c.status='blocked' AND c.failure='BUDGET_EXCEEDED' AND json_extract(t.request_json,'$.modelOutputDiagnostic.stage')='output_limit' AND json_extract(t.request_json,'$.modelOutputDiagnostic.reasoningEffort')='default' AND (SELECT count(*) FROM chat_turns active WHERE active.owner_id=p.owner_id AND active.status IN ('queued','running'))<5 AND NOT EXISTS(SELECT 1 FROM assistant_project_commitments sibling WHERE sibling.project_id=p.id AND sibling.status='running') AND NOT EXISTS(SELECT 1 FROM assistant_project_events e WHERE e.project_id=p.id AND e.event_key='output-limit-recovery:'||c.id))) ORDER BY p.next_at,p.id LIMIT 1").get(at)
+  const row=this.db.prepare(`SELECT p.* FROM assistant_projects p JOIN personal_work_tasks w ON w.id=p.work_task_id
+   WHERE p.status IN ('active','awaiting_review','blocked')
+   AND (w.status IN ('completed','cancelled') OR json_extract(w.document,'$.assistantExecutionPending') IS NOT 1)
+   AND (p.next_at<=? OR w.status IN ('completed','cancelled') OR EXISTS(
+    SELECT 1 FROM assistant_project_commitments c JOIN chat_turns t ON t.id=c.turn_id
+    WHERE c.project_id=p.id AND c.status='blocked' AND c.failure='BUDGET_EXCEEDED'
+    AND json_extract(t.request_json,'$.modelOutputDiagnostic.stage')='output_limit'
+    AND json_extract(t.request_json,'$.modelOutputDiagnostic.reasoningEffort')='default'
+    AND (SELECT count(*) FROM chat_turns active WHERE active.owner_id=p.owner_id AND active.status IN ('queued','running'))<5
+    AND NOT EXISTS(SELECT 1 FROM assistant_project_commitments sibling WHERE sibling.project_id=p.id AND sibling.status='running')
+    AND NOT EXISTS(SELECT 1 FROM assistant_project_events e WHERE e.project_id=p.id AND e.event_key='output-limit-recovery:'||c.id)
+   )) ORDER BY p.next_at,p.id LIMIT 1`).get(at)
   if(!row)return relayed
   const work=this.db.prepare('SELECT status FROM personal_work_tasks WHERE id=?').get(row.work_task_id!)!
   const closed=['completed','cancelled'].includes(String(work.status))

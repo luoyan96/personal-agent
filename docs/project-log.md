@@ -622,3 +622,14 @@ Windows 客户端源码版本更新为 `1.2.4`。配套后台候选沿用契约 
 - 12–15 见[复查与去重](../apps/api/tests/assistant-progress-worker.spec.ts)、[上下文预算](../apps/api/tests/assistant-progress-decision.spec.ts)及[事件和对话接续](../apps/api/tests/assistant-progress-events.spec.ts)。等待可取消，过期或无权使用的依据不能生成接续回复。恢复跟进时若依赖解除没有独立时间戳，采用关联任务更新时间，可能跳过仅上游发生的变化。
 - 17 见[消息发送故障测试](../apps/api/tests/openim.spec.ts)。模拟临时失败、未知结果、迟到回执和发送前撤权。隔离的 074 数据库连续迁移两次后保留旧设置和七条历史发送状态，迟到回执更新原消息。
 - 开发中首次专项测试因事件模块尚未写完而无法导入，补齐模块与回退测试所需触发器后通过。最终 `pnpm run ci` 通过，137 个文件，2,104 项通过，1 项可选模型适配器测试跳过。桌面端类型检查、28 项相关测试通过。模型使用合成回调，真实模型决策和跨设备断网恢复仍需在获授权的环境核对。后续可继续下一批。
+
+## 2027-01-01 · 1.3.0 第三批任务流程本地验收
+
+第二批 6eb84dd1 已提交 [PR #458](https://github.com/luoyan96/personal-agent/pull/458)，面向 main，包含尚未合并的第一批。第三批在 `feat/1.3.0-task-flow` 完成本地改动，未提交 PR、打包或更新线上。无新增数据库迁移或接口版本变更。
+
+- 18、19、24。独立工作台以隔离账户、模拟模型和真实本机写文件工具生成 notes.txt，核对文件内容，重启后在同一会话继续。请求记录中只有模型调用。Chrome 在真实任务组件和合成数据上检查三个视图、置顶和去重、已完成、周安排与历史入口、手动象限和排除等待及 AI 运行项。筛选 49 条后开关详情，搜索词及滚动位置 647 像素不变。见 [首页](../clients/openim/tests/workbench-view.test.mjs)和[象限测试](../clients/openim/tests/personal-priorities.test.mjs)。
+- 20、23。[助理测试](../apps/api/tests/personal-assistant.spec.ts)覆盖日期、重复提交、模糊表达及撤销。[交接测试](../apps/api/tests/task-handoffs.spec.ts)和[通知卡](../clients/openim/tests/task-notice-card.test.mjs)覆盖同意、拒绝、改派及过期邀请。两个独立登录会话并发操作只落一次决定，双端待处理列表同步。未使用 Android 真机。
+- 21、22。[文件续改](../apps/api/tests/assistant-file-continuation.spec.ts)与[原生工作台](../apps/api/tests/native-workbench-integration.spec.ts)覆盖私人副本、指定旧版和最新版本、重试复用任务、旧执行失效及保留已有输出。外发或覆盖时只可确认私人副本或取消。未使用线上模型。
+- 初测修正了本机重启脚本变量作用域、Chrome 测试替身和容器样式、邀请测试成员及失败状态脱敏后的比对基准。修复数据库可选参数、风险识别与协作分流、重复待处理、原生重试残留状态、Electron 类型及授权文字混入 Word 正文验收问题。中间并行运行有一项待办授权测试超时，最终按原时限通过。
+
+根目录 `pnpm run ci` 通过，137 个测试文件，2,122 项通过、1 项跳过。桌面端 `typecheck` 和 `typecheck:electron` 通过，`node --test --test-concurrency=2 tests/*.test.mjs` 通过 1,014 项、跳过 1 项（旧 DOC 和图片 PDF 的本机提取）。桌面全套在最后的原生重试修复前执行，修复后另用 Electron 类型检查及包含原生联调的根目录全套回归覆盖。
