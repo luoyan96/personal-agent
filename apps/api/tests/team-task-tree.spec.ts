@@ -213,7 +213,8 @@ it('keeps progress private while a legacy handoff gives the former lead full tas
   } })
   const requested = (await s.ok('task', { params })).data
   if (!('task' in requested)) throw new Error('Expected a replacement proposal')
-  const proposal = requested.changes.find(change => change.status === 'pending')!
+  const proposal = requested.changes?.find(change => change.status === 'pending')
+  if (!proposal) throw new Error('Expected a pending replacement proposal')
   await s.ok('decideChange', { params: { id: proposal.id }, body: { expectedVersion: proposal.version, decision: 'accepted' } })
 
   // Older handoffs relinquished the lead immediately but retained full task access while the offer was pending.
