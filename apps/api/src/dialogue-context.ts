@@ -11,6 +11,8 @@ import { isMessageRetracted } from './chat-message-actions.js'
 import { ApiError } from './errors.js'
 import { isPersonalGroupDerivedMessage } from './group-sharing-sources.js'
 import { privateLearnedSkillMessage } from './learned-skill-context.js'
+import { assistantMemoryMessagesCurrent } from './personal-memory-source-blocks.js'
+import { longMemoryRefsCurrent } from './assistant-long-memory.js'
 
 // Derived only from durable, currently readable messages. The owner semantic
 // classifier can select bounded candidates without a second permanent copy.
@@ -35,7 +37,7 @@ export function relatedScore(text:string,query:string){
 export function legacyOwnerReadFallback(message:Pick<ChatMessage,'origin'|'text'>){
  return message.origin==='model'&&message.text==='这次查询没有完成。请补充你想查的具体记录或范围。'
 }
-function dialogueMemorySourcesCurrent(s:ChatService,input:DialogueSelection&{personalMemoryFingerprint?:string},ownerId:unknown){
+export function dialogueMemorySourcesCurrent(s:ChatService,input:DialogueSelection&{personalMemoryFingerprint?:string},ownerId:unknown){
  let effectivePersonal:ReturnType<typeof readPersonalPreferences>['effective']|undefined
  for(const source of input.memoryContextSources??[]){
   if(source.kind==='personal'||source.kind==='assistant_personal'){
@@ -47,7 +49,10 @@ function dialogueMemorySourcesCurrent(s:ChatService,input:DialogueSelection&{per
    ?s.db.prepare("SELECT status,version,subject_id FROM assistant_memories WHERE id=? AND owner_id=? AND scope='agent'").get(source.id,s.c.actor.id)
    :s.db.prepare('SELECT status,version FROM chat_memories WHERE id=?').get(source.id)
   if(!r||r.version!==source.version||r.status!==(source.kind==='agent'?'active':'confirmed'))return false
-  if(source.kind==='assistant')s.directory.memoryScope('private_agent',String(r.subject_id))
+  if(source.kind==='assistant'){
+   if(!assistantMemoryMessagesCurrent(s.db,s.c.actor.id,source.id))return false
+   s.directory.memoryScope('private_agent',String(r.subject_id))
+  }
  }
  // Legacy replies did not record individual dependencies.
  if(!input.memoryContextSources&&input.personalMemoryFingerprint&&ownerId===s.c.actor.id){
@@ -78,6 +83,7 @@ export function readableDialogueMessage(s:ChatService,id:string,fileMessageId?:s
     if(input.ownerReadReceipts?.length)return null
     if(!relationshipDerivedContextCurrent(s,input))return null
     if(input.scopedMemoryRefs?.length&&!scopedMemoryReferencesCurrent(s,input.scopedMemoryRefs))return null
+    if(input.longMemoryRefs?.length&&(!m.senderContactId||!longMemoryRefsCurrent(s,m.senderContactId,input.longMemoryRefs)))return null
     if(!dialogueMemorySourcesCurrent(s,input,receipt.owner_id))return null
    }
   }

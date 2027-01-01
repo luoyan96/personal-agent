@@ -97,6 +97,50 @@ it('puts a long-memory proposal into the owner confirmation queue with original 
   expect(JSON.parse(String(candidate?.sources))).toEqual([{ kind: 'message', conversationId: f.conversation.id, messageId: expect.any(String) }])
 })
 
+it('keeps alternatives and replacement reasons through topic lookups, legacy edits and resumption', { timeout: 30000 }, async () => {
+  const f = await fixture()
+  const legacy = (id: string) => f.call('assistantTopic', null, id).data
+  const decisions = (id: string) => f.call('assistantTopic', null, id, undefined, { view: 'decisions' }).data
+  const run = async (text: string, output: (prompt: any) => unknown) => {
+    const turn = f.queue(text)
+    expect(await new TopicCuratorWorker(f.db, f.config, Date.now, async input => result(output(JSON.parse(input.prompt)))).tick()).toBe(true)
+    expect(f.job(turn).status, JSON.stringify(f.job(turn))).toBe('succeeded')
+  }
+  const update = (prompt: any, body: unknown) => ({ action: 'update_topic', topicId: f.topic.id, baseVersion: prompt.currentTopic.version, body })
+  await run('论文确定准备投 ACL。', prompt => update(prompt, { add: [{ section: 'decision', text: '准备投 ACL', sourceMessageId: prompt.currentUserMessageIds[0] }] }))
+  await run('也在考虑 EMNLP 这个备选。', prompt => update(prompt, { add: [{ section: 'decision', text: '改投 EMNLP', decisionOption: 'considering', sourceMessageId: prompt.currentUserMessageIds[0] }] }))
+  const original = legacy(f.topic.id)
+  expect(original.body.decisions).toEqual([{ text: '准备投 ACL', status: 'confirmed' }])
+  expect(f.readTopic().entries).toHaveLength(1)
+  f.call('updateAssistantTopic', { expectedVersion: original.version, body: { ...original.body, context: '补充背景' } }, f.topic.id)
+  expect(decisions(f.topic.id).entries).toEqual(expect.arrayContaining([expect.objectContaining({ decisionOption: 'considering', text: '改投 EMNLP' })]))
+  expect(topicReference(f.service, f.agent.id, 'personal')?.topic).toMatchObject({ decisions: ['准备投 ACL'], decisionHistory: [{ status: 'considering' }] })
+
+  await run('第二篇论文单独讨论核对抽样参数。', () => ({ action: 'new_topic', title: '第二篇论文', summary: '核对抽样参数' }))
+  await run('顺便查一下原来准备投 ACL 那篇的参数。', () => ({ action: 'no_change', reason: 'no_increment' }))
+  expect(f.current().state).toBe('paused')
+  const reason = 'ACL 的时间来不及完成对照实验'
+  let reasonId = ''
+  await run(`回到第一篇论文，确定改投 EMNLP，因为${reason}。`, prompt => {
+    const first = prompt.pausedTopics.find((topic: { id: string }) => topic.id === f.topic.id)
+    reasonId = prompt.currentUserMessageIds[0]
+    return { action: 'update_topic', topicId: first.id, baseVersion: first.version, body: {
+      add: [{ section: 'decision', text: '改投 EMNLP', sourceMessageId: reasonId }],
+      retire: [{ id: 'd1', resolution: 'superseded', reason, sourceMessageId: reasonId }, { id: 'd2', resolution: 'superseded' }],
+    } }
+  })
+  expect(f.current().state).toBe('active')
+  expect(legacy(f.topic.id).body.decisions).toEqual([{ text: '准备投 ACL', status: 'superseded' }, { text: '改投 EMNLP', status: 'confirmed' }])
+  expect(decisions(f.topic.id).entries.find((entry: { text: string }) => entry.text === '准备投 ACL')).toMatchObject({
+    resolutionEvidence: { reason, messageId: reasonId },
+  })
+  const review = () => topicReference(f.service, f.agent.id, 'personal', { conversationId: f.conversation.id, sequence: 999, query: '之前为什么放弃 ACL？' })
+  expect(review()?.topic?.decisionHistory).toEqual(expect.arrayContaining([expect.objectContaining({ reason, status: 'superseded' })]))
+  f.db.prepare('INSERT INTO chat_message_retractions VALUES (?,?,?)').run(reasonId, f.service.c.actor.id, new Date().toISOString())
+  expect(JSON.stringify(review() ?? {})).not.toContain(reason)
+  expect(JSON.stringify(decisions(f.topic.id))).not.toContain(reason)
+})
+
 it('learns only the owner’s sourced statement from a page turn and honors the learning setting', { timeout: 30000 }, async () => {
   const f = await fixture()
   const pageContext = { label: '论文', evidence: [{ label: '合成摘录', text: 'PAGE_EVIDENCE_CANARY' }] }
@@ -305,7 +349,7 @@ it('rechecks correction, forgetting, and dependent topic summaries before reuse'
   expect(f.call('assistantRelationshipMemories').data).toEqual([])
 })
 
-it('resolves only explicit owner updates and erases expired or withdrawn memory contents', { timeout: 30000 }, async () => {
+it('resolves only explicit owner updates, keeps closure, and erases withdrawn memory contents', { timeout: 30000 }, async () => {
   const f = await fixture(); enableLearning(f)
   const first = await sendDaily(f, threadQuote)
   expect(await new TopicCuratorWorker(f.db, f.config, Date.now, async () => result({ action: 'no_change', relationship: { remember: [{ kind: 'open_thread', messageId: first.message.id, subject: threadSubject, quote: threadQuote }] } })).tick()).toBe(true)
@@ -324,9 +368,9 @@ it('resolves only explicit owner updates and erases expired or withdrawn memory 
   transaction(f.db, () => f.service.run('withdrawChatMessage', { params: { id: f.conversation.id, messageId: episode.message.id }, body: { expectedVersion: 1 }, query: {}, headers: { 'Idempotency-Key': randomUUID() } }))
   expect(f.call('assistantRelationshipMemories').data).toMatchObject([{ id: memory.id }])
   expect(await new TopicCuratorWorker(f.db, f.config, () => Date.now() + 15 * 86400_000).tick()).toBe(false)
-  expect(f.call('assistantRelationshipMemories').data).toEqual([])
+  expect(f.call('assistantRelationshipMemories').data).toMatchObject([{ id: memory.id, status: 'resolved', expiresAt: null }])
   expect(f.db.prepare('SELECT status,subject,text FROM assistant_relationship_memories ORDER BY status').all()).toEqual([
-    { status: 'expired', subject: null, text: null }, { status: 'forgotten', subject: null, text: null },
+    { status: 'forgotten', subject: null, text: null }, { status: 'resolved', subject: threadSubject, text: threadQuote },
   ])
 })
 

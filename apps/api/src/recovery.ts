@@ -5,7 +5,7 @@ import { z } from 'zod'
 import { contractVersion } from '@research-agent-platform/contracts'
 import { openDatabase, checkDatabase, checkMigrationHistory, migrate, transaction } from './database.js'
 import { processGuard } from './process-guard.js'
-import { listMemoryDocuments, memoryDocumentNames, memoryScopeKinds, scopedMemoryDirectoryName } from './scoped-memory-store.js'
+import { importLegacyMemoryDocuments, listMemoryDocuments, memoryDocumentNames, memoryScopeKinds, refreshMemoryDocuments, scopedMemoryDirectoryName } from './scoped-memory-store.js'
 import type { Config } from './config.js'
 const sha=(path:string)=>createHash('sha256').update(readFileSync(path)).digest('hex')
 const digest=z.string().regex(/^[a-f0-9]{64}$/)
@@ -43,8 +43,8 @@ function validateMemoryPairs(files:readonly MemoryFile[]){
  const keys=new Set(files.map(memoryFileKey))
  if(keys.size!==files.length||files.some(file=>memoryDocumentNames.some(name=>!keys.has(memoryFileKey({...file,name})))))throw new Error('MEMORY_FILE_MANIFEST_MISMATCH')
 }
-function describeMemoryFiles(root:string,repair=false){
- const documents=listMemoryDocuments({blobRoot:root},repair)
+function describeMemoryFiles(root:string){
+ const documents=listMemoryDocuments({blobRoot:root})
  const files=documents.map(({path,...file})=>({...file,sha256:sha(path),size:lstatSync(path).size}))
  validateMemoryPairs(files)
  return files
@@ -80,7 +80,8 @@ export function backup(config:Config,destination:string,operator:string,releaseS
    const history=checkMigrationHistory(db,false)
    if(history.length<7)throw new Error('BACKUP_REQUIRES_B4A_OR_LATER')
    const files=validateBlobs(db,config.blobRoot)
-   const memoryFiles=describeMemoryFiles(config.blobRoot,true)
+   if (history.some(({version}) => version === 73)) refreshMemoryDocuments(db,config)
+   const memoryFiles=describeMemoryFiles(config.blobRoot)
    mkdirSync(target,{recursive:false,mode:0o700});mkdirSync(join(target,'blobs'),{mode:0o700})
    // SQLite takes a logical snapshot including WAL; never copy only the live main file.
    db.prepare('VACUUM INTO ?').run(join(target,'database.sqlite'))
@@ -117,7 +118,10 @@ export function restore(source:string,destination:string,operator:string){
   const db=openDatabase(join(target,'platform.sqlite'))
   db.exec('PRAGMA journal_mode=WAL')
   try{
-   migrate(db);checkDatabase(db)
+   const storage = { blobRoot: join(target,'blobs') }
+   const legacy = m.migrations.every(({version}) => version < 73)
+   migrate(db, legacy ? () => importLegacyMemoryDocuments(db,storage) : undefined);checkDatabase(db)
+   refreshMemoryDocuments(db,storage)
    if(db.prepare('PRAGMA integrity_check').get()?.integrity_check!=='ok'||db.prepare('PRAGMA foreign_key_check').all().length)throw new Error('DATABASE_INTEGRITY_FAILED')
    const checked=validateBlobs(db,join(target,'blobs'))
    if(JSON.stringify(checked)!==JSON.stringify(m.files))throw new Error('ARTIFACT_MANIFEST_MISMATCH')

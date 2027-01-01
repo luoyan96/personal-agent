@@ -43,6 +43,7 @@ export class OpenImCallbacks {
     const value=JSON.parse(String(row.document)),turn=value.turnId?this.db.prepare('SELECT owner_id FROM chat_turns WHERE id=?').get(value.turnId):null
     const sender=value.senderContactId?this.db.prepare('SELECT owner_id FROM chat_contacts WHERE id=?').get(value.senderContactId):null
     const owner=String(turn?.owner_id??(value.origin==='human'?sender?.owner_id:null)??row.owner_id),chat=this.bridge.chat(serviceFor(this.db,owner,this.bridge.config).c.actor),message=chat.projectedMessage(pointer.data.messageId)
+    if(row.status!=='sent'&&(value.origin==='model'&&value.turnId||value.noticeId)&&value.text!==message.text)fail('FORBIDDEN')
     if(message.sequence!==pointer.data.sequence||this.bridge.identity(chat,message.senderContactId??chat.human().id).userID!==body.sendID)fail('FORBIDDEN')
     return {chat,message}
   }

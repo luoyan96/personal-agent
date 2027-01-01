@@ -21,9 +21,12 @@ export function topicSourceSuppressed(s: ChatService, messageId: string) {
 
 export function topicSourcesSuppressed(s: ChatService, messageIds: readonly string[]) {
   if (!messageIds.length) return false
-  return !!s.db.prepare(`SELECT 1 FROM assistant_topic_deletions d JOIN assistant_topics t ON t.id=d.topic_id
-    JOIN json_each(d.source_ids) source JOIN json_each(?) message ON source.value=message.value WHERE t.owner_id=? LIMIT 1`)
-    .get(JSON.stringify(messageIds), s.c.actor.id)
+  return !!s.db.prepare(`WITH message AS (SELECT value AS id FROM json_each(?))
+    SELECT 1 FROM personal_memory_source_blocks block JOIN message ON message.id=block.message_id WHERE block.owner_id=?
+    UNION ALL
+    SELECT 1 FROM assistant_topic_deletions d JOIN assistant_topics t ON t.id=d.topic_id
+    JOIN json_each(d.source_ids) source JOIN message ON source.value=message.id WHERE t.owner_id=? LIMIT 1`)
+    .get(JSON.stringify(messageIds), s.c.actor.id, s.c.actor.id)
 }
 
 export function topicReplySurvivesCorrections(s: ChatService, topicIds: readonly string[], inputSequence: number, entryIds: readonly string[] = []) {

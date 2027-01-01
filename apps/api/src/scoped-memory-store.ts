@@ -1,11 +1,12 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import {
-  closeSync, constants, fstatSync, fsyncSync, ftruncateSync, lstatSync, mkdirSync, openSync,
-  readFileSync, readdirSync, readSync, realpathSync, renameSync, unlinkSync, writeSync,
+  closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync,
+  readdirSync, readSync, realpathSync, renameSync, unlinkSync, writeSync,
 } from 'node:fs'
 import { join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
+import { transaction } from './database.js'
 
 export const scopedMemoryDirectoryName = 'scoped-memory'
 export const memoryScopeKinds = ['personal', 'lab', 'project'] as const
@@ -36,15 +37,7 @@ export class MemoryVersionConflict extends Error {
 }
 
 type Revision = { version: number; status: MemoryEvent['status']; digest: string; active?: MemoryEvent }
-type LedgerPosition = { epoch: string; offset: number; lastHash: string | null }
-type LedgerState = LedgerPosition & { revisions: Map<string, Revision> }
-const checkpointSchema = z.strictObject({
-  epoch: z.uuid(),
-  offset: z.int().nonnegative(),
-  lastHash: hashSchema.nullable(),
-  bodyHash: hashSchema,
-  revisions: z.array(z.tuple([identifier, versionSchema, statusSchema, hashSchema])),
-})
+type LedgerPosition = { offset: number; lastHash: string | null }
 
 const logTitle = '# Memory revision log\n\n'
 const currentTitle = '# Current memory\n\n'
@@ -53,7 +46,6 @@ const ledgerHeaderLength = ledgerHeader('0'.repeat(36)).length
 const commitMarker = (hash: string) => Buffer.from(`<!-- scoped-memory-commit:1 ${hash} -->\n\n`)
 const commitMarkerLength = commitMarker('0'.repeat(64)).length
 const recordHeader = /^<!-- scoped-memory-event:1 ([\w-]+) (\d+) -->$/
-const checkpointHeader = /^<!-- scoped-memory-checkpoint:1 ([\w-]+) -->$/
 const batchHeader = /^<!-- scoped-memory-batch:1 (\d+) ([a-f0-9]{64}) -->$/
 
 function sha(bytes: Buffer | string) { return createHash('sha256').update(bytes).digest('hex') }
@@ -80,22 +72,26 @@ function syncDirectory(path: string) {
   try { fsyncSync(fd) } finally { closeSync(fd) }
 }
 
-function scopedDirectory(config: Storage, scope: MemoryScope, create: boolean) {
+type ScopeKey = { kind: MemoryScope['kind']; scopeHash: string }
+
+function scopeKey(scope: MemoryScope): ScopeKey {
   if (!memoryScopeKinds.includes(scope.kind) || !identifier.safeParse(scope.id).success) throw new Error('INVALID_MEMORY_SCOPE')
+  return { kind: scope.kind, scopeHash: sha(scope.id) }
+}
+
+function memoryDirectory(config: Storage, { kind, scopeHash }: ScopeKey, create: boolean) {
   if (!requireDirectory(config.blobRoot)) {
     if (!create) return
     mkdirSync(config.blobRoot, { recursive: true, mode: 0o700 })
     requireDirectory(config.blobRoot)
   }
   let parent = realpathSync(config.blobRoot)
-  for (const name of [scopedMemoryDirectoryName, scope.kind, sha(scope.id)]) {
+  for (const name of [scopedMemoryDirectoryName, kind, scopeHash]) {
     const path = join(parent, name)
     if (!requireDirectory(path)) {
       if (!create) return
-      try { mkdirSync(path, { mode: 0o700 }); syncDirectory(parent) } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-      }
-      if (!requireDirectory(path)) throw new Error('INVALID_SCOPED_MEMORY_PATH')
+      mkdirSync(path, { mode: 0o700 })
+      syncDirectory(parent)
     }
     parent = path
   }
@@ -120,12 +116,6 @@ function checkedOpen(path: string, flags: number) {
   } catch (error) { closeSync(fd); throw error }
 }
 
-function readDocument(path: string) {
-  if (!regular(path)) return
-  const fd = checkedOpen(path, constants.O_RDONLY)
-  try { return readFileSync(fd) } finally { closeSync(fd) }
-}
-
 function writeAll(fd: number, bytes: Buffer, offset: number) {
   for (let written = 0; written < bytes.length;) {
     const count = writeSync(fd, bytes, written, bytes.length - written, offset + written)
@@ -142,24 +132,6 @@ function replaceDocument(directory: string, name: typeof memoryDocumentNames[num
   try { writeAll(fd, bytes, 0); fsyncSync(fd) } finally { closeSync(fd) }
   renameSync(temporary, path)
   syncDirectory(directory)
-}
-
-function locked<T>(directory: string, fn: () => T) {
-  const lockPath = join(directory, '.writer.sqlite')
-  closeSync(checkedOpen(lockPath, constants.O_WRONLY | constants.O_CREAT))
-  const lock = new DatabaseSync(lockPath)
-  try {
-    // SQLite's process locks also work when API and worker use different PID namespaces.
-    // This database contains no data. It exists solely to release the mutex on process exit.
-    lock.exec('PRAGMA busy_timeout=2000; BEGIN IMMEDIATE')
-    try {
-      for (const name of memoryDocumentNames) {
-        const temporary = join(directory, `${name}.tmp`)
-        if (regular(temporary)) unlinkSync(temporary)
-      }
-      return fn()
-    } finally { lock.exec('ROLLBACK') }
-  } finally { lock.close() }
 }
 
 function eventBody(text: string) { return `    ${text.replaceAll('\n', '\n    ')}` }
@@ -204,15 +176,6 @@ function splitRecords(payload: Buffer) {
     start = bodyEnd + 2
   }
   return result
-}
-
-function makeFrame(events: readonly MemoryEvent[]) {
-  const payload = Buffer.concat(events.map(eventMarkdown))
-  const hash = sha(payload)
-  return {
-    bytes: Buffer.concat([Buffer.from(`<!-- scoped-memory-batch:1 ${payload.length} ${hash} -->\n`), payload, commitMarker(hash)]),
-    hash,
-  }
 }
 
 function readBytes(fd: number, offset: number, length: number) {
@@ -274,180 +237,206 @@ function latestActive(revisions: Map<string, Revision>) {
     .sort((a, b) => Date.parse(b.at) - Date.parse(a.at) || a.id.localeCompare(b.id, 'en'))
 }
 
-function writeCurrent(directory: string, state: LedgerState) {
-  const latest: [string, number, MemoryEvent['status'], string][] = []
-  for (const [id, item] of state.revisions) {
-    latest.push([id, item.version, item.status, item.digest])
-  }
-  const body = Buffer.concat(latestActive(state.revisions).map(eventMarkdown))
-  const checkpoint = encoded({ epoch: state.epoch, offset: state.offset, lastHash: state.lastHash, bodyHash: sha(body), revisions: latest })
-  replaceDocument(directory, 'memory_current.md', Buffer.concat([
-    Buffer.from(`${currentTitle}<!-- scoped-memory-checkpoint:1 ${checkpoint} -->\n\n`), body,
-  ]))
+type RevisionRow = {
+  id: string; version: number; kind: MemoryEvent['kind']; status: MemoryEvent['status']
+  title: string; text: string; at: string; source_kind: NonNullable<MemoryEvent['source']>['kind'] | null
+  source_id: string | null; operation: string | null
 }
 
-function checkpoint(directory: string, fd: number, size: number, epoch: string): LedgerState | undefined {
-  const current = readDocument(join(directory, 'memory_current.md'))
-  if (!current) return
-  try {
-    const start = Buffer.byteLength(currentTitle)
-    const lineEnd = current.indexOf(10, start)
-    if (lineEnd < 0 || current[lineEnd + 1] !== 10 || current.toString('ascii', 0, start) !== currentTitle) return
-    const header = checkpointHeader.exec(current.toString('ascii', start, lineEnd))
-    if (!header) return
-    const stored = checkpointSchema.parse(decoded(header[1]!))
-    if (stored.epoch !== epoch || stored.offset > size || stored.offset < ledgerHeaderLength) return
-    if (stored.lastHash) {
-      if (stored.offset < ledgerHeaderLength + commitMarkerLength) return
-      if (!readBytes(fd, stored.offset - commitMarkerLength, commitMarkerLength).equals(commitMarker(stored.lastHash))) return
-    } else if (stored.offset !== ledgerHeaderLength || stored.revisions.length) return
-    const body = current.subarray(lineEnd + 2)
-    if (sha(body) !== stored.bodyHash) return
-    const records = new Map(splitRecords(body).map(event => [event.id, event]))
-    const revisions = new Map<string, Revision>()
-    for (const [id, version, status, digest] of stored.revisions) {
-      if (revisions.has(id)) return
-      const active = records.get(id)
-      if (status === 'active') {
-        if (!active || active.version !== version || active.status !== 'active' || sha(eventMarkdown(active)) !== digest) return
-        records.delete(id)
-      }
-      revisions.set(id, { version, status, digest, ...(status === 'active' ? { active } : {}) })
+function fromRow(row: RevisionRow): MemoryEvent {
+  const { source_kind, source_id, operation, ...event } = row
+  return {
+    ...event,
+    ...(source_kind && source_id ? { source: { kind: source_kind, id: source_id } } : {}),
+    ...(operation ? { operation } : {}),
+  }
+}
+
+const eventColumns = 'id,version,kind,status,title,text,at,source_kind,source_id,operation'
+
+function scopedEvents(db: DatabaseSync, key: ScopeKey, currentOnly: boolean) {
+  const rows = db.prepare(
+    currentOnly ? 'SELECT ' + eventColumns + ' FROM scoped_memory_revisions r ' +
+      "WHERE scope_kind=? AND scope_hash=? AND status='active' AND NOT EXISTS (" +
+      'SELECT 1 FROM scoped_memory_revisions newer WHERE newer.scope_kind=r.scope_kind AND newer.scope_hash=r.scope_hash ' +
+      'AND newer.id=r.id AND newer.version>r.version) ORDER BY at DESC,id' :
+      'SELECT ' + eventColumns + ' FROM scoped_memory_revisions WHERE scope_kind=? AND scope_hash=? ORDER BY position',
+  ).all(key.kind, key.scopeHash) as RevisionRow[]
+  const events = rows.map(fromRow)
+  return currentOnly ? events.sort((a, b) => Date.parse(b.at) - Date.parse(a.at) || a.id.localeCompare(b.id, 'en')) : events
+}
+
+function ensureScope(db: DatabaseSync, key: ScopeKey) {
+  db.prepare('INSERT INTO scoped_memory_scopes(kind,scope_hash) VALUES (?,?) ON CONFLICT DO NOTHING').run(key.kind, key.scopeHash)
+}
+
+function insertRevision(db: DatabaseSync, key: ScopeKey, event: MemoryEvent) {
+  db.prepare('INSERT INTO scoped_memory_revisions(scope_kind,scope_hash,' + eventColumns + ') VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').run(
+    key.kind, key.scopeHash, event.id, event.version, event.kind, event.status, event.title, event.text, event.at,
+    event.source?.kind ?? null, event.source?.id ?? null, event.operation ?? null,
+  )
+}
+
+function removeViews(config: Storage, key: ScopeKey) {
+  const directory = memoryDirectory(config, key, false)
+  if (!directory) return
+  for (const name of memoryDocumentNames) {
+    for (const path of [join(directory, name), join(directory, name + '.tmp')]) {
+      if (regular(path)) unlinkSync(path)
     }
-    if (records.size) return
-    return { epoch, offset: stored.offset, lastHash: stored.lastHash, revisions }
-  } catch { return }
-}
-
-function openLedger(directory: string, create: boolean) {
-  const path = join(directory, 'memory_log.md')
-  if (!regular(path)) {
-    if (!create) return
-    replaceDocument(directory, 'memory_log.md', ledgerHeader(randomUUID()))
   }
-  return checkedOpen(path, constants.O_RDWR)
+  syncDirectory(directory)
 }
 
-function scanLedger(directory: string, fd: number, includeHistory: boolean) {
-  const size = fstatSync(fd).size
-  if (size < ledgerHeaderLength) failLedger()
-  const header = readBytes(fd, 0, ledgerHeaderLength)
-  const epoch = header.toString('ascii').slice(logTitle.length + '<!-- scoped-memory-ledger:1 '.length, -6)
-  if (!z.uuid().safeParse(epoch).success || !header.equals(ledgerHeader(epoch))) failLedger()
-  const cached = checkpoint(directory, fd, size, epoch)
-  const start = (!includeHistory && cached) || { epoch, offset: ledgerHeaderLength, lastHash: null, revisions: new Map<string, Revision>() }
-  const tail = readTail(fd, size, start)
-  for (const event of tail.events) applyRevision(start.revisions, event)
-  if (tail.offset !== size) {
-    // A complete prefix survives an interrupted append. Discard only an uncommitted final frame.
-    ftruncateSync(fd, tail.offset)
-    fsyncSync(fd)
-  }
-  return { ...tail, state: { ...start, offset: tail.offset, lastHash: tail.lastHash }, dirty: cached?.offset !== tail.offset }
-}
-
-export function appendMemoryEvents(config: Storage, scope: MemoryScope, events: readonly MemoryEvent[], expectedVersions?: ReadonlyMap<string, number>) {
+export function appendMemoryEvents(db: DatabaseSync, config: Storage, scope: MemoryScope, events: readonly MemoryEvent[], expectedVersions?: ReadonlyMap<string, number>) {
   const inputs = events.map(preparedEvent)
   if (!inputs.length && !expectedVersions?.size) return
-  const directory = scopedDirectory(config, scope, true)!
-  locked(directory, () => {
-    const fd = openLedger(directory, true)!
-    let closed = false
-    try {
-      const scan = scanLedger(directory, fd, inputs.some(event => event.status === 'revoked'))
-      const { state } = scan
-      for (const [id, expected] of expectedVersions ?? []) {
-        if ((state.revisions.get(id)?.version ?? 0) !== expected) throw new MemoryVersionConflict()
+  const key = scopeKey(scope)
+  const append = () => {
+    const latest = db.prepare('SELECT ' + eventColumns + ' FROM scoped_memory_revisions WHERE scope_kind=? AND scope_hash=? AND id=? ORDER BY version DESC LIMIT 1')
+    const previous = (id: string) => latest.get(key.kind, key.scopeHash, id) as RevisionRow | undefined
+    for (const [id, expected] of expectedVersions ?? []) {
+      if ((previous(id)?.version ?? 0) !== expected) throw new MemoryVersionConflict()
+    }
+    ensureScope(db, key)
+    let changed = false
+    for (const event of inputs) {
+      const old = previous(event.id)
+      const revisions = new Map<string, Revision>()
+      if (old) revisions.set(event.id, revision(fromRow(old)))
+      if (!applyRevision(revisions, event)) continue
+      if (event.status === 'revoked') {
+        db.prepare('DELETE FROM scoped_memory_revisions WHERE scope_kind=? AND scope_hash=? AND id=?').run(key.kind, key.scopeHash, event.id)
       }
-      const additions = inputs.filter(event => applyRevision(state.revisions, event))
-      const revoked = new Set(additions.filter(event => event.status === 'revoked').map(event => event.id))
-      if (revoked.size) {
-        const retained = [...scan.events, ...additions].filter(event => !revoked.has(event.id) || event.status === 'revoked')
-        const epoch = randomUUID()
-        const header = ledgerHeader(epoch)
-        const frame = makeFrame(retained)
-        closeSync(fd)
-        closed = true
-        // Remove the old snapshot first so a crash after the log replacement cannot preserve forgotten text there.
-        const current = join(directory, 'memory_current.md')
-        if (regular(current)) {
-          unlinkSync(current)
-          syncDirectory(directory)
-        }
-        replaceDocument(directory, 'memory_log.md', Buffer.concat([header, frame.bytes]))
-        writeCurrent(directory, { ...state, epoch, offset: header.length + frame.bytes.length, lastHash: frame.hash })
-      } else {
-        if (additions.length) {
-          const frame = makeFrame(additions)
-          writeAll(fd, frame.bytes, state.offset)
-          fsyncSync(fd)
-          state.offset += frame.bytes.length
-          state.lastHash = frame.hash
-        }
-        if (additions.length || scan.dirty) writeCurrent(directory, state)
-      }
-    } finally { if (!closed) closeSync(fd) }
-  })
+      insertRevision(db, key, event)
+      changed = true
+    }
+    if (changed) {
+      // Discard stale copies before publishing a new state. A rollback can leave
+      // views absent, and they can always be generated from the committed rows.
+      removeViews(config, key)
+      db.prepare('UPDATE scoped_memory_scopes SET view_pending=1 WHERE kind=? AND scope_hash=?').run(key.kind, key.scopeHash)
+    }
+  }
+  if (db.isTransaction) append()
+  else transaction(db, append)
 }
 
-function accessLedger(config: Storage, scope: MemoryScope, includeHistory: boolean) {
-  const directory = scopedDirectory(config, scope, false)
-  if (!directory) return
-  return accessDirectory(directory, includeHistory)
+/** Internal data. Callers apply scope and source authorization before use. */
+export function readMemoryEvents(db: DatabaseSync, scope: MemoryScope) { return scopedEvents(db, scopeKey(scope), false) }
+
+export function readMemoryCurrent(db: DatabaseSync, scope: MemoryScope) { return scopedEvents(db, scopeKey(scope), true) }
+
+export function readMemoryVersions(db: DatabaseSync, scope: MemoryScope): ReadonlyMap<string, Pick<MemoryEvent, 'version' | 'status'>> {
+  const { kind, scopeHash } = scopeKey(scope)
+  const rows = db.prepare('SELECT id,max(version) version,status FROM scoped_memory_revisions WHERE scope_kind=? AND scope_hash=? GROUP BY id').all(kind, scopeHash)
+  return new Map(rows.map(row => [String(row.id), { version: Number(row.version), status: statusSchema.parse(row.status) }]))
 }
 
-function accessDirectory(directory: string, includeHistory: boolean) {
-  return locked(directory, () => {
-    const fd = openLedger(directory, false)
-    if (fd === undefined) return
-    try {
-      const scan = scanLedger(directory, fd, includeHistory)
-      if (scan.dirty) writeCurrent(directory, scan.state)
-      return scan
-    } finally { closeSync(fd) }
-  })
+/** Drop obsolete projections. The canonical source may publish a corrected version. */
+export function discardLegacyMemoryRevisions(db: DatabaseSync, config: Storage, scope: MemoryScope, ids: Iterable<string>) {
+  const key = scopeKey(scope)
+  const remove = db.prepare(`DELETE FROM scoped_memory_revisions WHERE scope_kind=? AND scope_hash=? AND id=? AND source_kind='legacy'`)
+  let changed = false
+  for (const id of ids) if (remove.run(key.kind, key.scopeHash, id).changes) changed = true
+  if (changed) {
+    removeViews(config, key)
+    db.prepare('UPDATE scoped_memory_scopes SET view_pending=1 WHERE kind=? AND scope_hash=?').run(key.kind, key.scopeHash)
+  }
 }
 
-/** Internal revision data. Apply scope and source authorization before returning or injecting any content. */
-export function readMemoryEvents(config: Storage, scope: MemoryScope) { return accessLedger(config, scope, true)?.events ?? [] }
-
-/** Latest active entries, from the checkpoint and any committed tail. Apply source authorization before use. */
-export function readMemoryCurrent(config: Storage, scope: MemoryScope) {
-  const scan = accessLedger(config, scope, false)
-  return scan ? latestActive(scan.state.revisions) : []
-}
-
-/** Internal versions for incremental source reconciliation, including closed and forgotten entries. */
-export function readMemoryVersions(config: Storage, scope: MemoryScope): ReadonlyMap<string, Pick<MemoryEvent, 'version' | 'status'>> {
-  const versions = new Map<string, Pick<MemoryEvent, 'version' | 'status'>>()
-  const scan = accessLedger(config, scope, false)
-  if (scan) for (const [id, { version, status }] of scan.state.revisions) versions.set(id, { version, status })
-  return versions
-}
-
-export function refreshMemoryCurrent(config: Storage, scope: MemoryScope) { accessLedger(config, scope, false) }
-
-/** Enumerate only the private Markdown documents. Backup calls this under the service maintenance lock. */
-export function listMemoryDocuments(config: Storage, repair = false) {
-  const documents: { kind: MemoryScope['kind']; scopeHash: string; name: typeof memoryDocumentNames[number]; path: string }[] = []
-  if (!requireDirectory(config.blobRoot)) return documents
+function memoryDirectories(config: Storage) {
+  const directories: (ScopeKey & { directory: string })[] = []
+  if (!requireDirectory(config.blobRoot)) return directories
   const root = join(realpathSync(config.blobRoot), scopedMemoryDirectoryName)
-  if (!requireDirectory(root)) return documents
+  if (!requireDirectory(root)) return directories
   for (const kind of memoryScopeKinds) {
     const category = join(root, kind)
     if (!requireDirectory(category)) continue
     for (const scopeHash of readdirSync(category).sort()) {
       if (!hashSchema.safeParse(scopeHash).success) continue
       const directory = join(category, scopeHash)
-      if (!requireDirectory(directory)) continue
-      if (repair && regular(join(directory, 'memory_log.md'))) accessDirectory(directory, true)
-      for (const name of memoryDocumentNames) {
-        const path = join(directory, name)
-        if (regular(path)) documents.push({ kind, scopeHash, name, path })
-      }
+      if (requireDirectory(directory)) directories.push({ kind, scopeHash, directory })
     }
   }
-  return documents
+  return directories
+}
+
+function legacyEvents(directory: string) {
+  const path = join(directory, 'memory_log.md')
+  if (!regular(path)) {
+    if (regular(join(directory, 'memory_current.md'))) failLedger()
+    return
+  }
+  const fd = checkedOpen(path, constants.O_RDONLY)
+  try {
+    const size = fstatSync(fd).size
+    if (size < ledgerHeaderLength) failLedger()
+    const header = readBytes(fd, 0, ledgerHeaderLength)
+    const epoch = header.toString('ascii').slice(logTitle.length + '<!-- scoped-memory-ledger:1 '.length, -6)
+    if (!z.uuid().safeParse(epoch).success || !header.equals(ledgerHeader(epoch))) failLedger()
+    const tail = readTail(fd, size, { offset: ledgerHeaderLength, lastHash: null })
+    const latest = new Map<string, Revision>()
+    const committed = tail.events.filter(event => applyRevision(latest, event))
+    // A tombstone is final even if a retained legacy frame also contains its old wording.
+    return committed.filter(event => latest.get(event.id)?.status !== 'revoked' || event.status === 'revoked')
+  } finally { closeSync(fd) }
+}
+
+/** Maintenance only, under the exclusive service process guard and a write transaction. */
+export function importLegacyMemoryDocuments(db: DatabaseSync, config: Storage) {
+  const marker = 'scoped_memory_legacy_import'
+  if (db.prepare('SELECT 1 FROM runtime_meta WHERE key=?').get(marker)) return
+  const imported = db.prepare('SELECT 1 FROM scoped_memory_scopes WHERE kind=? AND scope_hash=?')
+  for (const key of memoryDirectories(config)) {
+    if (imported.get(key.kind, key.scopeHash)) continue
+    const events = legacyEvents(key.directory)
+    if (!events) continue
+    ensureScope(db, key)
+    for (const event of events) insertRevision(db, key, event)
+  }
+  db.prepare('INSERT INTO runtime_meta(key,value) VALUES (?,?)').run(marker, '1')
+}
+
+function exportScopeDocuments(db: DatabaseSync, config: Storage, key: ScopeKey) {
+  const directory = memoryDirectory(config, key, true)!
+  const views = renderMemoryEvents(scopedEvents(db, key, false))
+  for (const [name, body] of [['memory_log.md', views.log], ['memory_current.md', views.current]] as const) {
+    const temporary = join(directory, name + '.tmp')
+    if (regular(temporary)) unlinkSync(temporary)
+    replaceDocument(directory, name, Buffer.from(body))
+  }
+  db.prepare('UPDATE scoped_memory_scopes SET view_pending=0 WHERE kind=? AND scope_hash=?').run(key.kind, key.scopeHash)
+}
+
+/** Export from committed SQLite state under the database writer lock. */
+export function refreshMemoryDocuments(db: DatabaseSync, config: Storage, limit?: number) {
+  const query = limit === undefined ? 'SELECT kind,scope_hash FROM scoped_memory_scopes ORDER BY kind,scope_hash'
+    : 'SELECT kind,scope_hash FROM scoped_memory_scopes WHERE view_pending=1 ORDER BY kind,scope_hash LIMIT ?'
+  const candidates = db.prepare(query).all(...(limit === undefined ? [] : [limit]))
+  for (const row of candidates) {
+    const key = { kind: row.kind as MemoryScope['kind'], scopeHash: String(row.scope_hash) }
+    transaction(db, () => exportScopeDocuments(db, config, key))
+  }
+  return candidates.length
+}
+
+/** A crash or rollback after invalidating a view can leave an already-exported scope without its files. */
+export function queueMissingMemoryDocuments(db: DatabaseSync, config: Storage) {
+  const update = db.prepare('UPDATE scoped_memory_scopes SET view_pending=1 WHERE kind=? AND scope_hash=?')
+  const rows = db.prepare('SELECT kind,scope_hash FROM scoped_memory_scopes WHERE view_pending=0').all()
+  for (const row of rows) {
+    const key = { kind: row.kind as MemoryScope['kind'], scopeHash: String(row.scope_hash) }
+    const directory = memoryDirectory(config, key, false)
+    if (!directory || memoryDocumentNames.some(name => !regular(join(directory, name)))) update.run(key.kind, key.scopeHash)
+  }
+}
+
+export function listMemoryDocuments(config: Storage) {
+  return memoryDirectories(config).flatMap(({ kind, scopeHash, directory }) => memoryDocumentNames.flatMap(name => {
+    const path = join(directory, name)
+    return regular(path) ? [{ kind, scopeHash, name, path }] : []
+  }))
 }
 
 /** Render after filtering source access by identity. Tombstones suppress every retained revision. */

@@ -6,7 +6,7 @@ import { ChatService, type TurnInput } from './chat.js'
 import { isMessageRetracted } from './chat-message-actions.js'
 import { callHarness, serviceFor, type ModelCall } from './execution-worker.js'
 import { ApiError } from './errors.js'
-import { applyTopicPatch, createTopic, curatorTopicEntries, pauseActiveTopic } from './assistant-topics.js'
+import { applyTopicPatch, createTopic, curatorTopicEntries, pauseActiveTopic, resumeOwnedTopic } from './assistant-topics.js'
 import { personalModelKey, personalModelRuntime } from './personal-models.js'
 import { directModelReasoning, modelRoute } from './model-route.js'
 import { curatorSystem } from './topic-curator-prompt.js'
@@ -17,6 +17,8 @@ import { applyOutreachCuration, expireOutreachDrafts, outreachCuratorInput, outr
 import { waitForWorkerDatabase } from './worker-database.js'
 import { syncScopedMemory } from './scoped-memory-sources.js'
 import { proposeLongMemory } from './assistant-long-memory.js'
+import { relatedScore } from './dialogue-context.js'
+import { memoryWriteRefused } from './personal-command-intent.js'
 
 type Job = { id: string; owner_id: string; assistant_id: string; conversation_id: string; turn_id: string; attempts: number }
 
@@ -78,7 +80,8 @@ function shapeVerbBody(patch: Record<string, unknown>, counts: ShapeCounts) {
     const section = typeof record.section === 'string' && verbSections.has(record.section) ? record.section : undefined
     if (!text || !section) { counts.dropped += 1; return [] }
     const source = typeof record.sourceMessageId === 'string' ? Array.from(record.sourceMessageId).slice(0, 128).join('') : undefined
-    return [{ section, text, ...(source ? { sourceMessageId: source } : {}) }]
+    return [{ section, text, ...(source ? { sourceMessageId: source } : {}),
+      ...(record.decisionOption !== undefined ? { decisionOption: record.decisionOption } : {}) }]
   })
   if (adds.length > 3) counts.dropped += adds.length - 3
   if (adds.length) body.add = adds.slice(0, 3)
@@ -99,7 +102,7 @@ function shapeVerbBody(patch: Record<string, unknown>, counts: ShapeCounts) {
     const resolution = typeof record.resolution === 'string' && verbResolutions.has(record.resolution) ? record.resolution : undefined
     if (!id || !resolution) { counts.dropped += 1; return [] }
     budget -= 1
-    return [{ id, resolution }]
+    return [{ id, resolution, ...(record.reason !== undefined ? { reason: clip(record.reason, 300), sourceMessageId: record.sourceMessageId } : {}) }]
   })
   if (retires.length) body.retire = retires
   return body
@@ -152,7 +155,7 @@ export class TopicCuratorWorker {
     if (input.conversationId !== conversation.id || reply.conversationId !== conversation.id ||
       input.origin !== 'human' || input.senderContactId !== humanId ||
       (reply.origin !== 'model' && (reply.origin !== 'service' || reply.turnId !== job.turn_id)) || reply.senderContactId !== job.assistant_id ||
-      isMessageRetracted(service, input.id) || isMessageRetracted(service, reply.id)) return
+      isMessageRetracted(service, input.id) || isMessageRetracted(service, reply.id) || topicSourceSuppressed(service, input.id)) return
 
     const request = JSON.parse(String(saved.request_json)) as TurnInput
     if (request.pageContext) {
@@ -163,14 +166,12 @@ export class TopicCuratorWorker {
       return { currentTopic: null, messages, relationship, outreach: undefined, relationshipOnly: true as const }
     }
 
-    const topic = service.db.prepare("SELECT id,version,title,summary,context FROM assistant_topics WHERE owner_id=? AND assistant_id=? AND state='active'").get(job.owner_id, job.assistant_id) as
-      { id: string; version: number; title: string; summary: string; context: string } | undefined
-    const currentTopic = topic && topicRelationshipSourcesCurrent(service, topic.id)
-      ? {
-          ...topic,
-          entries: curatorTopicEntries(service, topic.id).map(([id, { section, text }]) => ({ id, section, text })),
-        }
-      : null
+    type Topic = { id: string; version: number; title: string; summary: string; context: string }
+    const expand = (topic: Topic) => ({ ...topic, entries: curatorTopicEntries(service, topic.id)
+      .map(([id, { section, text, decision_option }]) => ({ id, section, text, ...(decision_option ? { decisionOption: decision_option } : {}) })) })
+    const topic = service.db.prepare("SELECT id,version,title,summary,context FROM assistant_topics WHERE owner_id=? AND assistant_id=? AND state='active'")
+      .get(job.owner_id, job.assistant_id) as Topic | undefined
+    const currentTopic = topic && topicRelationshipSourcesCurrent(service, topic.id) ? expand(topic) : null
     const currentIds = (request.continuous?.messageIds ?? [input.id]).slice(-9)
     const ids = service.db.prepare('SELECT id FROM chat_messages WHERE conversation_id=? AND sequence<? AND sequence>? ORDER BY sequence DESC LIMIT ?')
       .all(job.conversation_id, input.sequence, cutoff, Math.max(0, 9 - currentIds.length)).map(value => String(value.id)).reverse()
@@ -190,6 +191,15 @@ export class TopicCuratorWorker {
     })
     const evidence = messages.filter(message => message.role === 'user' && currentIds.includes(message.id))
     if (!evidence.length) return
+    const query = evidence.map(message => message.text).join('\n')
+    const paused = service.db.prepare(`SELECT id,version,title,summary,context FROM assistant_topics
+      WHERE owner_id=? AND assistant_id=? AND state='paused' ORDER BY last_active_at DESC,id`).all(job.owner_id, job.assistant_id) as Topic[]
+    const pausedTopics = paused.map(value => ({ value, score: relatedScore(`${value.title} ${value.summary}`, query) }))
+      .sort((a, b) => b.score - a.score).filter(({ value }) => topicRelationshipSourcesCurrent(service, value.id)).slice(0, 4)
+      .map(({ value }, index) => {
+        const expanded = expand(value)
+        return { ...expanded, context: expanded.context.slice(0, 180), entries: index === 0 ? expanded.entries.slice(0, 8) : [] }
+      })
     const relationship = relationshipCuratorInput(service, conversation, job.assistant_id, request, evidence, this.clock())
     const outreach = relationship && outreachCuratorInput(service, conversation.id, job.assistant_id,
       relationship.sourceMessageIds, currentIds.at(-1)!, relationship.policyVersion)
@@ -201,7 +211,7 @@ export class TopicCuratorWorker {
         AND job.status IN ('succeeded','failed') AND json_type(turn.request_json,'$.pageContext') IS NULL
       ORDER BY job.created_at DESC,job.rowid DESC LIMIT 1`)
       .get(job.owner_id, job.assistant_id, job.conversation_id, job.turn_id) as { failure: string | null } | undefined
-    return { currentTopic, messages, currentUserMessageIds: evidence.map(message => message.id),
+    return { currentTopic, messages, currentUserMessageIds: evidence.map(message => message.id), ...(pausedTopics.length ? { pausedTopics } : {}),
       ...(relationship ? { relationship } : {}), ...(outreach ? { outreach } : {}), ...(previous?.failure === 'PAYLOAD_TOO_LARGE' ? { previousFailure: 'over_limit' as const } : {}) }
   }
 
@@ -235,7 +245,13 @@ export class TopicCuratorWorker {
       if (!topic || topic.state === 'closed') return { action: 'stale', topicId: output.topicId }
       // A newer patch already won; the model output is dropped rather than replayed.
       if (Number(topic.version) !== output.baseVersion) return { action: 'stale', topicId: output.topicId }
-      const value = applyTopicPatch(service, { topicId: output.topicId, baseVersion: output.baseVersion, title: output.title, summary: output.summary, body: output.body }, { agent: 'assistant' })
+      const value = output.body || output.title || output.summary
+        ? applyTopicPatch(service, { topicId: output.topicId, baseVersion: output.baseVersion, title: output.title, summary: output.summary, body: output.body }, { agent: 'assistant' })
+        : { id: output.topicId, version: output.baseVersion }
+      if (topic.state === 'paused') {
+        const resumed = resumeOwnedTopic(service, value.id, value.version, 'curator')
+        return { action: 'update_topic', topicId: resumed.id, version: resumed.version }
+      }
       return { action: 'update_topic', topicId: value.id, version: value.version }
     }
     if (!output.title || !output.summary) throw new Error('INVALID_MODEL_OUTPUT')
@@ -315,23 +331,30 @@ export class TopicCuratorWorker {
       if (!parsed.success) throw new Error('INVALID_MODEL_OUTPUT')
       const output = parsed.data
       // Topic entries can cite only this turn's eligible user messages.
-      if (!prepared.input.relationshipOnly && output.action !== 'no_change' && output.body?.add) {
-        const sources = new Set(prepared.input.currentUserMessageIds)
-        if (output.body.add.some(item => item.sourceMessageId && !sources.has(item.sourceMessageId))) throw new Error('INVALID_MODEL_OUTPUT')
+      if (!prepared.input.relationshipOnly && output.action !== 'no_change') {
+        const sourceIds = new Set(prepared.input.currentUserMessageIds)
+        const sources = new Map(prepared.input.messages.filter(message => sourceIds.has(message.id)).map(message => [message.id, message.text]))
+        if (output.body?.add?.some(item => item.sourceMessageId && !sources.has(item.sourceMessageId)) ||
+          output.body?.retire?.some(item => item.reason && !sources.get(item.sourceMessageId!)?.includes(item.reason))) throw new Error('INVALID_MODEL_OUTPUT')
       }
       phase = 'apply'
       await waitForWorkerDatabase(() => transaction(this.db, () => {
         if (!this.owns(job)) return
         const service = this.service(job)
-        const activeId = prepared.input?.currentTopic?.id
+        const selected = (output.topicId ? [prepared.input?.currentTopic, ...(!prepared.input?.relationshipOnly ? prepared.input?.pausedTopics ?? [] : [])]
+          .find(topic => topic?.id === output.topicId) : prepared.input?.currentTopic) || null
         const runtime = personalModelRuntime(this.db, service.c.actor, this.config)
         const { outreach: preparedOutreach, ...preparedEvidence } = prepared.input!
         const { outreach: currentOutreach, ...currentEvidence } = this.input(service, job) ?? {}
         const stale = JSON.stringify(currentEvidence) !== JSON.stringify(preparedEvidence) ||
           !runtime.enabled || runtime.fingerprint !== prepared.runtime.fingerprint ||
-          (output.action === 'update_topic' && output.topicId !== activeId)
+          (output.action === 'update_topic' && !selected)
         if (stale) { this.finish(job, { action: 'stale', modelSource }); return }
-        const currentTopic = prepared.input!.currentTopic
+        const currentTopic = selected
+        // applyTopicPatch performs this check for the active topic too. For a
+        // paused topic, also require that the truncated input contained the id.
+        const visible = new Set(currentTopic?.entries.map(entry => entry.id) ?? [])
+        if ([...output.body?.replace ?? [], ...output.body?.retire ?? []].some(item => !visible.has(item.id))) throw new Error('INVALID_MODEL_OUTPUT')
         // Topic-level text in a split or rewrite can incorporate any of the
         // visible assertions supplied to the model, even without a source id.
         const derivesTopicText = output.action === 'new_topic' ||
@@ -352,7 +375,7 @@ export class TopicCuratorWorker {
             prepared.input!.currentUserMessageIds?.includes(candidate.data.sourceMessageId)) {
           const { sourceMessageId, ...fields } = candidate.data
           const evidence = prepared.input!.messages.find(message => message.id === sourceMessageId)
-          const explicit = evidence?.text.match(/(?:记住|请长期保留|设为长期记忆|设为长期偏好|\bremember\b)/iu)
+          const explicit = evidence && !memoryWriteRefused(evidence.text) && /(?:记住|请长期保留|设为长期记忆|设为长期偏好|\bremember\b)/iu.test(evidence.text)
           const duplicate = service.db.prepare(`SELECT 1 FROM assistant_long_memory_current
             WHERE owner_id=? AND assistant_id=? AND kind=? AND title=? AND text=? AND state<>'retired'`)
             .get(job.owner_id, job.assistant_id, fields.kind, fields.title, fields.text)

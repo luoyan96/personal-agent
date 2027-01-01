@@ -12,6 +12,7 @@ import { parseModelJson } from './model-json.js'
 import { directModelReasoning } from './model-route.js'
 import { personalModelKey, personalModelRuntime } from './personal-models.js'
 import { waitForWorkerDatabase } from './worker-database.js'
+import { platformRulesContext, ruleVersions } from './constitution-context.js'
 
 const timeoutMs = 40_000
 const groupingTimeoutMs = 18_000
@@ -97,7 +98,7 @@ type QueueRow = {
   attempts: number
 }
 type ModelRuntime = ReturnType<typeof personalModelRuntime>
-type Job = QueueRow & { claimId: string; runtime: ModelRuntime; credential: { apiKey: string } }
+type Job = QueueRow & { claimId: string; runtime: ModelRuntime; credential: { apiKey: string }; rules:ReturnType<typeof platformRulesContext> }
 type Candidate = ReturnType<typeof learningSkillCandidates>[number]
 type Contribution = LearnedSkillContribution & { candidate?: Candidate }
 type FailurePhase = 'extraction' | 'grouping' | 'queue'
@@ -282,7 +283,7 @@ export class LibraryLearningWorker {
     this.db.prepare(`UPDATE library_learning_chunks SET status='learning',attempts=attempts+1,available_at=?,claim_id=?,updated_at=?
       WHERE ${keySql}`).run(time+leaseMs,claimId,at,...queueKey(chunk))
     this.touch(chunk,at)
-    return { ...chunk,attempts:chunk.attempts+1,claimId,runtime,credential }
+    return { ...chunk,attempts:chunk.attempts+1,claimId,runtime,credential,rules:platformRulesContext() }
   }
 
   private touch(chunk: QueueRow, at: string) {
@@ -376,7 +377,7 @@ export class LibraryLearningWorker {
         .run(at,job.ownerId,id)
       else this.db.prepare('UPDATE learned_skills SET updated_at=? WHERE owner_id=? AND id=?').run(at,job.ownerId,id)
       this.db.prepare('INSERT INTO learned_skill_contributions VALUES (?,?,?,?,?,?,?,?)')
-        .run(job.ownerId,job.sourceId,job.fileId,job.start,id,start,end,JSON.stringify({...document,methodVersion:learningMethodVersion}))
+        .run(job.ownerId,job.sourceId,job.fileId,job.start,id,start,end,JSON.stringify({...document,methodVersion:learningMethodVersion,rules:ruleVersions(job.rules)}))
     }
     // Generated, validated excerpts and their anchors remain. The input text
     // is no longer needed once this chunk is classified successfully.
@@ -414,7 +415,7 @@ export class LibraryLearningWorker {
       const input = { excerpt, partial:job.truncated || job.start > 0, fileName:job.fileName, writingSystem,
         earlierMethods:earlierMethods.map(({title,role})=>({title,role})) }
       const prompt = JSON.stringify(input)
-      const output = await checkedModel(this.call,job,system,prompt,signal(timeoutMs),4_500,timeoutMs)
+      const output = await checkedModel(this.call,job,`${system}\n${job.rules.text}`,prompt,signal(timeoutMs),4_500,timeoutMs)
       const evaluated = evaluateFragments(output,excerpt,job.start,writingSystem)
       fragments = evaluated.fragments
       if (evaluated.issue) report('extraction',evaluated.issue,job.attempts,'kept_verified')
@@ -423,7 +424,7 @@ export class LibraryLearningWorker {
           !earlierMethods.some(method=>method.role===focus) && await authorized()) {
         const reviewSystem = `${learningSystem}\nRecheck this excerpt solely for one usable ${focus} with a contiguous quote. A filename is only a hint. For a worked example, skip cover information and look in the body for an observable presentation choice. For a checklist, find a stated verification condition or a specific defect that implies a check. If there is no supporting text, return no skills.`
         try {
-          const review = await checkedModel(this.call,job,reviewSystem,prompt,signal(evidenceReviewTimeoutMs),1_400,evidenceReviewTimeoutMs)
+          const review = await checkedModel(this.call,job,`${reviewSystem}\n${job.rules.text}`,prompt,signal(evidenceReviewTimeoutMs),1_400,evidenceReviewTimeoutMs)
           const verified = evaluateFragments(review,excerpt,job.start,writingSystem).fragments.find(fragment=>fragment.sourceRole===focus)
           if (verified) fragments = [verified,...fragments].slice(0,3)
         } catch (error) {
@@ -446,7 +447,7 @@ export class LibraryLearningWorker {
           title,description:description.slice(0,180),appliesWhen:appliesWhen.slice(0,180),
         }))
         try {
-          const output = await checkedModel(this.call,job,groupingSystem,JSON.stringify({ proposals,methods }),signal(groupingTimeoutMs),650,groupingTimeoutMs)
+          const output = await checkedModel(this.call,job,`${groupingSystem}\n${job.rules.text}`,JSON.stringify({ proposals,methods }),signal(groupingTimeoutMs),650,groupingTimeoutMs)
           const { matches } = groupingOutput.parse(output)
           if (matches.length !== fragments.length || matches.some(index => index !== null && index >= catalog.length)) {
             throw new LearningFailure('invalid_output')

@@ -14,6 +14,7 @@ import { planningModelRuntime } from './planning-model.js'
 import { directModelReasoning, modelRoute } from './model-route.js'
 import { parseModelJson } from './model-json.js'
 import { makeTeamTreePreview, teamTreeContext, teamTreePreviewVisible, teamTreeSystem } from './team-tree-proposal.js'
+import { effectiveRulesContext, ruleVersions } from './constitution-context.js'
 
 const command = 'previewTeamTaskTree'
 const timeoutMs = 45_000
@@ -49,21 +50,24 @@ export async function previewTeamTree(db: DatabaseSync, config: Config, input: R
     if (!runtime.enabled) fail('MODEL_UNAVAILABLE')
     const credential = { apiKey: personalModelKey(db, c.actor, config) }
     const context = teamTreeContext(c, labId, input.body.text)
+    const rules=effectiveRulesContext(db,{labId,projectIds:context.projectId?[context.projectId]:undefined,memberId:actorId})
+    const system=`${teamTreeSystem}\n${rules.text}`
     const prompt = JSON.stringify({ request: input.body.text, laboratory: context.labName, hierarchy: context.hierarchy, truncated: context.truncated })
-    const maxTokens = Math.min(4096, budgetMaxTokens - chatInputTokenBound(teamTreeSystem, prompt))
+    const maxTokens = Math.min(4096, budgetMaxTokens - chatInputTokenBound(system, prompt))
     if (maxTokens < 512) fail('VALIDATION_ERROR')
     if (requestSignal.aborted) fail('INVALID_STATE')
     const at = new Date().toISOString()
     db.prepare('INSERT INTO idempotency_results VALUES (?,?,?,?,?,?,?,?)').run(actorId, command, labId, key, requestHash, '{}', 202, at)
-    return { actorId, runtime, credential, context, prompt, maxTokens }
+    return { actorId, runtime, credential, context, prompt, maxTokens, system, rules }
   })
   if ('result' in prepare) return prepare.result!
-  const { actorId, runtime, context, prompt, maxTokens, credential } = prepare
+  const { actorId, runtime, context, prompt, maxTokens, credential, system, rules } = prepare
   const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(timeoutMs)])
   const update = (value: unknown, status: number) => db.prepare('UPDATE idempotency_results SET response_json=?,http_status=? WHERE actor_id=? AND command=? AND resource_id=? AND key=? AND http_status=202')
     .run(JSON.stringify(value), status, actorId, command, labId, key)
   try {
-    const result = await call({ ...modelRoute(runtime), model: runtime.model, system: teamTreeSystem, prompt, maxTokens, timeoutMs, ...directModelReasoning(runtime.provider) }, signal, credential)
+    console.log(`TEAM_TREE_RULES lab=${labId} rules=${ruleVersions(rules)}`)
+    const result = await call({ ...modelRoute(runtime), model: runtime.model, system, prompt, maxTokens, timeoutMs, ...directModelReasoning(runtime.provider) }, signal, credential)
     if (signal.aborted || result.failure || result.elapsedMs > timeoutMs || (result.outputTokens ?? 0) > maxTokens ||
         (result.inputTokens ?? 0) + (result.outputTokens ?? 0) > budgetMaxTokens) fail('MODEL_UNAVAILABLE')
     let parsed: unknown
@@ -77,6 +81,7 @@ export async function previewTeamTree(db: DatabaseSync, config: Config, input: R
       c.teamTaskTree.authorizeLab(labId)
       const currentModel = planningModelRuntime(db, c.actor, config)
       if (c.actor.id !== actorId || !currentModel.enabled || currentModel.fingerprint !== runtime.fingerprint) fail('VERSION_CONFLICT')
+      if(effectiveRulesContext(db,{labId,projectIds:context.projectId?[context.projectId]:undefined,memberId:actorId}).fingerprint!==rules.fingerprint)fail('VERSION_CONFLICT')
       if (signal.aborted) fail('MODEL_UNAVAILABLE')
       const preview = TeamTreePreview.parse(makeTeamTreePreview(c, labId, plan.data, context.fingerprint))
       const response = routes.previewTeamTaskTree.response.parse({ data: preview })

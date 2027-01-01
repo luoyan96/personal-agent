@@ -13,6 +13,8 @@ import { ChatWorker } from '../src/chat-worker.js'
 import { FeedbackWorker } from '../src/feedback-worker.js'
 import { MemoryCompressionWorker } from '../src/memory-compression-worker.js'
 import { TopicCuratorWorker } from '../src/topic-curator-worker.js'
+import { ScopedMemoryWorker } from '../src/scoped-memory-worker.js'
+import { reusablePreferenceFeedback } from '../src/preference-feedback.js'
 import type { ModelCall, ModelResult } from '../src/execution-worker.js'
 
 const cleanup: (() => unknown | Promise<unknown>)[] = []
@@ -31,9 +33,9 @@ async function fixture(constitution = '0') {
   const app = createServer(config), url = await app.listen({ host: '127.0.0.1', port: 0 })
   cleanup.push(() => app.close())
   let cookie = '', csrf = ''
-  const call = async (name: RouteName, body: unknown = null, params: Record<string, string> = {}, query = '', auth = { cookie, csrf }) => {
+  const call = async (name: RouteName, body: unknown = null, params: Record<string, string> = {}, query = '', auth = { cookie, csrf }, key = randomUUID()) => {
     const route = routes[name]
-    const response = await fetch(url + route.path.replace(/\{(\w+)\}/g, (_, id: string) => params[id]!) + query, { method: route.method, headers: { origin: config.origin, 'content-type': 'application/json', 'idempotency-key': randomUUID(), cookie: auth.cookie, 'x-csrf-token': auth.csrf }, ...(route.method === 'GET' ? {} : { body: JSON.stringify(body) }) })
+    const response = await fetch(url + route.path.replace(/\{(\w+)\}/g, (_, id: string) => params[id]!) + query, { method: route.method, headers: { origin: config.origin, 'content-type': 'application/json', 'idempotency-key': key, cookie: auth.cookie, 'x-csrf-token': auth.csrf }, ...(route.method === 'GET' ? {} : { body: JSON.stringify(body) }) })
     const text = await response.text()
     return { status: response.status, value: JSON.parse(text), text, cookie: response.headers.get('set-cookie')?.split(';')[0] ?? '' }
   }
@@ -71,6 +73,34 @@ function typedPreference(value: string, topic = '回答方式') {
   return { topic, type: 'preference', summary: value, detail: null, payload: { type: 'preference', value, appliesTo: 'general' } }
 }
 
+it('forgets a sourced preference across history, idempotent replay, projections and private chat', async () => {
+  const s = await fixture('1')
+  const marker = 'SYNTHETIC_FORGOTTEN_CONTENT'
+  const sent = await s.send('请对照这个可读的合成标识 ' + marker)
+  await s.tick(async () => result('收到。'))
+  const body = { ...typedPreference(marker, '合成检索标签'), source: { kind: 'message', id: sent.message.id } }
+  const key = randomUUID()
+  const created = await s.call('createAssistantMemory', body, {}, '', undefined, key)
+  expect(created.status, created.text).toBe(201)
+  const { id, version } = created.value.data
+  const independent = await s.call('createAssistantMemory', typedPreference('INDEPENDENT_PREFERENCE', '无关偏好'))
+  expect(independent.status).toBe(201)
+  await new ScopedMemoryWorker(s.db, s.config).tick()
+  expect((await s.call('personalScopedMemory')).text).toContain(marker)
+  expect((await s.call('decideAssistantMemory', { expectedVersion: version, decision: 'revoke' }, { id })).status).toBe(200)
+  expect((await s.call('assistantMemoryHistory', null, { id })).text).not.toContain(marker)
+  const replay = await s.call('createAssistantMemory', body, {}, '', undefined, key)
+  expect(replay.status, replay.text).toBe(201)
+  expect(replay.value.data).toMatchObject({ id, version: version + 1, status: 'revoked' })
+  expect(replay.text).not.toContain(marker)
+  expect((await s.call('assistantMemory', null, { id: independent.value.data.id })).text).toContain('INDEPENDENT_PREFERENCE')
+  expect(s.db.prepare('SELECT 1 FROM personal_memory_source_blocks WHERE owner_id=? AND message_id=?').get(s.owner, sent.message.id)).toBeTruthy()
+  expect((await s.call('chatMessageDetails', null, { id: s.own.conversation.id, messageId: sent.message.id })).text).toContain(marker)
+  await new ScopedMemoryWorker(s.db, s.config).tick()
+  expect((await s.call('personalScopedMemory')).text).not.toContain(marker)
+  await promptPreferences(s, prompt => expect(prompt).not.toContain(marker))
+})
+
 async function promptPreferences(s: Fixture, verify: (prompt: string, memories: unknown) => void) {
   const sent = await s.send('讨论这组实验的结果。')
   let prompt = ''
@@ -81,6 +111,40 @@ async function promptPreferences(s: Fixture, verify: (prompt: string, memories: 
   expect((await s.call('chatTurn', null, { id: sent.turn.id })).value.data.status).toBe('succeeded')
   verify(prompt, JSON.parse(prompt).personalMemories ?? [])
 }
+
+it('keeps a turn-specific request out of saved preferences and reports provenance only on opt-in reads', async () => {
+  const s = await fixture()
+  const explicit = await s.send('以后回答简短一点。')
+  expect(explicit.turn.memoryReceipt).toMatchObject({ operation: 'saved', topic: '回复方式' })
+  const currentRequest = '本轮请展开解释各项假设。'
+  expect(reusablePreferenceFeedback(currentRequest)).toBe('')
+  expect(reusablePreferenceFeedback('以后自己处理。')).toBe('')
+  await s.send(currentRequest)
+  expect(await s.tick(async input => {
+    expect(input.prompt).toContain(currentRequest)
+    expect(input.system).toContain("this turn's explicit request")
+    return result('以下逐项解释各项假设。')
+  })).toBe(true)
+  const legacy = await s.call('personalMemories', null, {}, '?status=confirmed')
+  expect(legacy.value.data[0]).not.toHaveProperty('preferenceKind')
+  let visible = await s.call('personalMemories', null, {}, '?status=confirmed&view=provenance')
+  expect(visible.value.data).toMatchObject([{ content: '以后回答简短一点。', preferenceKind: 'explicit' }])
+  const memory = visible.value.data[0]
+  expect((await s.call('updatePersonalMemory', { topic: memory.topic, scope: 'general', content: '先写一句结论。', expectedVersion: memory.version }, { id: memory.id })).status).toBe(200)
+  visible = await s.call('personalMemories', null, {}, '?status=confirmed&view=provenance')
+  expect(visible.value.data).toMatchObject([{ content: '先写一句结论。', preferenceKind: 'explicit' }])
+
+  s.db.prepare('DELETE FROM assistant_feedback').run()
+  const feedback = '我习惯对比实验时先看对照数据。'
+  const learned = await s.send(feedback)
+  expect(await s.tick(async () => result('先看对照数据。'))).toBe(true)
+  expect(await new FeedbackWorker(s.db, s.config, async () => result(JSON.stringify({ evidence: feedback, summary: '对比实验先列对照数据。' }))).tick()).toBe(true)
+  const inferred = (await s.call('personalMemories', null, {}, '?status=confirmed&view=provenance')).value.data
+    .find((entry: PersonalMemory) => entry.preferenceKind === 'inferred')
+  expect(inferred).toMatchObject({ sourceMessageId: learned.message.id, content: '对比实验先列对照数据。' })
+  expect((await s.call('decidePersonalMemory', { expectedVersion: inferred.version, decision: 'revoke' }, { id: inferred.id })).status).toBe(200)
+  await promptPreferences(s, (_prompt, memories) => expect(memories).toMatchObject([{ content: '先写一句结论。', preferenceKind: 'explicit' }]))
+})
 
 it('shares the same companion, conversation and greeting policy across two independent owner sessions', async () => {
   const s = await fixture()

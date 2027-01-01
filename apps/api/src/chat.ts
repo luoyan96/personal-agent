@@ -1,5 +1,5 @@
 import { enqueueFeedback } from './feedback-queue.js'
-import { validateAssistantPageReference } from './assistant-page-context.js'
+import { assistantPageRuleScope, validateAssistantPageReference } from './assistant-page-context.js'
 import { assistantAdjacentAttachmentReference, assistantAttachmentDelegation, assistantPrivateHtmlEditRequest, assistantWorkspaceDiscussion, assistantWorkspaceRequest, isAssistantHtmlFilename, personalFileDelegationRequest, usesFileCollaborationPath, workbenchArtifactRequest } from './assistant-workbench-intent.js'
 import { assistantPrivateHtmlEditChat, assistantWorkspaceChat } from './assistant-workspace-setup.js'
 import { assistantFileDelegationChat, type FileDelegationProposal } from './assistant-file-delegation.js'
@@ -11,6 +11,7 @@ import { checkDelegatedAssistantTurn, retryDelegatedAssistantRelay } from './ass
 import {PeerLibraryService} from './peer-library.js'
 import {authorizeGroupCommand,handleGroupCommand,chooseGroupLab,ensureGroupAssistant,groupAssistantContact,isGroupAssistant} from './group-governance.js'
 import { groupReplyLabSourceCurrent, type GroupReplyLabSource } from './group-assistant-context.js'
+import { groupNoticeRulesCurrent } from './group-notices.js'
 import { groupAudience, groupBoundary, groupDerivedMessageCurrent, groupMessageInScope, groupSourceMessagesCurrent, personalGroupQuote, personalGroupQuoteReceipt } from './group-sharing-sources.js'
 import {chatMessageDetails,withdrawChatMessage,isMessageRetracted,linkMessageReply} from './chat-message-actions.js'
 import { syncTranscript } from './chat-transcript.js'
@@ -78,6 +79,7 @@ export type TurnInput = DialogueSelection & {
   ordinaryOwnerPrompt?: true
   ownerReadReceipts?: OwnerReadReceipt[]
   groupReplyLabSource?: GroupReplyLabSource
+  effectiveRules?: { fingerprint:string; versions:string; pageScope?:{ labId:string; projectIds?:string[] } }
   ownerReadProgress?: {activity: AgentTurnActivity; revision: number; updatedAt: string}
   assistantContinuation?: AssistantContinuationState
   assistantTopicResume?: AssistantTopicResume
@@ -92,7 +94,7 @@ export type TurnInput = DialogueSelection & {
   delegationSelection?: { messageId: string; pageNumbers?: number[] }
   pageContext?:AssistantPagePromptContext; consultationVersion?:number; projectExecution?:ProjectExecution; intakeOutputLimitRecovery?:{previousTurnId:string}; librarySnapshot?:ResearchContextSnapshot; libraryRead?:ResearchReadReceipt; skill?:SkillCall; workTaskId?:string; workTaskVersion?:number; scheduledFollowupId?:string; scheduledRunId?:string; continuous?:ContinuousInput; budget: { maxTokens: number; maxSeconds: number }; context: Resource[]; conversationVersion: number; inputSequence: number; agentContextFingerprint?: string; modelSelectionFingerprint?:string; dailyChat?:boolean; personalAssistant?:boolean; assistantMode?:'coordinate'; assistantProjectEntry?:boolean; projectEntryInventory?:{specialistIds:string[];humanIds:string[];messageIds:string[];fileMessageIds:string[];taskIds:string[];projects:{id:string;commitmentIds:string[]}[];expandedRoleProfile?:true}; delegatedByTurnId?:string; personalMemoryFingerprint?:string; assistantDirectoryFingerprint?:string; assistantReceipt?:AgentTurn['assistantReceipt'];memoryReceipt?:AgentTurn['memoryReceipt'];followupReceipt?:AgentTurn['followupReceipt']; externalConsent?:boolean; externalAgent?:boolean; externalConnectionVersion?:number; purpose?:'create_agent'; createdAgent?:AgentTurn['createdAgent']; creationFailure?:'AGENT_LIMIT_REACHED'; assistantFailure?:'AGENT_LIMIT_REACHED'; fileDocument?:FileDocument; fileSource?:AgentFileSelection; fileRead?:AgentTurn['fileRead']; modelInputDiagnostic?:{budgetMaxTokens:number;inputTokenBound:number;maxOutputTokens:number;admitted:boolean}; modelOutputDiagnostic?:{stage:string;returnedTextLength:number;trimEmpty:boolean;maxOutputTokens:number;reasoningEffort:string;finishReason?:string;failure?:string;errorCategory?:string;ownerReadOutcome?:ModelResult['ownerReadOutcome']}
 }
-export type ChatRequest = { params: { id?: string; contactId?: string; messageId?: string; noticeId?:string; entryId?:string }; query: { known?: string; cursor?: string; limit?: number; search?: string; afterSequence?: number; memoryKinds?: 'all'; category?: 'all'|'ongoing'|'awaiting_me'|'completed'|'scheduled'; kind?: 'all'|'human'|'agent'; view?: 'directory'|'mine'|'public'|'entries'; direction?: 'all'|'incoming'|'outgoing'; status?: 'all'|'pending'|'confirmed'|'candidate'|'revoked'|'active'|'paused'|'completed'|'cancelled'; scope?: 'private_agent'|'conversation'|'local'|'global'|'personal'|'agent'; scopeId?: string; subjectId?: string; assistantId?: string; deviceId?: string; workbench?: 'result-v1'|'result-v2'; originals?: 'chat-v1'|'chat-v2'; edit?: 'html-v1'|'files-v1'; state?: 'active'|'paused'|'closed'|'all'; taskHome?: 'v1'; day?: string }; headers: { 'Idempotency-Key'?: string }; body: unknown }
+export type ChatRequest = { params: { id?: string; contactId?: string; messageId?: string; noticeId?:string; entryId?:string }; query: { known?: string; cursor?: string; limit?: number; search?: string; afterSequence?: number; memoryKinds?: 'all'; category?: 'all'|'ongoing'|'awaiting_me'|'completed'|'scheduled'; kind?: 'all'|'human'|'agent'; view?: 'directory'|'mine'|'public'|'entries'|'decisions'|'provenance'; direction?: 'all'|'incoming'|'outgoing'; status?: 'all'|'pending'|'confirmed'|'candidate'|'revoked'|'active'|'paused'|'completed'|'cancelled'; scope?: 'private_agent'|'conversation'|'local'|'global'|'personal'|'agent'; scopeId?: string; subjectId?: string; assistantId?: string; deviceId?: string; workbench?: 'result-v1'|'result-v2'; originals?: 'chat-v1'|'chat-v2'; edit?: 'html-v1'|'files-v1'; state?: 'active'|'paused'|'closed'|'all'; taskHome?: 'v1'; day?: string }; headers: { 'Idempotency-Key'?: string }; body: unknown }
 type Request = ChatRequest
 const decode = (value: unknown) => JSON.parse(String(value))
 const encode = JSON.stringify
@@ -294,6 +296,7 @@ export class ChatService {
     if (exact && group.kind==='group') {
       const audience=groupAudience(this.db,group.id)
       if(!groupSourceMessagesCurrent(this.db,group.id,[turn.inputMessageId,...(input.groupHabitSourceIds??[])],audience.messageFloor,audience.joinedAtMs))fail('VERSION_CONFLICT')
+      if(input.groupReplyLabSource&&!groupReplyLabSourceCurrent(this,group,input.groupReplyLabSource))fail('VERSION_CONFLICT')
     }
     const consultation = group.kind === 'direct' && visitorAgent(this, this.contact(turn.agentContactId))
     if (consultation && !group.members.some(member => member.contactId === turn.agentContactId && member.status === 'joined')) fail('NOT_FOUND')
@@ -469,6 +472,7 @@ export class ChatService {
       if (!provenance) return {...m,text:'这条回复所用的资料库来源已变化，可重新提问。',mentions:[],resources:[],actionIds:[],turnId:null,files:undefined}
     }
     if(!groupDerivedMessageCurrent(this.db,id,this.c.actor.id))return {...m,text:'这条消息引用的群记录已不可读取。',mentions:[],resources:[],actionIds:[],turnId:null,files:undefined}
+    if(m.noticeId&&!groupNoticeRulesCurrent(this,m.noticeId))return {...m,text:'这条转达所用的课题组记录已不可读取。',mentions:[],resources:[],actionIds:[],turnId:null,files:undefined}
     if(m.origin==='service'&&m.text===personalGroupQuoteReceipt&&group.kind==='personal'){
       const quote=personalGroupQuote(this.db,id,group.id,this.c.actor.id)
       if(quote?.status==='available')m.text=`群共享摘录 · 版本 ${quote.ref.version}\n${quote.text}`
@@ -487,6 +491,14 @@ export class ChatService {
         return {...m,text:'这条回复所用的记忆已变化，可重新查询。',resources:[],actionIds:[],turnId:null}
       if(input.groupReplyLabSource && !groupReplyLabSourceCurrent(this,group,input.groupReplyLabSource))
         return {...m,text:'这条回复所用的课题组记录已不可读取。',resources:[],actionIds:[],turnId:null}
+      if(input.effectiveRules?.pageScope){
+        try {
+          if(encode(assistantPageRuleScope(this,input.pageContext))!==encode(input.effectiveRules.pageScope))fail('NOT_FOUND')
+        } catch(error) {
+          if(!(error instanceof ApiError))throw error
+          return {...m,text:'这条回复所用的课题组记录已不可读取。',resources:[],actionIds:[],turnId:null}
+        }
+      }
       if(input.ownerReadReceipts?.length && (!this.db.prepare('SELECT 1 FROM chat_turns WHERE id=? AND owner_id=?').get(m.turnId,this.c.actor.id) ||
         input.ownerReadReceipts.some(receipt=>!revalidateOwnerRead(this,turn,input,receipt))))
         return {...m,text:'这条回复所用的记录已变化，可重新查询。',resources:[],actionIds:[]}

@@ -1,6 +1,7 @@
 import { InsightEvidence, type ReviewBinding } from '@research-agent-platform/contracts'
 import type { Collaboration } from './collaboration.js'
 import { ApiError, fail } from './errors.js'
+import { taskRuleProjectIds } from './constitution-context.js'
 
 export function reviewEvidence(c: Collaboration, deliveryId: string, binding: ReviewBinding) {
   const delivery = c.deliverable(deliveryId)
@@ -88,5 +89,5 @@ export function reviewEvidence(c: Collaboration, deliveryId: string, binding: Re
     }
   }
   if (delivery.sources.length > 12) gaps.add('引用数量较多，本次仅核对所列引用。')
-  return { evidence, gaps: [...gaps], versions: [task.version, delivery.version, review.session, prior?.version, fileVersions] }
+  return { evidence, gaps: [...gaps], projectIds:taskRuleProjectIds(c.db,task), versions: [task.version, delivery.version, review.session, prior?.version, fileVersions] }
 }

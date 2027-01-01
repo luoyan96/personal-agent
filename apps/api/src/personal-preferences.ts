@@ -5,6 +5,8 @@ import { effectivePersonalPreferences, preferenceTopicKey } from '@research-agen
 import { hash } from './auth.js'
 import type { ChatService } from './chat.js'
 import { ApiError, fail } from './errors.js'
+import { blockPersonalMemorySources } from './personal-memory-source-blocks.js'
+import { invalidatePersonalMemoryReferenceMirrors, invalidatePersonalSourceMirrors, removeScopedMirror } from './scoped-memory-sources.js'
 import { topicSourceSuppressed } from './topic-control-state.js'
 
 export { preferenceTopicKey } from '@research-agent-platform/research-core'
@@ -96,11 +98,15 @@ export function readPersonalPreferences(db: DatabaseSync, owner: string) {
   return { legacy, assistant, effective }
 }
 
-export function personalMemoryView(value: PersonalPreference): PersonalMemory {
+export const personalPreferenceKind = (value: Pick<PersonalPreference, 'automaticHabit' | 'status'>) =>
+  value.automaticHabit || value.status === 'candidate' ? 'inferred' as const : 'explicit' as const
+
+export function personalMemoryView(value: PersonalPreference, withProvenance = false): PersonalMemory {
   return PersonalMemory.parse({
     id: value.id, topic: value.topic, content: value.content, scope: value.scope, status: value.status, origin: value.origin,
     sourceMessageId: value.source.kind === 'message' ? value.source.id : null,
     version: value.version, createdAt: value.createdAt, updatedAt: value.updatedAt, allowedActions: decisions(value.status),
+    ...(withProvenance ? { preferenceKind: personalPreferenceKind(value) } : {}),
   })
 }
 
@@ -212,10 +218,49 @@ export function revokePersonalPreference(s: ChatService, current: PersonalPrefer
   const peers = [...legacy, ...assistant].filter(value => topicMatches(value, current.topic))
   const at = writeTime(peers)
   const winner = effective.some(value => value.id === current.id)
-  if (current.status === 'confirmed' && winner) {
-    for (const peer of peers) if (peer.status === 'confirmed' && peer.id !== current.id) retire(s, peer, new Date(at).toISOString())
+  const forgotten = current.status === 'confirmed' && winner ? peers : [current]
+  const messageIds = new Set<string>()
+  let result = current
+  for (const value of forgotten) {
+    const table = value.store === 'personal' ? 'personal_memory_revisions' : 'assistant_memory_revisions'
+    if (value.source.kind === 'message' && value.source.id) messageIds.add(value.source.id)
+    for (const row of s.db.prepare(`SELECT json_extract(document,'$.sourceMessageId') legacy_id,
+      json_extract(document,'$.source') source, json_extract(document,'$.assistantMetadata.source') legacy_source
+      FROM ${table} WHERE memory_id=?`).all(value.id)) {
+      if (typeof row.legacy_id === 'string') messageIds.add(row.legacy_id)
+      for (const field of [row.source, row.legacy_source]) {
+        if (typeof field !== 'string') continue
+        const source = JSON.parse(field) as Source
+        if (source.kind === 'message' && source.id) messageIds.add(source.id)
+      }
+    }
+    const topic = ['回复方式', '称呼', '语言', '写作', '工作单位', '交流与工作习惯'].includes(value.topic) ? value.topic : '已移除的偏好'
+    const content = '偏好已遗忘'
+    const version = value.version + 1, updatedAt = new Date(at + Number(value.id === current.id)).toISOString()
+    const redacted = { ...value, topic, content, summary: content, detail: null, source: manualSource,
+      status: 'revoked' as const, version, updatedAt, automaticHabit: false,
+      nonAuthoritativeRevocation: value.id !== current.id || !winner }
+    if (value.store === 'personal') {
+      s.db.prepare("UPDATE personal_memories SET topic=?,content=?,source_message_id=NULL,status='revoked',version=?,updated_at=? WHERE id=?")
+        .run(topic, content, version, updatedAt, value.id)
+    } else {
+      s.db.prepare(`UPDATE assistant_memories SET topic=?,summary=?,detail=NULL,payload_json=?,source_kind='manual',
+        source_id=NULL,source_label=NULL,source_version=NULL,status='revoked',version=?,updated_at=? WHERE id=?`)
+        .run(topic, content, JSON.stringify({ type: 'preference', value: content, appliesTo: value.scope }), version, updatedAt, value.id)
+    }
+    s.db.prepare(`DELETE FROM ${table} WHERE memory_id=?`).run(value.id)
+    writeRevision(s, redacted)
+    s.db.prepare(`UPDATE idempotency_results SET response_json=json_object('data',json_object('id',?))
+      WHERE actor_id=? AND json_extract(response_json,'$.data.id')=? AND command IN
+      ('createPersonalMemory','updatePersonalMemory','decidePersonalMemory','createAssistantMemory','updateAssistantMemory','decideAssistantMemory')`)
+      .run(value.id, s.c.actor.id, value.id)
+    removeScopedMirror(s, value.store === 'personal' ? 'preference' : 'assistant_preference', value.id)
+    if (value.id === current.id) result = redacted
   }
-  return retire(s, current, new Date(at + 1).toISOString(), !winner)
+  blockPersonalMemorySources(s.db, s.c.actor.id, messageIds)
+  invalidatePersonalSourceMirrors(s, [...messageIds], true)
+  invalidatePersonalMemoryReferenceMirrors(s, forgotten.map(value => value.id), true)
+  return result
 }
 
 function displayTopic(topic: string) {
@@ -295,6 +340,7 @@ export function writePersonalPreference(s: ChatService, input: PreferenceWrite) 
     }
   }
   writeRevision(s, result)
+  if (prior || input.reclassify) invalidatePersonalMemoryReferenceMirrors(s, [result.id])
   return result
 }
 

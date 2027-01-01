@@ -3,7 +3,7 @@ import { readFileSync, mkdirSync, existsSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { createHash, randomBytes } from 'node:crypto'
 
-const migrations = ['001-foundation.sql', '002-collaboration.sql', '003-invitation-decisions.sql', '004-discovery.sql', '005-coordination.sql', '006-execution.sql', '007-authorized-reuse.sql', '008-pilot-operations.sql', '009-invite-registration.sql', '010-lab-invite-management.sql', '011-lab-ai-settings.sql', '012-research-chat.sql', '013-chat-viewer-state.sql', '014-agent-contacts.sql', '015-openim-bridge.sql', '016-personal-accounts-models.sql', '017-agent-connections.sql', '018-personal-assistant.sql', '019-recurring-agent-tasks.sql', '020-social-workspace.sql', '021-private-skills.sql', '022-research-library.sql', '023-feishu-readonly.sql', '024-feishu-library.sql', '025-lab-membership.sql', '026-peer-library.sql', '027-deleted-personal-agents.sql', '028-chat-message-relations.sql', '029-work-context.sql', '030-team-work.sql', '031-task-handoffs.sql', '032-library-index.sql', '033-team-library-repository.sql', '034-personal-work-rules.sql', '035-group-assistant.sql', '036-assistant-feedback.sql', '037-assistant-memories.sql', '038-assistant-memory-topic.sql', '039-assistant-memory-compression-jobs.sql', '040-assistant-projects.sql', '041-assistant-topics.sql', '042-assistant-greetings.sql', '043-agent-consultations.sql', '044-assistant-relationship-memories.sql', '045-assistant-proactive-messages.sql', '046-assistant-literature.sql', '047-assistant-personal-learning.sql', '048-assistant-outreach.sql', '049-assistant-morning-attempt.sql', '050-android-push-devices.sql', '051-android-assistant-push.sql', '052-workbench-literature.sql', '053-assistant-chat-originals.sql', '054-assistant-topic-entries.sql', '055-team-task-tree.sql', '056-task-chain.sql', '057-personal-priorities.sql', '058-dynamic-personal-priorities.sql', '059-task-progress.sql', '060-custom-personal-model-endpoints.sql', '061-assistant-progress.sql', '062-task-home.sql', '063-team-coordination.sql', '064-execution-authority.sql', '065-personal-planning.sql', '066-task-working-files.sql', '067-memory-control.sql', '068-group-sharing.sql', '069-project-insights.sql', '070-outcome-archive.sql', '071-library-learning.sql', '072-workbench-research-selection.sql'].map((name, index) => {
+const migrations = ['001-foundation.sql', '002-collaboration.sql', '003-invitation-decisions.sql', '004-discovery.sql', '005-coordination.sql', '006-execution.sql', '007-authorized-reuse.sql', '008-pilot-operations.sql', '009-invite-registration.sql', '010-lab-invite-management.sql', '011-lab-ai-settings.sql', '012-research-chat.sql', '013-chat-viewer-state.sql', '014-agent-contacts.sql', '015-openim-bridge.sql', '016-personal-accounts-models.sql', '017-agent-connections.sql', '018-personal-assistant.sql', '019-recurring-agent-tasks.sql', '020-social-workspace.sql', '021-private-skills.sql', '022-research-library.sql', '023-feishu-readonly.sql', '024-feishu-library.sql', '025-lab-membership.sql', '026-peer-library.sql', '027-deleted-personal-agents.sql', '028-chat-message-relations.sql', '029-work-context.sql', '030-team-work.sql', '031-task-handoffs.sql', '032-library-index.sql', '033-team-library-repository.sql', '034-personal-work-rules.sql', '035-group-assistant.sql', '036-assistant-feedback.sql', '037-assistant-memories.sql', '038-assistant-memory-topic.sql', '039-assistant-memory-compression-jobs.sql', '040-assistant-projects.sql', '041-assistant-topics.sql', '042-assistant-greetings.sql', '043-agent-consultations.sql', '044-assistant-relationship-memories.sql', '045-assistant-proactive-messages.sql', '046-assistant-literature.sql', '047-assistant-personal-learning.sql', '048-assistant-outreach.sql', '049-assistant-morning-attempt.sql', '050-android-push-devices.sql', '051-android-assistant-push.sql', '052-workbench-literature.sql', '053-assistant-chat-originals.sql', '054-assistant-topic-entries.sql', '055-team-task-tree.sql', '056-task-chain.sql', '057-personal-priorities.sql', '058-dynamic-personal-priorities.sql', '059-task-progress.sql', '060-custom-personal-model-endpoints.sql', '061-assistant-progress.sql', '062-task-home.sql', '063-team-coordination.sql', '064-execution-authority.sql', '065-personal-planning.sql', '066-task-working-files.sql', '067-memory-control.sql', '068-group-sharing.sql', '069-project-insights.sql', '070-outcome-archive.sql', '071-library-learning.sql', '072-workbench-research-selection.sql', '073-structured-scoped-memory.sql', '074-topic-decision-history.sql'].map((name, index) => {
   const sql = readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8')
   return { version: index + 1, sql, checksum: createHash('sha256').update(sql).digest('hex') }
 })
@@ -13,7 +13,7 @@ export function openDatabase(path: string, create = false) {
   // Startup must not silently create a missing database or apply migrations.
   const db = new DatabaseSync(path, { open: false })
   db.open()
-  db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=2000; PRAGMA synchronous=FULL;')
+  db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=2000; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;')
   return db
 }
 export function openReadDatabase(path: string) {
@@ -45,7 +45,7 @@ export function isDatabaseBusy(error: unknown): boolean {
   return value?.code === 'ERR_SQLITE_ERROR' && typeof value.errcode === 'number' &&
     (value.errcode & 0xff) === 5
 }
-export function migrate(db: DatabaseSync) {
+export function migrate(db: DatabaseSync, importData?: () => void) {
   db.exec('PRAGMA journal_mode=WAL')
   // Rebuilding referenced parent tables requires FK OFF outside the transaction.
   // Validate the complete database before committing and always restore enforcement.
@@ -59,6 +59,7 @@ export function migrate(db: DatabaseSync) {
       db.prepare('INSERT INTO schema_migrations VALUES (?, ?, ?)').run(migration.version, migration.checksum, new Date().toISOString())
     }
     db.prepare("INSERT INTO runtime_meta VALUES ('signing_key',?) ON CONFLICT(key) DO NOTHING").run(randomBytes(32).toString('hex'))
+    importData?.()
     if(db.prepare('PRAGMA foreign_key_check').all().length)throw new Error('Migration foreign key check failed')
   }) } finally { db.exec('PRAGMA foreign_keys=ON') }
 }

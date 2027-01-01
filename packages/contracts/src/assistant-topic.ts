@@ -43,6 +43,8 @@ export const AssistantTopicEntry = z.strictObject({
   status: z.enum(['active', 'resolved', 'revoked']),
   resolution: z.enum(['superseded', 'done', 'obsolete']).nullable(),
   position: z.number().int().nonnegative(),
+  decisionOption: z.enum(['considering', 'rejected']).optional(),
+  resolutionEvidence: z.strictObject({ reason: z.string().min(1).max(300), messageId: Id, conversationId: Id }).optional(),
 })
 
 export const AssistantTopic = z.strictObject({
@@ -170,7 +172,7 @@ export type TopicCuratorJob = z.infer<typeof TopicCuratorJob>
 export type AssistantTopicInspection = z.infer<typeof AssistantTopicInspection>
 
 const empty = z.strictObject({})
-const topicView = z.strictObject({ view: z.literal('entries').optional() })
+const topicView = z.strictObject({ view: z.enum(['entries', 'decisions']).optional() })
 const topicResponse = data(z.union([AssistantTopic, AssistantTopicWithEntries]))
 const id = z.strictObject({ id: Id })
 const headers = z.strictObject({ 'Idempotency-Key': z.string().regex(/^[A-Za-z0-9_-]{16,128}$/) })

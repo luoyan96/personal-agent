@@ -76,7 +76,7 @@ it('uses current Markdown and explicit historical recall, then drops inherited t
   // Emulate the recoverable interval between a durable file append and the DB receipt.
   f.db.prepare("DELETE FROM idempotency_results WHERE command='saveScopedMemory' AND key=?").run(key)
   expect(write(resolved, key).entries[0]).toMatchObject({ status: 'resolved', version: 3 })
-  expect(readMemoryEvents(f.config, { kind: 'personal', id: f.owner.c.actor.id })).toHaveLength(3)
+  expect(readMemoryEvents(f.db, { kind: 'personal', id: f.owner.c.actor.id })).toHaveLength(3)
   expect((await f.send(f.owner, 'What is the NEBULA-81 decision?')).prompt).not.toContain('MK-376')
   const historical = await f.send(f.owner, 'Why did we make the previous NEBULA-81 MK-376 decision?')
   expect(JSON.parse(historical.prompt).scopedMemory).toMatchObject([{ scope: 'personal', history: expect.stringContaining('MK-376') }])
@@ -96,7 +96,7 @@ it('mirrors grounded curation and an existing topic lifecycle without using a cl
   expect(await new TopicCuratorWorker(f.db, f.config, Date.now, async () => model(JSON.stringify({ action: 'no_change',
     relationship: { remember: [{ kind: 'open_thread', messageId: first.value.message.id, subject, quote }] },
   }))).tick()).toBe(true)
-  const current = readMemoryCurrent(f.config, scope)
+  const current = readMemoryCurrent(f.db, scope)
   expect(current).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'decision', title: subject, text: quote })]))
   expect(current).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'thread', title: 'SYNTHETIC_TOPIC' })]))
   expect(readScopedMemory(f.other, 'personal').entries).toEqual([])
@@ -106,6 +106,12 @@ it('mirrors grounded curation and an existing topic lifecycle without using a cl
   expect(closed.current).not.toContain('SYNTHETIC_CLOSURE_MARKER')
   expect(closed.entries).toEqual(expect.arrayContaining([expect.objectContaining({ status: 'resolved', title: 'SYNTHETIC_TOPIC' })]))
   expect((await f.send(f.owner, 'Can you recall the previous SYNTHETIC_TOPIC decision?')).prompt).not.toContain('SYNTHETIC_CLOSURE_MARKER')
+  const relationship = f.db.prepare('SELECT id,version FROM assistant_relationship_memories WHERE owner_id=? AND subject=?').get(scope.id, subject)!
+  await f.send(f.owner, `先别再跟进${subject}了。`)
+  expect(f.db.prepare('SELECT status,followup_paused FROM assistant_relationship_memories WHERE id=?').get(relationship.id!))
+    .toMatchObject({ status: 'active', followup_paused: 1 })
+  await f.send(f.owner, `${subject}已经完成了。`)
+  expect(f.db.prepare('SELECT status FROM assistant_relationship_memories WHERE id=?').get(relationship.id!)?.status).toBe('resolved')
 })
 
 it('retains project sources but enforces full access to both the current and original tasks', { timeout: 30_000 }, async () => {

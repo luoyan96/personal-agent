@@ -1,6 +1,6 @@
 import { currentHabit } from './feedback-queue.js'
 import {assistantReplyText,assistantStickerFallback,type LiteratureRecommendationItem} from '@research-agent-platform/contracts'
-import {groupAssistantSystem,groupPublicContext,parseGroupAssistantReply} from './group-assistant-context.js'
+import {groupAssistantSystem,groupPublicContext,groupRuleScope,parseGroupAssistantReply} from './group-assistant-context.js'
 import {GroupAssistantSharingOutput} from '@research-agent-platform/contracts'
 import {groupAssistantSharingMode,saveGroupAssistantEntries} from './group-sharing.js'
 import {groupAudience,groupDerivedMessageCurrent,groupMessageInScope,personalGroupQuote,storeGroupMessageSources} from './group-sharing-sources.js'
@@ -10,7 +10,7 @@ import {projectExecutionReplyText} from './assistant-project-result.js'
 import {queueGroupNotice} from './group-notices.js'
 import { skillContext,skillSystem } from './skills.js'
 import { lifecycleReceipt } from '@research-agent-platform/constitution'
-import { conversationRulesContext, layerCounts } from './constitution-context.js'
+import { effectiveRulesContext, platformRulesContext, ruleVersions } from './constitution-context.js'
 import { retrieveResearchContext, researchLibrarySystem, researchReadReceipt } from './research-chat-context.js'
 import type { AgentResearchContext, Conversation } from '@research-agent-platform/contracts'
 import { randomUUID } from 'node:crypto'
@@ -25,7 +25,7 @@ import { personalModelKey, personalModelRuntime } from './personal-models.js'
 import { instant } from './ai.js'
 import type { Config } from './config.js'
 import { ApiError } from './errors.js'
-import { assistantPageEvidence, assistantPageProjectSystem, assistantPageSystem } from './assistant-page-context.js'
+import { assistantPageEvidence, assistantPageProjectSystem, assistantPageRuleScope, assistantPageSystem } from './assistant-page-context.js'
 import { chatModelSystem, chatInputTokenBound, chatReplyTokenReserve, dailyChatSystem, ownerAssistantChatSystem, ownerReadCompactChatSystem } from './chat-model-input.js'
 import { queueTopicCuration, topicIndexWanted } from './topic-curator-queue.js'
 import { fitTopicIndex, topicReference, topicIndexReceipt, topicReceipt, topicSystem } from './topic-context.js'
@@ -184,7 +184,7 @@ function routedDialogue(s:ChatService, group:Conversation, input:TurnInput, curr
   return [...current,...selected].sort((a,b)=>a.sequence-b.sequence)
 }
 
-function ordinaryOwnerPrompt(s: ChatService, group: Conversation, turn: AgentTurn, input: TurnInput, rules: string | undefined, now: number, model: ModelRoute, semanticRoute?: OwnerSemanticRoute) {
+function ordinaryOwnerPrompt(s: ChatService, group: Conversation, turn: AgentTurn, input: TurnInput, rules: ReturnType<typeof platformRulesContext> | undefined, now: number, model: ModelRoute, semanticRoute?: OwnerSemanticRoute) {
   const agent = s.joinedAgent(group, turn.agentContactId)
   const profile = modelAgentProfile(agent, true)
   const requestedAgent = { id: agent.id, displayName: agent.displayName,
@@ -204,8 +204,11 @@ function ordinaryOwnerPrompt(s: ChatService, group: Conversation, turn: AgentTur
   let addressPreferenceOmitted = personal.addressPreferenceOmitted || !!addressPreference
   const senderIds = [s.human().id, agent.id]
   const readOverhead = (semanticRoute ? ownerRouteUsesRead(semanticRoute) : rules && wantsOwnerRead(query)) ? ownerReadProtocolOverhead(model) : 0
-  const legacySystem = (readOverhead ? ownerReadCompactChatSystem : dailyChatSystem) + '\n' + conversationDialoguePolicy.owner + (rules ? '\n' + rules : '')
-  let system = rules ? ownerAssistantSystem(rules) : legacySystem
+  const effectiveRules=rules??platformRulesContext()
+  const legacySystem = readOverhead
+    ? `${ownerReadCompactChatSystem}\n${effectiveRules.dialogueText}`
+    : `${dailyChatSystem}\n${conversationDialoguePolicy.owner}\n${effectiveRules.text}`
+  let system = rules ? ownerAssistantSystem(rules.text) : legacySystem
   let mode: 'owner_v1' | 'owner_legacy' = rules ? 'owner_v1' : 'owner_legacy'
   const activeSystem = () => system + (mode === 'owner_legacy' && addressPreferenceOmitted ? neutralAddressSystem : '')
   const taskSearchFilter = semanticRoute?.kind === 'read' && (semanticRoute.taskDomain || semanticRoute.taskParticipation) ? {
@@ -328,6 +331,17 @@ function combinedUsage(first: Usage | undefined, second: Usage): Usage {
 
 function routingElapsedMs(startedAt: number, usage: Usage) {
   return Math.max(usage.elapsedMs, Date.now() - startedAt)
+}
+
+function rulesForTurn(s:ChatService,group:Conversation,turn:AgentTurn,input:TurnInput,config:Config) {
+  if(input.externalAgent)return {rules:platformRulesContext()}
+  if(group.kind==='group'){
+    const scope=groupRuleScope(s,group,currentTurnText(s,turn.id),input.context.flatMap(resource=>resource.kind==='task'?[resource.ref.id]:[]))
+    return {rules:effectiveRulesContext(s.db,scope),groupSource:scope&&{labId:scope.labId,taskIds:[],ruleTaskIds:scope.ruleTaskIds}}
+  }
+  const pageScope=assistantPageRuleScope(s,input.pageContext)
+  const memberId=config.constitutionRules&&input.consultationVersion===undefined?s.c.actor.id:undefined
+  return {rules:effectiveRulesContext(s.db,{...pageScope,memberId}),pageScope}
 }
 
 const plainChatText = (text: string) => text.replace(/\s+/gu, ' ').replace(/[\\`*_[\]{}()#+.!>|-]/g, '\\$&')
@@ -710,13 +724,20 @@ export class ChatWorker {
           return job
         }
       }
-      // 规则按会话归属取：群聊用群所属课题组，私聊用平台与本人的规则。开关关闭即恢复旧行为。
-      let conversationRules:ReturnType<typeof conversationRulesContext>|null=null
-      try{conversationRules=(this.config.constitutionRules||group.kind==='group')&&!input.externalAgent?conversationRulesContext(this.db,{id:group.id,kind:group.kind,labId:group.labId},s.c.actor.id):null}
+      let ruleContext:ReturnType<typeof rulesForTurn>
+      try{ruleContext=rulesForTurn(s,group,turn,input,this.config)}
       catch(error){if(!(error instanceof Error)||error.message!=='BUDGET_EXCEEDED')throw error;turn.status='failed';turn.failure='BUDGET_EXCEEDED';turn.version++;turn.updatedAt=instant();s.saveTurn(turn);return null}
-      const rulesSuffix=conversationRules?.text?`\n${conversationRules.text}`:''
+      const conversationRules=this.config.constitutionRules||group.kind==='group'||ruleContext.pageScope?ruleContext.rules:null
+      const compactRules=ruleContext.rules.compactText
+      const dialogueRules=ruleContext.rules.dialogueText
+      const projectIntakeRules=input.intakeOutputLimitRecovery||input.assistantProjectEntry&&mightCommissionWork(workbenchText)
+      const replyOnly=group.kind!=='group'&&!coordinateMode&&!treeContext&&!workbenchRequest&&!input.purpose&&
+        !input.pageContext&&!input.fileSource&&!input.projectExecution&&!input.skill&&!projectIntakeRules
+      const rulesSuffix=`\n${replyOnly?dialogueRules:input.budget.maxTokens<=4000?compactRules:ruleContext.rules.text}`
+      input.effectiveRules={fingerprint:ruleContext.rules.fingerprint,versions:ruleVersions(ruleContext.rules),pageScope:ruleContext.pageScope}
+      input.groupReplyLabSource=ruleContext.groupSource
       const selected=personalModelRuntime(this.db,s.c.actor,this.config)
-      if(conversationRules?.text)console.log(`CHAT_RULES conversation=${group.id} kind=${group.kind} scope=${conversationRules.ruleScope} bytes=${conversationRules.bytes} rules=${conversationRules.ruleIds.join(',')} layers=${layerCounts(conversationRules.rules)} omitted=${conversationRules.omitted.length}`)
+      console.log(`CHAT_RULES conversation=${group.id} kind=${group.kind} rules=${input.effectiveRules.versions}`)
       const ownerDialogue = !treeContext && !input.delegatedByTurnId && !input.assistantTopicResume && !input.groupPersonalQuoteId && relationshipTurn(s, group, turn.agentContactId, input)
       let ownerFallback: 'rules_disabled' | 'legacy_context' | 'legacy_intake' | 'budget' | undefined
       let ordinary: ReturnType<typeof ordinaryOwnerPrompt> | undefined
@@ -727,7 +748,7 @@ export class ChatWorker {
         if (input.pageContext || workbenchRequest || input.pendingHtmlEdit || input.pendingFileDelegation) ownerFallback = 'legacy_context'
         else if (semanticRoute && ownerRouteUsesIntake(semanticRoute)) ownerFallback = 'legacy_intake'
         else if (input.ordinaryOwnerPrompt || semanticRoute) {
-          ordinary = ordinaryOwnerPrompt(s, group, turn, input, conversationRules?.text, this.clock(),selected,semanticRoute)
+          ordinary = ordinaryOwnerPrompt(s, group, turn, input, conversationRules??undefined, this.clock(),selected,semanticRoute)
           if (ordinary.mode === 'owner_legacy') ownerFallback = conversationRules?.text ? 'budget' : 'rules_disabled'
         }
         else if (!conversationRules?.text) ownerFallback = 'rules_disabled'
@@ -742,7 +763,7 @@ export class ChatWorker {
           else if (!input.continuous?.structuredSuppressed && (mayUseTodo || mayUseFile || requestsSticker ||
               input.assistantProjectEntry && mightCommissionWork(current))) ownerFallback = 'legacy_intake'
           else {
-            ordinary = ordinaryOwnerPrompt(s, group, turn, input, conversationRules.text, this.clock(),selected,semanticRoute)
+            ordinary = ordinaryOwnerPrompt(s, group, turn, input, conversationRules, this.clock(),selected,semanticRoute)
             if (ordinary.mode === 'owner_legacy') ownerFallback = 'budget'
           }
         }
@@ -884,7 +905,15 @@ export class ChatWorker {
       // Snapshot the context and bounded message window; normal chat never creates a job.
       let remainingText=32000
       const messages = (input.dailyChat?routedDialogue(s,group,input,input.continuous?.messageIds??[turn.inputMessageId],semanticRoute):this.db.prepare('SELECT id FROM chat_messages WHERE conversation_id=? AND sequence<=? ORDER BY sequence DESC LIMIT ?').all(group.id, input.inputSequence,20).flatMap(r => {
-        try { const m = s.projectedMessage(String(r.id));if(legacyOwnerReadFallback(m)||topicSourceSuppressed(s,m.id)||(m.text?.length??0)>remainingText||!scopedMemoryReferencesCurrent(s,scopedMemoryMessageRefs(s,m.id)))return [];remainingText-=m.text?.length??0;return [{ id:m.id,sequence:m.sequence,origin: m.origin, text: m.text, senderContactId: m.senderContactId,mentions:m.mentions,resources:m.resources }] } catch { return [] }
+        try {
+          const m = s.projectedMessage(String(r.id))
+          if (legacyOwnerReadFallback(m) || topicSourceSuppressed(s, m.id) || (m.text?.length ?? 0) > remainingText ||
+              !scopedMemoryReferencesCurrent(s, scopedMemoryMessageRefs(s, m.id))) return []
+          if (group.kind !== 'group' && group.ownerMemberId === s.c.actor.id && m.sequence < input.inputSequence &&
+              !readableDialogueMessage(s, m.id, input.fileSource?.messageId)) return []
+          remainingText -= m.text?.length ?? 0
+          return [{ id: m.id, sequence: m.sequence, origin: m.origin, text: m.text, senderContactId: m.senderContactId, mentions: m.mentions, resources: m.resources }]
+        } catch { return [] }
       }).reverse())
       if (group.kind==='group') {
         const boundary=groupAudience(this.db,group.id)
@@ -957,9 +986,8 @@ export class ChatWorker {
           system+=`\nThis explicit @ request is ${mode}. Return ONLY JSON {"answer":"brief response","entries":[{"kind":"decision|constraint|open_question|next_step|task_draft","text":"supported content","sourceMessageIds":["id from organizationEvidence"]}]}. ${mode==='organize'?'Record only supported decisions, constraints, open questions and next steps. Do not turn suggestions into decisions.':'Propose task or allocation drafts only, with no assignments, invitations or execution.'} Leave entries empty when evidence is insufficient. Never claim a task or invitation was created. Do not send relays in this response.`
         }
       }
-      delete input.groupReplyLabSource
       if (group.labId && groupContext?.labDirectoryState === 'available')
-        input.groupReplyLabSource = {labId:group.labId,taskIds:groupContext.taskDirectory.map(task=>task.id)}
+        input.groupReplyLabSource = {labId:group.labId,taskIds:groupContext.taskDirectory.map(task=>task.id),ruleTaskIds:ruleContext.groupSource?.ruleTaskIds}
       const page = input.pageContext
       // File jobs take reacquired references. Their planner never sees page snippets.
       const pageEvidence = page && !workbenchRequest ? assistantPageEvidence(s, page, question) : []
@@ -985,13 +1013,14 @@ export class ChatWorker {
       const serialize=(selected:typeof messages,earlierMessagesOmitted=false,read=document?fileReadMetadata(document):undefined,fileExcerpts:unknown[]=[],selection=layers)=>{
         const senderIds=[...new Set([...group.members.map(m=>m.contactId),...selected.map(m=>m.senderContactId).filter((id):id is string=>id!==null)])]
         const taskIds=groupContext ? groupContext.taskDirectory.map(task => task.id) : group.taskIds
-        const conversation={kind:group.kind,title:group.title,memberColumns:['sender','role','status'],members:group.members.map(m=>[senderIds.indexOf(m.contactId),m.role,m.status]),...(taskIds.length?{taskIds}:{})}
+        const roster=replyOnly?{}:{title:group.title,memberColumns:['sender','role','status'],members:group.members.map(m=>[senderIds.indexOf(m.contactId),m.role,m.status])}
+        const conversation={kind:group.kind,...roster,...(taskIds.length?{taskIds}:{})}
         const currentIds=input.continuous?.messageIds??[turn.inputMessageId]
         const messageColumns=[...(input.dailyChat?['id']:[]),'origin','sender','text',...(selected.some(m=>m.mentions.length)?['mentions']:[]),...(!groupContext&&selected.some(m=>m.resources.length)?['resources']:[])]
         // IDs locate the complete current batch; optional old rows need no
         // duplicate UUIDs. Source quotes carry their own durable provenance.
         const messageRows=selected.map(m=>messageColumns.map(key=>key==='id'?currentIds.includes(m.id)?m.id:null:key==='sender'?m.senderContactId===null?null:senderIds.indexOf(m.senderContactId):m[key as keyof typeof m]))
-        return JSON.stringify({...(page ? { pageContext: { label: page.label, evidence: pageExcerpts } } : {}),...(workbenchRequest?{workbenchRequest}:{}),...(input.assistantProjectEntry?{projectEntrySources:projectSources}:{}),...(habits && !groupSharing ? { senderWorkPreferences: habits } : {}),...(groupContext?{groupContext:groupSharing?{requester:groupContext.requester,sharedEntries:groupContext.sharedEntries}:groupContext}:{}),...(organizationEvidence?{organizationEvidence}:{}),...(input.dailyChat?{currentRequest:{messageIds:currentIds}}:{}),...(selectedSkill?{selectedSkill}:{}),...(library?{researchLibrary:{retrieval:library.retrieval,limitation:library.limitation,excerpts:libraryExcerpts.map((e,i)=>({label:`R${i+1}`,...e}))}}:{}),...(!input.dailyChat||selectedSkill?{ownerId:s.c.actor.id,labId:s.c.actor.labId}:{}),requestedAgent,conversation,contactColumns,contacts:contacts.map(c=>contactColumns.map(key=>c[key as keyof typeof c])),senderIds,messageColumns,messages:messageRows,...(agentContext.memories.length&&!groupSharing?{memories:agentContext.memories}:{}),...(personal.records.length?{personalMemories:personal.records}:{}),...(personal.omitted?{personalMemoriesOmitted:true}:{}),...(personal.addressPreferenceOmitted?{addressPreferenceOmitted:true}:{}),...(context.length?{context}:{}),...(earlierMessagesOmitted?{earlierMessagesOmitted:true}:{}),...(read?{fileRead:read,fileExcerpts}:{}),...(selection.notes.summary.length||selection.notes.recalled.length?{dialogueContext:selection.notes}:{}),...(selection.tasks.length?{taskState:selection.tasks.map(t=>t.value)}:{})})
+        return JSON.stringify({...(page ? { pageContext: { label: page.label, evidence: pageExcerpts } } : {}),...(workbenchRequest?{workbenchRequest}:{}),...(input.assistantProjectEntry?{projectEntrySources:projectSources}:{}),...(habits && !groupSharing ? { senderWorkPreferences: habits } : {}),...(groupContext?{groupContext:groupSharing?{requester:groupContext.requester,sharedEntries:groupContext.sharedEntries}:groupContext}:{}),...(organizationEvidence?{organizationEvidence}:{}),...(input.dailyChat?{currentRequest:{messageIds:currentIds}}:{}),...(selectedSkill?{selectedSkill}:{}),...(library?{researchLibrary:{retrieval:library.retrieval,limitation:library.limitation,excerpts:libraryExcerpts.map((e,i)=>({label:`R${i+1}`,...e}))}}:{}),...(selectedSkill?{ownerId:s.c.actor.id,labId:s.c.actor.labId}:!input.dailyChat?{labId:s.c.labId}:{}),requestedAgent,conversation,contactColumns,contacts:contacts.map(c=>contactColumns.map(key=>c[key as keyof typeof c])),senderIds,messageColumns,messages:messageRows,...(agentContext.memories.length&&!groupSharing?{memories:agentContext.memories}:{}),...(personal.records.length?{personalMemories:personal.records}:{}),...(personal.omitted?{personalMemoriesOmitted:true}:{}),...(personal.addressPreferenceOmitted?{addressPreferenceOmitted:true}:{}),...(context.length?{context}:{}),...(earlierMessagesOmitted?{earlierMessagesOmitted:true}:{}),...(read?{fileRead:read,fileExcerpts}:{}),...(selection.notes.summary.length||selection.notes.recalled.length?{dialogueContext:selection.notes}:{}),...(selection.tasks.length?{taskState:selection.tasks.map(t=>t.value)}:{})})
       }
       prompt=serialize(messages)
       if(input.dailyChat){
@@ -1124,7 +1153,8 @@ export class ChatWorker {
           const inventory: typeof todos & {currentMessageIds:string[]}={currentMessageIds,tasks:[],sources:[],...references}
           const prioritized=semanticRoute?.kind==='todo'||prioritizeTodoInventory(currentText,todos)
           todoProtocolRequired=prioritized
-          let context=JSON.parse(prompt),todoSystem=system+'\n'+personalTodoSystem
+          const todoRules=input.budget.maxTokens<=4000?compactRules:ruleContext.rules.text
+          let context=JSON.parse(prompt),todoSystem=(prioritized?system.replace(dialogueRules,todoRules):system)+'\n'+personalTodoSystem
           const serialize=()=>JSON.stringify({...context,personalTodos:inventory})
           const replyReserve=chatReplyTokenReserve(system,prompt,input.budget.maxTokens)
           const reserve=prioritized?512:replyReserve
@@ -1138,7 +1168,7 @@ export class ChatWorker {
             const currentMessages=recentDialogue(s,group.id,input.inputSequence,currentMessageIds).filter(message=>currentMessageIds.includes(message.id))
             const previous={context,todoSystem,tasks:inventory.tasks,sources:inventory.sources}
             context={currentRequest:{messageIds:currentMessageIds},currentMessages:currentMessages.map(({id,text})=>({id,text}))}
-            todoSystem=personalTodoCompactSystem+rulesSuffix
+            todoSystem=personalTodoCompactSystem+'\n'+compactRules
             inventory.tasks=[];inventory.sources=[]
             if(currentMessages.length===currentMessageIds.length&&fits()){
               addInventory()
@@ -1495,7 +1525,10 @@ export class ChatWorker {
         turn.status='succeeded';turn.outputMessageId=message.id;turn.failure=null
       }
       turn.usage = usage
-      if (job.groupContextFingerprint && hash(JSON.stringify(groupPublicContext(s,group,currentTurnText(s,turn.id)))) !== job.groupContextFingerprint) {
+      if (job.input.effectiveRules && rulesForTurn(s,group,turn,job.input,this.config).rules.fingerprint!==job.input.effectiveRules.fingerprint) {
+        turn.status='failed'; turn.failure='INPUT_CHANGED'; diagnostic('rules_changed')
+      }
+      else if (job.groupContextFingerprint && hash(JSON.stringify(groupPublicContext(s,group,currentTurnText(s,turn.id)))) !== job.groupContextFingerprint) {
         turn.status='failed'; turn.failure='INPUT_CHANGED'; diagnostic('group_context_changed')
       }
       else if (skillRefs.length && (!learnedConversationIsPrivate(this.db,group.id,s.c.actor.id)||!readLearnedSkills(this.db,s.c.actor.id,skillRefs))) {

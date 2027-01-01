@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Research Agent Platform B0 contract",
-    "version": "0.83.0"
+    "version": "0.84.0"
   },
   "paths": {
     "/api/v1/outcome-archive": {
@@ -9870,6 +9870,58 @@
                                     "revoke"
                                   ]
                                 }
+                              },
+                              "suggestion": {
+                                "type": "object",
+                                "properties": {
+                                  "feedback": {
+                                    "minItems": 2,
+                                    "maxItems": 8,
+                                    "type": "array",
+                                    "items": {
+                                      "type": "object",
+                                      "properties": {
+                                        "taskId": {
+                                          "type": "string",
+                                          "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                        },
+                                        "deliveryId": {
+                                          "type": "string",
+                                          "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                        },
+                                        "revision": {
+                                          "type": "integer",
+                                          "minimum": 1,
+                                          "maximum": 9007199254740991
+                                        },
+                                        "version": {
+                                          "type": "integer",
+                                          "minimum": 1,
+                                          "maximum": 9007199254740991
+                                        }
+                                      },
+                                      "required": [
+                                        "taskId",
+                                        "deliveryId",
+                                        "revision",
+                                        "version"
+                                      ],
+                                      "additionalProperties": false
+                                    }
+                                  },
+                                  "projectTitle": {
+                                    "type": "string",
+                                    "maxLength": 200
+                                  },
+                                  "published": {
+                                    "type": "boolean",
+                                    "const": true
+                                  }
+                                },
+                                "required": [
+                                  "feedback"
+                                ],
+                                "additionalProperties": false
                               }
                             },
                             "required": [
@@ -9980,6 +10032,58 @@
                                     "revoke"
                                   ]
                                 }
+                              },
+                              "suggestion": {
+                                "type": "object",
+                                "properties": {
+                                  "feedback": {
+                                    "minItems": 2,
+                                    "maxItems": 8,
+                                    "type": "array",
+                                    "items": {
+                                      "type": "object",
+                                      "properties": {
+                                        "taskId": {
+                                          "type": "string",
+                                          "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                        },
+                                        "deliveryId": {
+                                          "type": "string",
+                                          "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                        },
+                                        "revision": {
+                                          "type": "integer",
+                                          "minimum": 1,
+                                          "maximum": 9007199254740991
+                                        },
+                                        "version": {
+                                          "type": "integer",
+                                          "minimum": 1,
+                                          "maximum": 9007199254740991
+                                        }
+                                      },
+                                      "required": [
+                                        "taskId",
+                                        "deliveryId",
+                                        "revision",
+                                        "version"
+                                      ],
+                                      "additionalProperties": false
+                                    }
+                                  },
+                                  "projectTitle": {
+                                    "type": "string",
+                                    "maxLength": 200
+                                  },
+                                  "published": {
+                                    "type": "boolean",
+                                    "const": true
+                                  }
+                                },
+                                "required": [
+                                  "feedback"
+                                ],
+                                "additionalProperties": false
                               }
                             },
                             "required": [
@@ -10390,6 +10494,58 @@
                               "revoke"
                             ]
                           }
+                        },
+                        "suggestion": {
+                          "type": "object",
+                          "properties": {
+                            "feedback": {
+                              "minItems": 2,
+                              "maxItems": 8,
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "taskId": {
+                                    "type": "string",
+                                    "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                  },
+                                  "deliveryId": {
+                                    "type": "string",
+                                    "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                  },
+                                  "revision": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": 9007199254740991
+                                  },
+                                  "version": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": 9007199254740991
+                                  }
+                                },
+                                "required": [
+                                  "taskId",
+                                  "deliveryId",
+                                  "revision",
+                                  "version"
+                                ],
+                                "additionalProperties": false
+                              }
+                            },
+                            "projectTitle": {
+                              "type": "string",
+                              "maxLength": 200
+                            },
+                            "published": {
+                              "type": "boolean",
+                              "const": true
+                            }
+                          },
+                          "required": [
+                            "feedback"
+                          ],
+                          "additionalProperties": false
                         }
                       },
                       "required": [
@@ -10706,6 +10862,58 @@
                                 "revoke"
                               ]
                             }
+                          },
+                          "suggestion": {
+                            "type": "object",
+                            "properties": {
+                              "feedback": {
+                                "minItems": 2,
+                                "maxItems": 8,
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "properties": {
+                                    "taskId": {
+                                      "type": "string",
+                                      "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                    },
+                                    "deliveryId": {
+                                      "type": "string",
+                                      "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                    },
+                                    "revision": {
+                                      "type": "integer",
+                                      "minimum": 1,
+                                      "maximum": 9007199254740991
+                                    },
+                                    "version": {
+                                      "type": "integer",
+                                      "minimum": 1,
+                                      "maximum": 9007199254740991
+                                    }
+                                  },
+                                  "required": [
+                                    "taskId",
+                                    "deliveryId",
+                                    "revision",
+                                    "version"
+                                  ],
+                                  "additionalProperties": false
+                                }
+                              },
+                              "projectTitle": {
+                                "type": "string",
+                                "maxLength": 200
+                              },
+                              "published": {
+                                "type": "boolean",
+                                "const": true
+                              }
+                            },
+                            "required": [
+                              "feedback"
+                            ],
+                            "additionalProperties": false
                           }
                         },
                         "required": [
@@ -11000,6 +11208,58 @@
                                     "revoke"
                                   ]
                                 }
+                              },
+                              "suggestion": {
+                                "type": "object",
+                                "properties": {
+                                  "feedback": {
+                                    "minItems": 2,
+                                    "maxItems": 8,
+                                    "type": "array",
+                                    "items": {
+                                      "type": "object",
+                                      "properties": {
+                                        "taskId": {
+                                          "type": "string",
+                                          "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                        },
+                                        "deliveryId": {
+                                          "type": "string",
+                                          "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                        },
+                                        "revision": {
+                                          "type": "integer",
+                                          "minimum": 1,
+                                          "maximum": 9007199254740991
+                                        },
+                                        "version": {
+                                          "type": "integer",
+                                          "minimum": 1,
+                                          "maximum": 9007199254740991
+                                        }
+                                      },
+                                      "required": [
+                                        "taskId",
+                                        "deliveryId",
+                                        "revision",
+                                        "version"
+                                      ],
+                                      "additionalProperties": false
+                                    }
+                                  },
+                                  "projectTitle": {
+                                    "type": "string",
+                                    "maxLength": 200
+                                  },
+                                  "published": {
+                                    "type": "boolean",
+                                    "const": true
+                                  }
+                                },
+                                "required": [
+                                  "feedback"
+                                ],
+                                "additionalProperties": false
                               }
                             },
                             "required": [
@@ -11389,6 +11649,58 @@
                               "revoke"
                             ]
                           }
+                        },
+                        "suggestion": {
+                          "type": "object",
+                          "properties": {
+                            "feedback": {
+                              "minItems": 2,
+                              "maxItems": 8,
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "taskId": {
+                                    "type": "string",
+                                    "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                  },
+                                  "deliveryId": {
+                                    "type": "string",
+                                    "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                  },
+                                  "revision": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": 9007199254740991
+                                  },
+                                  "version": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": 9007199254740991
+                                  }
+                                },
+                                "required": [
+                                  "taskId",
+                                  "deliveryId",
+                                  "revision",
+                                  "version"
+                                ],
+                                "additionalProperties": false
+                              }
+                            },
+                            "projectTitle": {
+                              "type": "string",
+                              "maxLength": 200
+                            },
+                            "published": {
+                              "type": "boolean",
+                              "const": true
+                            }
+                          },
+                          "required": [
+                            "feedback"
+                          ],
+                          "additionalProperties": false
                         }
                       },
                       "required": [
@@ -11429,6 +11741,394 @@
                     "version": 1,
                     "updatedAt": "2026-09-21T08:00:00+08:00",
                     "allowedActions": []
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "See error.code mapping and retry rules in protocol.md.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/lab/work-rules/suggest": {
+      "post": {
+        "operationId": "suggestLabWorkRule",
+        "description": "X-AcceptCat-Work-Rules: layers-v1 enables layered context and reusable methods; old readers receive a strict rule/memory projection without personalRules. Live task ACL; shared rules and confirmed evidence only. Versioned human publication, immutable history, no implicit private memory sharing.",
+        "x-stage": "CONTEXT1",
+        "x-implemented": true,
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{16,128}$"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 32,
+              "maxLength": 128
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "projectTaskId": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                  }
+                },
+                "additionalProperties": false
+              },
+              "example": {}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "CONTEXT1 contract; implemented",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$schema": "https://json-schema.org/draft/2020-12/schema",
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "candidate",
+                            "no_evidence",
+                            "no_pattern",
+                            "model_unavailable",
+                            "invalid_model_response"
+                          ]
+                        },
+                        "record": {
+                          "anyOf": [
+                            {
+                              "type": "object",
+                              "properties": {
+                                "scope": {
+                                  "type": "string",
+                                  "enum": [
+                                    "lab",
+                                    "project",
+                                    "personal"
+                                  ]
+                                },
+                                "kind": {
+                                  "type": "string",
+                                  "enum": [
+                                    "rule",
+                                    "link",
+                                    "memory"
+                                  ]
+                                },
+                                "title": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 80
+                                },
+                                "content": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 2000
+                                },
+                                "id": {
+                                  "type": "string",
+                                  "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                },
+                                "scopeId": {
+                                  "type": "string",
+                                  "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                },
+                                "sourceTaskId": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string",
+                                      "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                },
+                                "authorId": {
+                                  "type": "string",
+                                  "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                },
+                                "authorName": {
+                                  "type": "string"
+                                },
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "candidate",
+                                    "active",
+                                    "revoked"
+                                  ]
+                                },
+                                "version": {
+                                  "type": "integer",
+                                  "minimum": 1,
+                                  "maximum": 9007199254740991
+                                },
+                                "updatedAt": {
+                                  "type": "string",
+                                  "format": "date-time",
+                                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                                },
+                                "allowedActions": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "enum": [
+                                      "revise",
+                                      "confirm",
+                                      "revoke"
+                                    ]
+                                  }
+                                },
+                                "suggestion": {
+                                  "type": "object",
+                                  "properties": {
+                                    "feedback": {
+                                      "minItems": 2,
+                                      "maxItems": 8,
+                                      "type": "array",
+                                      "items": {
+                                        "type": "object",
+                                        "properties": {
+                                          "taskId": {
+                                            "type": "string",
+                                            "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                          },
+                                          "deliveryId": {
+                                            "type": "string",
+                                            "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                          },
+                                          "revision": {
+                                            "type": "integer",
+                                            "minimum": 1,
+                                            "maximum": 9007199254740991
+                                          },
+                                          "version": {
+                                            "type": "integer",
+                                            "minimum": 1,
+                                            "maximum": 9007199254740991
+                                          }
+                                        },
+                                        "required": [
+                                          "taskId",
+                                          "deliveryId",
+                                          "revision",
+                                          "version"
+                                        ],
+                                        "additionalProperties": false
+                                      }
+                                    },
+                                    "projectTitle": {
+                                      "type": "string",
+                                      "maxLength": 200
+                                    },
+                                    "published": {
+                                      "type": "boolean",
+                                      "const": true
+                                    }
+                                  },
+                                  "required": [
+                                    "feedback"
+                                  ],
+                                  "additionalProperties": false
+                                }
+                              },
+                              "required": [
+                                "scope",
+                                "kind",
+                                "title",
+                                "content",
+                                "id",
+                                "scopeId",
+                                "sourceTaskId",
+                                "authorId",
+                                "authorName",
+                                "status",
+                                "version",
+                                "updatedAt",
+                                "allowedActions"
+                              ],
+                              "additionalProperties": false
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "state",
+                        "record"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                },
+                "example": {
+                  "data": {
+                    "state": "candidate",
+                    "record": null
                   }
                 }
               }
@@ -11696,6 +12396,58 @@
                                     "revoke"
                                   ]
                                 }
+                              },
+                              "suggestion": {
+                                "type": "object",
+                                "properties": {
+                                  "feedback": {
+                                    "minItems": 2,
+                                    "maxItems": 8,
+                                    "type": "array",
+                                    "items": {
+                                      "type": "object",
+                                      "properties": {
+                                        "taskId": {
+                                          "type": "string",
+                                          "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                        },
+                                        "deliveryId": {
+                                          "type": "string",
+                                          "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                        },
+                                        "revision": {
+                                          "type": "integer",
+                                          "minimum": 1,
+                                          "maximum": 9007199254740991
+                                        },
+                                        "version": {
+                                          "type": "integer",
+                                          "minimum": 1,
+                                          "maximum": 9007199254740991
+                                        }
+                                      },
+                                      "required": [
+                                        "taskId",
+                                        "deliveryId",
+                                        "revision",
+                                        "version"
+                                      ],
+                                      "additionalProperties": false
+                                    }
+                                  },
+                                  "projectTitle": {
+                                    "type": "string",
+                                    "maxLength": 200
+                                  },
+                                  "published": {
+                                    "type": "boolean",
+                                    "const": true
+                                  }
+                                },
+                                "required": [
+                                  "feedback"
+                                ],
+                                "additionalProperties": false
                               }
                             },
                             "required": [
@@ -12065,6 +12817,58 @@
                               "revoke"
                             ]
                           }
+                        },
+                        "suggestion": {
+                          "type": "object",
+                          "properties": {
+                            "feedback": {
+                              "minItems": 2,
+                              "maxItems": 8,
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "taskId": {
+                                    "type": "string",
+                                    "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                  },
+                                  "deliveryId": {
+                                    "type": "string",
+                                    "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                  },
+                                  "revision": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": 9007199254740991
+                                  },
+                                  "version": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": 9007199254740991
+                                  }
+                                },
+                                "required": [
+                                  "taskId",
+                                  "deliveryId",
+                                  "revision",
+                                  "version"
+                                ],
+                                "additionalProperties": false
+                              }
+                            },
+                            "projectTitle": {
+                              "type": "string",
+                              "maxLength": 200
+                            },
+                            "published": {
+                              "type": "boolean",
+                              "const": true
+                            }
+                          },
+                          "required": [
+                            "feedback"
+                          ],
+                          "additionalProperties": false
                         }
                       },
                       "required": [
@@ -32073,7 +32877,7 @@
     "/api/v1/me/memories": {
       "get": {
         "operationId": "personalMemories",
-        "description": "Current member memories only, separate from Agent and conversation memory; candidates are not applied until confirmed.",
+        "description": "Current member memories only, separate from Agent and conversation memory; candidates are not applied until confirmed. Use view=provenance for preference kind.",
         "x-stage": "CHAT1",
         "x-implemented": true,
         "security": [
@@ -32115,6 +32919,15 @@
                 "revoked",
                 "all"
               ]
+            }
+          },
+          {
+            "name": "view",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "const": "provenance"
             }
           }
         ],
@@ -32207,6 +33020,13 @@
                                 "revoke"
                               ]
                             }
+                          },
+                          "preferenceKind": {
+                            "type": "string",
+                            "enum": [
+                              "explicit",
+                              "inferred"
+                            ]
                           }
                         },
                         "required": [
@@ -32540,6 +33360,13 @@
                               "revoke"
                             ]
                           }
+                        },
+                        "preferenceKind": {
+                          "type": "string",
+                          "enum": [
+                            "explicit",
+                            "inferred"
+                          ]
                         }
                       },
                       "required": [
@@ -32822,6 +33649,13 @@
                               "revoke"
                             ]
                           }
+                        },
+                        "preferenceKind": {
+                          "type": "string",
+                          "enum": [
+                            "explicit",
+                            "inferred"
+                          ]
                         }
                       },
                       "required": [
@@ -33169,6 +34003,13 @@
                               "revoke"
                             ]
                           }
+                        },
+                        "preferenceKind": {
+                          "type": "string",
+                          "enum": [
+                            "explicit",
+                            "inferred"
+                          ]
                         }
                       },
                       "required": [
@@ -33503,6 +34344,13 @@
                               "revoke"
                             ]
                           }
+                        },
+                        "preferenceKind": {
+                          "type": "string",
+                          "enum": [
+                            "explicit",
+                            "inferred"
+                          ]
                         }
                       },
                       "required": [
@@ -46870,7 +47718,7 @@
     "/api/v1/me/assistant-relationship-memories/{id}": {
       "post": {
         "operationId": "updateAssistantRelationshipMemory",
-        "description": "Current owner and exact version. Edit or resolve the memory, or erase its text from assistant memory and prevent source relearning.",
+        "description": "Current owner and exact version. Pause or resume proactive follow-up, resolve, edit, or forget the memory and prevent source relearning.",
         "x-stage": "CHAT1",
         "x-implemented": true,
         "security": [
@@ -46951,6 +47799,8 @@
                       "operation": {
                         "type": "string",
                         "enum": [
+                          "pause",
+                          "resume",
                           "resolve",
                           "forget"
                         ]
@@ -47482,7 +48332,10 @@
             "required": false,
             "schema": {
               "type": "string",
-              "const": "entries"
+              "enum": [
+                "entries",
+                "decisions"
+              ]
             }
           },
           {
@@ -48135,6 +48988,37 @@
                                     "type": "integer",
                                     "minimum": 0,
                                     "maximum": 9007199254740991
+                                  },
+                                  "decisionOption": {
+                                    "type": "string",
+                                    "enum": [
+                                      "considering",
+                                      "rejected"
+                                    ]
+                                  },
+                                  "resolutionEvidence": {
+                                    "type": "object",
+                                    "properties": {
+                                      "reason": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 300
+                                      },
+                                      "messageId": {
+                                        "type": "string",
+                                        "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                      },
+                                      "conversationId": {
+                                        "type": "string",
+                                        "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                      }
+                                    },
+                                    "required": [
+                                      "reason",
+                                      "messageId",
+                                      "conversationId"
+                                    ],
+                                    "additionalProperties": false
                                   }
                                 },
                                 "required": [
@@ -48362,7 +49246,10 @@
             "required": false,
             "schema": {
               "type": "string",
-              "const": "entries"
+              "enum": [
+                "entries",
+                "decisions"
+              ]
             }
           }
         ],
@@ -48738,6 +49625,37 @@
                                     "type": "integer",
                                     "minimum": 0,
                                     "maximum": 9007199254740991
+                                  },
+                                  "decisionOption": {
+                                    "type": "string",
+                                    "enum": [
+                                      "considering",
+                                      "rejected"
+                                    ]
+                                  },
+                                  "resolutionEvidence": {
+                                    "type": "object",
+                                    "properties": {
+                                      "reason": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 300
+                                      },
+                                      "messageId": {
+                                        "type": "string",
+                                        "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                      },
+                                      "conversationId": {
+                                        "type": "string",
+                                        "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                      }
+                                    },
+                                    "required": [
+                                      "reason",
+                                      "messageId",
+                                      "conversationId"
+                                    ],
+                                    "additionalProperties": false
                                   }
                                 },
                                 "required": [
@@ -48963,7 +49881,10 @@
             "required": false,
             "schema": {
               "type": "string",
-              "const": "entries"
+              "enum": [
+                "entries",
+                "decisions"
+              ]
             }
           },
           {
@@ -49616,6 +50537,37 @@
                                     "type": "integer",
                                     "minimum": 0,
                                     "maximum": 9007199254740991
+                                  },
+                                  "decisionOption": {
+                                    "type": "string",
+                                    "enum": [
+                                      "considering",
+                                      "rejected"
+                                    ]
+                                  },
+                                  "resolutionEvidence": {
+                                    "type": "object",
+                                    "properties": {
+                                      "reason": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 300
+                                      },
+                                      "messageId": {
+                                        "type": "string",
+                                        "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                      },
+                                      "conversationId": {
+                                        "type": "string",
+                                        "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                      }
+                                    },
+                                    "required": [
+                                      "reason",
+                                      "messageId",
+                                      "conversationId"
+                                    ],
+                                    "additionalProperties": false
                                   }
                                 },
                                 "required": [
@@ -49843,7 +50795,10 @@
             "required": false,
             "schema": {
               "type": "string",
-              "const": "entries"
+              "enum": [
+                "entries",
+                "decisions"
+              ]
             }
           },
           {
@@ -50262,6 +51217,37 @@
                                     "type": "integer",
                                     "minimum": 0,
                                     "maximum": 9007199254740991
+                                  },
+                                  "decisionOption": {
+                                    "type": "string",
+                                    "enum": [
+                                      "considering",
+                                      "rejected"
+                                    ]
+                                  },
+                                  "resolutionEvidence": {
+                                    "type": "object",
+                                    "properties": {
+                                      "reason": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 300
+                                      },
+                                      "messageId": {
+                                        "type": "string",
+                                        "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                      },
+                                      "conversationId": {
+                                        "type": "string",
+                                        "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                      }
+                                    },
+                                    "required": [
+                                      "reason",
+                                      "messageId",
+                                      "conversationId"
+                                    ],
+                                    "additionalProperties": false
                                   }
                                 },
                                 "required": [
@@ -50489,7 +51475,10 @@
             "required": false,
             "schema": {
               "type": "string",
-              "const": "entries"
+              "enum": [
+                "entries",
+                "decisions"
+              ]
             }
           },
           {
@@ -50908,6 +51897,37 @@
                                     "type": "integer",
                                     "minimum": 0,
                                     "maximum": 9007199254740991
+                                  },
+                                  "decisionOption": {
+                                    "type": "string",
+                                    "enum": [
+                                      "considering",
+                                      "rejected"
+                                    ]
+                                  },
+                                  "resolutionEvidence": {
+                                    "type": "object",
+                                    "properties": {
+                                      "reason": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 300
+                                      },
+                                      "messageId": {
+                                        "type": "string",
+                                        "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                      },
+                                      "conversationId": {
+                                        "type": "string",
+                                        "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                      }
+                                    },
+                                    "required": [
+                                      "reason",
+                                      "messageId",
+                                      "conversationId"
+                                    ],
+                                    "additionalProperties": false
                                   }
                                 },
                                 "required": [
@@ -51135,7 +52155,10 @@
             "required": false,
             "schema": {
               "type": "string",
-              "const": "entries"
+              "enum": [
+                "entries",
+                "decisions"
+              ]
             }
           }
         ],
@@ -51759,6 +52782,37 @@
                                         "type": "integer",
                                         "minimum": 0,
                                         "maximum": 9007199254740991
+                                      },
+                                      "decisionOption": {
+                                        "type": "string",
+                                        "enum": [
+                                          "considering",
+                                          "rejected"
+                                        ]
+                                      },
+                                      "resolutionEvidence": {
+                                        "type": "object",
+                                        "properties": {
+                                          "reason": {
+                                            "type": "string",
+                                            "minLength": 1,
+                                            "maxLength": 300
+                                          },
+                                          "messageId": {
+                                            "type": "string",
+                                            "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                          },
+                                          "conversationId": {
+                                            "type": "string",
+                                            "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                          }
+                                        },
+                                        "required": [
+                                          "reason",
+                                          "messageId",
+                                          "conversationId"
+                                        ],
+                                        "additionalProperties": false
                                       }
                                     },
                                     "required": [
@@ -51924,6 +52978,37 @@
                                           "type": "integer",
                                           "minimum": 0,
                                           "maximum": 9007199254740991
+                                        },
+                                        "decisionOption": {
+                                          "type": "string",
+                                          "enum": [
+                                            "considering",
+                                            "rejected"
+                                          ]
+                                        },
+                                        "resolutionEvidence": {
+                                          "type": "object",
+                                          "properties": {
+                                            "reason": {
+                                              "type": "string",
+                                              "minLength": 1,
+                                              "maxLength": 300
+                                            },
+                                            "messageId": {
+                                              "type": "string",
+                                              "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                            },
+                                            "conversationId": {
+                                              "type": "string",
+                                              "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                            }
+                                          },
+                                          "required": [
+                                            "reason",
+                                            "messageId",
+                                            "conversationId"
+                                          ],
+                                          "additionalProperties": false
                                         }
                                       },
                                       "required": [
@@ -52294,6 +53379,37 @@
                                       "type": "integer",
                                       "minimum": 0,
                                       "maximum": 9007199254740991
+                                    },
+                                    "decisionOption": {
+                                      "type": "string",
+                                      "enum": [
+                                        "considering",
+                                        "rejected"
+                                      ]
+                                    },
+                                    "resolutionEvidence": {
+                                      "type": "object",
+                                      "properties": {
+                                        "reason": {
+                                          "type": "string",
+                                          "minLength": 1,
+                                          "maxLength": 300
+                                        },
+                                        "messageId": {
+                                          "type": "string",
+                                          "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                        },
+                                        "conversationId": {
+                                          "type": "string",
+                                          "pattern": "^[A-Za-z0-9_-]{1,96}$"
+                                        }
+                                      },
+                                      "required": [
+                                        "reason",
+                                        "messageId",
+                                        "conversationId"
+                                      ],
+                                      "additionalProperties": false
                                     }
                                   },
                                   "required": [
@@ -128120,7 +129236,7 @@
                         },
                         "contractVersion": {
                           "type": "string",
-                          "const": "0.83.0"
+                          "const": "0.84.0"
                         },
                         "checks": {
                           "type": "object",
@@ -128179,7 +129295,7 @@
                 "example": {
                   "data": {
                     "status": "ok",
-                    "contractVersion": "0.83.0",
+                    "contractVersion": "0.84.0",
                     "checks": {
                       "database": "ok",
                       "storage": "ok",
@@ -128353,7 +129469,7 @@
                         },
                         "contractVersion": {
                           "type": "string",
-                          "const": "0.83.0"
+                          "const": "0.84.0"
                         },
                         "checks": {
                           "type": "object",
@@ -128412,7 +129528,7 @@
                 "example": {
                   "data": {
                     "status": "ok",
-                    "contractVersion": "0.83.0",
+                    "contractVersion": "0.84.0",
                     "checks": {
                       "database": "ok",
                       "storage": "ok",
@@ -128564,7 +129680,7 @@
                         },
                         "contractVersion": {
                           "type": "string",
-                          "const": "0.83.0"
+                          "const": "0.84.0"
                         },
                         "checks": {
                           "type": "object",
@@ -128623,7 +129739,7 @@
                 "example": {
                   "data": {
                     "status": "ok",
-                    "contractVersion": "0.83.0",
+                    "contractVersion": "0.84.0",
                     "checks": {
                       "database": "ok",
                       "storage": "ok",

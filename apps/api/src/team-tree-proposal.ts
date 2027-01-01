@@ -46,6 +46,7 @@ export function teamTreeContext(c: Collaboration, labId: string, requestText = '
     }
     for (const entry of path) { selected.add(entry.id); queue.push(entry) }
   }
+  const projects=rows.filter(row=>row.kind==='project'&&selected.has(row.id))
   queue.push(...children.get(null) ?? [])
   for (let i = 0; i < queue.length; i++) {
     const row = queue[i]!
@@ -57,7 +58,7 @@ export function teamTreeContext(c: Collaboration, labId: string, requestText = '
     hierarchy.push(node)
     queue.push(...children.get(row.id) ?? [])
   }
-  return { labId, labName, hierarchy, fingerprint, truncated: hierarchy.length !== rows.length }
+  return { labId, labName, hierarchy, fingerprint, projectId:projects.length===1?projects[0]!.id:undefined, truncated: hierarchy.length !== rows.length }
 }
 
 function previewSignature(c: Collaboration, payload: string, approved: Omit<TeamTreePreview, 'token'>) {

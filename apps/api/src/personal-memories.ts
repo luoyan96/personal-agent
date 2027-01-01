@@ -4,7 +4,7 @@ import { memoryBudget } from '@research-agent-platform/constitution'
 import { fail } from './errors.js'
 import type { ChatService,ChatRequest } from './chat.js'
 import {contextTerms,relatedScore} from './dialogue-context.js'
-import { findPersonalPreference, listPersonalPreferences, personalMemoryView, personalPreferencesFingerprint, preferenceSourceCurrent, preferenceTopicKey, readPersonalPreferences, revokePersonalPreference, writePersonalPreference } from './personal-preferences.js'
+import { findPersonalPreference, listPersonalPreferences, personalMemoryView, personalPreferenceKind, personalPreferencesFingerprint, preferenceSourceCurrent, preferenceTopicKey, readPersonalPreferences, revokePersonalPreference, writePersonalPreference } from './personal-preferences.js'
 import { assistantProactiveSettings, rescheduleAssistantGreeting, updateAssistantProactiveSettings } from './assistant-greetings.js'
 import { managementQuestion, memoryWriteRefused } from './personal-command-intent.js'
 export const personalCommands=Object.keys(personalAssistantRoutes)
@@ -39,7 +39,7 @@ export function handleMemory(s:ChatService,name:string,req:ChatRequest):unknown{
  }
  if(name==='personalMemories'){
   const ids=listPersonalPreferences(s,String(req.query.status??'all')).map(value=>value.id)
-  return s.page(name as keyof typeof personalAssistantRoutes,req.query,ids,id=>{const value=memory(s,id);if(req.query.status!=='all'&&value.status!==req.query.status)fail('NOT_FOUND');return value})
+  return s.page(name as keyof typeof personalAssistantRoutes,req.query,ids,id=>{const value=preference(s,id);if(req.query.status!=='all'&&value.status!==req.query.status)fail('NOT_FOUND');return personalMemoryView(value,req.query.view==='provenance')})
  }
  if(name==='personalMemory')return {data:memory(s,req.params.id!)}
  if(name==='createPersonalMemory')return {data:saveMemory(s,req.body)}
@@ -63,7 +63,7 @@ function confirmedPersonalCandidates(s:ChatService,text:string){
  return readPersonalPreferences(s.db,s.c.actor.id).effective.filter(v=>v.status==='confirmed'&&!v.conflict&&preferenceSourceCurrent(s,v))
   .sort((a,b)=>Number(isAddress(b))-Number(isAddress(a))||Number(behavioralPreference(b))-Number(behavioralPreference(a))||relatedScore(b.topic+' '+b.content,text)-relatedScore(a.topic+' '+a.content,text)||b.updatedAt.localeCompare(a.updatedAt)||a.id.localeCompare(b.id))
 }
-const memoryRecord=(v:ReturnType<typeof confirmedPersonalCandidates>[number])=>({id:v.id,topic:v.topic,content:v.content,scope:v.scope,origin:v.origin})
+const memoryRecord=(v:ReturnType<typeof confirmedPersonalCandidates>[number])=>({id:v.id,topic:v.topic,content:v.content,scope:v.scope,origin:v.origin,preferenceKind:personalPreferenceKind(v)})
 
 function generatedMemoryTopic(s:ChatService,value:ReturnType<typeof confirmedPersonalCandidates>[number]){
  // Unlabelled facts use either the whole content or a truncated content
@@ -156,7 +156,7 @@ export function memoryCommand(s:ChatService,text:string,message:ChatMessage,pers
  }
  const explicit=/^(?:请)?记住\s*[:：]?\s*(.+)$/.exec(value),correction=/^(?:请)?(?:纠正|更正)(?:我的)?(?:偏好|记忆)\s*[:：]\s*(.+)$/.exec(value),future=/^以后(?:请)?(?:回答|回复|称呼我|叫我|写作|分析|处理材料)[^?？]+$/.test(value)
  // A directly stated, durable reply preference can arrive in ordinary conversation.
- const statedStyle = personalAssistant && directlyStatedReplyStyle(value) && assistantProactiveSettings(s.db,s.c.actor.id).learnFromChat
+ const statedStyle = personalAssistant && directlyStatedReplyStyle(value)
  const inferred=!statedStyle&&!explicit&&!correction&&!future&&/^(?:我通常|我一般|我习惯|我更喜欢)[^?？]+$/.test(value)&&memorySettings(s).candidateLearning
  if(!statedStyle&&!explicit&&!correction&&!future&&!inferred)return null
  let content=(explicit?.[1]??correction?.[1]??value).trim(),topic=statedStyle?'回复方式':memoryTopic(content),scope:'general'|'topic'='general'

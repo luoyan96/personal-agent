@@ -16,14 +16,16 @@ export function progressScope(db: DatabaseSync, memberId: string, kind: Progress
 }
 
 export function followupMessagePaused(db: DatabaseSync, ownerId: string, id: string) {
-  return Boolean(db.prepare(`SELECT 1 FROM assistant_progress_scopes p
+  return Boolean(db.prepare(`SELECT 1 FROM assistant_relationship_memories r
+    WHERE r.owner_id=? AND r.message_id=? AND r.followup_paused=1 AND r.status='active'
+    UNION ALL SELECT 1 FROM assistant_progress_scopes p
     WHERE p.member_id=? AND p.reduced=1 AND (
       (p.kind='topic' AND (EXISTS (SELECT 1 FROM assistant_topic_memory_sources m WHERE m.topic_id=p.target_id AND m.message_id=?)
         OR EXISTS (SELECT 1 FROM assistant_topic_entries e WHERE e.topic_id=p.target_id AND e.source_kind='message' AND e.source_id=? AND e.status!='revoked')))
       OR (p.kind='personal_project' AND EXISTS (SELECT 1 FROM assistant_projects a
         WHERE a.work_task_id=p.target_id AND a.owner_id=p.member_id AND (a.source_message_id=?
           OR EXISTS (SELECT 1 FROM json_each(a.document,'$.sourceMessageIds') WHERE value=?))))
-    ) LIMIT 1`).get(ownerId, id, id, id, id))
+    ) LIMIT 1`).get(ownerId, id, ownerId, id, id, id, id))
 }
 
 export function followupReady(db: DatabaseSync, ownerId: string, at: number) {

@@ -62,8 +62,9 @@ export function TopicCorrections({ topic, onSaved, onRemember }: {
         const evidence = sourceByEntry.get(entry.id);
         return (
           <article key={entry.id} className="space-y-1 border-t pt-2">
-            <p className="text-xs text-slate-500">{sectionLabel[entry.section]}{entry.status === "resolved" && " · 已退役"}</p>
+            <p className="text-xs text-slate-500">{entry.decisionOption === "considering" ? "备选方案" : entry.decisionOption === "rejected" ? "已否决的方案" : sectionLabel[entry.section]}{entry.status === "resolved" && entry.decisionOption !== "rejected" && " · 已退役"}</p>
             <p className="whitespace-pre-wrap">{entry.text}</p>
+            {entry.resolutionEvidence && <p className="whitespace-pre-wrap">{entry.resolutionEvidence.reason}</p>}
             <Space wrap>
               {evidence?.source?.kind === "message" && (
                 <Button size="small" onClick={() => evidence.source?.kind === "message" && setMessage(evidence.source)}>
@@ -71,6 +72,10 @@ export function TopicCorrections({ topic, onSaved, onRemember }: {
                 </Button>
               )}
               {evidence?.source?.kind === "manual" && <span>本人更正</span>}
+              {entry.resolutionEvidence && <Button size="small" onClick={() => {
+                const source = entry.resolutionEvidence;
+                if (source) setMessage({ id: source.messageId, conversationId: source.conversationId });
+              }}>查看决定依据</Button>}
               {evidence?.source?.kind === "material" && <span>资料 {evidence.source.id}</span>}
               {!evidence?.source && sources.data && <span>暂无可定位来源</span>}
             </Space>
@@ -86,7 +91,7 @@ export function TopicCorrections({ topic, onSaved, onRemember }: {
                 onConfirm={() => save({ action: "delete_entry", expectedVersion: topic.version, entryId: entry.id })}>
                 <Button danger size="small" disabled={saving}>删除条目</Button>
               </Popconfirm>
-              {evidence && entry.status === "active" && <Button size="small" onClick={() => onRemember({
+              {evidence && entry.status === "active" && !entry.decisionOption && <Button size="small" onClick={() => onRemember({
                 title: topic.title, text: entry.text,
                 source: { kind: "topic_entry", topicId: topic.id, entryId: entry.id, version: evidence.version },
               })}>设为长期记忆候选</Button>}

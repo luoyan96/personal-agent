@@ -63,6 +63,35 @@ it('a concurrent owner edit invalidates the grouping and requeues the same job w
   expect(f.db.prepare('SELECT status FROM assistant_memory_compression_jobs WHERE id=?').get(job.id)?.status).toBe('succeeded')
   expect(f.notes().find(row=>row.id===a.id)?.detail).toBe('新内容')
 })
+
+it('forgets a shared private source during compression and excludes it from the next pass', async () => {
+  const f = await fixture(), own = f.call('personalConversation', {}).data
+  const source = f.call('sendChatMessage', { text: 'SYNTHETIC_FORGOTTEN_NOTE' }, own.conversation.id).data.message
+  const evidence = { kind: 'message', id: source.id, version: null, label: null }
+  const preference = f.call('createAssistantMemory', { topic: '合成笔记偏好', type: 'preference', summary: 'SYNTHETIC_FORGOTTEN_NOTE',
+    payload: { type: 'preference', value: 'SYNTHETIC_FORGOTTEN_NOTE' }, source: evidence }).data
+  const forgotten = f.call('createAssistantMemory', { scope: 'agent', subjectId: f.agent.id, topic: '源笔记', type: 'note',
+    summary: 'SYNTHETIC_FORGOTTEN_NOTE', payload: { type: 'note', text: 'SYNTHETIC_FORGOTTEN_NOTE' }, source: evidence }).data
+  const independent = f.note('另一条笔记', 'KEEP_INDEPENDENT_NOTE')
+  f.note('独立笔记', 'KEEP_OTHER_NOTE')
+  const job = f.queue(), model = suspendedModel()
+  const startedAt = Date.now(), clock = () => startedAt
+  const flight = new MemoryCompressionWorker(f.db, f.config, clock, model.call).tick()
+  await Promise.race([model.ready, flight.then(() => { throw new Error('Expected compression model input') })])
+  try {
+    f.call('decideAssistantMemory', { expectedVersion: preference.version, decision: 'revoke' }, preference.id)
+  } finally {
+    model.resume([{ topic: 'SYNTHETIC_FORGOTTEN_NOTE', ids: [forgotten.id, independent.id] }])
+    await flight
+  }
+  expect(f.call('assistantMemoryCompressionJob', null, job.id).data.status).toBe('queued')
+  expect(JSON.stringify(f.notes())).not.toContain('SYNTHETIC_FORGOTTEN_NOTE')
+  let prompt = ''
+  await new MemoryCompressionWorker(f.db, f.config, clock, async input => { prompt = input.prompt; return result([]) }).tick()
+  expect(prompt).toContain('KEEP_INDEPENDENT_NOTE')
+  expect(prompt).not.toContain('SYNTHETIC_FORGOTTEN_NOTE')
+  expect(f.call('assistantMemoryCompressionJob', null, job.id).data.status).toBe('succeeded')
+})
 it('model grouping increments topic versions and history, and rejects repeated or unknown ids',async()=>{
   const f=await fixture(), a=f.note('一','RGB 原文',null), b=f.note('二','RGB 原文',null)
   f.queue();await new MemoryCompressionWorker(f.db,f.config,Date.now,async()=>result([{topic:'重复无效',ids:[a.id,a.id]},{topic:'越界无效',ids:[b.id,'not_supplied']}])).tick()

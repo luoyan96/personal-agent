@@ -7,11 +7,13 @@ import {
 } from '@research-agent-platform/contracts'
 import type { ChatRequest, ChatService, TurnInput } from './chat.js'
 import { chatInputTokenBound, chatReplyTokenReserve } from './chat-model-input.js'
-import { dialogueSourcesCurrent, legacyOwnerReadFallback, relatedScore } from './dialogue-context.js'
+import { dialogueMemorySourcesCurrent, dialogueSourcesCurrent, legacyOwnerReadFallback, relatedScore } from './dialogue-context.js'
 import { ApiError, fail } from './errors.js'
 import { assistantProactiveSettings } from './assistant-greetings.js'
 import { topicReplyEntriesCurrent } from './assistant-topics.js'
 import { declinedPersonalManagement } from './personal-command-intent.js'
+import { blockPersonalMemorySources, privateTopicMemorySourcesCurrent } from './personal-memory-source-blocks.js'
+import { invalidatePersonalSourceMirrors } from './scoped-memory-sources.js'
 import { topicDeleted, topicReplySurvivesCorrections, topicSourceSuppressed, topicSourcesSuppressed } from './topic-control-state.js'
 
 type Kind = z.infer<typeof AssistantRelationshipMemoryKind>
@@ -19,11 +21,12 @@ type Row = {
   id: string; owner_id: string; assistant_id: string; conversation_id: string; message_id: string
   kind: Kind; subject: string | null; text: string | null; status: 'active' | 'resolved' | 'forgotten' | 'expired'
   proactive: number; version: number; created_at: string; updated_at: string; expires_at: string | null
+  followup_paused: number
 }
 export type RelationshipSource = { id: string; version: number }
 
 const day = 24 * 60 * 60_000
-const retentionDays = { open_thread: 45, experience: 120, resolved: 14, research_decision: 180 }
+const experienceRetentionDays = 120
 const retainedLimit = 120
 const personalFactLimit = 40
 
@@ -58,15 +61,7 @@ export function relationshipSourceSuppressed(s: ChatService, messageId: string) 
 }
 
 export function topicRelationshipSourcesCurrent(s: ChatService, topicId: string) {
-  if (topicDeleted(s, topicId)) return false
-  return !s.db.prepare(`SELECT 1 FROM assistant_topic_memory_sources source
-    JOIN assistant_topics topic ON topic.id=source.topic_id AND topic.owner_id=?
-    WHERE source.topic_id=? AND (
-      EXISTS (SELECT 1 FROM chat_message_retractions WHERE message_id=source.message_id) OR
-      EXISTS (SELECT 1 FROM assistant_relationship_memories r WHERE r.owner_id=topic.owner_id AND r.message_id=source.message_id AND r.source_suppressed=1) OR
-      EXISTS (SELECT 1 FROM assistant_topic_deletions d JOIN assistant_topics corrected ON corrected.id=d.topic_id AND corrected.owner_id=topic.owner_id
-        JOIN json_each(d.source_ids) suppressed ON suppressed.value=source.message_id WHERE d.topic_id<>topic.id))
-    LIMIT 1`).get(s.c.actor.id, topicId)
+  return !topicDeleted(s, topicId) && privateTopicMemorySourcesCurrent(s.db, s.c.actor.id, topicId)
 }
 
 export function topicPromptSourcesCurrent(s: ChatService, topicId: string) {
@@ -193,12 +188,9 @@ export function listRelationshipMemories(s: ChatService, req: ChatRequest) {
 }
 
 function resolve(s: ChatService, value: Row, now: number) {
-  if (value.expires_at === null) return
-  const expiresAt = isResearchDecision(value) ? value.expires_at :
-    new Date(Math.min(Date.parse(value.expires_at), now + retentionDays.resolved * day)).toISOString()
   s.db.prepare(`UPDATE assistant_relationship_memories SET status='resolved',proactive=0,version=version+1,updated_at=?,expires_at=?
     WHERE id=? AND owner_id=? AND status='active' AND version=?`).run(
-    new Date(now).toISOString(), expiresAt, value.id, s.c.actor.id, value.version,
+    new Date(now).toISOString(), null, value.id, s.c.actor.id, value.version,
   )
 }
 
@@ -209,6 +201,11 @@ export function updateRelationshipMemory(s: ChatService, req: ChatRequest) {
   if (input.operation === 'forget') {
     s.db.prepare(`UPDATE assistant_relationship_memories SET subject=NULL,text=NULL,status='forgotten',proactive=0,source_suppressed=1,version=version+1,updated_at=?
       WHERE id=? AND owner_id=?`).run(new Date(now).toISOString(), value.id, s.c.actor.id)
+    blockPersonalMemorySources(s.db, s.c.actor.id, [value.message_id])
+    invalidatePersonalSourceMirrors(s, [value.message_id], true)
+  } else if (input.operation === 'pause' || input.operation === 'resume') {
+    if (value.kind !== 'open_thread' || value.status !== 'active') fail('INVALID_STATE')
+    setRelationshipFollowupPaused(s, value, input.operation === 'pause', now)
   } else if (input.operation === 'resolve') {
     if (value.kind !== 'open_thread' || value.status !== 'active') fail('INVALID_STATE')
     resolve(s, value, now)
@@ -216,6 +213,7 @@ export function updateRelationshipMemory(s: ChatService, req: ChatRequest) {
     if (!safeRelationshipText(input.subject) || !safeRelationshipText(input.text)) fail('VALIDATION_ERROR')
     s.db.prepare(`UPDATE assistant_relationship_memories SET subject=?,text=?,proactive=0,source_suppressed=1,version=version+1,updated_at=?
       WHERE id=? AND owner_id=?`).run(input.subject, input.text, new Date(now).toISOString(), value.id, s.c.actor.id)
+    invalidatePersonalSourceMirrors(s, [value.message_id])
   }
   return relationshipMemoryReceipt(s, value.id)
 }
@@ -240,7 +238,8 @@ export function privateRelationshipMessage(s: ChatService, message: ChatMessage,
       if (input.memoryReceipt || input.followupReceipt || input.scheduledFollowupId || input.externalAgent || input.consultationVersion !== undefined ||
         input.fileSource || input.fileDocument || (message.origin === 'model' && input.librarySnapshot) || input.context?.some(ref => !allowTaskReferences || ref.kind !== 'task') || input.skill || input.purpose ||
         input.delegatedByTurnId || input.projectExecution || input.intakeOutputLimitRecovery || input.workTaskId) return false
-      if (message.origin === 'model' && (input.ownerReadReceipts?.length || input.scopedMemoryRefs?.length || input.longMemoryRefs?.length || !relationshipDerivedContextCurrent(s, input))) return false
+      if (message.origin === 'model' && (input.ownerReadReceipts?.length || input.scopedMemoryRefs?.length || input.longMemoryRefs?.length ||
+        !relationshipDerivedContextCurrent(s, input) || !dialogueMemorySourcesCurrent(s, input, s.c.actor.id))) return false
     }
   }
   return true
@@ -271,7 +270,7 @@ export function relationshipCuratorInput(s: ChatService, conversation: Conversat
 const editProposal = z.strictObject({ kind: z.union([AssistantRelationshipMemoryKind, z.literal('research_decision')]), messageId: z.string(), subject: z.string().trim().min(2).max(80), quote: z.string().trim().min(8).max(600) })
 const resolveProposal = z.strictObject({ id: z.string(), messageId: z.string(), quote: z.string().trim().min(8).max(600) })
 const curations = z.strictObject({ remember: z.array(editProposal).max(2).default([]), resolve: z.array(resolveProposal).max(2).default([]) })
-const stopFollowing = /(?:可以|请|就)结案|(?:不用|不必|别|不要|无需)再.{0,8}(?:跟进|讨论|提醒|推荐)|\b(?:stop|no (?:need|reason) to)\s+(?:following up|follow up|remind|suggest|recommend)\b/i
+const stopFollowing = /(?:不用|不必|别|不要|无需)再?.{0,8}(?:跟进|讨论|提醒|推荐|问)|\b(?:stop|no (?:need|reason) to)\s+(?:following up|follow up|remind|suggest|recommend|asking|ask)\b/i
 const completion = /已(?:经)?(?:完成|解决|处理完|提交|搞定|结束|取消|讲完|汇报完|展示完|收尾|结案)|(?:已经|终于).{0,25}(?:做完|做成了)|(?:完成|解决|处理完|提交完|搞定|结束|取消|讲完|汇报完|展示完|收尾|结案|做完)(?:了|啦)|(?:is|are|it['’]s|we['’]re)\s+(?:finished|resolved|done|closed|all set|cancel[le]+d)\b|\b(?:I|we)\s+(?:finished|resolved|completed|submitted|cancel[le]+d)\b/i
 const adjacentCompletion = /^(?:(?:好[的啦吧]|嗯+|对|是的|谢谢|多谢|收到)[，,、。\s]*)*(?:(?:这件事|这事|这个|它|我|我们)\s*)?(?:已(?:经)?(?:完成|解决|处理完|提交|搞定|结束|取消|收尾|结案|做完)|(?:不必|无需|不用|不要|别)再.{0,8}(?:跟进|讨论|提醒|推荐)|(?:we['’]re|it['’]s|it is|we are)\s+(?:finished|done|all set)|(?:no need to|please don['’]t)\s+follow up)\s*(?:了|啦|吧|哈|呀|啊)?[，,。.!！\s]*$/i
 const presentationCompletion = /^(?:(?:好[的啦吧]|嗯+|对|是的|谢谢|多谢|收到)[，,、。\s]*)*(?:我(?:们)?|组会(?:汇报)?|汇报)?(?:已(?:经)?)?(?:讲完|汇报完|展示完)(?:了|啦|(?=[，,。.!！\s]|$))(?:[，,。.!！\s]|$)/
@@ -312,11 +311,18 @@ function subjectKey(value: string) {
     (_, ordinal: string) => `图${ordinals.includes(ordinal) ? '1223456789'[ordinals.indexOf(ordinal)] : ordinal}`)
 }
 
-function completionOf(text: string, subject: string, linked = false) {
+function completionOf(text: string, subject: string, linked = false, paused = false) {
   if (unreliableFactSource.test(text)) return false
   const clauses = text.split(/[，,。；;\n]/)
   return clauses.some(clause => (linked || subjectKey(clause).includes(subjectKey(subject))) &&
-    (stopFollowing.test(clause) || (completion.test(clause) && !pendingCompletion.test(clause) && !substep.test(clause))))
+    (paused ? stopFollowing.test(clause) : !stopFollowing.test(clause) &&
+      (/(?:可以|请|就)结案/u.test(clause) || completion.test(clause) && !pendingCompletion.test(clause) && !substep.test(clause))))
+}
+
+function setRelationshipFollowupPaused(s: ChatService, value: Row, paused: boolean, now: number) {
+  s.db.prepare(`UPDATE assistant_relationship_memories SET followup_paused=?,version=version+1,updated_at=?
+    WHERE id=? AND owner_id=? AND version=? AND followup_paused!=?`)
+    .run(Number(paused), new Date(now).toISOString(), value.id, s.c.actor.id, value.version, Number(paused))
 }
 
 function completionReference(s: ChatService, id: string) {
@@ -355,12 +361,12 @@ export function recordRelationshipCompletion(s: ChatService, conversation: Conve
   const contextual = contextualCompletion(message.text)
   const adjacent = !reference && contextual ? adjacentDecisionSource(s, message, assistantId, now) : undefined
   for (const value of recentRows(s, now, assistantId)) {
-    const linked = (contextual === 'general' || (contextual === 'presentation' && presentationDecision.test(value.text ?? ''))) &&
+    const linked = (contextual === 'general' || stopFollowing.test(message.text) || (contextual === 'presentation' && presentationDecision.test(value.text ?? ''))) &&
       (reference?.reply_id === value.message_id || reference?.source_id === value.message_id || adjacent === value.message_id)
     if (value.conversation_id !== conversation.id || value.kind !== 'open_thread' || value.status !== 'active' || !value.subject ||
-      !completionOf(message.text, value.subject, linked) ||
       !available(s, value, now)) continue
-    resolve(s, value, now)
+    if (completionOf(message.text, value.subject, linked)) resolve(s, value, now)
+    else if (completionOf(message.text, value.subject, linked, true)) setRelationshipFollowupPaused(s, value, true, now)
   }
 }
 
@@ -380,7 +386,9 @@ export function relationshipSubjectClosed(s: ChatService, conversationId: string
     available(s, value, s.clock())) || (!!sourceMessageId && relationshipSourceSuppressed(s, sourceMessageId))
 }
 
-function completedAfter(s: ChatService, conversationId: string, messageId: string, subject: string) {
+const explicitQuestionResolution = /已(?:经)?解决|解决[了啦]|(?:问题|疑问|这个|此事).{0,6}(?:已结案|有答案了)|\b(?:resolved|settled|answered)\b/iu
+
+export function completedAfter(s: ChatService, conversationId: string, messageId: string, subject: string, questionOnly = false) {
   const subsequent = s.db.prepare(`SELECT message.id FROM chat_messages anchor JOIN chat_messages message
     ON message.conversation_id=anchor.conversation_id AND message.sequence>anchor.sequence
     WHERE anchor.id=? AND anchor.conversation_id=? AND json_extract(message.document,'$.origin')='human'
@@ -390,7 +398,8 @@ function completedAfter(s: ChatService, conversationId: string, messageId: strin
     ORDER BY message.sequence DESC LIMIT 80`).all(messageId, conversationId, s.human().id, subject)
   return subsequent.some(row => {
     const message = s.projectedMessage(String(row.id))
-    return !!message.text && privateRelationshipMessage(s, message, { completionOnly: true }) &&
+    return !!message.text && (!questionOnly || explicitQuestionResolution.test(message.text)) &&
+      privateRelationshipMessage(s, message, { completionOnly: true }) &&
       completionOf(message.text, subject, completionReference(s, message.id)?.reply_id === messageId)
   })
 }
@@ -434,8 +443,7 @@ export function applyRelationshipCuration(s: ChatService, conversation: Conversa
       relationshipSubjectClosed(s, conversation.id, assistantId, proposal.subject, proposal.messageId))) continue
     const subjectKey = `${kind}:${key(proposal.subject)}`
     if (existingSubjects.has(subjectKey)) continue
-    const id = randomUUID(), expires = kind === 'personal_fact' ? null :
-      new Date(now + retentionDays[isDecision ? 'research_decision' : kind] * day).toISOString()
+    const id = randomUUID(), expires = kind === 'experience' ? new Date(now + experienceRetentionDays * day).toISOString() : null
     const previouslyCompleted = kind === 'open_thread' && completedAfter(s, conversation.id, proposal.messageId, proposal.subject)
     if (previouslyCompleted && !isDecision) continue
     const proactive = kind === 'open_thread' && explicitFollowup.test(proposal.quote) && !previouslyCompleted ? 1 : 0
@@ -529,7 +537,7 @@ export function relationshipReminder(s: ChatService, conversation: Conversation,
     WHERE source.message_id=? AND topic.owner_id=? AND topic.assistant_id=? AND topic.state='closed'`)
   for (const memory of recentRows(s, now, assistantId)) {
     if (!memory.subject || memory.conversation_id !== conversation.id || memory.status !== 'active' || memory.kind !== 'open_thread' ||
-      memory.proactive !== 1 || now - Date.parse(memory.created_at) > 21 * day ||
+      memory.proactive !== 1 || memory.followup_paused || now - Date.parse(memory.created_at) > 21 * day ||
       closedSource.get(memory.message_id, s.c.actor.id, assistantId) || !available(s, memory, now)) continue
     const reminderKey = 'relationship:' + createHash('sha256').update(key(memory.subject)).digest('hex')
     if (!seen(reminderKey)) return { key: reminderKey, subject: memory.subject, sourceMessageId: memory.message_id }

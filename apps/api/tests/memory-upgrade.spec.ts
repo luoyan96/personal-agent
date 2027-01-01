@@ -64,7 +64,7 @@ it('upgrades the deployed 036 schema twice without losing habits, revocations, o
     checkDatabase(db)
     expect(snapshot()).toEqual(before)
     expect(db.prepare('SELECT * FROM schema_migrations WHERE version<=36 ORDER BY version').all()).toEqual(history)
-    expect(db.prepare('SELECT max(version) version FROM schema_migrations').get()!.version).toBe(72)
+    expect(db.prepare('SELECT max(version) version FROM schema_migrations').get()!.version).toBe(74)
     expect(db.prepare('SELECT count(*) n FROM assistant_memories').get()!.n).toBe(0)
     expect(db.prepare("SELECT name FROM sqlite_master WHERE name='assistant_memory_settings'").get()).toBeUndefined()
     expect(db.prepare('SELECT learning_version FROM assistant_feedback').get()?.learning_version).toBeNull()
@@ -100,7 +100,7 @@ it('preserves candidate settings and the greeting schedule independently of the 
     const history = db.prepare('SELECT * FROM schema_migrations ORDER BY version').all()
     migrate(db); migrate(db); checkDatabase(db)
     expect(db.prepare('SELECT * FROM schema_migrations WHERE version<=43 ORDER BY version').all()).toEqual(history)
-    expect(db.prepare('SELECT max(version) version FROM schema_migrations').get()?.version).toBe(72)
+    expect(db.prepare('SELECT max(version) version FROM schema_migrations').get()!.version).toBe(74)
     expect(db.prepare('SELECT * FROM assistant_proactive_settings').all()).toEqual([])
     expect(assistantProactiveSettings(db, 'member_A').learnFromChat).toBe(true)
     expect(db.prepare('SELECT candidate_learning,version FROM personal_memory_settings').get()).toEqual({ candidate_learning: 1, version: 6 })
@@ -128,7 +128,7 @@ it('upgrades schema 046 without changing stored learning choices or shortening e
       .run('experience_old', 'member_A', 'agent_old', 'personal_old', 'message_old', 'experience', '合成经历', '合成经历的正文', 'active', 0, 0, 2, at, at, '2027-03-29T02:00:00.000Z')
     const before = db.prepare('SELECT * FROM assistant_relationship_memories').all()
     migrate(db); migrate(db); checkDatabase(db)
-    expect(db.prepare('SELECT * FROM assistant_relationship_memories').all()).toEqual(before)
+    expect(db.prepare('SELECT * FROM assistant_relationship_memories').all()).toEqual(before.map(row => ({ ...row, followup_paused: 0 })))
     expect(assistantProactiveSettings(db, 'member_A')).toEqual({ mode: 'contextual', learnFromChat: false, version: 4 })
     expect(assistantProactiveSettings(db, 'member_B')).toEqual({ mode: 'greeting', learnFromChat: true, version: 7 })
     expect(assistantProactiveSettings(db, 'member_C').learnFromChat).toBe(true)
@@ -138,3 +138,33 @@ it('upgrades schema 046 without changing stored learning choices or shortening e
     rmSync(folder, { recursive: true, force: true })
   }
 }, 20000)
+
+it('upgrades schema 073 without reopening expired questions or losing their follow-up pause and withdrawal triggers', () => {
+  const folder = mkdtempSync(join(tmpdir(), 'assistant-upgrade-073-'))
+  const db = openDatabase(join(folder, 'research.sqlite'), true)
+  try {
+    buildHistoricalSchema(db, 73)
+    db.prepare('INSERT INTO chat_contacts VALUES (?,?,?,?,?)').run('agent_old', 'lab_synthetic', 'personal_agent', 'member_A', 'old_assistant')
+    db.prepare('INSERT INTO chat_conversations VALUES (?,?,?,?,?,?)').run('personal_old', 'lab_synthetic', 'member_A', 'personal', null, '{"id":"personal_old"}')
+    const day = 86_400_000, future = new Date(Date.now() + day).toISOString(), past = new Date(Date.now() - day).toISOString()
+    for (const [index, expires] of [future, past].entries()) {
+      const message = `legacy_message_${index}`
+      db.prepare('INSERT INTO chat_messages VALUES (?,?,?,?)').run(message, 'personal_old', index + 1, JSON.stringify({ id: message }))
+      db.prepare('INSERT INTO assistant_relationship_memories VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+        .run(`question_${index}`, 'member_A', 'agent_old', 'personal_old', message, 'open_thread', 'Synthetic question', 'Synthetic evidence',
+          'active', 0, 0, 2, past, past, expires, index === 0 ? 1 : 0)
+    }
+    migrate(db); migrate(db); checkDatabase(db)
+    expect(db.prepare('SELECT id,version,expires_at,followup_paused FROM assistant_relationship_memories ORDER BY id').all()).toEqual([
+      { id: 'question_0', version: 2, expires_at: null, followup_paused: 1 },
+      { id: 'question_1', version: 2, expires_at: past, followup_paused: 0 },
+    ])
+    db.prepare('INSERT INTO chat_message_retractions VALUES (?,?,?)').run('legacy_message_0', 'member_A', future)
+    expect(db.prepare("SELECT status, text, version FROM assistant_relationship_memories WHERE id='question_0'").get())
+      .toEqual({ status: 'forgotten', text: null, version: 3 })
+    expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+  } finally {
+    db.close()
+    rmSync(folder, { recursive: true, force: true })
+  }
+})

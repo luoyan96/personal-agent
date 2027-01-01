@@ -158,7 +158,7 @@ export class AssistantProgressWorker {
         if (blocked) return { skip: blocked }
         const context = loadAssistantProgressContext(ownerChat, target.conversation.id, target.assistant.id, at)
         if (!context.evidence.some(item => item.kind !== 'outreach')) return { skip: later('no_context') }
-        const key = hash(JSON.stringify([target.authority, context.evidence.filter(item => item.kind !== 'outreach')]))
+        const key = hash(JSON.stringify([target.authority, context.evidence.filter(item => item.kind !== 'outreach'),context.rules?.versions]))
         if (job.reviewed_fingerprint === key && (job.next_check_at === null || job.next_check_at > at)) {
           return { skip: { reason: 'unchanged', nextAt: Math.min(at + scanInterval, job.next_check_at ?? Infinity) } }
         }
@@ -169,6 +169,7 @@ export class AssistantProgressWorker {
         return true
       }
       const { ownerChat, target, context, key } = prepared
+      console.log(`ASSISTANT_PROGRESS_RULES conversation=${target.conversation.id} rules=${context.rules?.versions.join(';')??''}`)
       const timing = { ...target.timing, previousNextCheckAt: job.next_check_at === null ? undefined : iso(job.next_check_at) }
       const decision = await decideAssistantProgress(this.db, this.config, ownerChat.c.actor, context, this.model, this.signal, timing)
       await write(() => {

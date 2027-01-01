@@ -30,7 +30,9 @@ const resolutionLabel: Record<
   obsolete: "已失效",
 };
 const entryStatus = (entry: AssistantTopicEntry) =>
-  entry.status === "active"
+  entry.decisionOption === "rejected" ? "已否决"
+  : entry.decisionOption === "considering" && entry.status === "active" ? "讨论中"
+  : entry.status === "active"
     ? "生效"
     : entry.resolution
     ? resolutionLabel[entry.resolution]
@@ -63,6 +65,7 @@ function TopicEntries({
                   <span className={`topic-entry-status ${entry.status}`}>
                     {entryStatus(entry)}
                   </span>
+                  {entry.resolutionEvidence && <p>{entry.resolutionEvidence.reason}</p>}
                 </li>
               ))}
             </ul>
@@ -82,10 +85,10 @@ function TopicDetail({ topic, onSaved, onRemember }: {
   onRemember?: (draft: TopicMemoryDraft) => void;
 }) {
   const detail = useResearchRead(async (signal) => {
-    const { data } = await researchApi("assistantTopic", {
-      signal,
-      params: { id: topic.id },
-      query: { view: "entries" },
+    const params = { id: topic.id };
+    const { data } = await researchApi("assistantTopic", { signal, params, query: { view: "decisions" } }).catch(error => {
+      if (!(error instanceof ResearchApiError) || error.code !== "VALIDATION_ERROR") throw error;
+      return researchApi("assistantTopic", { signal, params, query: { view: "entries" } });
     });
     if (!("entries" in data)) throw new Error("当前服务未返回话题条目。");
     if (data.id !== topic.id || data.assistantId !== topic.assistantId)

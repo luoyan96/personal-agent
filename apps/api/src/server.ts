@@ -75,7 +75,7 @@ import { teamTreeReceiptProjection } from './team-tree-compat.js'
 import { turnProgress } from './continuous-chat.js'
 import { prepareLiveTurnRevision, readLiveTurn, waitForLiveTurn } from './live-chat-turn.js'
 import { chatTextProjection, legacyDisplayProgress } from './chat-text-compat.js'
-import { analyzeProject, assistReview } from './project-insights.js'
+import { analyzeProject, assistReview, suggestLabWorkRule } from './project-insights.js'
 import { runOutcomeArchive } from './outcome-archive.js'
 import { projectInsightStateCommands, runProjectInsightState } from './project-insight-settings.js'
 
@@ -331,7 +331,8 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         reply.raw.once('close', () => { if (!reply.raw.writableEnded) controller.abort() })
         return previewTeamTree(connection, config, input, authorized, controller.signal, options.teamTreeModel)
       }
-      if (name === 'analyzeTeamProject' || name === 'assistTeamReview') {
+      if (name === 'analyzeTeamProject' || name === 'assistTeamReview' || name==='suggestLabWorkRule') {
+        if(name==='suggestLabWorkRule'&&request.headers['x-acceptcat-work-rule-suggestions']!=='suggestions-v1')fail('NOT_IMPLEMENTED')
         const authorized = () => {
           const actor = authenticate(connection, token)
           requireCsrf(actor, request.headers['x-csrf-token'])
@@ -342,7 +343,9 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         reply.raw.once('close', () => { if (!reply.raw.writableEnded) controller.abort() })
         const result = name === 'analyzeTeamProject'
           ? await analyzeProject(connection, config, parsed.data as RequestFor<'analyzeTeamProject'>, authorized, controller.signal, options.projectInsightModel)
-          : await assistReview(connection, config, parsed.data as RequestFor<'assistTeamReview'>, authorized, controller.signal, options.projectInsightModel)
+          : name==='assistTeamReview'
+          ? await assistReview(connection, config, parsed.data as RequestFor<'assistTeamReview'>, authorized, controller.signal, options.projectInsightModel)
+          : await suggestLabWorkRule(connection,config,parsed.data as RequestFor<'suggestLabWorkRule'>,authorized,controller.signal,options.projectInsightModel)
         return route.response.parse(result)
       }
       if (name === 'assistantWorkbenchChatSourceContent') {
@@ -554,10 +557,11 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         if(route.stage==='GROUP2')return route.response.parse(runGroupSharing(new ChatService(collaboration,config),name as GroupSharingCommand,parsed.data as RequestFor<GroupSharingCommand>))
         if(route.stage==='CONTEXT1'){
           const modern=request.headers['x-acceptcat-work-rules']==='layers-v1'
+          const suggestions=modern&&request.headers['x-acceptcat-work-rule-suggestions']==='suggestions-v1'
           const body=parsed.data.body as {kind?:string;scope?:string}|null
           if(!modern&&(body?.kind==='link'||name==='savePersonalWorkRule'||name==='personalWorkRules'))fail('NOT_IMPLEMENTED')
-          const result=route.response.parse(runWorkContext(new ChatService(collaboration,config),name as keyof typeof import('@research-agent-platform/contracts').workContextRoutes,parsed.data as RequestFor<keyof typeof import('@research-agent-platform/contracts').workContextRoutes>))
-          return workContextProjection(result,modern)
+          const result=route.response.parse(runWorkContext(new ChatService(collaboration,config),name as Parameters<typeof runWorkContext>[1],parsed.data as Parameters<typeof runWorkContext>[2]))
+          return workContextProjection(result,modern,suggestions,name==='labWorkRules')
         }
         if(route.stage==='SKILL1'){const result=runSkills(new ChatService(collaboration,config),name as SkillCommand,parsed.data as RequestFor<SkillCommand>);reconcileChat(connection,config);return result}
         if(route.stage==='CHAT1'||route.stage==='IM1'){

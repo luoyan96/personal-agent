@@ -10,6 +10,8 @@ import type { ChatService } from './chat.js'
 import { ApiError, fail } from './errors.js'
 import { topicEntries } from './topic-store.js'
 import { mainAssistantConversation } from './topic-control-state.js'
+import { blockPersonalMemorySources } from './personal-memory-source-blocks.js'
+import { invalidatePersonalSourceMirrors } from './scoped-memory-sources.js'
 
 type Stored = {
   id: string; version: number; owner_id: string; assistant_id: string
@@ -129,7 +131,26 @@ export function changeLongMemory(s: ChatService, id: string, change: RequestFor<
   s.c.checkVersion(row.version, change.expectedVersion)
   if (row.state === 'retired') fail('INVALID_STATE')
   const next = { ...row, version: row.version + 1, updated_at: new Date(s.clock()).toISOString() }
-  if (change.action === 'retire') return project(s, save(s, { ...next, state: 'retired' }))
+  if (change.action === 'retire') {
+    const ids = new Set<string>()
+    const versions = s.db.prepare('SELECT sources FROM assistant_long_memory_revisions WHERE id=? AND owner_id=?').all(id, s.c.actor.id)
+    for (const version of versions) {
+      for (const source of z.array(LongMemorySource).parse(JSON.parse(String(version.sources)))) {
+        if (source.kind === 'message') ids.add(source.messageId)
+        else {
+          const entry = s.db.prepare(`SELECT e.source_kind,e.source_id,e.resolution_message_id FROM assistant_topic_entries e
+            JOIN assistant_topics t ON t.id=e.topic_id WHERE e.id=? AND e.topic_id=? AND t.owner_id=?`)
+            .get(source.entryId, source.topicId, s.c.actor.id)
+          if (entry?.source_kind === 'message' && typeof entry.source_id === 'string') ids.add(entry.source_id)
+          if (typeof entry?.resolution_message_id === 'string') ids.add(entry.resolution_message_id)
+        }
+      }
+    }
+    blockPersonalMemorySources(s.db, s.c.actor.id, ids)
+    invalidatePersonalSourceMirrors(s, [...ids], true)
+    s.db.prepare("UPDATE assistant_long_memory_revisions SET title='',text='',sources='[]' WHERE id=? AND owner_id=?").run(id, s.c.actor.id)
+    return project(s, save(s, { ...next, state: 'retired', title: '记忆已遗忘', text: '', sources: '[]' }))
+  }
   assertSources(s, row)
   if (change.action === 'confirm') {
     if (row.state !== 'candidate') fail('INVALID_STATE')

@@ -5,7 +5,9 @@ import { publishedAssistantRecommendation } from './assistant-literature.js'
 import { pageNumbersFromQuestion } from './agent-files.js'
 import { ResearchLibraryService } from './research-library.js'
 import { personalWork } from './workspace.js'
-import { fail } from './errors.js'
+import { ApiError, fail } from './errors.js'
+import { taskRuleProjectIds } from './constitution-context.js'
+import { hasLabMembership } from './lab-access.js'
 
 export const assistantPageSystem = PERSONAL_ASSISTANT_PROMPTS.pageRead
 export const assistantPageProjectSystem = PERSONAL_ASSISTANT_PROMPTS.pageProject
@@ -37,6 +39,31 @@ function resolve(s: ChatService, reference: Reference) {
 
 export function validateAssistantPageReference(s: ChatService, context: AssistantPagePromptContext) {
   if (context.reference) resolve(s, context.reference)
+}
+
+export function assistantPageRuleScope(s:ChatService,context:AssistantPagePromptContext|undefined) {
+  const ref=context?.reference
+  if(!ref||ref.kind==='personal_task'||ref.kind==='arxiv')return undefined
+  const library=new ResearchLibraryService(s.db,s.c.actor)
+  const collection=ref.kind==='research_file'?library.collection(String(library.pageSource(ref.id,ref.version!).row.collection_id)):
+    ref.kind==='research_collection'?library.collection(ref.id):undefined
+  if(collection?.scope==='lab_shared'){
+    const labId=s.c.labId
+    return hasLabMembership(s.db,s.c.actor.id,labId)&&s.db.prepare('SELECT 1 FROM research_collection_labs WHERE collection_id=? AND lab_id=?')
+      .get(collection.id!,labId)?{labId}:undefined
+  }
+  const taskIds=ref.kind==='research_task'?[ref.id]:collection?.scope==='task_scoped'?JSON.parse(String(collection.task_ids)) as string[]:[]
+  const tasks=taskIds.flatMap(id=>{
+    try { return [s.c.task(id)] } catch(error) {
+      if(error instanceof ApiError&&error.code==='NOT_FOUND'&&ref.kind!=='research_task')return []
+      throw error
+    }
+  })
+  const task=tasks[0]
+  if(!task||tasks.length!==taskIds.length)return undefined
+  const projectIds=taskRuleProjectIds(s.db,task)
+  return tasks.every(current=>current.labId===task.labId&&
+    JSON.stringify(projectIds)===JSON.stringify(taskRuleProjectIds(s.db,current)))?{labId:task.labId,projectIds}:undefined
 }
 
 export function assistantPageProjectTask(s: ChatService, context: AssistantPagePromptContext | undefined) {

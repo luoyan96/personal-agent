@@ -1097,7 +1097,9 @@ describe('continuous local chat: actual HTTP/SQLite, synthetic ModelCall only',{
    expect(JSON.parse(input.prompt).readResults).toHaveLength(1)
    return result('暂未找到匹配的计划。')
   })).toBe(true)
-  expect(await s.turn(sent.turn.id)).toMatchObject({status:'succeeded'})
+  const finished=await s.turn(sent.turn.id)
+  const diagnostics=JSON.parse(String(s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(sent.turn.id)!.request_json))
+  expect(finished,JSON.stringify({calls,input:diagnostics.modelInputDiagnostic,output:diagnostics.modelOutputDiagnostic})).toMatchObject({status:'succeeded'})
   expect(calls).toBe(2)
  })
 
@@ -1194,6 +1196,33 @@ describe('continuous local chat: actual HTTP/SQLite, synthetic ModelCall only',{
   expectPromptRoute(log,'coordinate',s.own.conversation.id,sent.turn.id)
   expect(await s.turn(sent.turn.id)).toMatchObject({status:'succeeded',assistantReceipt:{kind:'work_task'}})
   expect(s.count('personal_work_tasks')).toBe(1)
+ })
+
+ it('provides compatible-requirement guidance and reserves one clarification for a material conflict',async()=>{
+  const s=await setup({ownerPrompt:true})
+  const cases=[
+   {request:'完整列出时长 2 小时、样本量 12、温度 20 度，同时保持简洁。',
+    reply:'| 时长 | 样本量 | 温度 |\n| --- | --- | --- |\n| 2 小时 | 12 | 20 度 |',questions:0},
+   {request:'同一份稿件的唯一模板必须是纯 Word 文档，同时必须是纯 PPT 文件。',
+    reply:'这次唯一的交付模板选 Word 还是 PPT？',questions:1},
+  ]
+  for(const scenario of cases){
+   const sent=await s.send(scenario.request)
+   expect(await s.tick(async input=>{
+    expect(input.system).toContain('排除失效和无关条款')
+    expect(input.system).toContain('相容要求合并，如以紧凑表格列全参数')
+    expect(input.system).toContain('确实互斥且影响结果时，只问一次必要选择')
+    expect(JSON.parse(input.prompt).messages.flat()).toContain(scenario.request)
+    return result(scenario.reply)
+   })).toBe(true)
+   const turn=await s.turn(sent.turn.id)
+   expect(turn.status).toBe('succeeded')
+   const row=s.db.prepare('SELECT document FROM chat_messages WHERE id=?').get(turn.outputMessageId)!
+   const {text,actionIds}=JSON.parse(String(row.document))
+   expect(text).toBe(scenario.reply)
+   expect(text.match(/[?？]/gu)??[]).toHaveLength(scenario.questions)
+   expect(actionIds).toEqual([])
+  }
  })
 
  it.each([
@@ -1776,10 +1805,23 @@ describe('continuous local chat: actual HTTP/SQLite, synthetic ModelCall only',{
  })
  it('uses bounded monotonic sliding deadlines and re-evaluates pending creation when supplemented or withdrawn',async()=>{
   let c=startContinuous('a',1000);for(let i=1;i<6;i++)c=extendContinuous(c,`a${i}`,1000+i*700);expect(c.dueAt).toBe(5000);expect(extendContinuous(c,'clock-back',100).dueAt).toBe(5000)
-  const s=await setup(),first=await s.send('帮我创建一个研究区块链的 Agent。');await s.send('擅长分析项目，说话直接一点。')
+  const s=await setup()
+  const sendMerged=async(first:string,...supplements:string[])=>{
+   const startedAt=Date.now(),clock=vi.spyOn(Date,'now').mockReturnValue(startedAt)
+   try {
+    const sent=await s.send(first)
+    // Keep the owner timing inside the merge window even when CI queues HTTP requests.
+    for(const [index,text] of supplements.entries()){
+     clock.mockReturnValue(startedAt+(index+1)*100)
+     expect((await s.send(text)).turn.id).toBe(sent.turn.id)
+    }
+    return sent
+   } finally {clock.mockRestore()}
+  }
+  const first=await sendMerged('帮我创建一个研究区块链的 Agent。','擅长分析项目，说话直接一点。')
   await s.tick(async input=>{expect(JSON.parse(input.prompt).request).toBe('帮我创建一个研究区块链的 Agent。\n擅长分析项目，说话直接一点。');return result(JSON.stringify({kind:'create_agent',profile}))})
   expect((await s.turn(first.turn.id)).createdAgent).not.toBeNull()
-  const no=await s.send('帮我创建一个研究科学的 Agent。');await s.send('先别创建，先给我思路。');await s.send('说话直接一点。')
+  const no=await sendMerged('帮我创建一个研究科学的 Agent。','先别创建，先给我思路。','说话直接一点。')
   await s.tick(async(input,_sig,_cred,onDelta)=>{expect(input.system).toContain('natural private conversation');expect(input.prompt).toContain('先别创建');onDelta?.('先讨论思路');return result('先讨论思路，不创建联系人。')})
   expect(await s.turn(no.turn.id)).toMatchObject({status:'succeeded'});expect((await s.turn(no.turn.id)).purpose).toBeUndefined()
   expect(s.count('chat_contacts')).toBe(3)

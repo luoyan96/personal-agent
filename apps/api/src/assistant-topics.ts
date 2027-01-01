@@ -7,6 +7,7 @@ import {
   AssistantTopicInput,
   AssistantTopicUpdate,
   AssistantTopicWithEntries,
+  ChatMessage,
   TopicCuratorAction,
   TopicCuratorFailure,
   assistantTopicRoutes,
@@ -25,6 +26,9 @@ import { isMessageRetracted } from './chat-message-actions.js'
 import { assertTopicSectionLimits, displayIds, planTopicPatch, TopicVerbPatch } from './topic-patch.js'
 import { topicCorrectionVersion, topicDeleted } from './topic-control-state.js'
 import { ResearchLibraryService } from './research-library.js'
+import { Collaboration } from './collaboration.js'
+import { selectedLab } from './lab-access.js'
+import { invalidatePersonalSourceMirrors, removeScopedMirror } from './scoped-memory-sources.js'
 import {
   activeTopicBody, legacyTopicProjection, legacyTopicNotes, normalizeEntryText, planLegacyTopicEntries,
   saveTopicEntries, topicBodyBytes, topicBodyLimit, topicEntries, type StoredEntry,
@@ -79,8 +83,12 @@ function row(s: ChatService, id: string): Row {
   return value
 }
 
-function entryView({ id, section, text, status, resolution, position }: StoredEntry) {
-  return { id, section, text, status, resolution, position }
+function entryView(s: ChatService, entry: StoredEntry) {
+  const { id, section, text, status, resolution, position, decision_option, resolution_reason, resolution_message_id } = entry
+  const message = resolution_reason && resolution_message_id && topicEntryVisibility(s).message(resolution_message_id)
+    ? readable(() => s.projectedMessage(resolution_message_id)) : undefined
+  return { id, section, text, status, resolution, position, ...(decision_option ? { decisionOption: decision_option } : {}),
+    ...(message && resolution_reason ? { resolutionEvidence: { reason: resolution_reason, messageId: message.id, conversationId: message.conversationId } } : {}) }
 }
 
 function readable<T>(read: () => T): T | undefined {
@@ -92,6 +100,14 @@ function readable<T>(read: () => T): T | undefined {
 
 const unavailableTopic = { title: '话题来源不可用', summary: '来源已撤回或无法读取' }
 
+function readableTopicTask(s: ChatService, id: string) {
+  const current = readable(() => s.c.task(id))
+  if (current) return current
+  const labId = selectedLab(s.db, s.c.actor.id, s.c.actor.labId)
+  if (labId === s.c.labId) return undefined
+  return readable(() => new Collaboration(s.db, { ...s.c.actor, teamLabId: labId }, s.c.blobRoot, s.c.execution).task(id))
+}
+
 export function topicEntryVisibility(s: ChatService) {
   const messages = new Map<string, boolean>()
   const message = (messageId: string) => {
@@ -101,8 +117,11 @@ export function topicEntryVisibility(s: ChatService) {
     if (!isMessageRetracted(s, messageId) && !relationshipSourceSuppressed(s, messageId)) {
       try {
         const projection = s.projectedMessage(messageId)
-        const source = s.db.prepare("SELECT json_array_length(document,'$.resources') AS resource_count FROM chat_messages WHERE id=?").get(messageId)
-        readable = !!source && Number(source.resource_count) === projection.resources.length
+        const source = s.db.prepare('SELECT document FROM chat_messages WHERE id=?').get(messageId)
+        const original = source && ChatMessage.parse(JSON.parse(String(source.document)))
+        readable = !!original && original.resources.every(ref =>
+          projection.resources.some(value => value.kind === ref.kind && value.ref.id === ref.ref.id) ||
+          original.origin === 'human' && original.text === projection.text && ref.kind === 'task' && !!readableTopicTask(s, ref.ref.id))
       } catch { /* A missing or inaccessible chat source cannot support a visible entry. */ }
     }
     messages.set(messageId, readable)
@@ -111,7 +130,7 @@ export function topicEntryVisibility(s: ChatService) {
   const entry = (value: StoredEntry) => {
     if (value.status === 'revoked') return false
     if (value.source_kind === 'message') return !!value.source_id && message(value.source_id)
-    if (value.source_kind === 'task') return !!value.source_id && !!readable(() => s.c.task(value.source_id!))
+    if (value.source_kind === 'task') return !!value.source_id && !!readableTopicTask(s, value.source_id)
     if (value.source_kind === 'material') return !!value.source_id && !!readable(() => new ResearchLibraryService(s.db, s.c.actor).file(value.source_id!))
     return true
   }
@@ -142,10 +161,12 @@ export function readTopicSources(s: ChatService, id: string): AssistantTopicSour
   const visible = new Set(snapshot(s, topic, visibility).entries.map(entry => entry.id))
   return { id, version: topic.version, entries: visibility.entries.filter(entry => visible.has(entry.id)).map(entry => {
     const message = entry.source_kind === 'message' && entry.source_id ? readable(() => s.projectedMessage(entry.source_id!)) : undefined
-    const fields = new Set(message?.resources.filter(resource => resource.kind === 'task').map(resource => resource.ref.id))
+    const stored = message && s.db.prepare('SELECT document FROM chat_messages WHERE id=?').get(message.id)
+    const original = stored && ChatMessage.parse(JSON.parse(String(stored.document)))
+    const fields = new Set(original?.resources.filter(resource => resource.kind === 'task').map(resource => resource.ref.id))
     if (entry.source_kind === 'task' && entry.source_id) fields.add(entry.source_id)
     const tasks = Array.from(fields).flatMap(taskId => {
-      const task = readable(() => s.c.task(taskId))
+      const task = readableTopicTask(s, taskId)
       return task ? [{ id: task.id, version: task.version, title: task.title }] : []
     })
     const source: AssistantTopicSources['entries'][number]['source'] = message ? { kind: 'message', id: message.id, conversationId: message.conversationId, sequence: message.sequence }
@@ -164,7 +185,7 @@ function topicVisibility(s: ChatService, id: string) {
   const chatMessage = s.db.prepare('SELECT 1 FROM chat_messages WHERE id=?')
   const notes = (values: AssistantTopicBody['notes']) => values.filter(note =>
     note.sourceRefs.every(ref => !chatMessage.get(ref) || readable.message(ref)))
-  return { current, entries, hidden, notes }
+  return { current, entries, hidden, notes, message: readable.message }
 }
 
 type TopicVisibility = ReturnType<typeof topicVisibility>
@@ -175,7 +196,7 @@ function snapshot(s: ChatService, value: Row, visibility?: TopicVisibility): Top
     .filter(entry => entry.status !== 'revoked' && !visibility?.hidden.has(entry.id))
   const legacyNotes = unavailable ? [] : legacyTopicNotes(value.body_json)
   const notes = visibility ? visibility.notes(legacyNotes) : legacyNotes
-  const { context, ...topic } = topicEntryView(value, rows, !unavailable)
+  const { context, ...topic } = topicEntryView(s, value, rows, !unavailable)
   const state = value.state
   return TopicSnapshot.parse({
     ...topic,
@@ -189,7 +210,7 @@ function snapshot(s: ChatService, value: Row, visibility?: TopicVisibility): Top
   })
 }
 
-function topicEntryView(value: Omit<Row, 'body_json'>, rows: StoredEntry[], current: boolean) {
+function topicEntryView(s: ChatService, value: Omit<Row, 'body_json'>, rows: StoredEntry[], current: boolean) {
   const active = rows.filter(entry => entry.status === 'active')
   const resolved = rows.filter(entry => entry.status === 'resolved')
   const room = Math.max(0, 100 - active.length)
@@ -202,7 +223,7 @@ function topicEntryView(value: Omit<Row, 'body_json'>, rows: StoredEntry[], curr
     titleStatus: value.title_status,
     summary: current ? value.summary : unavailableTopic.summary,
     context: current ? value.context : '',
-    entries: visible.map(entryView),
+    entries: visible.map(entry => entryView(s, entry)),
     state: value.state,
     origin: value.origin,
     version: value.version,
@@ -212,22 +233,29 @@ function topicEntryView(value: Omit<Row, 'body_json'>, rows: StoredEntry[], curr
   }
 }
 
-function view(value: TopicSnapshot | AssistantTopicValue, includeEntries: boolean) {
+function view(s: ChatService, value: TopicSnapshot | AssistantTopicValue, projection?: string) {
   if ('entries' in value) {
     const { body, context, entries, ...index } = value
-    return includeEntries ? { ...index, context, entries } : { ...index, body }
+    if (projection === 'decisions') return { ...index, context, entries }
+    if (projection === 'entries') return { ...index, context, entries: entries.filter(entry => !entry.decisionOption)
+      .map(({ decisionOption: _, resolutionEvidence: _evidence, ...entry }) => entry) }
+    return { ...index, body }
   }
-  if (!includeEntries) return value
+  if (!projection) return value
   const { body, ...index } = value
   const entries = planLegacyTopicEntries([], body).map((entry, position) =>
-    entryView({ ...entry, id: `rev_${value.version}_${position + 1}` }))
+    entryView(s, { ...entry, id: `rev_${value.version}_${position + 1}` }))
   return { ...index, context: body.context, entries }
 }
 
 function visibleRevision(value: TopicSnapshot | AssistantTopicValue, visibility: TopicVisibility) {
   const entryKey = (section: StoredEntry['section'], text: string) => `${section}\0${normalizeEntryText(text)}`
   const historical = 'entries' in value ? value.entries : undefined
-  const entries = historical?.filter(entry => entry.status !== 'revoked' && !visibility.hidden.has(entry.id)) ?? []
+  const entries = historical?.filter(entry => entry.status !== 'revoked' && !visibility.hidden.has(entry.id)).map(entry => {
+    if (!entry.resolutionEvidence || visibility.message(entry.resolutionEvidence.messageId)) return entry
+    const { resolutionEvidence: _, ...visible } = entry
+    return visible
+  }) ?? []
   const readableKeys = new Set(entries.map(entry => `${entry.status}\0${entryKey(entry.section, entry.text)}`))
   const hiddenKeys = new Set(Array.from(visibility.hidden.values(), entry => entryKey(entry.section, entry.text)))
   const restricted = visibility.hidden.size > 0 || (historical && entries.length !== historical.length)
@@ -418,12 +446,12 @@ export function ensureActiveTopic(s: ChatService, assistantId: string, title: st
   return createTopic(s, { assistantId, title, summary }, 'curator', subject)
 }
 
-export function resumeOwnedTopic(s: ChatService, id: string, expectedVersion: number) {
+export function resumeOwnedTopic(s: ChatService, id: string, expectedVersion: number, origin: 'curator' | 'owner' = 'owner') {
   const current = row(s, id)
   s.c.checkVersion(current.version, expectedVersion)
   if (current.state === 'active') return current
-  pauseActiveTopic(s, current.assistant_id, { owner: true }, 'owner')
-  return writeState(s, current, { state: 'active', origin: 'owner' })
+  pauseActiveTopic(s, current.assistant_id, origin === 'owner' ? { owner: true } : { agent: 'assistant' }, origin)
+  return writeState(s, current, { state: 'active', origin })
 }
 
 export function correctTopic(s: ChatService, id: string, input: AssistantTopicCorrection) {
@@ -435,6 +463,7 @@ export function correctTopic(s: ChatService, id: string, input: AssistantTopicCo
   const sourceIds = new Set<string>()
   const hideSource = (entry: StoredEntry) => {
     if (entry.source_kind === 'message' && entry.source_id) sourceIds.add(entry.source_id)
+    if (entry.resolution_message_id) sourceIds.add(entry.resolution_message_id)
   }
   if (input.action === 'replace_entry' || input.action === 'delete_entry') {
     const entry = entries.find(entry => entry.id === input.entryId)
@@ -447,15 +476,24 @@ export function correctTopic(s: ChatService, id: string, input: AssistantTopicCo
       if (section !== entry.section) {
         entry.position = 1 + entries.filter(other => other.section === section).reduce((max, other) => Math.max(max, other.position), -1)
         entry.section = section
+        entry.decision_option = null
       }
       entry.text = input.text
-      entry.status = 'active'
-      entry.resolution = null
+      entry.status = entry.decision_option === 'rejected' ? 'resolved' : 'active'
+      entry.resolution = entry.decision_option === 'rejected' ? 'obsolete' : null
+      entry.resolution_reason = null
+      entry.resolution_message_id = null
       entry.source_kind = 'manual'
       entry.source_id = null
     } else {
       entry.status = 'revoked'
+      entry.text = '条目已移除'
       entry.resolution = null
+      entry.resolution_reason = null
+      entry.resolution_message_id = null
+      entry.decision_option = null
+      entry.source_kind = null
+      entry.source_id = null
     }
   }
   if (deleteTopic) {
@@ -480,6 +518,21 @@ export function correctTopic(s: ChatService, id: string, input: AssistantTopicCo
     JOIN chat_messages message ON message.id=source.value AND message.conversation_id=?`).all(JSON.stringify([...sourceIds]), String(conversation.id)) : []
   s.db.prepare('INSERT INTO assistant_topic_deletions VALUES(?,?,?,?,?,?)')
     .run(id, updated.version, Number(deleteTopic), conversation?.id ?? null, conversation?.sequence ?? 0, JSON.stringify(privateSources.map(source => source.id)))
+  if (deleteTopic) {
+    s.db.prepare("UPDATE assistant_topics SET title='话题已移除',summary='话题已移除',context='',body_json='{}' WHERE id=?").run(id)
+    s.db.prepare(`UPDATE assistant_topic_entries SET text='条目已移除',status='revoked',resolution=NULL,superseded_by=NULL,
+      source_kind=NULL,source_id=NULL,decision_option=NULL,resolution_reason=NULL,resolution_message_id=NULL WHERE topic_id=?`).run(id)
+    s.db.prepare('DELETE FROM assistant_topic_revisions WHERE topic_id=?').run(id)
+  } else if (redact) {
+    s.db.prepare('DELETE FROM assistant_topic_revisions WHERE topic_id=? AND version<?').run(id, updated.version)
+  }
+  if (redact || deleteTopic) {
+    s.db.prepare(`UPDATE idempotency_results SET response_json=json_object('data',json_object('id',?))
+      WHERE actor_id=? AND json_extract(response_json,'$.data.id')=? AND command IN
+      ('createAssistantTopic','updateAssistantTopic','closeAssistantTopic','resumeAssistantTopic')`).run(id, s.c.actor.id, id)
+    removeScopedMirror(s, 'topic', id)
+    invalidatePersonalSourceMirrors(s, privateSources.map(source => String(source.id)))
+  }
   return { id, version: updated.version, deleted: deleteTopic }
 }
 
@@ -504,7 +557,9 @@ export function readAssistantTopicInspection(s: ChatService, assistantId: string
     ORDER BY CASE WHEN state='active' THEN 0 ELSE 1 END,last_active_at DESC,id DESC LIMIT 20`)
     .all(ownerId, assistantId) as Omit<Row, 'body_json'>[]).map(topic => {
     const visibility = topicVisibility(s, topic.id)
-    return topicEntryView(topic, visibility.entries.filter(entry => !visibility.hidden.has(entry.id)), visibility.current)
+    const visible = visibility.entries.filter(entry => !visibility.hidden.has(entry.id) && !entry.decision_option)
+    const { entries, ...fields } = topicEntryView(s, topic, visible, visibility.current)
+    return { ...fields, entries: entries.map(({ resolutionEvidence: _, ...entry }) => entry) }
   })
   const jobs = (s.db.prepare(`SELECT job.id,job.status,job.failure,job.created_at,job.updated_at,topic.id AS topic_id,
     json_extract(job.result_json,'$.action') AS action,json_extract(job.result_json,'$.modelSource') AS model_source
@@ -538,8 +593,8 @@ export function handleAssistantTopic(s: ChatService, name: string, req: ChatRequ
       .all(s.c.actor.id, query.assistantId, query.state ?? 'all', query.state ?? 'all').map(value => String(value.id))
     return s.page(name as keyof typeof assistantTopicRoutes, req.query, ids, id => indexView(s, row(s, id)))
   }
-  const includeEntries = req.query.view === 'entries'
-  const receipt = (topic: Row, visibility = topicVisibility(s, topic.id)) => ({ data: view(snapshot(s, topic, visibility), includeEntries) })
+  const projection = req.query.view === 'entries' || req.query.view === 'decisions' ? req.query.view : undefined
+  const receipt = (topic: Row, visibility = topicVisibility(s, topic.id)) => ({ data: view(s, snapshot(s, topic, visibility), projection) })
   if (name === 'assistantTopic') return receipt(row(s, req.params.id!))
   if (name === 'createAssistantTopic') {
     const input = AssistantTopicInput.parse(req.body)
@@ -573,7 +628,7 @@ export function handleAssistantTopic(s: ChatService, name: string, req: ChatRequ
     if (!visibility.current) return { data: { topic, revisions: [] } }
     const revisions = s.db.prepare('SELECT document FROM assistant_topic_revisions WHERE topic_id=? AND version>=? ORDER BY version DESC LIMIT 100').all(topic.id, topicCorrectionVersion(s, topic.id)).reverse().flatMap(entry => {
       const parsed = TopicRevision.safeParse(JSON.parse(String(entry.document)))
-      return parsed.success ? [view(visibleRevision(parsed.data, visibility), includeEntries)] : []
+      return parsed.success ? [view(s, visibleRevision(parsed.data, visibility), projection)] : []
     })
     return { data: { topic, revisions } }
   }
@@ -584,5 +639,5 @@ export function assistantTopicReplay(s: ChatService, previous: unknown, req: Cha
   const value = previous as { data?: { id?: string } }
   if (!value.data?.id) return previous
   const topic = row(s, value.data.id)
-  return { data: view(snapshot(s, topic, topicVisibility(s, topic.id)), req.query.view === 'entries') }
+  return { data: view(s, snapshot(s, topic, topicVisibility(s, topic.id)), req.query.view) }
 }

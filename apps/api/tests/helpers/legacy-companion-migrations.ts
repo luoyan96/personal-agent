@@ -1,5 +1,16 @@
 /** Use only when simulating a historical schema from a fully migrated fixture. */
-export const rewindTaskExecutionMigrations = `
+export const rewindStructuredMemoryMigrations = `
+  ALTER TABLE assistant_topic_entries DROP COLUMN resolution_message_id;
+  ALTER TABLE assistant_topic_entries DROP COLUMN resolution_reason;
+  ALTER TABLE assistant_topic_entries DROP COLUMN decision_option;
+  ALTER TABLE assistant_relationship_memories DROP COLUMN followup_paused;
+  DROP TABLE assistant_memory_source_links;
+  DROP TABLE personal_memory_source_blocks;
+  DROP TABLE scoped_memory_revisions;
+  DROP TABLE scoped_memory_scopes;
+  DELETE FROM schema_migrations WHERE version BETWEEN 73 AND 74;
+`
+export const rewindTaskExecutionMigrations = rewindStructuredMemoryMigrations + `
   DROP TABLE learned_workbench_checks;
   DROP TABLE learned_skill_uses;
   DROP TABLE learned_skill_contributions;

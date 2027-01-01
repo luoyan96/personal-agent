@@ -692,12 +692,18 @@ it('loads the matching learned guide before the model writes a fileless private 
   expect(incomplete).toMatchObject({result:'unavailable',changedParts:[],objections:[objection]})
   expect(truncated).toMatchObject({result:'unavailable',failure:'report_truncated',changedParts:[],objections:[objection]})
   expect(accepted).toMatchObject({result:'pass',draft:disputed.draft,partDigests:disputed.partDigests,changedParts:[],
-    objections:[objection],report:{objectionDecisions:decisions}})
+    rulesFingerprint:expect.stringMatching(/^[a-f0-9]{64}$/),objections:[objection],report:{objectionDecisions:decisions}})
   expect(audit.assistantOutput.sha256).toBe(accepted.renderedSha256)
   expect(accepted.renderedSha256).toBe(audit.assistantWordDraft.sha256)
   expect(incomplete.renderedSha256).toBe(accepted.renderedSha256)
   expect(Buffer.byteLength(JSON.stringify(audit.assistantWordReview))).toBeLessThan(nativeRuntime.assistantWordReviewMaxAuditBytes)
   expect(JSON.stringify(audit)).not.toContain('synthetic private text')
+  const reviewedDocument={title:document.title,sections:document.sections.map(({title,body,group})=>({title,body,group}))}
+  await expect(f.hooks.taskOutput(sessionId,reviewedDocument)).resolves.toMatchObject({filename:'合成观察简报.docx'})
+  const rule=await f.call('personal/work-rules',{kind:'rule',title:'观察简报后续要求',content:'标记样本的观察时段。',recordId:null,expectedVersion:0,action:'save'})
+  expect(rule.statusCode,rule.body).toBe(200)
+  await expect(f.hooks.taskOutput(sessionId,reviewedDocument)).rejects.toThrow('通过审稿的 Word 草稿或使用的原件、任务要求已变化')
+  expect((await readFile(path.join(audit.directory,audit.assistantWordDraft.name))).length).toBeGreaterThan(0)
 })
 
 it('requires task-page confirmation for a pending assistant job on a 0.77 service and resumes the same request',async()=>{
@@ -1468,4 +1474,25 @@ it('uses legacy task context on a host with the same contract version without th
   expect(text).toContain('PRIVATE APPLICABLE HABIT')
   expect(text).not.toContain('PRIVATE SCOPED METHOD NOTE')
   expect(f.businessCalls.some(item => item.url.endsWith('/scoped-memory'))).toBe(false)
+})
+
+it('blocks reopening a native session and reading its cached original after source withdrawal',async()=>{
+  const f=await fixture(false)
+  await f.ipc('task-dsh-open',true)
+  const collection=await f.call('research-library/collections',{name:'合成工作资料',scope:'task_scoped',taskIds:[f.target.taskId]})
+  expect(collection.statusCode,collection.body).toBe(201)
+  const {id,version}=collection.json().data
+  const imported=await f.call(`research-library/collections/${id}/files`,{expectedCollectionVersion:version,
+    filename:'synthetic.txt',mediaType:'text/plain',contentBase64:Buffer.from('REVOKABLE_NATIVE_TEXT').toString('base64')})
+  expect(imported.statusCode,imported.body).toBe(201)
+  const file=imported.json().data
+  await f.ipc('task-dsh-import',{kind:'library',id:file.id,version:file.version})
+  const current=await f.ipc('task-dsh-status')
+  const cached=current.binding.sources.find((item:any)=>item.id===file.id).localName
+  expect((await f.ipc('task-dsh-output',cached)).preview).toBe('REVOKABLE_NATIVE_TEXT')
+  f.set({route:`#/workbench?task=${f.target.taskId}&taskKind=personal`})
+  const revoked=await f.call(`research-library/files/${file.id}/withdraw`,{expectedVersion:file.version})
+  expect(revoked.statusCode,revoked.body).toBe(200)
+  await expect(f.ipc('task-dsh-open',false)).rejects.toThrow()
+  await expect(f.ipc('task-dsh-output',cached)).rejects.toThrow()
 })

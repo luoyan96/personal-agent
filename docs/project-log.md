@@ -602,3 +602,14 @@
 ## 2027-01-01 · DeepChat 1.2.4 本地安装准备
 
 Windows 客户端源码版本更新为 `1.2.4`。配套后台候选沿用契约 `0.83.0` 和 SQLite 迁移 `072`。本记录只覆盖源码版本准备，安装包、覆盖安装和广州切换仍待单独核验。
+
+## 2027-01-01 · DeepChat 1.3.0 第一批规则与记忆（本地）
+
+基于 main 1413c55c 的 `feat/1.3.0-rules-memory` 开发工作区。接口 0.84.0，数据库 074。未发布、未升级线上服务，线上修订沿用既有记录，本次没有连接生产环境。
+
+- 01–05 覆盖任务类型与验收、按工作装配规则、相容要求合并与必要澄清、授权和撤回、基于人工反馈的规范建议。检查见 [任务生命周期](../apps/api/tests/task-home-workflow.spec.ts)、[上下文](../apps/api/tests/work-context.spec.ts)、[群聊](../apps/api/tests/group-governance.spec.ts)、[连续聊天](../apps/api/tests/continuous-chat.spec.ts)及[原生工作台](../apps/api/tests/native-workbench-integration.spec.ts)。审稿与交付使用相同的资料和规则版本，规则变化后保留原稿并要求重新审核。
+- 06–10 覆盖记忆持久化、忘记和压缩竞态、偏好来源、方案变化和独立问题关联。检查见[分域存储](../apps/api/tests/scoped-memory-store.spec.ts)、[压缩](../apps/api/tests/memory-compression-fencing.spec.ts)、[偏好](../apps/api/tests/assistant-memory-compatibility.spec.ts)、[话题](../apps/api/tests/topic-curator.spec.ts)与[跟进证据](../apps/api/tests/assistant-progress-context.spec.ts)。
+- 独立的 072 数据样本升级至 074，核对三个范围的历史和来源，重建六份视图。破坏旧记录时事务回滚，恢复旧文件后重试通过。Chrome 运行规范页组件，模拟旧接口和新接口，核对两种范围的候选、确认及撤回。
+- 首轮全量检查有 38 项失败，期间仍有代码变更。修复后第二轮有 2 项失败，分别涉及结构化回复要求与项目委托重试。修复后两个测试文件 57 项通过。桌面端类型检查及 321 项相关测试通过，审稿校验调整后另跑 64 项相关测试通过，两组有重叠。
+- 最终 `pnpm run ci` 通过。135 个测试文件，2,086 项通过，1 项依赖 TEST_PROJECT_MODEL_ADAPTER 的可选测试跳过。构建、类型、接口、OpenIM 生产配置、服务进程与 Web 生产检查均通过。
+- 本轮模型行为由合成回调验证。实际模型如何处理语义冲突、无显式关联的课题和多人真实协作仍需单独验证。下一步按计划继续主动跟进部分。

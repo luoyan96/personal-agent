@@ -105,7 +105,7 @@ describe('会话的规则作用域', () => {
     expect(context.text).toContain('交付须附证据')
     // 回执要能说清每条规则来自哪一层、哪个版本，人工判断冲突才有依据。
     expect(context.rules.map(rule => [rule.layer, rule.kind, rule.title, rule.version])).toEqual([
-      ['system', 'rule', '平台规则', '2'],
+      ['system', 'rule', '平台规则', '3'],
       ['lab', 'rule', '交付须附证据', 1],
     ])
     expect(layerCounts(context.rules)).toBe('system:1/lab:1/personal:0')

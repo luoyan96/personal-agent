@@ -47,7 +47,7 @@ function visibleSnapshot(s: ChatService, scope: MemoryScope, canWrite: boolean, 
 
 function readThenRefresh(s: ChatService, scope: MemoryScope, canWrite: boolean) {
   syncScopedMemory(s.db, s.config, scope)
-  return visibleSnapshot(s, scope, canWrite, readMemoryEvents(s.config, scope))
+  return visibleSnapshot(s, scope, canWrite, readMemoryEvents(s.db, scope))
 }
 
 export function readScopedMemory(s: ChatService, kind: MemoryScope['kind'], targetId?: string) {
@@ -65,7 +65,7 @@ export function writeScopedMemory(s: ChatService, kind: MemoryScope['kind'], tar
   if (!canWrite) fail('FORBIDDEN')
   if ([body.title, body.text].some(value => Buffer.from(value).toString('utf8') !== value)) fail('VALIDATION_ERROR')
   const actor = s.c.actor.id, command = 'saveScopedMemory', resource = `${scope.kind}:${scope.id}`
-  const stored = readMemoryEvents(s.config, scope), latest = latestMemoryEvents(stored)
+  const stored = readMemoryEvents(s.db, scope), latest = latestMemoryEvents(stored)
   const update = 'id' in body
   const id = update ? body.id : memoryId(actor, scope, key)
   const old = latest.get(id)
@@ -80,8 +80,8 @@ export function writeScopedMemory(s: ChatService, kind: MemoryScope['kind'], tar
   const expected = update ? body.expectedVersion : 0
   const at = new Date(s.clock()).toISOString()
   const receipt = () => s.db.prepare('INSERT INTO idempotency_results VALUES (?,?,?,?,?,?,?,?)').run(actor, command, resource, key, requestHash, '{}', 200, at)
-  // The checked ledger may already contain the committed operation after a
-  // process stopped before the SQLite receipt committed.
+  // An imported revision may already contain the committed operation after a
+  // legacy process stopped before the SQLite receipt committed.
   if (stored.some(event => event.id === id && event.version === expected + 1 && event.operation === operation)) {
     receipt()
     return readThenRefresh(s, scope, canWrite)
@@ -92,7 +92,7 @@ export function writeScopedMemory(s: ChatService, kind: MemoryScope['kind'], tar
     if (old.status === 'revoked' || old.kind !== body.kind) fail('INVALID_STATE')
     if (old.version >= 100) fail('RATE_LIMITED')
   } else if (old) {
-    // A crash after the file append but before saving the receipt can retry
+    // An imported revision with a missing receipt can retry
     // the same creation under its original deterministic key.
     const first = stored.find(event => event.id === id && event.version === 1)
     if (!first || first.kind !== body.kind || first.title !== body.title || first.text !== body.text || first.source?.id !== (kind === 'project' ? targetId : actor)) fail('IDEMPOTENCY_CONFLICT')
@@ -101,7 +101,7 @@ export function writeScopedMemory(s: ChatService, kind: MemoryScope['kind'], tar
   if (update || !old) {
     const event: MemoryEvent = { id, version: expected + 1, at, source, operation, kind: body.kind, status: body.status,
       title: body.status === 'revoked' ? '' : body.title, text: body.status === 'revoked' ? '' : body.text }
-    try { appendMemoryEvents(s.config, scope, [event], new Map([[id, expected]])) }
+    try { appendMemoryEvents(s.db, s.config, scope, [event], new Map([[id, expected]])) }
     catch (error) { if (error instanceof MemoryVersionConflict) fail('VERSION_CONFLICT'); throw error }
   }
   receipt()
@@ -117,7 +117,7 @@ function validScope(s: ChatService, scope: MemoryScope, taskId?: string) {
 }
 
 function readForChat(s: ChatService, scope: MemoryScope, history: boolean) {
-  try { return history ? readMemoryEvents(s.config, scope) : readMemoryCurrent(s.config, scope) }
+  try { return history ? readMemoryEvents(s.db, scope) : readMemoryCurrent(s.db, scope) }
   catch (error) {
     if (!(error instanceof Error) || (!/^INVALID_SCOPED_MEMORY_(?:LEDGER|PATH)$/.test(error.message) &&
       !['EACCES', 'EISDIR', 'EIO', 'ENOSPC', 'EPERM', 'EROFS'].includes((error as NodeJS.ErrnoException).code ?? ''))) throw error

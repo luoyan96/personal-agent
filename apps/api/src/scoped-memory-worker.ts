@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import type { Config } from './config.js'
 import { transaction } from './database.js'
 import { syncScopedMemory } from './scoped-memory-sources.js'
-import type { MemoryScope } from './scoped-memory-store.js'
+import { queueMissingMemoryDocuments, refreshMemoryDocuments, type MemoryScope } from './scoped-memory-store.js'
 import { waitForWorkerDatabase } from './worker-database.js'
 
 const scopeBatch = 8
@@ -27,7 +27,9 @@ export class ScopedMemoryWorker {
   }
 
   async tick() {
-    if (this.clock() < this.nextSweep) return false
+    if (this.clock() < this.nextSweep) {
+      return await waitForWorkerDatabase(() => refreshMemoryDocuments(this.db, this.config, scopeBatch)) > 0
+    }
     const personal = await waitForWorkerDatabase(() => this.scopes('personal'))
     const project = await waitForWorkerDatabase(() => this.scopes('project'))
     let failed = 0
@@ -41,7 +43,9 @@ export class ScopedMemoryWorker {
     if (personal.length < scopeBatch && project.length < scopeBatch) {
       this.cursor = { personal: '', project: '' }
       this.nextSweep = this.clock() + sweepIntervalMs
+      await waitForWorkerDatabase(() => transaction(this.db, () => queueMissingMemoryDocuments(this.db, this.config)))
     }
-    return personal.length > 0 || project.length > 0
+    const exported = await waitForWorkerDatabase(() => refreshMemoryDocuments(this.db, this.config, scopeBatch))
+    return personal.length > 0 || project.length > 0 || exported > 0
   }
 }

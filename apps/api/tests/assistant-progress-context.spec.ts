@@ -8,6 +8,7 @@ import { readConfig } from '../src/config.js'
 import { migrate, openDatabase } from '../src/database.js'
 import { serviceFor } from '../src/execution-worker.js'
 import { createProgress } from '../src/task-progress.js'
+import { createTopic, applyTopicPatch } from '../src/assistant-topics.js'
 import { workspaceHandle } from '../src/workspace.js'
 
 const cleanups: (() => void)[] = []
@@ -104,6 +105,46 @@ it('reads undated personal tasks and selected team work using draft and task aut
   expect(s.read().fingerprint).not.toBe(first.fingerprint)
   s.db.exec("UPDATE lab_memberships SET status='removed' WHERE lab_id='lab' AND member_id='owner'")
   expect(s.read().evidence.filter(item => ['team_task', 'team_project'].includes(item.kind))).toEqual([])
+})
+
+it('relates an old standalone question to a current authorized submission and stops when it is resolved', () => {
+  const s = setup()
+  const taskId = s.synopsis('Matched control run', { kind: 'self' })
+  const initial = s.team.task(taskId)
+  s.team.handlers.start({ ...request, params: { id: taskId }, body: { expectedVersion: initial.version } })
+  const question = 'Does the matched control run explain the small-sample anomaly?'
+  const source = s.chat.message(s.conversation.id, { text: question, origin: 'human', senderContactId: s.chat.human().id,
+    turnId: null, resources: [{ kind: 'task', ref: { id: taskId, version: s.team.task(taskId).version } }], mentions: [], actionIds: [] })
+  const topic = createTopic(s.chat, { assistantId: s.agent.id, title: 'Small-sample anomaly', summary: 'Synthetic experiment',
+    add: [{ section: 'open_question', text: question, sourceMessageId: source.id }] }, 'owner', { owner: true })
+  const entry = s.db.prepare("SELECT id FROM assistant_topic_entries WHERE topic_id=? AND section='open_question'").get(topic.id)!
+  s.db.prepare("UPDATE assistant_topic_entries SET updated_at='2025-01-01T00:00:00Z' WHERE id=?").run(entry.id!)
+  const topicRef = assistantProgressEvidenceRef('owner', 'memory', String(entry.id)), taskRef = assistantProgressEvidenceRef('owner', 'team_task', taskId)
+  const selected = () => s.read().evidence.find(item => item.ref === topicRef)
+  expect(selected()).toMatchObject({ text: question, relatedTaskRefs: [taskRef] })
+  const before = s.read()
+  const { data: delivery } = routes.submit.response.parse(s.team.handlers.submit({ ...request, params: { id: taskId }, body: {
+    expectedVersion: s.team.task(taskId).version, summary: 'New matched control data', artifactRefs: [], sources: [],
+  } }))
+  expect(s.read().fingerprint).not.toBe(before.fingerprint)
+  expect(s.read().evidence.find(item => item.ref === taskRef)).toMatchObject({ taskDelivery: {
+    revision: delivery.revision, status: 'submitted', summary: delivery.summary,
+  } })
+
+  s.db.prepare("UPDATE task_access SET access='revoked' WHERE task_id=? AND member_id='owner'").run(taskId)
+  expect(s.read().evidence.some(item => item.ref === taskRef)).toBe(false)
+  expect(selected()).toBeUndefined()
+  expect(JSON.stringify(s.read())).not.toContain(delivery.summary)
+  s.db.prepare("UPDATE task_access SET access='full' WHERE task_id=? AND member_id='owner'").run(taskId)
+  const submitted = s.send('The data is submitted.')
+  linkMessageReply(s.chat, submitted.id, source.id)
+  expect(selected()).toMatchObject({ text: question })
+  const closed = s.send('The question is resolved.')
+  linkMessageReply(s.chat, closed.id, source.id)
+  expect(selected()).toBeUndefined()
+  applyTopicPatch(s.chat, { topicId: topic.id, baseVersion: topic.version, body: { retire: [{ id: 'q1', resolution: 'done' }] } }, { agent: 'assistant' })
+  expect(selected()).toBeUndefined()
+  expect(s.read().evidence.find(item => item.ref === taskRef)?.taskDelivery?.summary).toBe(delivery.summary)
 })
 
 it('uses eligible private chat, prior outreach and replies, and discards withdrawn or revoked sources', () => {

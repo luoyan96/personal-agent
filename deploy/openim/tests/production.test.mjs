@@ -86,7 +86,7 @@ test('real production CLI and HTTP: explicit current migration, private bootstra
     assert.equal(run('migrate').status, 0); assert.equal(run('migrate').status, 0);
     let db = new DatabaseSync(databasePath);
     try {
-      assert.equal(db.prepare('SELECT max(version) v FROM schema_migrations').get().v, 72);
+      assert.equal(db.prepare('SELECT max(version) v FROM schema_migrations').get().v, 74);
       assert.equal(db.prepare('SELECT count(*) n FROM members').get().n, 0);
       assert.equal(db.prepare('SELECT count(*) n FROM labs').get().n, 0);
       assert.equal(db.prepare('SELECT count(*) n FROM archived_task_outcomes').get().n, 0);

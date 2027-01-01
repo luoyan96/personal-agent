@@ -53,7 +53,7 @@ export function WorkTaskReceipt({ taskId, poll = true }: { taskId: string; poll?
   const hasHumanCollaborator = task?.participants.some(person =>
     person.kind === "human" && person.contactId !== task.owner.contactId,
   );
-  const status = task && ({ proposed: "待你确认安排", ready: awaitingMember ? "等待成员参与" : task.personalTodo ? "待完成" : "准备开始", running: "正在处理", blocked: "需要处理的问题", awaiting_review: "结果已准备，待你确认", completed: task.personalTodo ? "已完成" : "已验收完成", cancelled: "已取消" }[task.status]);
+  const status = task && ({ proposed: "待你确认安排", ready: awaitingMember ? "等待成员参与" : task.personalTodo ? "待完成" : "准备开始", running: "正在处理", blocked: "需要处理的问题", awaiting_review: "结果已准备，待你确认", completed: task.result?.accepted ? "已确认成果" : "已完成", cancelled: "已取消" }[task.status]);
   return <div className="space-y-2 rounded-md border border-gray-200 bg-gray-50 p-3 text-sm">
     <strong>{task?.title || "协作任务安排"}</strong>
     <p className="text-xs text-gray-500">{read.error || jobLabel || status || "正在读取任务安排…"}</p>

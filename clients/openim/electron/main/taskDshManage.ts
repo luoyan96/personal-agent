@@ -431,11 +431,16 @@ export function registerTaskDshBridge(
       return {name:e.name,description:String(meta.description),content:meta.instructions,version:digestContext(text)};
     }));
   }
-  async function workInputs(a:Awaited<ReturnType<typeof authorized>>,text='',prepare=false,native=false,assistant=false,controlled=false) {
-    let policy;
+  async function readWorkPolicy(a:Awaited<ReturnType<typeof authorized>>) {
     const protocol: { scopedMemory?: boolean } = {};
-    try{policy=WorkContext.parse(await business(a.c,`/api/v1/work-context/${a.context.kind}/${a.context.taskId}`,undefined,undefined,false,protocol));}
+    try{
+      const policy=WorkContext.parse(await business(a.c,`/api/v1/work-context/${a.context.kind}/${a.context.taskId}`,undefined,undefined,false,protocol));
+      return {policy,protocol};
+    }
     catch{throw Error('无法读取任务规则与记忆。请检查权限、网络及第二步配套后台；未使用旧缓存继续执行。');}
+  }
+  async function workInputs(a:Awaited<ReturnType<typeof authorized>>,text='',prepare=false,native=false,assistant=false,controlled=false) {
+    const {policy,protocol}=await readWorkPolicy(a);
     const b=await a.store.load(a.context), prefs=assistant ? undefined : b?.preferences;
     let memories:any[]=[];
     const includePersonal=!controlled && (prefs?.personalMemory ?? native) && policy.privateMemoryAllowed;
@@ -499,6 +504,16 @@ export function registerTaskDshBridge(
     }
     return {policy,execution,skills:skills.map(({content:_content,...s})=>s),inputs:{fingerprint,entries,omitted:active.filter(r=>r.kind==='memory'&&r.sourceTaskId!==a.context.taskId&&!related(r.title)).map(r=>r.title)} satisfies WorkInputs};
   }
+  async function assistantReviewRules(a:Awaited<ReturnType<typeof authorized>>) {
+    const {policy}=await readWorkPolicy(a);
+    const rules=[...policy.records,...policy.personalRules].filter(rule=>rule.kind==='rule'&&rule.status==='active');
+    return {text:[`[平台规则 v${policy.platform.version}] ${policy.platform.content}`,
+      ...rules.map(rule=>`[${rule.scope==='personal'?'个人偏好':rule.scope==='project'?'项目规则':'课题组规范'}·${rule.title} v${rule.version}] ${rule.content}`)].join('\n'),
+      fingerprint:digestContext([policy.platform.version,rules.map(rule=>[rule.id,rule.version])]),legacy:policy.platform.version==='2'};
+  }
+  function matchesReviewEvidence(entry:AssistantWordReviewRecord|undefined,evidence:unknown,rules:{fingerprint:string;legacy:boolean}) {
+    return entry?.evidence===digestContext({evidence,rules:rules.fingerprint})||rules.legacy&&!entry?.rulesFingerprint&&entry?.evidence===digestContext(evidence);
+  }
   async function importVerifiedSource(
     event: Electron.IpcMainInvokeEvent, target: TaskTarget,
     selected: Pick<TaskSource, "kind" | "id" | "version">,
@@ -533,7 +548,7 @@ export function registerTaskDshBridge(
   }
   async function nativeInputs(a:Awaited<ReturnType<typeof authorized>>,chat?:TaskChatContext,prepare=false){
     const b=await a.store.load(a.context);
-    for(const s of b?.sources||[])await source(a.c,s,a.context);
+    await verifyBoundSources(a,b);
     const work=await workInputs(a,a.context.title+' '+a.context.goal,prepare,true);
     const discussion=await verifiedTaskDiscussion(a.context,a.task,work.execution.team,url=>business(a.c,url),chat,b?.discussionRefs);
     work.inputs.entries.push(...discussion.entries);
@@ -639,8 +654,18 @@ export function registerTaskDshBridge(
   ipcMain.handle('task-dsh-new-session',async(event,target:TaskTarget)=>{
     const a=await authorized(event,target,true);await workInputs(a);await a.coordinator.idle(target);await a.store.newSession(a.context);
   });
+  async function verifyBoundSources(a:Awaited<ReturnType<typeof authorized>>,binding?:TaskBinding){
+    try{
+      for(const item of binding?.sources??[])await source(a.c,item,a.context);
+    }catch(error){
+      clearComposer(a.context);
+      await a.store.invalidateContext(a.context).catch(()=>{});
+      throw error;
+    }
+  }
   ipcMain.handle("task-dsh-open", async (event, target: TaskTarget, pick = false) => {
     const a = await authorized(event, target);
+    await verifyBoundSources(a,await a.store.load(target));
     if (fileDelegationProtocol(a.task.workbenchJob)) {
       const state = await a.store.status(target);
       if (!state) return;
@@ -730,6 +755,7 @@ export function registerTaskDshBridge(
       if (issue && a.task.workbenchJob?.requestId === issue.requestId &&
           ['pending_device', 'running'].includes(a.task.workbenchJob.status)) throw Error(issue.message);
       const state = await a.store.status(target);
+      await verifyBoundSources(a,state?.binding);
       if (state && target.kind === "personal" && taskPageMatches(event, target, ["/dsh"])) {
         try {
           const composer = await readAssistantDocument(a, state);
@@ -1137,12 +1163,14 @@ export function registerTaskDshBridge(
       const { a, binding, scope } = current;
       const { learned: guidance, research } = await readAssistantWorkbenchGuidance(current);
       if (!stagedAssistantWord(a, guidance)) throw Error('该会话没有全文审稿授权。');
+      const ruleContext=await assistantReviewRules(a);
       const input = parseAssistantWordReviewInput(draft);
       const parts = assistantWordReviewParts(input);
       const objections = validateAssistantWordReviewObjections(requestedObjections, parts);
       const hash = digestContext(input.document);
       const entries = binding.assistantWordReview?.requestId === scope.requestId
-        ? binding.assistantWordReview.entries.filter(entry => entry.renderedSha256) : [];
+        ? binding.assistantWordReview.entries.filter(entry => entry.renderedSha256&&
+          (entry.rulesFingerprint===ruleContext.fingerprint||ruleContext.legacy&&!entry.rulesFingerprint)) : [];
       const previousDraft = binding.assistantWordDraft?.requestId === scope.requestId ? { draftFilename: binding.assistantWordDraft.filename } : {};
       const last = entries.filter(entry => entry.result !== 'unavailable').at(-1);
       const revisions = entries.filter(entry => entry.result === 'revise');
@@ -1201,12 +1229,12 @@ export function registerTaskDshBridge(
       const { filename: draftFilename, sha256: renderedSha256 } = renderedDraft;
       const evidence = await assistantWordEvidence(current, writing, research);
       const { files } = evidence;
-      const evidenceDigest = digestContext(evidence);
+      const evidenceDigest = digestContext({evidence,rules:ruleContext.fingerprint});
       if (last?.result === 'pass') {
-        if (last.evidence !== evidenceDigest) throw Error('审稿使用的资料版本已变化。');
+        if (!matchesReviewEvidence(last,evidence,ruleContext)) throw Error('审稿使用的资料版本已变化。');
         return { status: 'pass', reviewedParts: parts.length, draftFilename };
       }
-      if (objections.length && last?.evidence !== evidenceDigest) throw Error('异议涉及的原审稿资料已变化。');
+      if (objections.length && !matchesReviewEvidence(last,evidence,ruleContext)) throw Error('异议涉及的原审稿资料已变化。');
       const retry = previousAttempt?.result === 'unavailable' && previousAttempt.draft === hash &&
         previousAttempt.renderedSha256 === renderedSha256 && sameObjections(previousAttempt);
       const repairBinding = digestContext({ account: a.c.account.identity, taskId: scope.target.taskId, requestId: scope.requestId,
@@ -1258,7 +1286,7 @@ export function registerTaskDshBridge(
       const anthropic = metadata.protocol === 'anthropic-messages';
       const objectionParts = !repair || repair.keys.fields.includes('objectionDecisions') ? objections.map(({ part }) => part) : [];
       const system = assistantWordReviewResponsePrompt(coverageEvidence, reviewFormatRetry?.fields, parts.map(({ part }) => part),
-        repair?.keys, objectionParts);
+        repair?.keys, objectionParts)+`\n${ruleContext.text}`;
       const reportInput = anthropic
         ? { system, messages: [{ role: 'user', content: userText }], thinking: { type: 'disabled' } }
         : { messages: [{ role: 'system', content: system }, { role: 'user', content: userText }] };
@@ -1326,11 +1354,13 @@ export function registerTaskDshBridge(
       }
       const verify = async () => {
         const next = await verifyMaterials();
+        if((await assistantReviewRules(next.a)).fingerprint!==ruleContext.fingerprint)
+          throw Error('审稿的适用规则已变化。');
         if (!await savedWordDraft(next, hash, renderedSha256)) throw Error('审稿对应的 Word 草稿版本已变化。');
       };
       const result = report?.issues.length ? 'revise' : report && !report.partial ? 'pass' : 'unavailable';
       await a.store.recordAssistantWordReview(scope.target, sessionId, scope.requestId, {
-        draft: hash, renderedSha256, evidence: evidenceDigest, model, completedAt: new Date().toISOString(), partDigests, changedParts, result,
+        draft: hash, renderedSha256, evidence: evidenceDigest, rulesFingerprint:ruleContext.fingerprint, model, completedAt: new Date().toISOString(), partDigests, changedParts, result,
         ...(objections.length ? { objections } : {}),
         ...(report ? { report } : {}), ...(!report || report.partial ? { failure, diagnostics } : {}),
       }, verify);
@@ -2146,8 +2176,8 @@ export function registerTaskDshBridge(
     const a = await authorized(event, target, write);
     const binding = await a.store.load(target);
     if (!binding) throw Error("请先打开任务工作区。");
+    await verifyBoundSources(a,binding);
     const selected = binding.sources.find(item => path.normalize(item.localName).toLowerCase() === path.normalize(name).toLowerCase());
-    if (selected) await source(a.c, selected, target);
     return { ...a, binding, selected };
   }
   ipcMain.handle("task-dsh-read-document", async (event, target: TaskTarget, name: string) => {
@@ -2157,7 +2187,7 @@ export function registerTaskDshBridge(
   ipcMain.handle("task-dsh-save-document", async (event, target: TaskTarget, name: string, text: string, digest: string) => {
     const a = await authorizeDocument(event, target, name, true);
     await a.coordinator.idle(target);
-    await authorized(event, target, true);
+    await authorizeDocument(event,target,name,true);
     const saved=await a.store.saveDocument(target, name, text, digest);
     if(a.binding.synchronizedFiles?.some(file=>file.localName===name&&file.uploadEnabled)){
       try{
@@ -2402,7 +2432,7 @@ export function registerTaskDshBridge(
     try {
     await a.coordinator.idle(target);
     if(!replay)await verifyExecutionFiles(a,b,names);
-    for (const item of b?.sources || []) await source(a.c, item, target);
+    await verifyBoundSources(a,b);
     if (!replay && names.length) {
       if (!b || names.length > 5) throw Error("每次最多提交 5 个文件。");
       const collectionKey = createHash("sha256").update(a.c.account.identity + ":delivery:" + target.taskId).digest("hex");
@@ -2437,6 +2467,7 @@ export function registerTaskDshBridge(
       };
       const checkCollection = async () => {
         const current = await authorizeSubmission();
+        await verifyBoundSources(current,b);
         if (!replay) verifyReplacement(current);
         await verifyExecutionFiles(current,b,names);
         const latest = await readCollection();
@@ -2446,6 +2477,7 @@ export function registerTaskDshBridge(
         async (url, body, key) => { if (url.endsWith("/uploads")) await requireLargeOriginals(a.c); return business(a.c, url, body, key); }, Boolean(same && current?.versionConflict), selectedHashes);
     }
     const latest = await authorizeSubmission();
+    await verifyBoundSources(latest,b);
     if(!replay)await verifyExecutionFiles(latest,b,names);
     if (!replay) verifyReplacement(latest);
     return await latest.store.deliver(latest.context, summary, names,
@@ -2782,8 +2814,10 @@ export function registerTaskDshBridge(
         if (reviewedDraft) {
           const verified = await readAssistantWorkbenchGuidance(authorized);
           const writing = await readAssistantWritingMaterials(authorized, verified.learned);
+          const evidence=await assistantWordEvidence(authorized,writing,verified.research);
+          const rules=await assistantReviewRules(authorized.a);
           if (stagedWordGrant(authorized) !== stagedWordGrant(session) ||
-              digestContext(await assistantWordEvidence(authorized, writing, verified.research)) !== lastReview?.evidence ||
+              !matchesReviewEvidence(lastReview,evidence,rules) ||
               !await savedWordDraft(authorized, reviewedDraft, lastReview?.renderedSha256))
             throw Error('通过审稿的 Word 草稿或使用的原件、任务要求已变化。');
         }

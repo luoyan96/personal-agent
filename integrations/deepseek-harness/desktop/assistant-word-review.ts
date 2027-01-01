@@ -87,6 +87,7 @@ export type AssistantWordReviewRecord = {
   draft: string;
   renderedSha256?: string;
   evidence: string;
+  rulesFingerprint?: string;
   model: string;
   completedAt: string;
   partDigests: string[];

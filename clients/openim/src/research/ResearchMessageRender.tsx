@@ -2,7 +2,7 @@ import { Alert, Button } from "antd";
 import clsx from "clsx";
 import { ChatSourceQuote } from "./ChatSourceQuote";
 import {GroupNoticeCard} from './GroupNoticeCard';
-import { AssistantStickerExtension, assistantStickerFallback, OpenImResearchPointer, type AssistantStickerId } from "@research-agent-platform/contracts";
+import { AssistantStickerExtension, assistantStickerFallback, isTemporaryPreferenceRequest, OpenImResearchPointer, type AssistantStickerId } from "@research-agent-platform/contracts";
 import { IMessageItemProps } from "@/pages/chat/queryChat/MessageItem";
 import { ResearchApiError, researchApi, supportsTranscriptSync } from "./api";
 import { useResearchRead } from "./useResearchRead";
@@ -435,6 +435,8 @@ export default function ResearchMessageRender({
               )}
             </>
           )}
+          {ownAssistantSide === "owner" && read.data.fact.origin === "human" && !withdrawn &&
+            isTemporaryPreferenceRequest(read.data.fact.text || "") && <p className="text-xs text-slate-500">临时偏好 · 仅本轮</p>}
           {source && !source.withdrawn && !adjacentSource && (
             <ChatSourceQuote
               key={source.messageId}
