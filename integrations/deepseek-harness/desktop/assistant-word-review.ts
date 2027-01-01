@@ -81,10 +81,12 @@ export type AssistantWordRenderedDraft = {
   figures?: { caption: string; paragraph: number; pageBreakBefore: boolean; widthEmu?: number; heightEmu?: number; imageSha256?: string }[];
   formulaCount: number;
   sectionCount: number;
-  template?: { filename: string; sha256: string; sectionCount: number; headings?: { section: number; text: string }[] };
+  template?: { filename: string; sha256: string; sectionCount: number; headings?: { section: number; text: string }[];
+    fidelity?: { sections: number; styleParts: number; headerFooterParts: number } };
 };
 export type AssistantWordReviewRecord = {
   draft: string;
+  draftVersion?: number;
   renderedSha256?: string;
   evidence: string;
   rulesFingerprint?: string;
@@ -98,24 +100,6 @@ export type AssistantWordReviewRecord = {
   diagnostics?: AssistantWordReviewDiagnostic[];
   objections?: AssistantWordReviewObjection[];
 };
-
-export function assistantWordReviewMayRevise(priorRevisions: readonly AssistantWordReviewRecord[], issues: readonly AssistantWordReviewIssue[],
-  changedParts: readonly number[]) {
-  if (!issues.length || priorRevisions.length >= assistantWordReviewMaxRevisions ||
-    new Set(issues.map(issue => issue.part)).size > assistantWordReviewMaxChanges) return false;
-  if (priorRevisions.length < assistantWordReviewOrdinaryRevisions) return true;
-  if (!changedParts.length) return false;
-  const earlierIssues = priorRevisions.flatMap(entry => entry.report?.issues ?? []);
-  return issues.some(issue => !earlierIssues.some(earlier => {
-    if (earlier.part !== issue.part) return false;
-    const correctionKey = (text: string) => normalize(text).replace(/[\p{P}]/gu, '');
-    if (correctionKey(earlier.correction) === correctionKey(issue.correction)) return true;
-    if (earlier.area !== issue.area) return false;
-    return !!issue.observed && !!issue.expected && !!earlier.observed && !!earlier.expected &&
-      normalize(earlier.anchor) === normalize(issue.anchor) && sameObservedValue(earlier.observed, issue.observed) &&
-      sameObservedValue(earlier.expected, issue.expected);
-  }));
-}
 
 export function assistantWordReviewParts(input: AssistantWordReviewInput) {
   let lastSection = 0, lastEnd = 0, lastFigure = 0;
@@ -203,7 +187,7 @@ export const assistantWordReviewerPrompt = [
   '公式变形仅在逐步可证且适用条件一致时允许。信息不明确时建议保留原式、原数字和限制，或标明待核对。要求明确的内容如果缺失则需返工。对于 PDF 未读到的原图不得声称已核对。',
   '每段 figures 中的 {caption,nodes} 是送入 Word 的图形数据。结合 renderedDraft 中的嵌入图数量，按完整 section 汇总各段图示后核对必要的图、图号、节点、图注和正文引用。体例只需要图与图注时，以实际图注或其位置编号作该段锚点。',
   '标题只列图号或图号范围时，交付可复用已提交的唯一同号图。正文可明确引用其他位置的同一图。如果一处图注或说明需要补充术语而同号图的节点本已一致，可修改该处图注或正文，保留共用节点。若确需修改共用节点，请对所有实际使用该图而须修改的段分别报有据可查的意见。',
-  'renderedDraft 来自已保存的 Word 本体。用 paragraphs 核对实际写入的标题和段落，用 sectionHeaders、sectionCount、figureCount、formulaCount 和模板信息核对结构与嵌入内容。figures 可用于核实图注、显式分页标记及写入文件的尺寸；widthEmu、heightEmu 的 360000 单位等于 1 厘米。仅当明确要求与实际测量冲突才登记版面或尺寸问题。缺少页图时在 checks 记录「已核对文件的分页标记，实际呈现页未核实」或相应的真实限制。用 parts 定位修改处，用授权资料及范文核对事实和写法。',
+  'renderedDraft 来自已保存的 Word 本体。用 paragraphs 核对实际写入的标题和段落，用 sectionHeaders、sectionCount、figureCount、formulaCount 和模板信息核对结构与嵌入内容。template.fidelity 是逐一核对原模板所含分节设置、样式资源及页眉页脚后的实际数量。figures 提供图注、显式分页标记及写入文件的尺寸，360000 widthEmu 或 heightEmu 等于 1 厘米。仅当明确要求与实际测量冲突才登记版面或尺寸问题。缺少页图时在 checks 记录「已核对文件的分页标记，实际呈现页未核实」或相应的真实限制。用 parts 定位修改处，用授权资料及范文核对事实和写法。',
   '成稿不应混入本次编写的起草批注、审稿对照表、自查记录或交付说明。发现这类内部过程文字时，要求移出正文；保留用户明确委托的审查报告、交付物本身要求的方法与核验结果、真实来源及尚待核对的事实。',
   '首轮集中列出全文可核实的实质问题。复审先用保存的 Word 核对前轮意见，再注意修改引入的重复、错误和遗漏。原件、适用规则及已经满足的部分保持稳定。只列仍存在或本轮确实发现的实质问题。',
   'renderedHeadingFacts 列出实际 Word 中独立成段的可核对题名和标题。paragraph 是真实 Word 段号，sectionHeader 只表示页眉。已有的独立段落不得报为缺失。只有确切的格式、顺序或正文问题才单独列意见。',

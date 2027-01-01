@@ -220,8 +220,8 @@ const Api: IElectronAPI = {
       taskImportTeamLibrary: (target, selection) => ipcRenderer.invoke('task-dsh-import-team-library', target, selection),
       taskImportTeamPapers: (target, selections, memberId) => ipcRenderer.invoke('task-dsh-import-team-papers', target, selections, memberId),
       taskReveal: (target, name) => ipcRenderer.invoke('task-dsh-reveal', target, name),
-      taskFailedWordDraft: (target, requestId, messageId, kind, action) =>
-        ipcRenderer.invoke('task-dsh-failed-word-draft', target, requestId, messageId, kind, action),
+      taskFailedWordDraft: (target, requestId, messageId, kind, action, version) =>
+        ipcRenderer.invoke('task-dsh-failed-word-draft', target, requestId, messageId, kind, action, version),
       taskArchive: (target, selection, rebase) => ipcRenderer.invoke('task-dsh-archive', target, selection, rebase),
       taskOpen: (target, pick) => ipcRenderer.invoke('task-dsh-open', target, pick),
       taskOpenDeliverySession: (target, messageId) => ipcRenderer.invoke('task-dsh-open-delivery-session', target, messageId),
@@ -255,6 +255,8 @@ const Api: IElectronAPI = {
       taskOpenDocument: (target, name) => ipcRenderer.invoke("task-dsh-open-document", target, name),
       taskRestoreRevision: (target, locator) => ipcRenderer.invoke("task-dsh-restore-revision", target, locator),
       taskCopyWorkingDocument: (target) => ipcRenderer.invoke("task-dsh-copy-working-document", target),
+      taskPreviewExternalRevision: (target) => ipcRenderer.invoke("task-dsh-preview-external-revision", target),
+      taskAcceptExternalRevision: (target, token, baseline) => ipcRenderer.invoke("task-dsh-accept-external-revision", target, token, baseline),
     status: () => ipcRenderer.invoke("local-dsh-status"),
     connect: () => ipcRenderer.invoke("local-dsh-connect"),
     disconnect: () => ipcRenderer.invoke("local-dsh-disconnect"),

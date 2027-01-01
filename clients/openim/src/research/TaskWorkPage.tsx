@@ -28,6 +28,7 @@ import { taskWorkState } from "./task-work-state";
 import { Section, TaskBrief } from "./TaskWorkSections";
 import { TaskArchivePanel } from "./TaskArchivePanel";
 import { TaskOutcomeArchive } from "./TaskOutcomeArchive";
+import { OutcomeFollowUpSource } from "./OutcomeContinuation";
 import { TaskProjectReferences } from "./TeamProjectReferences";
 import { TaskExecutionStatus } from "./TaskExecutionStatus";
 import { TaskWorkingFilesSync } from "./TaskWorkingFilesSync";
@@ -664,6 +665,7 @@ export function TaskWorkPage({
             </>
           )}
           <TaskExploration key={taskId} taskId={taskId} />
+          {!todoTask.summaryOnly && <OutcomeFollowUpSource key={`outcome:${taskId}`} taskId={taskId} />}
           <DeliveryDetails label="助理通知设置"><AssistantProgressScope kind="personal_task" id={taskId} /></DeliveryDetails>
           {executionRecords}
           {todoSourceConversation && todoSourceMessage && (

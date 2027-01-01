@@ -219,7 +219,7 @@ function taskInvitationContact(s:ChatService,id:string){
  if(contact.identity.kind!=='human'&&(contact.identity.kind!=='personal_agent'||contact.identity.ownerMemberId!==s.c.actor.id||contact.agentRuntime))fail('FORBIDDEN')
  return contact
 }
-export function createWork(s:ChatService,body:RequestFor<'createPersonalWorkTask'>['body'],source?:{turnId:string;conversationId:string;messageId:string;personalTodo?:true;timeExpression?:string}|{personalTodo:true;turnId?:never;conversationId?:never;messageId?:never;timeExpression?:never},workspace?:RequestFor<'createPersonalTodo'>['body']['workspace']){
+export function createWork(s:ChatService,body:RequestFor<'createPersonalWorkTask'>['body'],source?:{turnId:string;conversationId:string;messageId:string;personalTodo?:true;timeExpression?:string}|{personalTodo:true;turnId?:never;conversationId?:never;messageId?:never;timeExpression?:never},workspace?:NonNullable<RequestFor<'createPersonalTodo'>['body']['workspace']>&{notes?:string}){
  validateContacts(s,body.contactIds)
  if(body.agentContactId&&!body.contactIds.includes(body.agentContactId))fail('VALIDATION_ERROR')
  if(body.agentContactId&&s.contact(body.agentContactId).identity.kind==='human')fail('VALIDATION_ERROR')
@@ -228,7 +228,7 @@ export function createWork(s:ChatService,body:RequestFor<'createPersonalWorkTask
  const now=s.clock()
  const timeWindow=timeExpression?personalTaskTime(timeExpression,priorityCalendarDay(s.db,s.c.actor.id,now).timeZone,now):undefined
  const id=randomUUID(),at=instant(),doc:StoredWork={title:body.title,goal:body.goal,contactIds:body.contactIds,agentContactId:body.agentContactId??null,sourceConversationId:source?.conversationId??null,sourceMessageId:source?.messageId??null,messageId:null,turnId:null,resultMessageId:null,acceptedMessageId:null,...(source?.personalTodo?{personalTodo:true,timeWindow}:{}),...(workspace?{personalWorkspace:true}:{}),
-  ...(workspace?.firstRequestId?{firstExecution:{requestId:workspace.firstRequestId,taskVersion:1}}:{})}
+  ...(workspace?.notes?{notes:workspace.notes}:{}),...(workspace?.firstRequestId?{firstExecution:{requestId:workspace.firstRequestId,taskVersion:1}}:{})}
  s.db.prepare('INSERT INTO personal_work_tasks VALUES (?,?,?,?,?,?,?,?,?)').run(id,s.c.actor.id,source?.personalTodo?'active':'proposed',source?.turnId??null,null,1,at,at,JSON.stringify(doc))
  for(const contactId of new Set([s.human().id,...body.contactIds]))s.db.prepare('INSERT INTO personal_work_participants VALUES (?,?,?)').run(id,contactId,contactId===s.human().id?'accepted':'invited')
  if(source?.personalTodo)recordPersonalTaskChain(s,id,'created',null,'ready','创建待办')

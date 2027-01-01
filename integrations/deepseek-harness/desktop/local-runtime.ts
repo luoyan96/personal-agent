@@ -10,7 +10,7 @@ export { hashLocalFile, originalLimit } from './local-material-files';
 export { taskFileContents, taskFilePreviewLimit } from './task-file-preview';
 // Bundle the shared wire schemas into this CJS entry: Electron 22 cannot require the ESM contracts package.
 export { LocalDshConfiguration, localDshPaths } from "../../../packages/contracts/src/local-dsh";
-export { TaskExecutionConfig } from "../../../packages/contracts/src/team-work";
+export { TaskExecutionConfig, taskWorkingFileLimit } from "../../../packages/contracts/src/team-work";
 export { TeamRepositoryBinding, TeamLibraryManifest, TeamLibraryEntry, TeamLibraryPath } from "../../../packages/contracts/src/team-library";
 export { ResearchCollection, ResearchFile } from "../../../packages/contracts/src/research-library";
 export { assistantLiteratureRoutes, LiteratureRecommendationFeed, WorkbenchLiteratureRecommendationFeed } from "../../../packages/contracts/src/assistant-literature";
@@ -214,6 +214,7 @@ export { effectivePersonalPreferences } from '../../../packages/research-core/sr
 export { nativeTaskContextPlugin, buildNativeTaskContextClient, assistantWordMaxFigures, assistantWordMaxFiguresPerPart,
   assistantWordMaxPartText } from './native-task-context-plugin';
 export * from './assistant-word-review';
+export * from './assistant-word-revision';
 export { assistantWordFigureNumber, assistantWordGalleryNumbers, assistantWordHeadingKey, verifiedAssistantWordSectionHeaders,
   verifiedAssistantWordSectionSequence } from './assistant-word-layout';
 export { allowedWorkbenchPanel } from './workbench-panel';

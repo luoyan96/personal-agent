@@ -114,6 +114,26 @@ export const endpointExamples = Object.fromEntries(Object.entries(routes).map(([
   if (name.startsWith('save') && name.endsWith('ScopedMemory'))
     (request as { body: unknown }).body = memoryEntry
   const response = name === 'content' || name === 'researchFileContent' || name === 'assistantWorkbenchChatSourceContent' ? new Uint8Array([120]) : sample(z.toJSONSchema(route.response, { unrepresentable: 'any' }) as JsonShape)
+  if (name === 'getOutcomeContinuation' || name === 'recordOutcomeSubmission' || name === 'createOutcomeFollowUp' || name === 'getOutcomeFollowUpSource') {
+    const ref = { kind: 'original', id: 'manuscript_synthetic', version: 2, sha256: 'a'.repeat(64) } as const
+    const manuscript = { ...ref, filename: 'Synthetic submitted manuscript.pdf' }
+    const dataset = { kind: 'data', id: 'experiment_synthetic', version: 1, sha256: 'b'.repeat(64) } as const
+    const experiments = [{ ...dataset, title: 'Synthetic experiment observations.csv' }]
+    const submission = { id: 'submission_synthetic', venue: 'Synthetic Journal', submittedOn: '2026-09-21' }
+    const followUp = { taskId: 'revision_synthetic', kind: 'peer_revision', title: 'Respond to synthetic peer review', createdAt: at }
+    const result = response as { data: unknown }
+    if (name === 'recordOutcomeSubmission') {
+      (request as { body: unknown }).body = { manuscript: ref, sourceVersion: 4, venue: submission.venue, submittedOn: submission.submittedOn, confirm: true }
+      result.data = { ...submission, manuscript }
+    } else if (name === 'createOutcomeFollowUp') {
+      (request as { body: unknown }).body = { kind: followUp.kind, sourceVersion: 4, title: followUp.title,
+        instructions: 'Clarify the matched controls in the response.', manuscript: ref, experiments: [dataset], submissionId: submission.id, confirm: true }
+      result.data = followUp
+    } else if (name === 'getOutcomeContinuation') {
+      result.data = { manuscripts: [manuscript], experiments, submissions: [{ ...submission, manuscript }], followUps: [followUp] }
+    } else result.data = { kind: followUp.kind, source: { archiveId: 'archive_synthetic', taskId: 'paper_synthetic', taskKind: 'personal',
+      title: 'Synthetic paper', sourceVersion: 4, manuscript, submission, experiments, unavailableExperiments: 0 } }
+  }
   if (name === 'recordOutcomeRevision' || name === 'adoptOutcomeRevisionMethod' || name === 'previewOutcomeRevisionMethod' ||
       name === 'compareOutcomeRevisionVersions') {
     const before = { id:'draft_synthetic', version:1, sha256:'a'.repeat(64), pageNumber:1, quote:'Kit compared against the baseline.' }

@@ -53,6 +53,9 @@ async function fixture(t, library, kind = "research", {
   const nativeHistory = new Map(), fileResults = new Map();
   const revealed = [], opened = [];
   let shellError = '';
+  let online = true;
+  const createdTodos = [];
+  const workingFileWrites = [], workingFiles = new Map();
   const requests = [];
   const rejectsSetupProtocol = url => legacySetup &&
     (url.includes('originals=chat-v2') || legacySetup === true && url.includes('originals=chat-v1'));
@@ -65,7 +68,7 @@ async function fixture(t, library, kind = "research", {
   };
   const electron = {
     app:{getPath:()=>root,getAppPath:()=>client},BrowserWindow:{fromWebContents:()=>({})},ipcMain:{handle:(name,fn)=>handlers.set(name,fn)},
-    dialog:{showOpenDialog:async()=>{duringPicker();return picker;},showSaveDialog:async()=>{duringPicker();return {canceled:false,filePath:path.join(root,'saved.pptx')};}},
+    dialog:{showOpenDialog:async()=>{duringPicker();return picker;},showSaveDialog:async()=>{duringPicker();return {canceled:false,filePath:path.join(root,draftChatReceipt?'saved.docx':'saved.pptx')};}},
     shell:{openPath:async file=>{opened.push(file);revealed.push(file);return shellError;},showItemInFolder:file=>revealed.push(file)},
     net:{request:()=>respond(raw=>{
       const {method,payload}=JSON.parse(raw),args=payload.args.request;
@@ -89,12 +92,21 @@ async function fixture(t, library, kind = "research", {
     {importModuleDynamically:vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER});
   const account={metadata:{memberId:'member_A'},identity:accountIdentity,lease:'one',csrf:'synthetic',valid:async()=>{if(!valid)throw Error('expired');},request:url=>respond(raw=>{
     requests.push(url);
+    if (!online) throw Error('offline');
     const body=raw ? JSON.parse(raw) : undefined;
     if(url==='/api/v1/research-library/collections'&&body){duringCollection();deliveryMode=true;return{data:{id:'collection',name:body.name,scope:body.scope,taskIds:body.taskIds,owned:true,version:1}};}
     if(url.endsWith('/deliverables') || url.endsWith('/result')){submissions.push(body);if(loseSubmit){loseSubmit=false;throw Error('response lost');}if(body.workbenchRequestId)job.status='awaiting_review';return{data:{id:'delivery'}};}
     if(url==='/api/v1/health/ready')return{data:{status:'ok',contractVersion}};
-    if(modernWorkingFiles&&url==='/api/v1/work/todos')return{data:{id:target.taskId}};
-    if(modernWorkingFiles&&url===`/api/v1/work/tasks/${target.kind}/${target.taskId}/files`)return{data:{files:[],canWrite:true}};
+    if(modernWorkingFiles&&url==='/api/v1/work/todos'){createdTodos.push(body);return{data:{id:target.taskId}};}
+    if(modernWorkingFiles&&url===`/api/v1/work/tasks/${target.kind}/${target.taskId}/files`){
+      if (!body) return {data:{files:[...workingFiles.values()],canWrite:true}};
+      workingFileWrites.push(body);
+      const bytes=Buffer.from(body.contentBase64,'base64');
+      const file={id:`working_${workingFileWrites.length}`,name:body.name,version:1,byteLength:bytes.length,
+        sha256:createHash('sha256').update(bytes).digest('hex'),updatedAt:'2026-12-08T12:00:00Z',conflictOf:null};
+      workingFiles.set(file.id,file);
+      return {data:{file,head:file}};
+    }
     if(url==='/api/v1/tasks/synthetic-task')return{data:{task:{title:'Synthetic task',goal:'Local work',version:1,allowedActions:canSubmit?['submit']:[]},deliverables:submissions.map(item=>({sources:item.sources}))}};
     if(url.startsWith('/api/v1/me/workbench-jobs'))return{data:job&&!job.authorizationRequired&&!['awaiting_review','blocked'].includes(job.status)?[{taskId:target.taskId,requestId:job.requestId}]:[]};
     if(rejectsSetupProtocol(url))return {error:{code:'VALIDATION_ERROR'}};
@@ -168,14 +180,14 @@ async function fixture(t, library, kind = "research", {
   const event={sender:{getURL:()=>`http://fixture/${hash}`}};
   const invoke=(name,...args)=>handlers.get(name)(event,...args);
   const call=(name,...args)=>invoke(name,target,...args);
-  return {root,call,invoke,requests,submissions,uploads:()=>uploads,revealed,opened,shellFailure:value=>{shellError=value;},
+  return {root,call,invoke,requests,submissions,createdTodos,workingFileWrites,connectionOnline:value=>{online=value;},uploads:()=>uploads,revealed,opened,shellFailure:value=>{shellError=value;},
     downloadSizes,selectedSessions,composerFiles,nativeHistory,fileResults,
     conversationFile:(kind,session,seq,action,confirm=account.valid)=>hooks.conversationFile(event,connection,kind,session,seq,action,confirm),
     worker:{
     grant:value=>job={...value}, permission:value=>permission=value, ready:value=>{workbenchReady=value;}, workDirectory:()=>workDirectory,
     summaryOnly:value=>{summaryOnly=value;},
     execution:value=>{execution={...execution,...value};},
-    failedDraft:async (requestId, bytes) => {
+    failedDraft:async (requestId, bytes, subsequent = []) => {
       const store = new runtime.exports.DshTaskWorkspace(path.join(root, 'task-workspaces', accountIdentity),
         async () => { throw Error('Draft display does not use DSH'); }, account.valid);
       const directory = path.join(store.root, 'assistant-jobs', target.taskId);
@@ -186,8 +198,23 @@ async function fixture(t, library, kind = "research", {
       await fs.writeFile(path.join(store.root, runtime.exports.taskKey(target) + '.json'), JSON.stringify({
         ...target, directory, deviceId, sources: [], sessionId, assistantManaged: true, lastRequestId: requestId,
       }));
-      return { deviceId, ...await store.recordAssistantWordDraft(target, sessionId, requestId,
-        '合成草稿.docx', bytes, 'd'.repeat(64), 'e'.repeat(64), async () => {}) };
+      const filename = '合成草稿.docx';
+      const initial = await store.recordAssistantWordDraft(target, sessionId, requestId, filename, bytes, 'd'.repeat(64), 'e'.repeat(64), async () => {});
+      if (subsequent.length) {
+        const audit = async (version, count) => store.recordAssistantWordReview(target, sessionId, requestId, {
+          draft: version.receipt.draft, draftVersion: version.receipt.version, renderedSha256: version.receipt.sha256, evidence: 'same-source', model: 'fixture',
+          completedAt: new Date().toISOString(), partDigests: [version.receipt.draft], changedParts: [1], result: 'revise',
+          report: { issues: Array.from({ length: count }, (_, index) => ({ part: 1, area: 'evidence', correction: `颁写依据 ${index}。` })) },
+        }, async () => {});
+        await audit(initial, 2);
+        for (const [index, content] of subsequent.entries()) {
+          const version = await store.recordAssistantWordDraft(target, sessionId, requestId, filename, content,
+            String(index + 1).repeat(64), 'e'.repeat(64), async () => {});
+          await audit(version, index === 0 ? 1 : 3);
+        }
+        await store.updateAssistantWordReviewRun(target, sessionId, requestId, { stop: 'no_improvement' }, async () => {});
+      }
+      return { deviceId, ...initial };
     },
     setup:value=>{setup={...value};if(value.chatSource)knownChatSource=value.chatSource;}, setupRequests, createdSessions,
     pass:(id='member_A')=>invoke('local-dsh-run-pending-assistant-workbench-jobs',id),
@@ -199,27 +226,197 @@ async function fixture(t, library, kind = "research", {
       {type:'turn/end',seq:4,data:{turn:1,reason:{kind:'completed'}}});running=false;},
   },set:values=>{if('fileDeliverySupported'in values)fileDeliverySupported=values.fileDeliverySupported;if('conflictUpload'in values)conflictUpload=values.conflictUpload;if('duringCollection'in values)duringCollection=values.duringCollection;if('canSubmit'in values)canSubmit=values.canSubmit;if('loseSubmit'in values)loseSubmit=values.loseSubmit;if('original'in values)original=values.original;if('hash'in values)hash=values.hash;if('picker'in values)picker=values.picker;if('valid'in values)valid=values.valid;if('owned'in values)owned=values.owned;if('scope'in values)scope=values.scope;if('running'in values)running=values.running;if('duringPicker'in values)duringPicker=values.duringPicker;if('duringDownload'in values)duringDownload=values.duringDownload;if('newerOriginal'in values)newerOriginal=values.newerOriginal;}};
 }
-test('free-workspace transfer confirms selected files and a pasted excerpt through the actual desktop IPC',async t=>{
+test('free-workspace IPC copies one of three files and reopens that copy without a second task or execution', async t => {
   const f=await fixture(t,undefined,'personal',{modernWorkingFiles:true});
-  const selected=path.join(f.root,'picked.md'), unselected=path.join(f.root,'private.md');
+  const selected=path.join(f.root,'picked.md'), unselected=path.join(f.root,'private.md'), third=path.join(f.root,'third.md');
   await fs.writeFile(selected,'selected source version');
   await fs.writeFile(unselected,'private data');
-  f.set({hash:'#/dsh',picker:{canceled:false,filePaths:[selected]}});
+  await fs.writeFile(third,'unselected draft');
+  const privateSession = path.join(f.root, 'local-dsh', 'sessions', 'private.jsonl');
+  await fs.mkdir(path.dirname(privateSession), { recursive: true });
+  await fs.writeFile(privateSession, 'private session marker');
+  f.set({hash:'#/dsh',picker:{canceled:false,filePaths:[privateSession]}});
+  await assert.rejects(f.invoke('task-dsh-pick-free-files',true), /普通文件/);
+  f.set({picker:{canceled:false,filePaths:[unselected, selected, third]}});
   const preview=await f.invoke('task-dsh-pick-free-files',true);
-  assert.equal(preview.files.length,1);
-  assert.equal(preview.files[0].filename,'picked.md');
-  assert.equal(preview.files[0].version,createHash('sha256').update('selected source version').digest('hex'));
+  assert.equal(preview.files.length,3);
+  assert.equal(preview.files[1].filename,'picked.md');
+  assert.equal(preview.files[1].version,createHash('sha256').update('selected source version').digest('hex'));
+  assert.equal(JSON.stringify(preview).includes(f.root),false);
   assert.equal(f.requests.includes('/api/v1/work/todos'),false);
-  const done=await f.invoke('task-dsh-transfer-free-files',preview.token,{kind:'personal',title:'Check notes',goal:'Check the selected material',text:'Only the pasted text'});
+  const choice = {kind:'personal',title:'Check notes',goal:'Check the selected material',fileIndexes:[1],sync:false,text:''};
+  await assert.rejects(f.invoke('task-dsh-transfer-free-files', preview.token, {...choice,fileIndexes:[3]}), /预览中/);
+  const pending = f.invoke('task-dsh-transfer-free-files', preview.token, choice);
+  await assert.rejects(f.invoke('task-dsh-transfer-free-files', preview.token, choice), /确认中/);
+  const done = await pending;
   assert.equal(done.target.taskId,'synthetic-task');
-  assert.equal(done.copies.length,2);
+  assert.equal(done.visibility,'device');
+  assert.equal(done.copies.length,1);
+  assert.equal(done.copies[0].sourceName,'picked.md');
+  assert.equal(done.copies[0].origin,'file');
+  assert.equal(done.copies[0].sha256,preview.files[1].version);
+  assert.deepEqual(f.createdTodos,[{title:choice.title,workspace:{goal:choice.goal}}]);
   const work=f.worker.workDirectory();
   assert.equal(await fs.readFile(path.join(work,done.copies[0].name),'utf8'),'selected source version');
-  assert.equal(await fs.readFile(path.join(work,done.copies[1].name),'utf8'),'Only the pasted text');
+  f.set({hash:'#/dsh?task=synthetic-task&taskKind=personal&mode=files'});
+  const reopened = await f.call('task-dsh-status');
+  assert.equal(reopened.files.length,1);
+  assert.equal(reopened.files[0].name,done.copies[0].name);
+  assert.equal(reopened.events.length,0);
+  const original = await f.call('task-dsh-read-document',done.copies[0].name);
+  await f.call('task-dsh-save-document',done.copies[0].name,'edited task version',original.digest);
+  assert.equal(await fs.readFile(selected,'utf8'),'selected source version');
+  await fs.writeFile(selected,'edited original');
+  assert.equal(await fs.readFile(path.join(work,done.copies[0].name),'utf8'),'edited task version');
   assert.equal(await fs.readFile(unselected,'utf8'),'private data');
+  assert.equal(await fs.readFile(third,'utf8'),'unselected draft');
+  assert.equal(await fs.readFile(privateSession,'utf8'),'private session marker');
+  f.set({hash:'#/dsh'});
+  assert.deepEqual(await f.invoke('task-dsh-transfer-free-files',preview.token,choice),done);
+  assert.equal(f.createdTodos.length,1);
+  assert.equal(f.worker.createdSessions.length,1);
+  assert.equal(f.selectedSessions.length,0);
   assert.equal(f.worker.prompts.length,0);
   assert.equal(f.submissions.length,0);
   assert.equal(f.uploads(),0);
+});
+test('free-workspace IPC reports offline confirmation failure and retries the same selected excerpt after reconnecting', async t => {
+  const f=await fixture(t,undefined,'personal',{modernWorkingFiles:true});
+  f.set({hash:'#/dsh'});
+  f.connectionOnline(false);
+  await assert.rejects(f.invoke('task-dsh-pick-free-files',false), /offline/);
+  f.connectionOnline(true);
+  const {token}=await f.invoke('task-dsh-pick-free-files',false);
+  const choice={kind:'personal',title:'Continue',goal:'Continue writing',fileIndexes:[],sync:false,text:'选中的工作摘录'};
+  f.connectionOnline(false);
+  await assert.rejects(f.invoke('task-dsh-transfer-free-files',token,choice), /offline/);
+  assert.equal(f.createdTodos.length,0);
+  assert.equal(f.worker.createdSessions.length,0);
+  f.connectionOnline(true);
+  const done=await f.invoke('task-dsh-transfer-free-files',token,choice);
+  assert.equal(done.copies.length,1);
+  assert.equal(done.copies[0].origin,'excerpt');
+  assert.equal(await fs.readFile(path.join(f.worker.workDirectory(),done.copies[0].name),'utf8'),choice.text);
+  assert.equal(f.createdTodos.length,1);
+  assert.equal(f.worker.prompts.length,0);
+  assert.equal(f.submissions.length,0);
+});
+test('free-workspace IPC only synchronizes the selected working copy after an explicit task-scope choice', async t => {
+  const f=await fixture(t,undefined,'research',{modernWorkingFiles:true});
+  const selected=path.join(f.root,'shared-draft.md'),privateFile=path.join(f.root,'unselected.md');
+  await fs.writeFile(selected,'Working copy for the task');
+  await fs.writeFile(privateFile,'Unselected content');
+  f.set({hash:'#/dsh',picker:{canceled:false,filePaths:[privateFile,selected]}});
+  const {token}=await f.invoke('task-dsh-pick-free-files',true);
+  const choice={kind:'existing',target:{kind:'research',taskId:'synthetic-task'},version:1,fileIndexes:[1],sync:true,text:''};
+  const receipt=await f.invoke('task-dsh-transfer-free-files',token,choice);
+  assert.equal(receipt.visibility,'task');
+  assert.equal(receipt.copies.length,1);
+  assert.equal(await fs.readFile(privateFile,'utf8'),'Unselected content');
+  assert.equal(f.workingFileWrites.length,1);
+  assert.equal(Buffer.from(f.workingFileWrites[0].contentBase64,'base64').toString(),'Working copy for the task');
+  assert.equal(f.createdTodos.length,0);
+  await f.invoke('task-dsh-transfer-free-files',token,choice);
+  assert.equal(f.workingFileWrites.length,1);
+  assert.equal(f.worker.prompts.length,0);
+  assert.equal(f.submissions.length,0);
+});
+
+function revisionDocx(paragraphs) {
+  const AdmZip = require('adm-zip');
+  const zip = new AdmZip();
+  const body = paragraphs.map(text => `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`).join('');
+  zip.addFile('word/document.xml',Buffer.from(`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>`));
+  return zip.toBuffer();
+}
+const revisionText = [
+  '课题组记录受试者参与问卷的时间和完成情况。研究人员在院内筛选后按同一临床标准完成评估。',
+  '样品采用同批次试剂处理，检测过程记录编号、校准值及清洗步骤，然后统计各组的指标变化。',
+  '负责记录的成员独立核对数据并标记异常。备份资料归入同一年度的目录，后续在组会上核对。',
+];
+test('renamed external WPS draft matches the authorized DOCX baseline and is saved as an independent local draft', async t => {
+  const f=await fixture(t,undefined,'personal',{modernWorkingFiles:true});
+  f.set({hash:'#/dsh?task=synthetic-task&taskKind=personal&mode=files'});
+  await f.call('task-dsh-open');
+  const work=f.worker.workDirectory(), baseName='组会记录初稿.docx';
+  const baseline=revisionDocx([...revisionText,'干预后随访时间为第七天。']);
+  const changed=revisionDocx([...revisionText,'干预后随访时间为第十天。']);
+  await fs.writeFile(path.join(work,baseName),baseline);
+  const revoked=path.join(work,'revision-revoked-source-v1');
+  await fs.mkdir(revoked);
+  await fs.writeFile(path.join(revoked,'不得显示的原稿.docx'),changed);
+  const external=path.join(f.root,'老师在WPS修改后发回.docx');
+  await fs.writeFile(external,changed);
+  f.set({picker:{canceled:false,filePaths:[external]}});
+  const preview=await f.call('task-dsh-preview-external-revision');
+  assert.equal(preview.filename,path.basename(external));
+  assert.equal(preview.suggested,baseName);
+  assert.equal(preview.candidates.length,1);
+  assert.equal(preview.candidates[0].match,'similar');
+  assert.equal(preview.candidates[0].origin,'working');
+  assert.equal(preview.candidates[0].sha256,createHash('sha256').update(baseline).digest('hex'));
+  assert.match(preview.candidates[0].difference.before,/第七天/);
+  assert.match(preview.candidates[0].difference.after,/第十天/);
+  assert.equal(preview.candidates[0].difference.partial,true);
+  assert.equal(JSON.stringify(preview).includes('不得显示的原稿'),false);
+  assert.equal(await fs.readdir(work).then(files=>files.length),2);
+  const received=await f.call('task-dsh-accept-external-revision',preview.token,baseName);
+  assert.equal(await f.call('task-dsh-accept-external-revision',preview.token,baseName),received);
+  assert.equal(path.basename(received),path.basename(external));
+  assert.deepEqual(await fs.readFile(path.join(work,received)),changed);
+  assert.deepEqual(await fs.readFile(path.join(work,baseName)),baseline);
+  assert.deepEqual(await fs.readFile(external),changed);
+  const state=await f.call('task-dsh-status');
+  assert.equal(state.binding.externalRevisionCopies[0].baseline.sha256,preview.candidates[0].sha256);
+  assert.equal(state.binding.synchronizedFiles?.length??0,0);
+  assert.equal(f.uploads(),0);
+  assert.equal(f.submissions.length,0);
+  assert.equal(f.worker.prompts.length,0);
+});
+
+test('nearby DOCX versions leave the baseline to the user and reject changed files or lost task access', async t => {
+  const f=await fixture(t,undefined,'personal',{modernWorkingFiles:true});
+  f.set({hash:'#/dsh?task=synthetic-task&taskKind=personal&mode=files'});
+  await f.call('task-dsh-open');
+  const work=f.worker.workDirectory(), older='资料版本一.docx', newer='资料版本二.docx';
+  await fs.writeFile(path.join(work,older),revisionDocx([...revisionText,'统计口径为完整回答全部问题的受试者。']));
+  await fs.writeFile(path.join(work,newer),revisionDocx([...revisionText,'统计口径为完整回答超过一半问题的受试者。']));
+  const external=path.join(f.root,'修订后稿件.docx');
+  const result=revisionDocx([...revisionText,'统计口径为完整回答超过四分之三问题的受试者。']);
+  await fs.writeFile(external,result);
+  f.set({picker:{canceled:false,filePaths:[external]}});
+  const preview=await f.call('task-dsh-preview-external-revision');
+  assert.equal(preview.suggested,undefined);
+  assert.deepEqual(Array.from(preview.candidates,candidate=>candidate.match),['similar','similar']);
+  await assert.rejects(f.call('task-dsh-accept-external-revision',preview.token,undefined),/可见的基线/);
+  f.worker.summaryOnly(true);
+  await assert.rejects(f.call('task-dsh-accept-external-revision',preview.token,newer),/接受任务后/);
+  f.worker.summaryOnly(false);
+  await fs.writeFile(path.join(work,newer),revisionDocx(['已在别处修改的原稿']));
+  await assert.rejects(f.call('task-dsh-accept-external-revision',preview.token,newer),/基线文件已变化/);
+  const next=await f.call('task-dsh-preview-external-revision');
+  await fs.writeFile(external,revisionDocx(['后续被替换的外部稿']));
+  await assert.rejects(f.call('task-dsh-accept-external-revision',next.token,older),/外部稿在核对后已变化/);
+  await fs.writeFile(external,result);
+  const received=await f.call('task-dsh-accept-external-revision',next.token,older);
+  assert.deepEqual(await fs.readFile(path.join(work,received)),result);
+  assert.equal((await f.call('task-dsh-status')).files.length,3);
+  assert.equal(f.submissions.length,0);
+});
+test('external revision treats equal truncated Word text as partial even when the visible prefixes match', async t => {
+  const f=await fixture(t,undefined,'personal',{modernWorkingFiles:true});
+  f.set({hash:'#/dsh?task=synthetic-task&taskKind=personal&mode=files'});
+  await f.call('task-dsh-open');
+  const prefix=revisionText.join('\n').repeat(250);
+  const baseline=path.join(f.worker.workDirectory(),'文字原稿.doc');
+  const external=path.join(f.root,'复核返回稿.doc');
+  await fs.writeFile(baseline,revisionDocx([prefix,'旧结论']));
+  await fs.writeFile(external,revisionDocx([prefix,'新结论']));
+  f.set({picker:{canceled:false,filePaths:[external]}});
+  const preview=await f.call('task-dsh-preview-external-revision');
+  assert.equal(preview.suggested,undefined);
+  assert.equal(preview.candidates[0].match,'partial');
+  assert.equal(preview.candidates[0].difference,undefined);
 });
 test('document task continuation hands the exact private request and copied original to the same native session', async t => {
   const instruction = '我想在工作台做一个文档修改查看的任务，帮我创立一个';
@@ -960,6 +1157,34 @@ test('failed Word draft stays on the executing device and is disclosed only to t
   assert.equal(f.submissions.length, 0);
 });
 
+test('a failed Word job can export version two when version three regressed', async t => {
+  const f = await fixture(t, undefined, 'personal', { instruction: '整理为 Word 草稿。', downloadOnly: true, draftChatReceipt: true });
+  const requestId = 'current-request';
+  const job = { ...assistantGrant, requestId, status: 'blocked', delegation: true, failure: 'missing_output' };
+  const call = (action, version) => f.call('task-dsh-failed-word-draft', requestId, 'failure-notice', 'workbench_failure', action, version);
+  f.set({ hash: '#/chat/synthetic' });
+  f.worker.grant(job);
+  f.fileResults.set('failure-notice', { failed: true });
+  const best = fixtureDocx('Version two has fewer open issues.');
+  await f.worker.failedDraft(requestId, fixtureDocx('Original draft.'), [best, fixtureDocx('Third draft regressed.')]);
+  const result = await call('describe');
+  assert.equal(result.recommendedVersion, 2);
+  assert.match(result.stopMessage, /连续两版/);
+  assert.deepEqual(Array.from(result.versions, item => item.issues.length), [2, 1, 3]);
+  assert.equal(result.versions[1].changedParts[0], 1);
+  assert.equal(result.versions[1].issueDifference.cleared, 1);
+  f.set({ duringPicker: () => f.worker.grant({ ...job, failure: 'authority_changed' }) });
+  assert.equal(await call('recover', 2), undefined);
+  f.worker.grant(job);
+  f.set({ duringPicker: () => {} });
+  assert.equal(await call('recover', 9), undefined);
+  assert.equal((await call('recover', 2)).filename, '合成草稿.docx');
+  assert.deepEqual(await fs.readFile(path.join(f.root, 'saved.docx')), best);
+  await assert.rejects(call('recover', 3), /EEXIST/);
+  assert.deepEqual(await fs.readFile(path.join(f.root, 'saved.docx')), best);
+  assert.equal(f.submissions.length, 0);
+});
+
 const officeArchive = path.join(client,'tools','plugins','dsh-research-workbench-0.7.2-deepchat-cordis.tgz');
 const bundledOfficeExporter = await fs.stat(officeArchive).then(stat=>stat.isFile(),()=>false);
 
@@ -969,9 +1194,11 @@ async function officeExporterDirectory(root) {
   return dir;
 }
 
-async function installOfficeExporter(root) {
+async function installOfficeExporter(root, withImporter = false) {
   const dir = await officeExporterDirectory(root);
-  for (const name of ['package.json','lib/workbench/office.js']) {
+  const files = ['package.json','lib/workbench/office.js'];
+  if (withImporter) files.push('lib/workbench/office-import.js');
+  for (const name of files) {
     const bytes = execFileSync('tar',['-xOf',officeArchive,`package/${name}`]);
     await fs.writeFile(path.join(dir,name),bytes);
   }
@@ -1147,6 +1374,110 @@ test('workbench PPTX delivery preserves both generated slides after an authorize
   assert.match(opened.readAsText('ppt/slides/slide2.xml'),/Next experiments/);
 });
 
+test('managed presentation reads the authorized PPT original, keeps its custom master, and checks the exact submitted bytes',
+  { skip: !bundledOfficeExporter && 'Pinned Office exporter bundle has not been prepared' }, async t => {
+  const fixture = await assistantJobFixture(t);
+  await installOfficeExporter(fixture.root);
+  fixture.worker.grant({ ...assistantGrant, format: 'pptx' });
+  await fixture.worker.pass();
+  const original = await fixture.worker.save({ title: 'Original method', sections: [
+    { title: 'Prior notes', body: 'Prior observation' }, { title: 'Prior results', body: 'Prior measurements' },
+  ] });
+  const AdmZip = require('adm-zip');
+  const base = new AdmZip(await fs.readFile(path.join(fixture.worker.workDirectory(), original.filename)));
+  const theme = 'ppt/theme/theme1.xml';
+  base.updateFile(theme, Buffer.from(base.readAsText(theme).replace(/<a:accent1>[\s\S]*?<\/a:accent1>/u,
+    '<a:accent1><a:srgbClr val="329268"/></a:accent1>')));
+  const bytes = base.toBuffer();
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const filename = 'lab-deck.pptx';
+  const instructions = '请沿用原母版，制作本次汇报。';
+  const f = await assistantJobFixture(t, { instruction: instructions }), worker = f.worker;
+  await installOfficeExporter(f.root, true);
+  const source = { id: 'fixture-output', version: 1, sha256 };
+  f.fileResults.set(source.id, { metadata: { version: 1, filename, sha256, byteLength: bytes.length }, bytes });
+  worker.grant({ ...assistantGrant, format: 'pptx', instructions, delegation: true, sourceFiles: [source] });
+  worker.setup({ requestId: assistantGrant.requestId, claimToken: 'setup-token', workspaceReady: false, source });
+  await worker.pass();
+  assert.equal(worker.prompts.length, 1);
+  const { presentationTemplate } = await worker.sources();
+  assert.equal(presentationTemplate.filename, filename);
+  const sections = presentationTemplate.slides.map((slide, index) => ({ title: `Verified page ${index + 1}`,
+    body: slide.paragraphsByBodyBox.map(count => Array(count).fill('Current trial recorded 19 observations.').join('\n')).join('\n\n'),
+  }));
+  assert.match((await worker.save({ title: 'Report', sections: sections.slice(0, 1) })).formatProblem, /无法使用原 PPT 母版保存/);
+  const saved = await worker.save({ title: 'Report', sections });
+  assert.ok(saved.fileChecks.checked.includes('与指定原母版的样式对照'));
+  assert.ok(saved.fileChecks.unchecked.includes('幻灯片实际呈现'));
+  const file = await fs.readFile(path.join(worker.workDirectory(), saved.filename));
+  const deck = new AdmZip(file);
+  assert.match(deck.readAsText('ppt/slides/slide1.xml'), /Current trial recorded 19 observations/);
+  assert.equal(deck.readAsText(theme), base.readAsText(theme));
+  worker.finish(assistantGrant.requestId);
+  await worker.tick();
+  await worker.pass();
+  assert.equal(f.submissions.length, 1);
+  assert.match(f.submissions[0].text, /与指定原母版的样式对照/);
+  assert.deepEqual(Buffer.from(worker.uploaded[0].contentBase64, 'base64'), file);
+  assert.equal(createHash('sha256').update(f.fileResults.get(source.id).bytes).digest('hex'), sha256);
+});
+
+test('a specified PPT or Word original cannot silently fall back when its attachment is unavailable',
+  { skip: !bundledOfficeExporter && 'Pinned Office exporter bundle has not been prepared' }, async t => {
+  for (const [format, instructions] of [
+    ['pptx', '请使用附件中的 PPT 母版制作本次汇报。'], ['pptx', '请沿用原母版制作本次汇报。'],
+    ['pptx', '请以 designated.pptx 为模板制作本次汇报。'],
+    ['docx', '请按附件中的 Word 模板制作本次报告。'],
+  ]) await t.test(instructions, async t => {
+    const f = await assistantJobFixture(t, { instruction: instructions });
+    await installOfficeExporter(f.root, true);
+    const { worker } = f;
+    worker.grant({ ...assistantGrant, format, instructions, delegation: true });
+    worker.setup({ requestId: assistantGrant.requestId, claimToken: 'setup-token', workspaceReady: false });
+    await worker.pass();
+    assert.equal(worker.prompts.length, 1);
+    const materials = await worker.sources();
+    const document = { title: 'Draft', sections: [{ title: 'Results', body: '19 recorded observations.' }] };
+    if (format === 'pptx') {
+      assert.equal(materials.presentationTemplateStatus, 'unavailable');
+      assert.match(materials.presentationTemplateMessage, /指定的 PPT 原模板无法读取或无法确定/);
+      assert.match((await worker.save(document)).formatProblem, /指定的 PPT 原模板无法读取或无法确定/);
+    } else {
+      assert.equal(materials.templateOriginalStatus, 'unavailable');
+      assert.match(materials.templateOriginalMessage, /附件 Word 模板原件无法读取或未获授权/);
+      await assert.rejects(worker.save(document), /通过全文审稿/);
+    }
+    assert.equal(f.submissions.length, 0);
+  });
+});
+
+test('designing a new PPT template does not require an existing original',
+  { skip: !bundledOfficeExporter && 'Pinned Office exporter bundle has not been prepared' }, async t => {
+  const instructions = '如果有附件资料可作参考，请设计一个新模板并生成一份示例幻灯片。';
+  const f = await assistantJobFixture(t, { instruction: instructions });
+  await installOfficeExporter(f.root);
+  const { worker } = f;
+  worker.grant({ ...assistantGrant, format: 'pptx', instructions });
+  await worker.pass();
+  assert.equal((await worker.sources()).presentationTemplateStatus, undefined);
+  const draft = await worker.save({ title: 'New report', sections: [{ title: 'Results', body: '19 recorded observations.' }] });
+  assert.match(draft.filename, /\.pptx$/);
+  assert.match(draft.fileChecks.unchecked.join(' '), /本次没有指定原件/);
+});
+
+test('Word requirements for a library template keep the learned original path', async t => {
+  const instructions = '请用资料库中本次上传的 Word 模板制作报告。';
+  const f = await assistantJobFixture(t, { instruction: instructions, scopedMemory: true,
+    workbenchGuidance: { data: JSON.stringify([{ sourceRole: 'template', wordSectionHeadersRequired: true, wordSectionHeaders: ['摘要', '正文'] }]) } });
+  const { worker } = f;
+  worker.grant({ ...assistantGrant, format: 'docx', instructions, delegation: true });
+  worker.setup({ requestId: assistantGrant.requestId, claimToken: 'setup-token', workspaceReady: false });
+  await worker.pass();
+  const materials = await worker.sources();
+  assert.equal(materials.templateOriginalStatus, 'unavailable');
+  assert.match(materials.templateOriginalMessage, /资料库 Word 模板原件当前无法核验/);
+});
+
 test('new delegations read the real bytes of previously generated PPTX and XLSX outputs without carrying over their formatting',
   {skip: !bundledOfficeExporter && 'Pinned Office exporter bundle has not been prepared'}, async t=>{
   const content={pptx:{title:'实验汇报',sections:[{title:'现有结论',body:'样本 A & B'},{title:'下一步',body:'重新核对'}]},
@@ -1160,13 +1491,16 @@ test('new delegations read the real bytes of previously generated PPTX and XLSX 
     const bytes=await fs.readFile(path.join(previous.worker.workDirectory(),filename));
     const version=1, sha256=createHash('sha256').update(bytes).digest('hex');
     const original={id:'fixture-output',version,sha256};
-    const f=await assistantJobFixture(t,{instruction:'根据这份初版另交一份修订稿'});
+    const instructions = format === 'pptx' ? '根据这份初版另交一份修订稿，不使用附件的 PPT 母版。' : '根据这份初版另交一份修订稿';
+    const f=await assistantJobFixture(t,{instruction:instructions});
     f.fileResults.set(original.id,{bytes,metadata:{version,filename,sha256,byteLength:bytes.length}});
-    f.worker.grant({...assistantGrant,format,delegation:true,sourceFiles:[original]});
+    f.worker.grant({...assistantGrant,format,instructions,delegation:true,sourceFiles:[original]});
     f.worker.setup({requestId:assistantGrant.requestId,claimToken:'setup-token',workspaceReady:false,source:original});
     await f.worker.pass();
     assert.equal(f.worker.prompts.length,1,JSON.stringify(f.worker.blocked));
-    const [file]=(await f.worker.sources()).files;
+    const materials=await f.worker.sources();
+    assert.equal(materials.presentationTemplate,undefined);
+    const [file]=materials.files;
     assert.equal(file.filename,filename);
     if(format==='pptx') assert.equal(file.excerpts[0].text,'第 1 张\n现有结论\n样本 A & B\n\n第 2 张\n下一步\n重新核对');
     else assert.deepEqual(JSON.parse(file.excerpts[0].text),content.xlsx.rows);

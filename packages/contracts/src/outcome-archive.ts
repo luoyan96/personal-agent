@@ -17,6 +17,23 @@ export const ArchivedOutcomeLink = z.union([fileLink.extend({ title: Title }),
 export type ArchivedOutcomeLinkInput = z.infer<typeof ArchivedOutcomeLinkInput>
 export type ArchivedOutcomeLink = z.infer<typeof ArchivedOutcomeLink>
 
+export const OutcomeManuscriptRef = InputRef.extend({ kind: z.enum(['artifact', 'original']) })
+const manuscript = OutcomeManuscriptRef.extend({ filename: Title, artifact: Artifact.optional() })
+const experiment = z.union([InputRef.extend({ kind: z.enum(['data', 'code']) }), ObjectRef.extend({ kind: z.literal('outcome') })])
+const visibleExperiment = z.union([experiment.options[0].extend({ title: Title }), experiment.options[1].extend({ title: Title })])
+const submissionInput = z.strictObject({ manuscript: OutcomeManuscriptRef, sourceVersion: Version,
+  venue: z.string().trim().min(1).max(200), submittedOn: z.iso.date(), confirm: z.literal(true) })
+const submission = z.strictObject({ id: Id, venue: submissionInput.shape.venue, submittedOn: z.iso.date(), manuscript })
+export const OutcomeFollowUpKind = z.enum(['peer_revision', 'resubmission', 'derivative'])
+export type OutcomeFollowUpKind = z.infer<typeof OutcomeFollowUpKind>
+const followUp = z.strictObject({ taskId: Id, kind: OutcomeFollowUpKind, title: Title, createdAt: Instant })
+const continuation = z.strictObject({ manuscripts: z.array(manuscript).max(200), experiments: z.array(visibleExperiment).max(100),
+  submissions: z.array(submission).max(100), followUps: z.array(followUp).max(100) })
+const followUpSource = z.strictObject({ archiveId: Id, taskId: Id, taskKind, title: Title, sourceVersion: Version,
+  manuscript, submission: submission.omit({ manuscript: true }).nullable(), experiments: z.array(visibleExperiment).max(25), unavailableExperiments: z.number().int().min(0) })
+const followUpDetail = z.strictObject({ kind: OutcomeFollowUpKind, source: followUpSource.nullable() })
+export type OutcomeFollowUpDetail = z.infer<typeof followUpDetail>
+
 const revisionQuote = InputRef.extend({
   pageNumber: z.int().positive(),
   quote: z.string().trim().min(2).max(450),
@@ -88,6 +105,17 @@ export const outcomeArchiveRoutes = {
   }), z.null(), page(ArchivedOutcome), 'Find live authorized outcomes and human-authored methods or templates in the current space. No model context injection.'),
   archivedOutcome: route('GET', archivePath, id, z.strictObject({ evidence: z.literal('1').optional() }), z.null(), data(ArchivedOutcome),
     'Recheck both the archive scope and the original accepted result and materials on every read.'),
+  getOutcomeContinuation: route('GET', `${archivePath}/continuation`, id, empty, z.null(), data(continuation),
+    'The archive owner reads eligible exact manuscripts, experiment inputs, recorded submissions and their private follow-up tasks.'),
+  recordOutcomeSubmission: route('POST', `${archivePath}/submissions`, id, empty, submissionInput, data(submission),
+    'The archive owner explicitly records an external submission already made, bound to one accepted manuscript file. No external sending.', keyed),
+  createOutcomeFollowUp: route('POST', `${archivePath}/follow-ups`, id, empty, z.strictObject({
+    kind: OutcomeFollowUpKind, sourceVersion: Version, submissionId: Id.optional(), manuscript: OutcomeManuscriptRef,
+    experiments: z.array(experiment).max(25), title: Title.trim().min(1), instructions: Text.trim().min(1), confirm: z.literal(true),
+  }).refine(item => item.kind === 'derivative' || !!item.submissionId), data(followUp),
+    'Creates an owner-private task with frozen, currently authorized references. Peer revision and resubmission require a recorded external submission.', keyed),
+  getOutcomeFollowUpSource: route('GET', '/outcome-archive/follow-up-tasks/{id}', id, empty, z.null(), data(followUpDetail.nullable()),
+    'The follow-up owner reads frozen inputs after each original permission and version check, with withdrawn source details omitted.'),
   archiveTaskOutcome: route('POST', '/outcome-archive/tasks/{kind}/{id}', task, empty, z.strictObject({
     expectedTaskVersion: Version, source: ObjectRef, scope, confirm: z.literal(true),
     links: z.array(ArchivedOutcomeLinkInput).max(25).optional(),

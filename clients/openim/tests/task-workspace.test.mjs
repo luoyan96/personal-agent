@@ -190,13 +190,50 @@ test("managed Word retains each rendered draft and promotes only the latest revi
   const updated = await store.recordAssistantWordDraft(job, session, request, filename, second, draft("b"), draft("c"), authorize);
   assert.notEqual(initial.file, updated.file);
   assert.equal(await fs.readFile(initial.file, "utf8"), "user edited the old draft");
+  const preserved = await restart().load(job);
+  assert.equal(preserved.assistantWordDraftVersions.length, 2);
+  assert.equal((await store.assistantWordDraftReceiptPath(preserved, request, preserved.assistantWordDraftVersions[0])).file, initial.file);
   await assert.rejects(store.recordAssistantWordReview(job, session, request, audit(draft("a"), initial.receipt.sha256, "pass"), authorize), /草稿版本/);
   await store.recordAssistantWordReview(job, session, request, audit(draft("b"), updated.receipt.sha256, "pass"), authorize);
   await assert.rejects(store.recordAssistantOutput(job, session, request, filename, first, authorize, true, draft("b")), /全文审稿/);
+  const tampered = Buffer.from(second);
+  tampered[0] ^= 1;
+  await fs.writeFile(updated.file, tampered);
+  await assert.rejects(store.recordAssistantOutput(job, session, request, filename, second, authorize, true, draft("b")), /通过审稿的 Word 草稿已变化/);
+  assert.equal((await restart().load(job)).assistantOutput, undefined);
+  await fs.writeFile(updated.file, second);
   await store.recordAssistantOutput(job, session, request, filename, second, authorize, true, draft("b"));
   const passed = (await restart().load(job)).assistantOutput;
   assert.equal(passed.sha256, updated.receipt.sha256);
   assert.deepEqual(await store.readOutput(job, passed.name), second);
+});
+
+test('managed output must pass its saved-file check before a receipt exists', async t => {
+  const { store, restart } = await fixture(t);
+  const job = { ...context, kind: 'personal', taskId: 'managed-xlsx' };
+  const binding = await store.open(job, undefined, true);
+  const session = binding.sessionId;
+  const request = 'xlsx-request';
+  const filename = 'result.xlsx';
+  const bytes = Buffer.from('saved sample output');
+  await store.prompt(job, 'Produce the chart workbook', request);
+  const original = path.join(binding.directory, 'original.xlsx');
+  await fs.writeFile(original, 'original stays untouched');
+  const authorize = async () => {};
+  await assert.rejects(store.recordAssistantOutput(job, session, request, filename, bytes, authorize, true, undefined, async (file, sha256) => {
+    assert.deepEqual(await fs.readFile(file), bytes);
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), sha256);
+    throw Error('broken spreadsheet formula');
+  }), /broken spreadsheet formula/);
+  assert.equal((await restart().load(job)).assistantOutput, undefined);
+  const summary = { checked: ['chart links'], unchecked: ['chart presentation'] };
+  await store.recordAssistantOutput(job, session, request, filename, bytes, authorize, true, undefined, async file => {
+    assert.deepEqual(await fs.readFile(file), bytes);
+    return summary;
+  });
+  const receipt = (await restart().load(job)).assistantOutput;
+  assert.deepEqual(JSON.parse(JSON.stringify(receipt.checks)), summary);
+  assert.equal(await fs.readFile(original, 'utf8'), 'original stays untouched');
 });
 
 test("workbench restores an exact revision once and reopens the same edited working copy", async (t) => {

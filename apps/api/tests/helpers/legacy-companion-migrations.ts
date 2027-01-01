@@ -1,5 +1,8 @@
 /** Use only when simulating a historical schema from a fully migrated fixture. */
 export const rewindProgressPolicyMigrations = `
+  DROP TABLE outcome_follow_up_tasks;
+  DROP TABLE outcome_publication_submissions;
+  DELETE FROM schema_migrations WHERE version=84;
   DROP TABLE outcome_model_versions;
   DROP TABLE outcome_revision_evidence;
   DROP TABLE archived_outcome_links;

@@ -131,6 +131,12 @@ test('the installed workbench extension fills only its bound Word original throu
   assert.match(filled.readAsText('word/header1.xml'), /模板页眉/);
   assert.deepEqual(readFileSync(originalPath), originalBytes);
   assert.deepEqual(readFileSync(workingCopy), workBytes);
+  assert.deepEqual(JSON.parse(await exec({ operation: 'verify', sha256: result.sha256 })),
+    { verified: true, name: result.name, path: result.path, sha256: result.sha256 });
+  const filledBytes = readFileSync(result.path);
+  writeFileSync(result.path, Buffer.concat([filledBytes, Buffer.from('changed after review')]));
+  await assert.rejects(exec({ operation: 'verify', sha256: result.sha256 }), /审稿对应的 Word 文件已变化/);
+  writeFileSync(result.path, filledBytes);
   await assert.rejects(exec({ operation: 'fill', document: { ...document, sections: [] } }), /有效成果内容/);
   valid = false;
   await assert.rejects(exec({ operation: 'fill', document }), /模板服务暂不可用/);

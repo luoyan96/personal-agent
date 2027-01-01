@@ -17,26 +17,33 @@ import { migrate, openDatabase, seed } from '../src/database.js'
 import { provisionTestAccounts } from '../src/auth.js'
 import { createServer } from '../src/server.js'
 import { LibraryLearningWorker } from '../src/library-learning-worker.js'
-import { ScopedMemorySnapshot, TaskExecutionConfig, WorkContext, WorkbenchSetupGrant, WorkspaceSetupChatOriginal, agentWordMediaType, workbenchHtmlEditMaxBytes } from '@research-agent-platform/contracts'
+import { ScopedMemorySnapshot, TaskExecutionConfig, WorkContext, WorkbenchSetupGrant, WorkspaceSetupChatOriginal, agentWordMediaType, taskWorkingFileLimit, workbenchHtmlEditMaxBytes } from '@research-agent-platform/contracts'
 
 const cleanup: Array<() => unknown | Promise<unknown>> = []
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn() })
 const repo = fileURLToPath(new URL('../../../', import.meta.url))
 const client = path.join(repo, 'clients/openim')
 const loadDesktop = (name: string) => import(pathToFileURL(path.join(repo, 'integrations/deepseek-harness/desktop', name)).href)
-const nativeRuntime: any = { WorkContext, ScopedMemorySnapshot, TaskExecutionConfig, WorkbenchSetupGrant, WorkspaceSetupChatOriginal, workbenchHtmlEditMaxBytes,
+// The installed CJS runtime is built with browser-polyfill definitions. Load its
+// server-test dependencies here without requiring an isolated desktop install.
+const nativeRuntime: any = { WorkContext, ScopedMemorySnapshot, TaskExecutionConfig, WorkbenchSetupGrant, WorkspaceSetupChatOriginal,
+  taskWorkingFileLimit, workbenchHtmlEditMaxBytes,
   ...await loadDesktop('task-workspace.ts'), ...await loadDesktop('work-memory.ts'), ...await loadDesktop('assistant-day-workspace.ts'),
   ...await loadDesktop('team-execution.ts'), ...await loadDesktop('native-task-context.ts'), ...await loadDesktop('local-material-files.ts'),
   ...await loadDesktop('task-file-preview.ts'),
   ...await loadDesktop('device-identity.ts'),
   ...await loadDesktop('native-task-context-plugin.ts'),
   ...await loadDesktop('assistant-word-review.ts'),
+  ...await loadDesktop('assistant-word-revision.ts'),
   ...await loadDesktop('assistant-word-layout.ts'),
   ...await loadDesktop('assistant-document-composer.ts'),
+  ...await loadDesktop('account-profile.ts'),
+  ...await loadDesktop('workbench-research-skills.ts'),
   ...await import(pathToFileURL(path.join(repo, 'packages/research-core/src/personal-preferences.ts')).href),
 }
 const require = createRequire(path.join(client, 'electron/main/taskDshManage.ts'))
-const AdmZip = createRequire(import.meta.url)('adm-zip')
+const requireApi = createRequire(import.meta.url)
+const AdmZip = requireApi('adm-zip')
 const officeArchive = path.join(client, 'tools/plugins/dsh-research-workbench-0.7.2-deepchat-cordis.tgz')
 const desktopPdfInstalled = (() => {
   try { return Boolean(require.resolve('pdfjs-dist/build/pdf.js')) } catch { return false }
@@ -137,12 +144,17 @@ class FixtureWindow {
 
 // Exercise actual main-process handlers without loading Electron or installing
 // client dev dependencies in Foundation CI. Only the OS host is controlled.
+const compiledNativeSources = new Map<string, string>()
 function nativeModule(file: string, dependencies: Record<string, unknown>, timers: ReturnType<typeof setInterval>[] = []) {
   const module = { exports: {} as any }
-  const source = ts.transpileModule(readFileSync(path.join(client, 'electron/main', file), 'utf8'), {
-    fileName: file + '.cts',
-    compilerOptions: { module: ts.ModuleKind.Node16, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
-  }).outputText
+  let source = compiledNativeSources.get(file)
+  if (source === undefined) {
+    source = ts.transpileModule(readFileSync(path.join(client, 'electron/main', file), 'utf8'), {
+      fileName: file + '.cts',
+      compilerOptions: { module: ts.ModuleKind.Node16, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
+    }).outputText
+    compiledNativeSources.set(file, source)
+  }
   vm.runInNewContext(source, {
     module, exports: module.exports, process, Buffer, ReadableStream, TextEncoder, TextDecoder, URL, URLSearchParams, AbortSignal, AbortController, setTimeout, clearTimeout,
     setInterval: (fn: () => void, ms: number) => { const timer = setInterval(fn, ms); timers.push(timer); return timer }, clearInterval,
@@ -288,6 +300,11 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
     }
   }
   const wordTemplate = nativeModule('assistantWordTemplate.ts', { 'adm-zip': AdmZip })
+  const formatReview = nativeModule('workbenchFormatReview.ts', {
+    'adm-zip': AdmZip,
+    // This API suite can exercise task and TeX paths without desktop packages.
+    ...(!desktopXmlInstalled ? { saxes: { get SaxesParser() { throw Error('Office format inspection requires the desktop XML parser') } } } : {}),
+  })
   const output = nativeModule('assistantWorkbenchOutput.ts', {
     electron, './localDshRuntime': nativeRuntime, 'adm-zip': AdmZip,
     '../../../../integrations/deepseek-harness/desktop/assistant-word-layout': nativeRuntime,
@@ -305,8 +322,11 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
   })
   const bridge = nativeModule('taskDshManage.ts', {
     electron, './localDshRuntime': nativeRuntime,
+    '@research-agent-platform/research-skills/import': requireApi('@research-agent-platform/research-skills/import'),
     '../../../../integrations/deepseek-harness/desktop/assistant-word-layout': nativeRuntime,
     './taskExecutionConfiguration': nativeModule('taskExecutionConfiguration.ts', {}),
+    './externalWorkRevision': nativeModule('externalWorkRevision.ts', {}),
+    './workbenchFormatReview': formatReview,
     './libraryLearningManage': learning,
     '../utils/assistantWritingMaterials': writingMaterials,
     './localFolderManage': { authority: (event: any) => ({ contents: event.sender }),
@@ -615,7 +635,7 @@ it('loads the matching learned guide before the model writes a fileless private 
       checks:{scope:'观察简报在要求范围内。',structure:'对照模板一级标题 Observation period。',evidence:'只使用本轮的模板体例。',
         quantitative:reviews===4?null:'已核对本段出现的数量与单位。'.repeat(30),figures:'委托与稿件均无图示。',providerExtra:true},
       templateHeadings:[{ref:heading.id,part:1}],
-      issues:reviews===4?[finding('24 hours','删除没有任务原件支持的 24 小时时长，注明有待核对。')]:
+      issues:[3,4].includes(reviews)?[finding('24 hours','删除没有任务原件支持的 24 小时时长，注明有待核对。')]:
         reviews===6?[finding(sentence,'删除本句多余的句点。')]:[], verdict:'report'}
     return reply(report)
   })
@@ -662,7 +682,11 @@ it('loads the matching learned guide before the model writes a fileless private 
     diagnostics:[{field:'coverage.C1',problem:'missing_coverage_check'},{field:'coverage.C2',problem:'missing_coverage_check'}]})
   expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'unavailable',failure:'report_shape',
     diagnostics:[{problem:'expected_review_patch_targets'}]})
-  expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'revise',issues:[{area:'structure',part:1,evidence:'Observation period'}]})
+  // Fixing the title must reduce the number of open findings before the next revision.
+  expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'revise',issues:[{part:1,findings:expect.arrayContaining([
+    expect.objectContaining({area:'structure',evidence:'Observation period'}),
+    expect.objectContaining({area:'evidence',anchorRef:'P1.2'}),
+  ])}]})
   await stage({action:'revise',changes:[{part:1,section:'Observation period'}]})
   expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'unavailable',failure:'report_shape',
     diagnostics:[{field:'checks.quantitative',problem:'expected_note'}]})
@@ -730,7 +754,7 @@ it('requires task-page confirmation for a pending assistant job on a 0.77 servic
 })
 const delegationHeaders = { ...editHeaders, 'x-acceptcat-file-delegation': 'files-v1' }
 
-it.skipIf(!desktopPdfInstalled || !existsSync(officeArchive))('reads the full authorized PDF and returns every staged Word paragraph to the original chat', async () => {
+it.skipIf(!desktopPdfInstalled || !desktopXmlInstalled || !existsSync(officeArchive))('reads the full authorized PDF and returns every staged Word paragraph to the original chat', async () => {
   type ReviewPayload = { instructions: string; acceptance: string; files: unknown[]; coverageEvidence: { id: string; kind: string; excerpt: string }[];
     parts: { part: number; body: string; section: string; figures: unknown[] }[] }
   const reviewed: ReviewPayload[] = []
@@ -1405,8 +1429,7 @@ it('an interrupted automatic edit reports once and retries the same task without
   expect(retry.json().data.turn.assistantReceipt.taskId).toBe(taskId)
   const [{ requestId: newRequestId }] = (await f.call('me/workbench-jobs?edit=html-v1')).json().data
   expect(newRequestId).not.toBe(requestId)
-  await f.poll()
-  expect(f.prompts).toHaveLength(2)
+  await expect.poll(async () => { await f.poll(); return f.prompts.length }, { interval: 125, timeout: 7500 }).toBe(2)
   const secondSession = f.prompts[1].sessionId
   await editor.execute({ replacements: [{ oldText: '项目进度', newText: '阶段成果' }] }, { agent: { session: { id: secondSession } }, signal })
   expect(await readFile(previousOutput, 'utf8')).toBe('<h1>阶段成果</h1>')

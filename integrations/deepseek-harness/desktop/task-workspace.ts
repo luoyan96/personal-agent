@@ -3,6 +3,7 @@ import { isNativeDeepSeekModel } from './account-profile';
 import { packAssistantWorkbenchContext, packWorkContext, validateHandoff, type WorkInputs, type ContextReceipt, type Handoff, type HandoffInput } from './work-memory';
 import { createHash, randomUUID } from "node:crypto";
 import { assistantWordReviewMaxAuditBytes, assistantWordReviewMaxRequests, type AssistantWordReviewRecord } from './assistant-word-review';
+import { assistantWordReviewRunStop, type AssistantWordReviewRun } from './assistant-word-revision';
 import { setTimeout as wait } from "node:timers/promises";
 import {
   mkdir,
@@ -11,6 +12,7 @@ import {
   rename,
   realpath,
   lstat,
+  open,
   readdir,
   unlink,
 } from "node:fs/promises";
@@ -79,15 +81,18 @@ export type TaskSource = {
   localName: string;
 };
 export type AssistantComposerDraft = { text: string; changedAt: number };
-type AssistantWordDraft = { requestId: string; name: string; filename: string; sha256: string; draft: string; layout: string };
+type AssistantWordDraft = { requestId: string; name: string; filename: string; sha256: string; draft: string; layout: string; version?: number; partDigests?: string[] };
 export type TaskBinding = TaskTarget & {
   submissionOnly?: boolean;
   sessionId: string;
   assistantManaged?: boolean;
   assistantDelegation?: AssistantDelegation & { title: string; request?: string };
   namedAssistantSessionId?: string;
-  assistantOutput?: { requestId: string; name: string; sha256: string; reviewedDraft?: string };
+  assistantOutput?: { requestId: string; name: string; sha256: string; reviewedDraft?: string;
+    checks?: { checked: string[]; unchecked: string[] } };
   assistantWordDraft?: AssistantWordDraft;
+  assistantWordDraftVersions?: AssistantWordDraft[];
+  assistantWordReviewRun?: AssistantWordReviewRun;
   assistantWordReview?: { requestId: string; entries: AssistantWordReviewRecord[] };
   sessionTitle?: string;
   sessionHistory?: {sessionId:string;title:string;at:string}[];
@@ -104,7 +109,8 @@ export type TaskBinding = TaskTarget & {
   executionWorkspace?: { requestId: string; directory: string; inputs: string[] };
   executionDeliverySources?: Record<string,string>;
   synchronizedFiles?: WorkingFileAnchor[];
-  freeWorkspaceCopies?: {name:string;sourceName:string;sha256:string;copiedAt:string}[];
+  freeWorkspaceCopies?: FreeWorkspaceCopy[];
+  externalRevisionCopies?: ExternalRevisionCopy[];
   agentId?: string;
   sources: TaskSource[];
   localMaterials?: { filename: string; localName: string; sha256: string; size: number; paper?: TaskPaperOrigin }[];
@@ -169,7 +175,45 @@ export type DshTaskState = {
   files: { name: string; size: number }[];
 };
 export type TaskDocument = { text: string; digest: string; editable: boolean; syncPending?: boolean; syncConflict?:boolean };
-export type FreeWorkspaceSelection = { token:string; files:{filename:string;version:string;size:number}[] };
+export type FreeWorkspaceSelection = { token: string; files: { filename: string; version: string; size: number }[] };
+export type FreeWorkspaceTransferChoice = (
+  { kind: "existing"; target: TaskTarget; version: number } |
+  { kind: "personal"; title: string; goal: string }
+) & { fileIndexes: number[]; sync: boolean; text: string };
+export type FreeWorkspaceCopy = {
+  name: string;
+  sourceName: string;
+  sha256: string;
+  copiedAt: string;
+  origin?: "file" | "excerpt";
+};
+export type FreeWorkspaceTransferReceipt = {
+  target: TaskTarget;
+  copies: FreeWorkspaceCopy[];
+  visibility: "device" | "task";
+};
+export type ExternalRevisionCandidate = {
+  name: string;
+  filename: string;
+  sha256: string;
+  origin: "working" | "source" | "revision" | "delivery" | "shared";
+  match: "bytes" | "content" | "partial" | "similar" | "name" | "manual";
+  difference?: { before: string; after: string; partial: boolean };
+};
+export type ExternalRevisionPreview = {
+  token: string;
+  filename: string;
+  candidates: ExternalRevisionCandidate[];
+  suggested?: string;
+  comparisonLimited?: boolean;
+};
+type ExternalRevisionCopy = {
+  name: string;
+  sourceName: string;
+  sha256: string;
+  baseline?: { key: string; sha256: string };
+  copiedAt: string;
+};
 const documentLimit = 512 * 1024;
 const textDocument = /\.(md|markdown|txt|csv|tsv|json|html?)$/i;
 const stagedDocument = /^delivery-[a-f0-9]{64}[\\/]/;
@@ -898,8 +942,12 @@ export class DshTaskWorkspace {
   }
   async assistantWordDraftPath(binding: TaskBinding, requestId: string, draft?: string, sha256?: string) {
     const receipt = binding.assistantWordDraft;
-    if (!receipt || !safeId.test(requestId) || receipt.requestId !== requestId ||
+    if (!receipt ||
         draft !== undefined && receipt.draft !== draft || sha256 !== undefined && receipt.sha256 !== sha256) return;
+    return this.assistantWordDraftReceiptPath(binding, requestId, receipt);
+  }
+  async assistantWordDraftReceiptPath(binding: TaskBinding, requestId: string, receipt: AssistantWordDraft) {
+    if (!safeId.test(requestId) || receipt.requestId !== requestId) return;
     const [folder, revision, filename, ...extra] = receipt.name.split(path.sep);
     if (folder !== `drafts-${requestId}` || !/^[a-f0-9-]{36}$/u.test(revision ?? '') || extra.length ||
         filename !== receipt.filename || !filename?.match(/\.docx$/iu) || !/^[a-f0-9]{64}$/u.test(receipt.sha256))
@@ -908,7 +956,7 @@ export class DshTaskWorkspace {
     return { file, receipt };
   }
   async recordAssistantWordDraft(target: TaskTarget, sessionId: string, requestId: string, filename: string, bytes: Buffer,
-    draft: string, layout: string, reauthorize: (binding: TaskBinding) => Promise<void>) {
+    draft: string, layout: string, reauthorize: (binding: TaskBinding) => Promise<void>, partDigests?: string[]) {
     return this.exclusive(target, async () => {
       const binding = await this.load(target);
       if (!binding || binding.sessionId !== sessionId || !binding.assistantManaged || !safeId.test(requestId) ||
@@ -916,6 +964,9 @@ export class DshTaskWorkspace {
           binding.assistantOutput?.requestId === requestId) throw Error('工作台执行会话已变化。');
       if (!/^(?![. ])[^<>:"/\\|?*\x00-\x1f\x7f]+\.docx$/iu.test(filename) || !bytes.length || bytes.length > 32 * 1024 * 1024)
         throw Error('Word 草稿的文件名或大小无效。');
+      const versions = binding.assistantWordDraftVersions?.filter(receipt => receipt.requestId === requestId) ?? [];
+      if (!versions.length && binding.assistantWordDraft?.requestId === requestId) versions.push(binding.assistantWordDraft);
+      if (versions.length >= assistantWordReviewMaxRequests) throw Error('Word 草稿已达到版本保存上限。');
       await reauthorize(binding);
       const folder = `drafts-${requestId}`;
       await mkdir(await this.filePath(binding, folder, true)).catch((error: NodeJS.ErrnoException) => {
@@ -925,11 +976,12 @@ export class DshTaskWorkspace {
       await mkdir(await this.filePath(binding, revision, true));
       const name = path.join(revision, filename);
       const destination = await this.filePath(binding, name, true);
-      const receipt = { requestId, name, filename, sha256: createHash('sha256').update(bytes).digest('hex'), draft, layout };
+      const receipt = { requestId, name, filename, sha256: createHash('sha256').update(bytes).digest('hex'), draft, layout, version: versions.length + 1, partDigests };
       await this.valid();
       await writeFile(destination, bytes, { flag: 'wx', mode: 0o600 });
       try {
         binding.assistantWordDraft = receipt;
+        binding.assistantWordDraftVersions = [...versions, receipt];
         await this.save(binding, () => reauthorize(binding));
         return { file: destination, receipt };
       } catch (error) {
@@ -938,13 +990,35 @@ export class DshTaskWorkspace {
       }
     });
   }
+  async updateAssistantWordReviewRun(target: TaskTarget, sessionId: string, requestId: string,
+    change: { costUnits?: number; stop?: AssistantWordReviewRun['stop']; message?: string },
+    reauthorize: () => Promise<void>) {
+    return this.exclusive(target, async () => {
+      const binding = await this.load(target);
+      if (!binding?.assistantManaged || binding.sessionId !== sessionId || !safeId.test(requestId) ||
+          (binding.pending?.requestId ?? binding.lastRequestId) !== requestId || binding.assistantOutput?.requestId === requestId)
+        throw Error('工作台执行会话已变化。');
+      const now = Date.now();
+      const stored = binding.assistantWordReviewRun?.requestId === requestId ? binding.assistantWordReviewRun : undefined;
+      const prior = stored ?? { requestId, startedAt: now, costUnits: 0 };
+      const costUnits = change.costUnits ?? 0;
+      const stop = assistantWordReviewRunStop(prior, now, costUnits) ?? change.stop;
+      if (stored && (prior.stop || (!stop && !costUnits))) return prior;
+      binding.assistantWordReviewRun = { ...prior,
+        ...(stop ? { stop, ...(change.stop === stop && change.message ? { message: change.message } : {}) }
+          : { costUnits: prior.costUnits + costUnits }) };
+      await this.save(binding, reauthorize);
+      return binding.assistantWordReviewRun;
+    });
+  }
   async recordAssistantWordReview(target: TaskTarget, sessionId: string, requestId: string, entry: AssistantWordReviewRecord,
     reauthorize: (binding: TaskBinding) => Promise<void>) {
     await this.exclusive(target, async () => {
       const binding = await this.load(target);
       if (!binding || binding.sessionId !== sessionId || !binding.assistantManaged ||
           (binding.lastRequestId !== requestId && binding.pending?.requestId !== requestId)) throw Error('工作台执行会话已变化。');
-      if (!entry.renderedSha256 || !await this.assistantWordDraftPath(binding, requestId, entry.draft, entry.renderedSha256))
+      if (!entry.renderedSha256 || (entry.draftVersion !== undefined && entry.draftVersion !== binding.assistantWordDraft?.version) ||
+          !await this.assistantWordDraftPath(binding, requestId, entry.draft, entry.renderedSha256))
         throw Error('审稿对应的 Word 草稿版本已变化。');
       await reauthorize(binding);
       const previous = binding.assistantWordReview?.requestId === requestId
@@ -957,7 +1031,8 @@ export class DshTaskWorkspace {
     });
   }
   async recordAssistantOutput(target: TaskTarget, sessionId: string, requestId: string, name: string, bytes: Buffer,
-    reauthorize: (binding: TaskBinding) => Promise<void>, separateDirectory = false, reviewedDraft?: string) {
+    reauthorize: (binding: TaskBinding) => Promise<void>, separateDirectory = false, reviewedDraft?: string,
+    verifySaved?: (file: string, sha256: string) => Promise<{ checked: string[]; unchecked: string[] }>) {
     return this.exclusive(target, async () => {
       const b = await this.load(target);
       if (!b || b.sessionId !== sessionId || !b.assistantManaged ||
@@ -967,8 +1042,19 @@ export class DshTaskWorkspace {
       if (reviewedDraft || b.assistantWordDraft?.requestId === requestId) {
         const review = b.assistantWordReview?.entries.at(-1);
         if (b.assistantWordReview?.requestId !== requestId || review?.result !== 'pass' || review.draft !== reviewedDraft ||
-            review.renderedSha256 !== sha256 || !await this.assistantWordDraftPath(b, requestId, reviewedDraft, sha256))
+            review.renderedSha256 !== sha256)
           throw Error('最终文档需使用通过全文审稿的 Word 文件。');
+        const draft = await this.assistantWordDraftPath(b, requestId, reviewedDraft, sha256);
+        const changed = '通过审稿的 Word 草稿已变化或无法读取。';
+        if (!draft) throw Error(changed);
+        const handle = await open(draft.file, 'r').catch(() => { throw Error(changed); });
+        try {
+          const before = await handle.stat();
+          if (!before.isFile() || before.nlink !== 1 || before.size !== bytes.length) throw Error(changed);
+          const hash = createHash('sha256');
+          for await (const chunk of handle.createReadStream({ start: 0, end: bytes.length, autoClose: false })) hash.update(chunk);
+          if (hash.digest('hex') !== sha256) throw Error(changed);
+        } finally { await handle.close(); }
       }
       const localName = separateDirectory ? path.join(`output-${requestId}`, name) : name;
       if (b.assistantOutput?.requestId === requestId) {
@@ -983,7 +1069,8 @@ export class DshTaskWorkspace {
       await this.valid();
       await writeFile(destination, bytes, { flag: 'wx', mode: 0o600 });
       try {
-        b.assistantOutput = { requestId, name: localName, sha256, ...(reviewedDraft ? { reviewedDraft } : {}) };
+        const checks = await verifySaved?.(destination, sha256);
+        b.assistantOutput = { requestId, name: localName, sha256, ...(reviewedDraft ? { reviewedDraft } : {}), ...(checks ? { checks } : {}) };
         await this.save(b, () => reauthorize(b));
       } catch (error) {
         await unlink(destination).catch(() => {});
@@ -1462,7 +1549,12 @@ export class DshTaskWorkspace {
       return name;
     });
   }
-  async copyWorkingDocument(target: TaskTarget, selected: string) {
+  async copyWorkingDocument(target: TaskTarget, selected: string, revision?: {
+    token: string;
+    sha256: string;
+    baseline?: { name: string; sha256: string };
+    verify: () => Promise<void>;
+  }) {
     return this.exclusive(target, async () => {
       const state = await this.status(target);
       if (!state) throw Error("请先打开任务工作区。");
@@ -1472,9 +1564,40 @@ export class DshTaskWorkspace {
       const info = await lstat(selected);
       if (!info.isFile() || info.isSymbolicLink() || filename.startsWith(".") || info.size > 512 * 1048576)
         throw Error("请选择普通文件，单份最大 512 MiB。");
-      const folder = `work-${randomUUID()}`;
+      const folder = `work-${revision?.token ?? randomUUID()}`;
       const name = path.join(folder, filename);
       const directory = await this.filePath(state.binding, folder, true);
+      if (revision) {
+        const copies = state.binding.externalRevisionCopies ??= [];
+        const key = revision.baseline && createHash("sha256").update(revision.baseline.name).digest("hex");
+        const existing = copies.find(copy => copy.name === name && copy.sha256 === revision.sha256);
+        if (existing) {
+          if (existing.baseline?.key !== key || existing.baseline?.sha256 !== revision.baseline?.sha256)
+            throw Error("这份外部稿已有本机工作副本，请核对已确认的基线。");
+          return name;
+        }
+        await revision.verify();
+        await mkdir(directory).catch((error: NodeJS.ErrnoException) => { if (error.code !== "EEXIST") throw error; });
+        const destination = await this.filePath(state.binding, name, true);
+        let created = false;
+        try {
+          const copied = await copyLocalMaterial(selected, destination, 512 * 1048576).then(result => {
+            created = true;
+            return result;
+          }).catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== "EEXIST") throw error;
+            return hashLocalFile(destination);
+          });
+          if (copied.sha256 !== revision.sha256) throw Error("外部稿在核对后已变化，请重新选择。");
+          copies.push({ name, sourceName: filename, sha256: copied.sha256, copiedAt: new Date().toISOString(),
+            baseline: revision.baseline && key ? { key, sha256: revision.baseline.sha256 } : undefined });
+          await this.save(state.binding, revision.verify);
+          return name;
+        } catch (error) {
+          if (created) await unlink(destination).catch(() => {});
+          throw error;
+        }
+      }
       await this.valid();
       await mkdir(directory);
       await copyLocalMaterial(selected, await this.filePath(state.binding, name, true), 512 * 1048576);
@@ -1484,37 +1607,50 @@ export class DshTaskWorkspace {
   async copyFromFreeWorkspace(target:TaskTarget,files:({filename:string;sha256:string}&({path:string}|{text:string}))[],transferId:string,verify:()=>Promise<void>){
     return this.exclusive(target,async()=>{
       const state=await this.status(target);
-      if(!state||state.phase==="running"||state.binding.pending)throw Error("请在本轮执行结束后复制工作文件。");
+      if(!state||state.phase==="running"||state.binding.pending||state.binding.delivery?.status==="pending")
+        throw Error("请在本轮执行和提交结束后复制工作文件。");
       const b=state.binding;
       const copies=b.freeWorkspaceCopies??=[];
-      for(const [index,item] of files.entries()){
-        const relative="work-"+transferId+"-"+(index+1);
-        const name=path.join(relative,item.filename);
-        if(copies.some(copy=>copy.name===name&&copy.sha256===item.sha256))continue;
-        await verify();
-        await mkdir(await this.filePath(b,relative,true)).catch((error:NodeJS.ErrnoException)=>{if(error.code!=="EEXIST")throw error;});
-        const destination=await this.filePath(b,name,true);
-        let copied,created=false;
-        try{
-          if("path" in item)copied=await copyLocalMaterial(item.path,destination,512*1048576);
-          else{
-            await writeFile(destination,item.text,{flag:"wx",mode:0o600});
-            copied={sha256:createHash("sha256").update(item.text).digest("hex")};
+      const initialCount = copies.length;
+      const createdPaths: string[] = [];
+      const batch: FreeWorkspaceCopy[] = [];
+      try {
+        for (const [index, item] of files.entries()) {
+          const relative = `work-${transferId}-${index + 1}`;
+          const name = path.join(relative, item.filename);
+          const recorded = copies.find(copy => copy.name === name && copy.sha256 === item.sha256);
+          if (recorded) { batch.push(recorded); continue; }
+          await verify();
+          await mkdir(await this.filePath(b, relative, true)).catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== "EEXIST") throw error;
+          });
+          const destination = await this.filePath(b, name, true);
+          let copied;
+          try {
+            if ("path" in item) copied = await copyLocalMaterial(item.path, destination, 512 * 1048576);
+            else {
+              await writeFile(destination, item.text, { flag: "wx", mode: 0o600 });
+              copied = { sha256: createHash("sha256").update(item.text).digest("hex") };
+            }
+            createdPaths.push(destination);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+            copied = await hashLocalFile(destination);
           }
-          created=true;
+          if (copied.sha256 !== item.sha256) throw Error("原文件在预览后已变化，请重新选择。");
+          const receipt: FreeWorkspaceCopy = {
+            name, sourceName: item.filename, sha256: item.sha256, copiedAt: new Date().toISOString(),
+            origin: "path" in item ? "file" : "excerpt",
+          };
+          copies.push(receipt);
+          batch.push(receipt);
         }
-        catch(error){
-          if((error as NodeJS.ErrnoException).code!=="EEXIST")throw error;
-          copied=await hashLocalFile(destination);
-        }
-        if(copied.sha256!==item.sha256){
-          if(created)await unlink(destination).catch(()=>{});
-          throw Error("原文件在预览后已变化，请重新选择。");
-        }
-        copies.push({name,sourceName:item.filename,sha256:item.sha256,copiedAt:new Date().toISOString()});
-        await this.save(b,verify);
+        if (copies.length !== initialCount) await this.save(b, verify);
+        return batch;
+      } catch (error) {
+        await Promise.all(createdPaths.map(file => unlink(file).catch(() => {})));
+        throw error;
       }
-      return copies.filter(copy=>copy.name.split(path.sep,1)[0].startsWith("work-"+transferId+"-"));
     });
   }
   async syncWorkingFiles(target:TaskTarget,transport:WorkingFileTransport,verify:()=>Promise<void>,selected?:string){

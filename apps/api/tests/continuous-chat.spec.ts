@@ -78,6 +78,40 @@ function captureChatLogs() {
  return log
 }
 
+type ModelDelta = NonNullable<Parameters<ModelCall>[3]>
+
+async function beforeModelFinal(
+ run: (model: ModelCall) => Promise<boolean>, final: ModelResult, inspect: (delta: ModelDelta) => Promise<void>,
+) {
+ let entered!: (delta: ModelDelta | undefined) => void, finish!: (value: ModelResult) => void
+ const started = new Promise<ModelDelta | undefined>(resolve => { entered = resolve })
+ const response = new Promise<ModelResult>(resolve => { finish = resolve })
+ const worker = run(async (_input, _signal, _credential, delta) => { entered(delta); return response })
+ try {
+  const delta = await Promise.race([started, worker.then(() => { throw new Error('The model did not start streaming') })])
+  if (!delta) throw new Error('The model did not receive a streaming callback')
+  await inspect(delta)
+ } finally {
+  finish(final)
+  await worker
+ }
+}
+
+function emitDraftChunks(delta: ModelDelta, ...chunks: string[]) {
+ const startedAt = performance.now()
+ const clock = vi.spyOn(performance, 'now')
+ // These cases verify filtering at chunk boundaries. Space them apart so each
+ // is evaluated immediately. The long-reply test separately covers throttling.
+ try {
+  for (const [index, chunk] of chunks.entries()) {
+   clock.mockReturnValue(startedAt + index * 1000)
+   delta(chunk)
+  }
+ } finally {
+  clock.mockRestore()
+ }
+}
+
 describe('semantic owner routing', {timeout: 20000}, () => {
  it.each([
   {providerFailure:'AUTH', finishReason:'error', stage:'provider_error', failure:'AUTH', terminal:'error'},
@@ -1750,22 +1784,18 @@ describe('continuous local chat: actual HTTP/SQLite, synthetic ModelCall only',{
   const hidden=[['{',payload.slice(1)],['[',`${payload}]`],['```json\n',payload],['<thi','nk>PRIVATE_PROTOCOL_CANARY</think>'],['~~~\n',payload],['<｜DSML','｜function_calls>PRIVATE_PROTOCOL_CANARY']] as const
   for(const [marker,tail] of hidden){
    const sent=await s.send(`合成协议保护 ${marker}`)
-   await s.tick(async(_input,_signal,_credential,delta)=>{
-    delta?.('  \n');delta?.(marker);delta?.(tail)
-    await new Promise(resolve=>setTimeout(resolve,120))
+   await beforeModelFinal(s.tick,result('最终可阅读答复。'),async delta=>{
+    emitDraftChunks(delta,'  \n',marker,tail)
     const progress=await s.call('chatTurnProgress',null,sent.turn.id,0,undefined,undefined,undefined,true,true)
     expect(progress.value.data).toMatchObject({phase:'streaming',activity:'composing',text:''})
-    return result('最终可阅读答复。')
    })
    expect(await s.progress(sent.turn.id)).toMatchObject({phase:'final',text:'最终可阅读答复。'})
   }
   const embedded=await s.send('合成非预期工具回应。')
-  await s.tick(async(_input,_signal,_credential,delta)=>{
-   const prefix='本轮的内容：\n'
-   delta?.(prefix);delta?.('{');delta?.('"kind":"read","request":"PRIVATE_PROTOCOL_CANARY"}')
-   await new Promise(resolve=>setTimeout(resolve,120))
+  const prefix='本轮的内容：\n'
+  await beforeModelFinal(s.tick,result(prefix,{finishReason:'tool-calls'}),async delta=>{
+   emitDraftChunks(delta,prefix,'{','"kind":"read","request":"PRIVATE_PROTOCOL_CANARY"}')
    expect(await s.progress(embedded.turn.id)).toMatchObject({phase:'streaming',text:prefix})
-   return result(prefix,{finishReason:'tool-calls'})
   })
   expect(await s.turn(embedded.turn.id)).toMatchObject({status:'failed',failure:'INVALID_MODEL_OUTPUT',outputMessageId:null})
   expect(await s.progress(embedded.turn.id)).toMatchObject({phase:'stopped',text:''})
@@ -1777,13 +1807,14 @@ describe('continuous local chat: actual HTTP/SQLite, synthetic ModelCall only',{
    ['~~~json\n','{"count":3}\n~~~'],['例如写成 {"na','me":"test","count":3}，然后继续。']] as const
   for(const [start,end] of replies){
    const sent=await s.send('举一个合成示例。'), answer=start+end
-   await s.tick(async(_input,_signal,_credential,delta)=>{
-    expect(delta).toBeDefined()
-    delta?.(start);delta?.(end)
-    await vi.waitFor(async()=>expect(await s.progress(sent.turn.id)).toMatchObject({phase:'streaming',text:answer,finalMessageId:null}))
-    return result(answer)
+   await beforeModelFinal(s.tick,result(answer),async delta=>{
+    emitDraftChunks(delta,start,end)
+    expect(await s.progress(sent.turn.id),answer).toMatchObject({phase:'streaming',text:answer,finalMessageId:null})
    })
-   expect(await s.progress(sent.turn.id)).toMatchObject({phase:'final',text:answer})
+   const final=await s.progress(sent.turn.id)
+   expect(final,answer).toMatchObject({phase:'final',text:answer,finalMessageId:expect.any(String)})
+   const stored=s.db.prepare("SELECT json_extract(document,'$.outputMessageId') outputMessageId FROM chat_turns WHERE id=?").get(sent.turn.id)
+   expect(final.finalMessageId).toBe(stored?.outputMessageId)
   }
  })
  it('publishes only the readable final for a streamed sticker reply',async()=>{

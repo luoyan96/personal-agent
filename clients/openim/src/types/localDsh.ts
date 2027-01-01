@@ -1,5 +1,6 @@
 import type { TaskDocument, TaskExecutionPreview, TaskTarget } from "../../../../integrations/deepseek-harness/desktop/task-workspace";
 import type { WorkbenchPanelSnapshot } from "../../../../integrations/deepseek-harness/desktop/workbench-panel";
+import type { AssistantWordDraftRecovery } from "../../../../integrations/deepseek-harness/desktop/assistant-word-revision";
 
 export type LocalDshSnapshot = {
   phase: "stopped" | "starting" | "running" | "stopping" | "error";
@@ -32,7 +33,7 @@ export type LocalDshBridge = {
   taskImportTeamPapers?: (target: TaskTarget, selections: (import('./teamLibrary').TeamLibraryPathSelection & { repository: string })[], memberId: string) => Promise<import('../../../../integrations/deepseek-harness/desktop/task-workspace').TaskPaperReceipt[]>;
   taskReveal: (target: import('../../../../integrations/deepseek-harness/desktop/task-workspace').TaskTarget, name?: string) => Promise<void>;
   taskFailedWordDraft?: (target: TaskTarget, requestId: string, messageId: string,
-    kind: 'receipt' | 'workbench_failure', action: 'describe' | 'reveal') => Promise<{ filename: string } | undefined>;
+    kind: 'receipt' | 'workbench_failure', action: 'describe' | 'reveal' | 'recover', version?: number) => Promise<AssistantWordDraftRecovery | undefined>;
   taskArchive: (target: import('../../../../integrations/deepseek-harness/desktop/task-workspace').TaskTarget,
     selection: import('../../../../integrations/deepseek-harness/desktop/material-archive').ArchiveSelection,
     rebase?: boolean) => Promise<import('../../../../integrations/deepseek-harness/desktop/material-archive').ArchiveReceipt>;
@@ -80,8 +81,12 @@ export type LocalDshBridge = {
   ) => Promise<import("@research-agent-platform/contracts").WorkExecution>;
   taskSyncWorkingFiles?: (target:TaskTarget,selected?:string)=>Promise<import("../../../../integrations/deepseek-harness/desktop/task-file-sync").WorkingFileSyncResult>;
   taskPickFreeFiles?: (pick?:boolean)=>Promise<import("../../../../integrations/deepseek-harness/desktop/task-workspace").FreeWorkspaceSelection|undefined>;
-  taskTransferFreeFiles?: (token:string,choice:({kind:"existing";target:TaskTarget;version:number}|
-    {kind:"personal";title:string;goal:string})&{sync?:boolean;text?:string})=>Promise<{target:TaskTarget;copies:{name:string;sourceName:string;sha256:string}[]}>;
+  taskTransferFreeFiles?: (
+    token: string,
+    choice: import("../../../../integrations/deepseek-harness/desktop/task-workspace").FreeWorkspaceTransferChoice,
+  ) => Promise<import("../../../../integrations/deepseek-harness/desktop/task-workspace").FreeWorkspaceTransferReceipt>;
+  taskPreviewExternalRevision?: (target: TaskTarget) => Promise<import("../../../../integrations/deepseek-harness/desktop/task-workspace").ExternalRevisionPreview | undefined>;
+  taskAcceptExternalRevision?: (target: TaskTarget, token: string, baseline: string | null) => Promise<string>;
   taskNote: (
     target: import("../../../../integrations/deepseek-harness/desktop/task-workspace").TaskTarget,
     note: string,

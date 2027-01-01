@@ -35,13 +35,15 @@ async function fixture(file) {
     './usePersonalOperation': { usePersonalOperation: () => ({ scope: 'same_viewer', capture: () => ({ isCurrent: () => true }) }) },
     './useWorkspaceAvailability': { useWorkspaceAvailability: () => ({ supports: () => true }) },
     './useResearchRead': { useResearchRead: (_read, scope) => ({
-      data: { data: { id: scope.split(':').at(-1), title: '合成成果', taskId: 'task_a', taskKind: 'research',
+      data: { data: f.continuation ?? { id: scope.split(':').at(-1), title: '合成成果', taskId: 'task_a', taskKind: 'research',
         source: { id: 'delivery_a', version: 2, revision: 1 }, scope: 'task_scoped', summary: '验收内容',
         artifacts: [], originals: [], reuses: [] } }, refresh: async () => {},
     }) },
     './task-delivery-command': { deliveryDisplaySummary: value => value },
     './workbench-links': { workbenchTaskPath: id => `/workbench?task=${id}` },
     './ResearchFileDownload': { ResearchFileDownload: 'Download' },
+    './ArchivedOriginalDownload': { ArchivedOriginalDownload: 'Download' },
+    './OutcomeContinuation': { OutcomeContinuation: 'OutcomeContinuation' },
     './OutcomeArchiveLinkPicker': { OutcomeArchiveLinkPicker: 'LinkPicker', archiveFileRoles: { code: '代码' } },
     './OutcomeRevisionReview': { OutcomeRevisionReview: 'RevisionReview' },
     './research-library.scss': {},
@@ -58,6 +60,7 @@ async function fixture(file) {
       return dependencies[name];
     } });
   f.component = module.exports[file];
+  f.components = module.exports;
   f.render = (component, props) => { hook = 0; return component(props); };
   return f;
 }
@@ -91,6 +94,45 @@ test('requires a version and audience choice before sending an archive request',
     source: { id: 'first', version: 2 }, scope: 'owner_private', confirm: true }));
   assert.equal(f.calls[0].request.idempotencyKey, f.calls[1].request.idempotencyKey);
   assert.equal(find(render(), 'Link').props.to, '/library?panel=outcomes&archive=saved_archive');
+});
+
+test('research continuation sends the frozen submission and experiment and renders unavailable input', async () => {
+  const f = await fixture('OutcomeContinuation');
+  const manuscript = { kind: 'original', id: 'draft', version: 2, sha256: 'a'.repeat(64) };
+  const paper = { ...manuscript, filename: '稿件.pdf' };
+  const experiment = { kind: 'data', id: 'data', version: 1, sha256: 'b'.repeat(64) };
+  const submission = { id: 'original_submission', venue: '合成期刊', submittedOn: '2026-09-21', manuscript: paper };
+  f.continuation = { manuscripts: [paper], experiments: [{ ...experiment, title: '合成数据.csv' }], submissions: [submission], followUps: [] };
+  const render = () => f.render(f.component, { archive: { id: 'archive_a', source: { version: 7 } } });
+  find(render(), 'Button', props => props.children === '新建后续任务').props.onClick();
+  let modal = find(render(), 'Modal');
+  assert(modal.props.okButtonProps.disabled);
+  nodes(modal).find(node => node.props?.['aria-label'] === '任务标题').props.onChange({ target: { value: '投稿返修一' } });
+  find(render(), 'TextArea').props.onChange({ target: { value: '核对实验方法。' } });
+  const picker = find(render(), 'Select', props => props['aria-label'] === '关联实验和数据');
+  picker.props.onChange([picker.props.options[0].value]);
+  modal = find(render(), 'Modal');
+  assert.equal(modal.props.okButtonProps.disabled, false);
+  modal.props.onOk();
+  await settle();
+  const [saved] = f.calls;
+  assert.equal(saved.name, 'createOutcomeFollowUp');
+  assert.deepEqual(JSON.parse(JSON.stringify(saved.request.body)), { sourceVersion: 7, manuscript, confirm: true,
+    kind: 'peer_revision', title: '投稿返修一', instructions: '核对实验方法。', submissionId: submission.id, experiments: [experiment] });
+  const source = () => f.render(f.components.OutcomeFollowUpSource, { taskId: 'associated' });
+  f.continuation = { kind: 'peer_revision', source: { archiveId: 'archive_a', title: '合成论文', sourceVersion: 7, manuscript: paper,
+    submission, experiments: [], unavailableExperiments: 1 } };
+  const frozen = nodes(source()).find(node => node.type?.name === 'FrozenInput');
+  const expandedInput = () => f.render(frozen.type, frozen.props);
+  assert.equal(find(expandedInput(), 'Download'), undefined);
+  expandedInput().props.onToggle({ currentTarget: { open: true } });
+  assert.equal(find(expandedInput(), 'Download').props.hash, manuscript.sha256);
+  expandedInput().props.onToggle({ currentTarget: { open: false } });
+  assert.equal(find(expandedInput(), 'Download'), undefined);
+  assert.equal(find(source(), 'Link').props.to, '/library?panel=outcomes&archive=archive_a');
+  f.continuation = { kind: 'peer_revision', source: null };
+  assert.equal(find(source(), 'p', props => props.children === '冻结来源当前不可读取。').props.role, 'status');
+  assert.equal(find(source(), 'Download'), undefined);
 });
 
 test('sends only linked version references and separately confirmed learning permission', async () => {

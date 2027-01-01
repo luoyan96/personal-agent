@@ -3,9 +3,10 @@ import { Alert, Button, Checkbox, Input, Modal, Popconfirm, Select, Space } from
 import { useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { researchApi } from './api';
+import { ArchivedOriginalDownload } from './ArchivedOriginalDownload';
 import { archiveFileRoles } from './OutcomeArchiveLinkPicker';
+import { OutcomeContinuation } from './OutcomeContinuation';
 import { OutcomeRevisionReview } from './OutcomeRevisionReview';
-import { ResearchFileDownload } from './ResearchFileDownload';
 import { TaskArtifactDownload } from './TaskArtifactDownload';
 import { deliveryDisplaySummary } from './task-delivery-command';
 import { usePersonalOperation } from './usePersonalOperation';
@@ -20,17 +21,6 @@ const archiveLink = (id: string) => `/library?${new URLSearchParams({ panel: 'ou
 const sourceLabel = ({ taskKind, source }: ArchivedOutcome) => taskKind === 'research'
   ? `交付第 ${source.revision} 版` : `已验收个人交付 · 任务 v${source.version}`;
 const failed = (error: unknown) => error instanceof Error ? error.message : '操作未完成，请重试。';
-
-function ArchivedOriginal({ id, version, hash, authorize }: { id: string; version: number; hash: string; authorize: (signal: AbortSignal) => Promise<void> }) {
-  const read = useResearchRead(async signal => {
-    await authorize(signal);
-    return researchApi('researchFile', { params: { id }, signal });
-  }, `archived-original:${id}:${version}`);
-  const metadata = read.data?.data.versions.find(item => item.version === version && item.sha256 === hash);
-  if (metadata) return <ResearchFileDownload id={id} version={metadata} disabled={false} authorize={authorize} />;
-  if (read.loading) return <p role="status">正在核对原件版本…</p>;
-  return <p role="status">当前无法读取此版原件。</p>;
-}
 
 function ArchiveDetail({ id }: { id: string }) {
   const service = useWorkspaceAvailability(true);
@@ -132,7 +122,7 @@ function ArchiveDetail({ id }: { id: string }) {
             <Button type="link" aria-expanded={openOriginal === key} onClick={() => setOpenOriginal(openOriginal === key ? undefined : key)}>
               {item.label} · {version}
             </Button>
-            {openOriginal === key && <ArchivedOriginal id={file!} version={Number(version!.slice(1))} hash={hash!} authorize={authorizeDownload} />}
+            {openOriginal === key && <ArchivedOriginalDownload id={file!} version={Number(version!.slice(1))} hash={hash!} authorize={authorizeDownload} />}
           </div>;
         })}
       </section>}
@@ -152,12 +142,13 @@ function ArchiveDetail({ id }: { id: string }) {
               onClick={() => setOpenOriginal(openOriginal === key ? undefined : key)}>
               {archiveFileRoles[item.kind]} · {item.title} · v{item.version}
             </Button>
-            {openOriginal === key && <ArchivedOriginal id={item.id} version={item.version} hash={item.sha256}
+            {openOriginal === key && <ArchivedOriginalDownload id={item.id} version={item.version} hash={item.sha256}
               authorize={authorizeLink} />}
           </div>;
         })}
       </section>}
       {current.evidence?.learningAllowed && <OutcomeRevisionReview archive={current} evidence={current.evidence} refresh={read.refresh} />}
+      {service.supports(88) && current.canWithdraw && <OutcomeContinuation key={id} archive={current} />}
       <section aria-label="人工提炼">
         <div className="outcome-archive-controls">
           <h3>人工提炼</h3>

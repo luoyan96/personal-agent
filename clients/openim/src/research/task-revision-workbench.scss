@@ -52,6 +52,25 @@
     font: 650 clamp(20px, 1.95vw, 28px) / 1.2 "Microsoft YaHei UI", sans-serif;
   }
 }
+.task-revision-provenance {
+  margin: 0;
+  padding: 6px 12px;
+  font-size: 12px;
+  color: var(--revision-muted);
+  overflow-wrap: anywhere;
+}
+.task-revision-import {
+  margin: 0 10px 8px;
+}
+.task-revision-difference {
+  margin: 12px 0;
+  padding: 6px 10px;
+  border: 1px solid #d9e2e3;
+  overflow-wrap: anywhere;
+
+  dt { font-weight: 600; }
+  dd { margin: 0 0 6px; }
+}
 .task-revision-task {
   display: flex;
   align-items: center;

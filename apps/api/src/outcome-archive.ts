@@ -9,18 +9,23 @@ import { Collaboration } from './collaboration.js'
 import { ApiError, fail } from './errors.js'
 import { groupPlanSourceCurrent } from './group-sharing-sources.js'
 import { hasLabMembership } from './lab-access.js'
+import { priorityCalendarDay } from './priority-ai.js'
 import { activeOutcomeActor, adoptOutcomeRevision, compareOutcomeVersions, exactOutcomeFile, outcomeOriginalRef, outcomeRevisionVisible, recordOutcomeRevision,
   validateOutcomeGuidance } from './outcome-revision-evidence.js'
 import { authorizeTeamProject } from './project-analysis-evidence.js'
 import { ResearchLibraryService } from './research-library.js'
 import { primaryProjectId } from './team-project-membership.js'
-import { personalWork } from './workspace.js'
+import { createWork, personalWork } from './workspace.js'
 
 type Command = keyof typeof outcomeArchiveRoutes
 type Row = Record<string, SQLOutputValue>
 type TaskKind = ArchivedOutcome['taskKind']
 type Source = Pick<ArchivedOutcome, 'title' | 'source' | 'summary' | 'artifacts' | 'originals'>
 type FrozenLink = ArchivedOutcomeLinkInput | { kind: 'project'; id: string; version: number }
+type SubmissionInput = RequestFor<'recordOutcomeSubmission'>['body']
+type FollowUpInput = RequestFor<'createOutcomeFollowUp'>['body']
+type ManuscriptRef = SubmissionInput['manuscript']
+type ExperimentRef = FollowUpInput['experiments'][number]
 
 const instant = () => new Date().toISOString()
 
@@ -39,6 +44,26 @@ function sourceFingerprint(source: Source) {
   return hash(canonical({ source: source.source, summary: source.summary,
     originals: source.originals, artifacts: source.artifacts.map(({ id, version, sha256 }) => ({ id, version, sha256 })) }))
 }
+
+function manuscriptOptions(source: Source) {
+  const manuscriptFile = /\.(?:docx?|pdf|tex|md|txt|rtf|odt|html?)$/iu
+  return [
+    ...source.artifacts.filter(artifact => manuscriptFile.test(artifact.filename)).map(artifact => ({
+      kind: 'artifact' as const, id: artifact.id, version: artifact.version, sha256: artifact.sha256, filename: artifact.filename, artifact,
+    })),
+    ...source.originals.filter(original => manuscriptFile.test(original.label)).flatMap(original => {
+      const ref = outcomeOriginalRef(original.locator)
+      return ref ? [{ kind: 'original' as const, ...ref, filename: original.label }] : []
+    }),
+  ]
+}
+
+function matchingManuscript(source: Source, ref: ManuscriptRef) {
+  return manuscriptOptions(source).find(item => item.kind === ref.kind && item.id === ref.id &&
+    item.version === ref.version && item.sha256 === ref.sha256)
+}
+
+const experimentKind = (link: FrozenLink): link is ExperimentRef => ['data', 'code', 'outcome'].includes(link.kind)
 
 export class OutcomeArchive {
   readonly c: Collaboration
@@ -258,6 +283,69 @@ export class OutcomeArchive {
       ...(evidence ? { evidence: this.evidence(row) } : {}) })
   }
 
+  private availableExperiment(link: ExperimentRef) {
+    try {
+      return requireVisible(() => this.resolveLink(link))
+    } catch (error) {
+      if (error instanceof ApiError && error.code === 'NOT_FOUND') return undefined
+      throw error
+    }
+  }
+
+  private submissionRow(archiveId: string, id: string) {
+    const item = this.db.prepare(`SELECT * FROM outcome_publication_submissions WHERE archive_id=? AND id=? AND owner_id=?`)
+      .get(archiveId, id, this.actor)
+    if (!item) fail('NOT_FOUND')
+    return item
+  }
+
+  private submissionView(row: Row, source: Source) {
+    const manuscript = matchingManuscript(source, JSON.parse(String(row.manuscript)) as ManuscriptRef)
+    if (!manuscript) fail('NOT_FOUND')
+    return { id: row.id, venue: row.venue, submittedOn: row.submitted_on, manuscript }
+  }
+
+  private followUpView(taskId: string) {
+    const row = this.db.prepare('SELECT * FROM outcome_follow_up_tasks WHERE task_id=? AND owner_id=?').get(taskId, this.actor)
+    if (!row) fail('NOT_FOUND')
+    const task = personalWork(this.chat!, taskId)
+    return { taskId, title: task.title, kind: row.kind, createdAt: row.created_at }
+  }
+
+  private followUpSource(taskId: string) {
+    const related = this.db.prepare('SELECT * FROM outcome_follow_up_tasks WHERE task_id=? AND owner_id=?').get(taskId, this.actor)
+    if (!related) return null
+    const kind = related.kind
+    try {
+      return requireVisible(() => {
+        const row = this.row(String(related.archive_id))
+        if (row.owner_id !== this.actor) fail('NOT_FOUND')
+        const source = this.live(row)
+        if (source.source.version !== related.source_version) fail('NOT_FOUND')
+        const manuscript = matchingManuscript(source, JSON.parse(String(related.manuscript)) as ManuscriptRef)
+        if (!manuscript) fail('NOT_FOUND')
+        const references = JSON.parse(String(related.experiments)) as ExperimentRef[]
+        const experiments = references.flatMap(ref => this.availableExperiment(ref) ?? [])
+        const submission = related.submission_id ? this.submissionRow(String(row.id), String(related.submission_id)) : undefined
+        return { kind, source: { archiveId: row.id, taskId: row.task_id, taskKind: row.task_kind, title: source.title,
+          sourceVersion: source.source.version, manuscript, experiments, unavailableExperiments: references.length - experiments.length,
+          submission: submission ? { id: submission.id, venue: submission.venue, submittedOn: submission.submitted_on } : null } }
+      })
+    } catch (error) {
+      if (error instanceof ApiError && error.code === 'NOT_FOUND') return { kind, source: null }
+      throw error
+    }
+  }
+
+  private continuation(archiveId: string, source: Source) {
+    const experiments = this.frozenLinks(archiveId).filter(experimentKind).flatMap(link => this.availableExperiment(link) ?? [])
+    const submissions = this.db.prepare(`SELECT * FROM outcome_publication_submissions WHERE archive_id=? AND owner_id=?
+      ORDER BY submitted_on DESC,created_at DESC,id LIMIT 100`).all(archiveId, this.actor).map(row => this.submissionView(row, source))
+    const followUps = this.db.prepare(`SELECT task_id FROM outcome_follow_up_tasks WHERE archive_id=? AND owner_id=?
+      ORDER BY created_at DESC,task_id LIMIT 100`).all(archiveId, this.actor).map(({ task_id }) => this.followUpView(String(task_id)))
+    return { manuscripts: manuscriptOptions(source), experiments, submissions, followUps }
+  }
+
   private list(query: RequestFor<'archivedOutcomes'>['query']) {
     const search = query.search?.toLowerCase() ?? ''
     const { kind = 'all', limit = 20 } = query, lab = this.c.labId
@@ -309,6 +397,7 @@ export class OutcomeArchive {
 
   run(command: Command, request: RequestFor<Command>) {
     if (command === 'archivedOutcomes') return this.list((request as RequestFor<'archivedOutcomes'>).query)
+    if (command === 'getOutcomeFollowUpSource') return { data: this.followUpSource((request as RequestFor<'getOutcomeFollowUpSource'>).params.id) }
     if (command === 'archiveTaskOutcome') {
       const { params: { kind, id }, body } = request as RequestFor<'archiveTaskOutcome'>
       const resource = `${kind}:${id}`
@@ -345,6 +434,53 @@ export class OutcomeArchive {
     const { id } = request.params as { id: string }
     const row = this.row(id)
     if (command === 'archivedOutcome') return { data: this.view(row, (request as RequestFor<'archivedOutcome'>).query.evidence === '1') }
+    if (command === 'getOutcomeContinuation' || command === 'recordOutcomeSubmission' || command === 'createOutcomeFollowUp') {
+      if (row.owner_id !== this.actor || !this.chat) fail('NOT_FOUND')
+      const source = requireVisible(() => this.live(row))
+      if (command === 'getOutcomeContinuation') return { data: this.continuation(id, source) }
+      if (command === 'recordOutcomeSubmission') {
+        const { body } = request as RequestFor<'recordOutcomeSubmission'>
+        this.c.checkVersion(source.source.version, body.sourceVersion)
+        if (!matchingManuscript(source, body.manuscript)) fail('NOT_FOUND')
+        if (body.submittedOn > priorityCalendarDay(this.db, this.actor, this.chat.clock()).currentDay) fail('VALIDATION_ERROR')
+        return this.save(command, id, request, () => {
+          const fingerprint = hash(canonical({ ...body, venue: body.venue.normalize('NFKC').toLowerCase() }))
+          const existing = this.db.prepare('SELECT id FROM outcome_publication_submissions WHERE archive_id=? AND owner_id=? AND fingerprint=?')
+            .get(id, this.actor, fingerprint)
+          if (existing) return String(existing.id)
+          const submissionId = randomUUID()
+          this.db.prepare('INSERT INTO outcome_publication_submissions VALUES (?,?,?,?,?,?,?,?,?)')
+            .run(submissionId, id, this.actor, body.venue, body.submittedOn, JSON.stringify(body.manuscript), body.sourceVersion, fingerprint, instant())
+          return submissionId
+        }, submissionId => this.submissionView(this.submissionRow(id, submissionId), source))
+      }
+      const { body } = request as RequestFor<'createOutcomeFollowUp'>
+      this.c.checkVersion(source.source.version, body.sourceVersion)
+      if (!matchingManuscript(source, body.manuscript)) fail('NOT_FOUND')
+      if (body.submissionId) {
+        const submission = this.submissionRow(id, body.submissionId)
+        if (submission.source_version !== body.sourceVersion || canonical(JSON.parse(String(submission.manuscript))) !== canonical(body.manuscript))
+          fail('INVALID_STATE')
+      }
+      const selected = body.experiments.map(link => canonical(link)).sort()
+      if (new Set(selected).size !== selected.length) fail('VALIDATION_ERROR')
+      const archived = new Set(this.frozenLinks(id).filter(experimentKind).map(link => canonical(link)))
+      for (const link of body.experiments) {
+        if (!archived.has(canonical(link)) || !this.availableExperiment(link)) fail('NOT_FOUND')
+      }
+      return this.save(command, id, request, () => {
+        const fingerprint = hash(canonical({ ...body, experiments: selected }))
+        const existing = this.db.prepare('SELECT task_id FROM outcome_follow_up_tasks WHERE archive_id=? AND owner_id=? AND fingerprint=?')
+          .get(id, this.actor, fingerprint)
+        if (existing) return String(existing.task_id)
+        const task = createWork(this.chat!, { title: body.title, goal: body.instructions, contactIds: [] },
+          { personalTodo: true }, { goal: body.instructions, notes: body.instructions })
+        this.db.prepare('INSERT INTO outcome_follow_up_tasks VALUES (?,?,?,?,?,?,?,?,?,?)')
+          .run(task.id, id, this.actor, body.kind, body.submissionId ?? null, body.sourceVersion, JSON.stringify(body.manuscript),
+            JSON.stringify(body.experiments), fingerprint, instant())
+        return task.id
+      }, taskId => this.followUpView(taskId))
+    }
     if (command === 'previewOutcomeRevisionMethod') fail('INVALID_STATE')
     const withdrawn = (id: string) => ({ id, withdrawn: true as const })
     if (command === 'withdrawArchivedOutcome') {

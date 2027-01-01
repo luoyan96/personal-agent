@@ -44,6 +44,7 @@ export function apply(ctx, config) {
   const managedReads = new Map();
   const wordSteps = new Map();
   const wordDrafts = new Map();
+  const wordReviewStops = new Map();
   const wordNoProgress = new Map();
   const wordRecovery = new Set();
   const savedWordOutputs = new Set();
@@ -87,7 +88,7 @@ export function apply(ctx, config) {
   }
   const hasWordPart=(draft,index)=>!!draft.parts[index]||(draft.figures?.[index]??[]).some(figure=>figure.nodes);
   const nextWordPart = draft => (draft?.parts.findIndex((_body,index)=>!hasWordPart(draft,index)||remainingWordFigures(draft,index))??-1)+1;
-  const wordWriteBlocked = id => wordNoProgress.get(id)?.blocked || wordDrafts.get(id)?.lengthRetry?.blocked || wordTemplates.get(id)?.unavailable;
+  const wordWriteBlocked = id => wordReviewStops.has(id) || wordNoProgress.get(id)?.blocked || wordDrafts.get(id)?.lengthRetry?.blocked || wordTemplates.get(id)?.unavailable;
   function wordProgress(id) {
     const draft=wordDrafts.get(id), index=nextWordPart(draft)-1;
     const figures=draft?.figures?.[index]??[];
@@ -305,6 +306,7 @@ export function apply(ctx, config) {
     });
   }
   function reviewProblem(review) {
+    if(typeof review.message==='string'&&review.message.trim())return review.message.trim();
     const problems={invalid_area:'意见类别无效',invalid_part:'段号无效',not_in_part:'意见定位不在指定段',
       missing_location:'意见缺少稿件定位',missing_source:'意见缺少原始依据',not_in_authorized_sources:'意见依据无法核实',
       not_in_authorized_sources_or_draft:'意见所提预期值无法核实',not_in_substantive_draft:'覆盖位置没有可核对的正文或图注',
@@ -317,8 +319,7 @@ export function apply(ctx, config) {
     const failures={review_bridge:'暂时无法连接独立审稿',draft_render:'本轮 Word 草稿生成失败',input_size:'原稿和资料超出审稿输入容量',model_timeout:'独立审稿超时',
       model_response:'未取得完整的独立审稿回复',report_truncated:'独立审稿回复被截断',report_shape:'独立审稿回执格式校验失败',
       report_anchor:'独立审稿回执中的原稿定位或依据无法核实'};
-    return review.failure==='draft_render'&&typeof review.message==='string'&&review.message.trim()?review.message.trim():
-      failures[review.failure]??(review.issues?.length?'第 '+[...new Set(review.issues.map(({part})=>part))].join('、')+' 段仍有未解决的审稿意见':'全文审稿未通过');
+    return failures[review.failure]??(review.issues?.length?'第 '+[...new Set(review.issues.map(({part})=>part))].join('、')+' 段仍有未解决的审稿意见':'全文审稿未通过');
   }
   const retainedWordDraft = draft => draft?.draftFilename?'工作台已保留待审 Word 草稿「'+draft.draftFilename+'」。':'当前没有可用的 Word 草稿。';
   function nextWordAction(id,upcoming=false) {
@@ -326,6 +327,7 @@ export function apply(ctx, config) {
     const unavailable=wordTemplates.get(id)?.unavailable;
     if(unavailable)return unavailable+'。停止写作，并向用户简短说明缺少可核验的模板原件。';
     const draft=wordDrafts.get(id);
+    if(wordReviewStops.has(id))return wordReviewStops.get(id)+' '+retainedWordDraft(draft)+'停止调用工具，向用户说明本次委托未完成。';
     const retries=wordNoProgress.get(id);
     if(retries?.blocked)return '当前写作步骤连续 '+retries.attempts+' 步未推进。'+retainedWordDraft(draft)+'停止工具调用并说明受阻原因。';
     const reading=wordSourcePages.get(id);
@@ -750,7 +752,7 @@ export function apply(ctx, config) {
       const selected=exec.name===writingTool||exec.name===editTool||exec.name===sourcesTool;
       const format=scopes.get(id);
       if(managedJob(id)) return format&&(exec.name===sourcesTool||exec.name===(format==='html'?editTool:writingTool))
-        ?undefined:'该助理任务只可读取已授权的任务资料并写入指定的一份成果。';
+        ?wordReviewStops.has(id)?nextWordAction(id):undefined:'该助理任务只可读取已授权的任务资料并写入指定的一份成果。';
       if(selected) return '这项工具只在服务已授权的助理工作台任务中可用。';
     });
     const sources=scope.tools.register({name:sourcesTool,timeoutMs:125000,description:'读取这次助理工作台任务已授权的原件和可用的写作参考。初次使用 {}，返回 nextPage 时按该页码继续读取。网页修改时返回原件 HTML 源码。',
@@ -824,6 +826,7 @@ export function apply(ctx, config) {
         if(required&&!draft)throw Error('本次受管 Word 写作需先用 wordDraft start 建立完整目录，再逐段提交。');
         const save=async value=>{
           const receipt=await call('task-output',{sessionId,document:value},exec.signal);
+          if(receipt.formatProblem)throw Error(receipt.formatProblem);
           if(scopes.get(sessionId)==='docx')savedWordOutputs.add(sessionId);
           return JSON.stringify(receipt);
         };
@@ -1120,6 +1123,7 @@ export function apply(ctx, config) {
       scopes.set(id,value.workbenchFormat);
       if(value.workbenchFormat==='docx'&&value.stagedWord){
         stagedWordJobs.add(id);
+        if(typeof value.wordReviewStop==='string'&&value.wordReviewStop)wordReviewStops.set(id,value.wordReviewStop);
         wordSteps.set(id,(wordSteps.get(id)??0)+1);
         contexts.set(id,[nextWordAction(id),continuation?'':value.content].filter(Boolean).join('\n\n'));
         return next();
@@ -1138,6 +1142,7 @@ export function apply(ctx, config) {
         wordSteps.delete(session.id);
         contexts.delete(session.id);
         wordDrafts.delete(session.id);
+        wordReviewStops.delete(session.id);
         wordNoProgress.delete(session.id);
         wordRecovery.delete(session.id);
         savedWordOutputs.delete(session.id);
