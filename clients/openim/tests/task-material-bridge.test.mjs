@@ -33,7 +33,7 @@ async function fixture(t, library, kind = "research", {
   scopedMemory = false, legacySetup = false, instruction, downloadOnly = false, modernWorkingFiles=false,
   title = instruction ? '文档修改' : 'Synthetic task', goal = instruction || 'Local work',
   contractVersion = modernWorkingFiles ? '0.78.0' : '0.38.0',
-  workbenchGuidance,
+  workbenchGuidance, draftChatReceipt = false,
 } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'acceptcat-material-bridge-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
@@ -45,7 +45,7 @@ async function fixture(t, library, kind = "research", {
   const downloadSizes=[], submissions=[];
   let fileDeliverySupported=true;
   let deliveryMode=false, collectionVersion=1, canSubmit=true, loseSubmit=false, conflictUpload=false, duringCollection=()=>{};
-  let job, setup, knownChatSource, execution, workDirectory, permission = 'workspace-write';
+  let job, setup, knownChatSource, execution, workDirectory, permission = 'workspace-write', summaryOnly = false;
   let workbenchReady = true;
   const setupRequests = [], createdSessions = [];
   const events = [], prompts = [], blocked = [], uploaded = [], ticks = [];
@@ -122,9 +122,10 @@ async function fixture(t, library, kind = "research", {
       assert.equal(body.deviceId, execution.deviceId);
       return workbenchGuidance;
     }
-    if(url==='/api/v1/work/tasks/synthetic-task')return{data:{id:target.taskId,title,goal,version:1,createdAt:'2026-12-08T12:00:00',fileDeliverySupported,workbenchJob:job,allowedActions:canSubmit?['submit']:[],
+    if(url==='/api/v1/work/tasks/synthetic-task')return{data:{id:target.taskId,title,goal,version:1,createdAt:'2026-12-08T12:00:00',summaryOnly,fileDeliverySupported,workbenchJob:job,allowedActions:canSubmit?['submit']:[],
       result:fileResults.get('fixture-word-result')?.result ?? (submissions.length?{sources:submissions.at(-1).sources||[]}:null),
-      ...(instruction&&{owner:{contactId:'synthetic-owner'},conversationId:'assistant-chat',sourceConversationId:'assistant-chat',sourceMessageId:'document-request'})}};
+      ...(instruction&&{owner:{contactId:'synthetic-owner'},conversationId:'assistant-chat',sourceConversationId:'assistant-chat',sourceMessageId:'document-request'}),
+      ...(draftChatReceipt&&{agentContactId:'assistant-agent',turnId:'task-intake'})}};
     if(url==='/api/v1/chat/conversations/assistant-chat/messages/document-request/details')return {data:{version:1,withdrawn:false,
       message:{id:'document-request',conversationId:'assistant-chat',origin:'human',senderContactId:'synthetic-owner',text:instruction,resources:[]}}};
     const resultMessage=/^\/api\/v1\/chat\/conversations\/assistant-chat\/messages\/([^/]+)\/(details|project-notice\?workbench=result-v2)$/.exec(url);
@@ -132,7 +133,8 @@ async function fixture(t, library, kind = "research", {
       const [,id,endpoint]=resultMessage,receipt=fileResults.get(id);
       if(!receipt)return{data:null};
       return {data:endpoint==='details'
-        ? {withdrawn:receipt.withdrawn??false,message:{id,conversationId:'assistant-chat'}}
+        ? {withdrawn:receipt.withdrawn??false,message:{id,conversationId:'assistant-chat',senderContactId:'assistant-agent',...receipt.message}}
+        : receipt.failed ? {kind:'workbench_failure',taskId:target.taskId}
         : {kind:receipt.result?'result':'workbench_result',taskId:target.taskId,receipt:{sources:[receipt.source]}}};
     }
     const deliveredFile=/^\/api\/v1\/research-library\/files\/(fixture-(?:v[12]|word-(?:source|result)|output))(?:\/content\?)?/.exec(url);
@@ -171,6 +173,22 @@ async function fixture(t, library, kind = "research", {
     conversationFile:(kind,session,seq,action,confirm=account.valid)=>hooks.conversationFile(event,connection,kind,session,seq,action,confirm),
     worker:{
     grant:value=>job={...value}, permission:value=>permission=value, ready:value=>{workbenchReady=value;}, workDirectory:()=>workDirectory,
+    summaryOnly:value=>{summaryOnly=value;},
+    execution:value=>{execution={...execution,...value};},
+    failedDraft:async (requestId, bytes) => {
+      const store = new runtime.exports.DshTaskWorkspace(path.join(root, 'task-workspaces', accountIdentity),
+        async () => { throw Error('Draft display does not use DSH'); }, account.valid);
+      const directory = path.join(store.root, 'assistant-jobs', target.taskId);
+      await fs.mkdir(directory, { recursive: true });
+      const deviceId = await runtime.exports.localDeviceId(store.root);
+      const sessionId = 'acceptcat-job-failed-draft';
+      execution = { actorId: 'member_A', deviceId, requestId, phase: 'failed' };
+      await fs.writeFile(path.join(store.root, runtime.exports.taskKey(target) + '.json'), JSON.stringify({
+        ...target, directory, deviceId, sources: [], sessionId, assistantManaged: true, lastRequestId: requestId,
+      }));
+      return { deviceId, ...await store.recordAssistantWordDraft(target, sessionId, requestId,
+        '合成草稿.docx', bytes, 'd'.repeat(64), 'e'.repeat(64), async () => {}) };
+    },
     setup:value=>{setup={...value};if(value.chatSource)knownChatSource=value.chatSource;}, setupRequests, createdSessions,
     pass:(id='member_A')=>invoke('local-dsh-run-pending-assistant-workbench-jobs',id),
     save:doc=>hooks.taskOutput(sessionId,doc), sources:()=>hooks.taskSources(sessionId), context:()=>hooks.taskContext(sessionId),
@@ -893,6 +911,54 @@ function fixtureDocx(body = 'Scoped workbench delivery fixture.') {
   zip.addFile('word/document.xml', Buffer.from(`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>${body}</w:t></w:r></w:p></w:body></w:document>`));
   return zip.toBuffer();
 }
+
+test('failed Word draft stays on the executing device and is disclosed only to the current request and receipt', async t => {
+  const f = await fixture(t, undefined, 'personal', { instruction: '整理为 Word 草稿。', downloadOnly: true, draftChatReceipt: true });
+  const requestId = 'current-request';
+  const job = { ...assistantGrant, requestId, status: 'blocked', delegation: true, failure: 'missing_output' };
+  const channel = 'task-dsh-failed-word-draft';
+  const current = (action = 'describe') => f.call(channel, requestId, 'failure-notice', 'workbench_failure', action);
+  f.set({ hash: '#/chat/synthetic' });
+  f.worker.grant(job);
+  f.fileResults.set('failure-notice', { failed: true });
+  f.fileResults.set('dispatch', { message: { turnId: 'task-intake', origin: 'model' } });
+  assert.equal(await current(), undefined);
+
+  const { file, deviceId } = await f.worker.failedDraft(requestId, fixtureDocx());
+  const filename = '合成草稿.docx';
+  assert.equal((await current()).filename, filename);
+  assert.equal((await f.call(channel, requestId, 'dispatch', 'receipt', 'describe')).filename, filename);
+  assert.equal(await f.call(channel, requestId, 'failure-notice', 'receipt', 'describe'), undefined);
+  assert.equal(await f.call(channel, requestId, 'dispatch', 'workbench_failure', 'describe'), undefined);
+  assert.equal(await f.call(channel, 'superseded-request', 'failure-notice', 'workbench_failure', 'reveal'), undefined);
+  assert.equal(await f.call(channel, requestId, 'historical-notice', 'workbench_failure', 'reveal'), undefined);
+  f.fileResults.set('failure-notice', { failed: true, withdrawn: true });
+  assert.equal(await current('reveal'), undefined);
+  f.fileResults.set('failure-notice', { failed: true });
+  f.worker.execution({ deviceId: 'another-device' });
+  assert.equal(await current('reveal'), undefined);
+  f.worker.execution({ deviceId });
+  f.worker.grant({ ...job, requestId: 'new-request' });
+  assert.equal(await current('reveal'), undefined);
+  f.worker.grant({ ...job, failure: 'authority_changed' });
+  assert.equal(await current('reveal'), undefined);
+  f.worker.grant(job);
+  f.worker.summaryOnly(true);
+  assert.equal(await current('reveal'), undefined);
+  f.worker.summaryOnly(false);
+  f.set({ hash: '#/workbench?task=synthetic-task' });
+  assert.equal(await current('reveal'), undefined);
+  f.set({ hash: '#/chat/synthetic' });
+  assert.deepEqual(f.revealed, []);
+
+  assert.equal((await current('reveal')).filename, filename);
+  assert.equal(await fs.realpath(f.revealed[0]), await fs.realpath(file));
+  await fs.writeFile(file, fixtureDocx('Changed copy'));
+  assert.equal(await current('reveal'), undefined);
+  assert.equal(f.revealed.length, 1);
+  assert.equal(f.uploads(), 0);
+  assert.equal(f.submissions.length, 0);
+});
 
 const officeArchive = path.join(client,'tools','plugins','dsh-research-workbench-0.7.2-deepchat-cordis.tgz');
 const bundledOfficeExporter = await fs.stat(officeArchive).then(stat=>stat.isFile(),()=>false);

@@ -155,23 +155,30 @@ export function selectAssistantWritingDocx(
 ) {
   const required = rows(guidance).find(skill => skill.sourceRole === "template" && skill.wordSectionHeadersRequired === true);
   const candidates = required ? [required] : rows(guidance).filter(skill => skill.sourceRole === "template");
-  const match = candidates.flatMap(skill => {
+  const verified = candidates.flatMap(skill => {
     const sections = skill.wordSectionHeaders;
-    if (!Array.isArray(sections) || !sections.every(section => typeof section === "string" && section.trim()) ||
-      !sections.length || !required && JSON.stringify(sections) !== JSON.stringify(optionalSections)) return [];
-    return [...new Set(sourceAnchors(skill).filter(({ sourceRole }) => sourceRole === "template").map(writingRevisionKey))]
-      .flatMap(key => {
+    const sources = sourceAnchors(skill).filter(({ sourceRole, relativePath }) => sourceRole === "template" && /\.docx$/iu.test(relativePath));
+    return [...new Map(sources.map(source => [writingRevisionKey(source), source])).entries()]
+      .map(([key, { relativePath }]) => {
         const original = originals.get(key);
-        if (!original?.docx || !original.text.startsWith(wordSectionMarker)) return [];
-        const header = original.text.slice(wordSectionMarker.length, original.text.indexOf("\n"));
+        if (!original?.docx) return { key };
         const text = visibleText(original.text);
-        const anchors = sourceAnchors(skill).filter(source => writingRevisionKey(source) === key &&
-          source.sourceRole === "template" && text.slice(source.start, source.end) === source.excerpt);
-        return header === JSON.stringify(sections) && sections.every(section => anchors.some(({ excerpt }) => excerpt === section))
-          ? [{ bytes: original.docx, sections: sections as string[] }] : [];
+        const anchors = sources.filter(source => writingRevisionKey(source) === key && text.slice(source.start, source.end) === source.excerpt);
+        if (!anchors.length) return { key };
+        const header = original.text.startsWith(wordSectionMarker) ? original.text.slice(wordSectionMarker.length, original.text.indexOf("\n")) : undefined;
+        const verifiedSections = Array.isArray(sections) && sections.length && header === JSON.stringify(sections) &&
+          sections.every(section => typeof section === "string" && section.trim() && anchors.some(({ excerpt }) => excerpt === section));
+        const template = { bytes: original.docx, filename: relativePath.split('/').at(-1)!, sha256: original.sha256 };
+        return { key, template, sections: verifiedSections ? sections as string[] : undefined };
       });
   });
-  return { required: !!required, selected: match.length === 1 ? match[0] : undefined };
+  const matching = new Map(verified.flatMap(({ key, template, sections }) => template && sections &&
+    (required || JSON.stringify(sections) === JSON.stringify(optionalSections)) ? [[key, { ...template, sections }] as const] : []));
+  if (matching.size === 1) return { required: !!required, ambiguous: false, selected: matching.values().next().value };
+  const unique = new Set(verified.map(({ key }) => key));
+  const candidate = unique.size === 1 ? verified.find(({ template }) => template !== undefined) : undefined;
+  return { required: !!required || unique.size === 1, ambiguous: unique.size > 1,
+    selected: !required && candidate?.template ? { ...candidate.template, sections: candidate.sections } : undefined };
 }
 
 export function assistantWritingReferenceLocations(guidance: unknown) {

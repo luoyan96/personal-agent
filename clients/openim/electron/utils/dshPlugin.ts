@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, existsSync } from "node:fs";
-import { lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 /**
@@ -189,19 +189,71 @@ export async function ensureResearchPlugin(input: {
   return { changed, version: current.version };
 }
 
-/** App-owned connection extension uses DSH's package manager and launch
- * overlay; no profile source or research plugin is overwritten. */
-export async function ensureTaskContextPlugin(input:{runtime:string;home:string}):Promise<EnsureResult>{
-  const profile=path.join(input.home,'profiles','web');
-  if(!existsSync(path.join(profile,'package.json')))return {changed:false,reason:'profile 尚未创建'};
-  const directory=path.join(input.home,'acceptcat-task-context');
-  const source=JSON.parse(await readFile(path.join(directory,'package.json'),'utf8'));
-  let installed;
-  try{installed=JSON.parse(await readFile(path.join(profile,'node_modules','acceptcat-task-context','package.json'),'utf8'));}
-  catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
-  if(installed?.version===source.version)return {changed:false,version:source.version};
-  await runPnpm(input.runtime,profile,['add',`acceptcat-task-context@file:${directory}`,'--offline','--ignore-scripts']);
-  const actual=JSON.parse(await readFile(path.join(profile,'node_modules','acceptcat-task-context','package.json'),'utf8'));
-  if(actual.version!==source.version)throw Error('工作台连接扩展版本未能核验，请重试连接。');
-  return {changed:true,version:actual.version};
+/** Reconcile the app-owned extension using the same pnpm store and profile as DSH. */
+export async function ensureTaskContextPlugin(input: { runtime: string; home: string }): Promise<EnsureResult> {
+  const profile = path.join(input.home, "profiles", "web");
+  if (!existsSync(path.join(profile, "package.json"))) return { changed: false, reason: "profile 尚未创建" };
+  const name = "acceptcat-task-context";
+  const directory = path.join(input.home, name);
+  const installed = path.join(profile, "node_modules", name);
+  const manifest = await readFile(path.join(directory, "package.json"));
+  const source = JSON.parse(manifest.toString("utf8"));
+  if (source.name !== name || typeof source.version !== "string" || !Array.isArray(source.files) ||
+      source.files.length === 0 || source.files.some((file: unknown) => typeof file !== "string" || !/^[\w-]+\.mjs$/.test(file))) {
+    throw Error("无法核验工作台连接扩展的安装清单，请重试连接。");
+  }
+  const expected = await Promise.all(source.files.map(async (file: string) =>
+    [file, await readFile(path.join(directory, file))] as const));
+  expected.unshift(["package.json", manifest]);
+  async function matchesSource() {
+    for (const [file, content] of expected) {
+      try {
+        if (!content.equals(await readFile(path.join(installed, file)))) return false;
+      } catch (error) {
+        if (["ENOENT", "ENOTDIR", "EISDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
+        throw error;
+      }
+    }
+    return true;
+  }
+  if (await matchesSource()) return { changed: false, version: source.version };
+  const add = () => runPnpm(input.runtime, profile, ["add", `${name}@file:${directory}`, "--offline", "--ignore-scripts"]);
+  await add();
+  if (!(await matchesSource())) {
+    const installationError = () => Error("无法核验工作台连接扩展的已安装文件，请重试连接。");
+    const profileManifest = JSON.parse(await readFile(path.join(profile, "package.json"), "utf8"));
+    const dependency = profileManifest.dependencies?.[name];
+    const installedEntry = await lstat(installed).catch(() => undefined);
+    if (!installedEntry?.isDirectory() || typeof dependency !== "string" || !dependency.startsWith("file:") ||
+        path.relative(await realpath(profile), await realpath(path.dirname(installed))) !== "node_modules" ||
+        path.relative(await realpath(directory), await realpath(path.resolve(profile, dependency.slice(5))))) {
+      throw installationError();
+    }
+
+    // Hoisted pnpm can report success while retaining an existing directory for
+    // the same file dependency. Move only the verified app-owned installation
+    // aside so pnpm materializes the package again in its normal location.
+    const rollback = await mkdtemp(path.join(profile, ".deepchat-context-"));
+    const previous = path.join(rollback, name);
+    let preserveRollback = false;
+    try {
+      await rename(installed, previous);
+      preserveRollback = true;
+      try {
+        await add();
+        if (!(await matchesSource())) throw installationError();
+      } catch (error) {
+        await rename(installed, path.join(rollback, "unverified")).catch(error => {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        });
+        await rename(previous, installed);
+        preserveRollback = false;
+        throw error;
+      }
+      preserveRollback = false;
+    } finally {
+      if (!preserveRollback) await rm(rollback, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+  return { changed: true, version: source.version };
 }

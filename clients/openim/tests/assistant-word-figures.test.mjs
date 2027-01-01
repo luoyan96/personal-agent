@@ -67,7 +67,8 @@ const { app, nativeImage } = require('electron');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const AdmZip = require('adm-zip');
-const { renderAssistantWorkbenchOutput } = require('./main/assistantWorkbenchOutput.js');
+const { assistantWordFigurePlacementProblem, renderAssistantWorkbenchOutput } = require('./main/assistantWorkbenchOutput.js');
+const { inspectAssistantWordDraft } = require('./main/assistantWordTemplate.js');
 app.disableHardwareAcceleration();
 app.on('window-all-closed', () => {});
 app.setPath('userData', path.join(__dirname, 'electron-data'));
@@ -97,6 +98,17 @@ test('real Electron produces Word figures, tables and section hierarchy from app
     ],
   };
   const output = await renderAssistantWorkbenchOutput('docx', value, __dirname);
+  const checked = inspectAssistantWordDraft(output);
+  assert.equal(checked.sectionCount, 1);
+  assert.equal(checked.figureCount, 2);
+  assert.equal(checked.figureCount, checked.figures.length);
+  assert.ok(checked.figures.every(({ widthEmu, heightEmu, imageSha256 }) => widthEmu > 0 && heightEmu > 0 && /^[a-f0-9]{64}$/.test(imageSha256)));
+  assert.match(checked.paragraphs[checked.figures[0].paragraph - 1], /资料处理流程/);
+  const plates = { title: 'Verification record', sections: [{ title: 'Figure plates', body: '' }],
+    figures: [{ caption: 'Figure 1 Workflow', nodes: ['Review the inputs', 'Verify the result'], sectionIndex: 1 }] };
+  const pictureOnly = inspectAssistantWordDraft(await renderAssistantWorkbenchOutput('docx', plates, __dirname));
+  assert.deepEqual(pictureOnly.paragraphs, ['Verification record', 'Figure plates', 'Figure 1 Workflow']);
+  await assert.rejects(renderAssistantWorkbenchOutput('docx', { ...plates, figures: [] }, __dirname), /有效成果内容/);
   const zip = new AdmZip(output);
   const xml = zip.readAsText('word/document.xml');
   assert.equal([...xml.matchAll(/图文核对/g)].length, 1);
@@ -257,7 +269,9 @@ test('real Electron produces Word figures, tables and section hierarchy from app
   assert.equal([...unpaged.readAsText('word/document.xml').matchAll(/<w:sectPr>/g)].length, 1);
   await assert.rejects(renderAssistantWorkbenchOutput('docx', paged, __dirname,
     { ...layout, templateSections: ['工作说明', '摘要', '图示汇总'] }), /模板顺序不一致/);
-  await assert.rejects(renderAssistantWorkbenchOutput('docx', { ...paged, figures: paged.figures.slice(0, 2) }, __dirname, layout), /唯一对应的图 3/);
+  const missingFigure = { ...paged, figures: paged.figures.slice(0, 2) };
+  assert.deepEqual(assistantWordFigurePlacementProblem(missingFigure), { sectionIndex: 4, message: '章节「Figures 1 through 3」未找到可唯一对应的图 3。' });
+  await assert.rejects(renderAssistantWorkbenchOutput('docx', missingFigure, __dirname, layout), /唯一对应的图 3/);
   for (const figure of [
     { caption: 'file:///outside', nodes: ['a', 'b'] },
     { caption: '图示', nodes: ['a', 'b'], sectionIndex: 3 },
@@ -308,6 +322,7 @@ test('real Electron produces Word figures, tables and section hierarchy from app
     ].join('\\n') }],
   }, __dirname);
   const equationZip = new AdmZip(equationDoc);
+  assert.ok(inspectAssistantWordDraft(equationDoc).formulaCount >= 4);
   const equationXML = equationZip.readAsText('word/document.xml');
   assert.match(equationXML, /w:val="Heading3".*>3\\.1 统计</);
   assert.match(equationXML, /<m:sSubSup>/);
@@ -381,7 +396,14 @@ test('real Electron fills and checks the original Word template without an expor
     { caption: 'Figure 2 Record storage', nodes: ['Write', 'Save'], sectionIndex: 3 },
   ] };
   const templateOptions = { templateDocx: original.toBuffer(), templateDocxSections: heads, validateFigureSections: true };
-  const fromOriginal = new AdmZip(await renderAssistantWorkbenchOutput('docx', draft, path.join(__dirname, 'no-plugin'), templateOptions));
+  const document = await renderAssistantWorkbenchOutput('docx', draft, path.join(__dirname, 'no-plugin'), templateOptions);
+  const inspected = inspectAssistantWordDraft(document);
+  assert.deepEqual(inspected.sectionHeaders, heads);
+  assert.equal(inspected.sectionCount, 3);
+  assert.equal(inspected.figures[0].imageSha256, inspected.figures[1].imageSha256);
+  assert.notEqual(inspected.figures[1].imageSha256, inspected.figures[2].imageSha256);
+  assert.equal(inspected.figures[2].pageBreakBefore, true);
+  const fromOriginal = new AdmZip(document);
   const originalXml = fromOriginal.readAsText('word/document.xml');
   assert.equal((originalXml.match(/<w:sectPr>/g) ?? []).length, 3);
   assert.equal((originalXml.match(/w:left="1100"/g) ?? []).length, 3);
@@ -421,6 +443,27 @@ test('real Electron fills and checks the original Word template without an expor
   assert.ok(neutralPixels > drawing.length / 4 * 0.95 && blackPixels > 100);
   await assert.rejects(renderAssistantWorkbenchOutput('docx', draft, __dirname,
     { ...templateOptions, templateDocxSections: ['Procedure', 'Overview', 'Appendix'] }), /分节/);
+  const continuation = await renderAssistantWorkbenchOutput('docx', {
+    title: 'Equipment inspection', sections: [
+      { title: 'Overview', group: 'Overview', body: ['Initial checks', 'Read the equipment record before inspection.', 'Risk review', 'Record any unresolved risks.'].join(String.fromCharCode(10)) },
+      { title: 'Initial checks；Risk review', group: 'Overview', body: ['## Procedure details', 'Inspect the equipment during the planned window.'].join(String.fromCharCode(10)) },
+      { title: 'Procedure details', group: 'Overview', body: ['## Validation', 'Use the results from Procedure details to verify the inspection.'].join(String.fromCharCode(10)) },
+      { title: 'Risk review; Approval', group: 'Overview', body: 'Obtain the approval recorded for this inspection.' },
+      { title: 'Risk review', group: 'Procedure', body: 'Check whether any risks remain before starting the procedure.' },
+      { title: 'Appendix', body: 'Record the final review date.' },
+    ],
+  }, __dirname, templateOptions);
+  const continuationText = inspectAssistantWordDraft(continuation).paragraphs;
+  assert.equal(continuationText.includes('Initial checks；Risk review'), false);
+  assert.equal(continuationText.filter(text => text === 'Procedure details').length, 1);
+  assert.equal(continuationText.filter(text => text === 'Risk review').length, 2);
+  assert.ok(continuationText.includes('Risk review; Approval'));
+  assert.deepEqual(continuationText.filter(text => text.endsWith('.')), [
+    'Read the equipment record before inspection.', 'Record any unresolved risks.',
+    'Inspect the equipment during the planned window.', 'Use the results from Procedure details to verify the inspection.',
+    'Obtain the approval recorded for this inspection.', 'Check whether any risks remain before starting the procedure.',
+    'Record the final review date.',
+  ]);
   const originalMain = original.readAsText('word/document.xml');
   part('word/document.xml', originalMain.replace(
     paragraph('Steps', '<w:spacing w:before="123"/>', '<w:b/>') + paragraph('OLD NUMBERED EXAMPLE', numberPr),
@@ -435,6 +478,30 @@ test('real Electron fills and checks the original Word template without an expor
 
   const mainStart = '<w:document xmlns:w="' + word + '" xmlns:r="' + rel + '"><w:body>';
   const mainEnd = section(0) + '</w:body></w:document>';
+  const normalStyle = '<w:pStyle w:val="Normal"/>';
+  const sourceHeadings = [['Initial checks', '24', '231'], ['Approval record', '28', '374']];
+  part('word/document.xml', mainStart + paragraph('{{title}}', '<w:jc w:val="center"/>', '<w:b/>') +
+    sourceHeadings.map(([heading, size, before]) =>
+      paragraph(heading, normalStyle + '<w:spacing w:before="' + before + '"/>', '<w:b/><w:sz w:val="' + size + '"/>') +
+      paragraph('Old body example.', normalStyle, '<w:sz w:val="20"/>')).join('') + mainEnd);
+  const authored = ['Initial checks', 'Read the notes before starting.', 'Approval record', 'Record approval before proceeding.'];
+  const literalBody = authored.join(String.fromCharCode(10));
+  for (const input of [{ body: literalBody }, { sections: [{ title: 'Overview', body: literalBody }] }]) {
+    const formatted = await renderAssistantWorkbenchOutput('docx', { title: 'Equipment record', ...input }, __dirname,
+      { templateDocx: original.toBuffer() });
+    assert.deepEqual(inspectAssistantWordDraft(formatted).paragraphs, ['Equipment record', ...authored]);
+    const xml = new AdmZip(formatted).readAsText('word/document.xml');
+    const paragraphs = [...xml.matchAll(/<w:p>[\\s\\S]*?<\\/w:p>/g)].map(match => match[0]);
+    for (const [heading, size, before] of sourceHeadings) {
+      const [matching] = paragraphs.filter(value => value.includes('>' + heading + '</w:t>'));
+      assert.ok(matching.includes(normalStyle) && matching.includes('<w:b/>'));
+      assert.ok(matching.includes('<w:sz w:val="' + size + '"/>') && matching.includes('w:before="' + before + '"'));
+    }
+    const bodyParagraphs = paragraphs.filter(value => authored.filter(text => text.endsWith('.')).some(text => value.includes('>' + text + '</w:t>')));
+    assert.equal(bodyParagraphs.length, 2);
+    assert.ok(bodyParagraphs.every(value => !value.includes('<w:b/>') && value.includes('<w:sz w:val="20"/>')));
+  }
+
   const fixedTable = '<w:tbl><w:tblPr/><w:tr><w:tc>' + paragraph('Table cell stores a fixed label') + '</w:tc></w:tr></w:tbl>';
   const fixedIntro = paragraph('Read before signing', '', '<w:highlight w:val="yellow"/>');
   const slot = paragraph('[[正文]]', '<w:ind w:firstLine="415"/>');

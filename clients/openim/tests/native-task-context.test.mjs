@@ -35,8 +35,10 @@ const {
   assistantWordPartLocations,
   assistantWordSubstantiveLocations,
   assistantWordCoverageLocations,
+  assistantWordPunctuationCounts,
   assistantWordReviewResponsePrompt,
   assistantWordReviewParts,
+  parseAssistantWordReviewInput,
   parseAssistantWordReview,
   applyAssistantWordReviewRepair,
   assistantWordReviewMayRevise,
@@ -57,7 +59,9 @@ test("extra Word revisions require actual changes and previously unseen findings
   assert.equal(assistantWordReviewMayRevise(rounds.slice(0,2), [third], [1]),true);
   assert.equal(assistantWordReviewMayRevise(rounds.slice(0,2), [third], []),false);
   assert.equal(assistantWordReviewMayRevise(rounds.slice(0,2),
-    [{...first,anchor:'改写后的位置描述',correction:'删掉无法核实的批次。'},third], [1]),false);
+    [first,third], [1]),true);
+  assert.equal(assistantWordReviewMayRevise(rounds.slice(0,2), [first,second], [1]),false);
+  assert.equal(assistantWordReviewMayRevise(rounds.slice(0,2), [first,{...first,correction:'补足这一批次的授权记录。'}], [1]),true);
   assert.equal(assistantWordReviewMayRevise(rounds.slice(0,3), [fourth], [1]),true);
   assert.equal(assistantWordReviewMayRevise(rounds, [issue('P1.6','E5','又一处不同问题。')], [1]),false);
 });
@@ -96,9 +100,10 @@ test("the Word review prompt shows supported evidence and a strictly valid repor
   assert.match(prompt, /从实际要修改的同段选择 anchor/);
   assert.match(prompt, /除 template 外，选择有效正文或图注/);
   assert.match(prompt, /完整 body.*索引没有采到某行/);
-  assert.match(prompt, /每个 C 项最多引用 16 个位置/);
-  assert.match(prompt, /分页、版面、图像尺寸与最终嵌入属于导出后的核验/);
-  assert.doesNotMatch(prompt, /\b(?:observed|expected)\b/);
+  assert.match(prompt, /每个 C 项最多 16 个位置/);
+  assert.match(prompt, /renderedDraft 来自已保存的 Word 本体/);
+  assert.match(prompt, /仅当明确要求与实际测量冲突才登记版面或尺寸问题/);
+  assert.match(prompt, /textCount.*"observed":1,"expected":2/);
   const locations = Array.from(assistantWordPartLocations(parts[0]), ({id,kind}) => [id,kind]);
   assert.deepEqual(locations, [['P1.0','heading'],['P1.1','heading'],['P1.2','body']]);
   const filtered = assistantWordSubstantiveLocations({...parts[0],body:'是\n---\n# 检查详情\n检查地点为东侧通道。'});
@@ -280,9 +285,181 @@ test("the first part has auditable document title evidence and a review objectio
   const parse=value=>parseAssistantWordReview(JSON.stringify(value),parts,evidence,[],[],context);
   assert.throws(()=>parse(report),error=>error.diagnostics[0].problem==='missing_objection_decisions');
   const rejected={part:1,decision:'rejected',reason:'The authorized record limits the area to the west unit.'};
-  assert.throws(()=>parse({...report,issues:[],objectionDecisions:[rejected]}),
+  assert.equal(parse({...report,issues:[],objectionDecisions:[rejected]}).issues[0].evidenceRef,'E1');
+  assert.equal(parse({...report,issues:[],objectionDecisions:[{...rejected,decision:'accepted'}]}).issues.length,0);
+  assert.throws(()=>parseAssistantWordReview(JSON.stringify({...report,issues:[],objectionDecisions:[rejected]}),parts,
+    [{...evidence[0],text:'Checks cover the entire building.'}],[],[],context),
     error=>error.diagnostics[0].problem==='rejected_objection_missing_issue');
   assert.equal(parse({...report,objectionDecisions:[rejected]}).objectionDecisions[0].decision,'rejected');
+});
+
+test('review verifies exact Word punctuation and retains a separate title finding during repair', () => {
+  const title='West unit safety checks';
+  const namedHeading='Safety checks for the entire facility';
+  const body='设备已核对；记录完整。';
+  const checks={scope:'Checked',structure:'Checked',evidence:'Checked',quantitative:'Checked',
+    figures:'实际分页和图像尺寸未测量，已核对嵌入图注与显式分页标记。'};
+  const parts=[{part:1,documentTitle:title,section:'Record',heading:namedHeading,body,figures:[]}];
+  const original=[{id:'E1',role:'instructions',text:'每个检查条目只使用一个句号。'}];
+  const heading=assistantWordPartLocations(parts[0]).find(({text})=>text===namedHeading).id;
+  const paragraph=assistantWordPartLocations(parts[0]).find(({text})=>text===body).id;
+  const titleIssue={part:1,area:'structure',anchor:heading,evidence:'P1.17',correction:'Align the full title in this heading with the title page.'};
+  const punctuation={part:1,area:'structure',anchor:paragraph,evidence:'E1',correction:'本条目有两个句号，应改为一个。'};
+  const report={parts:[1],checks,templateHeadings:[],issues:[titleIssue]};
+  const paragraphs=[title,namedHeading,body];
+  const punctuationCounts=assistantWordPunctuationCounts(paragraphs);
+  assert.deepEqual(JSON.parse(JSON.stringify(punctuationCounts.at(-1))),{'；':1,'。':1});
+  const context={instructions:'Report the scoped checks.',acceptance:'',coverageEvidence:[],renderedDraft:{paragraphs,punctuationCounts}};
+  const parse=(value)=>parseAssistantWordReview(typeof value==='string'?value:JSON.stringify(value),parts,original,[],[],context);
+  assert.equal(parse(report).issues[0].evidence,title);
+  assert.throws(()=>parse({...report,issues:[titleIssue,punctuation]}),
+    error=>error.diagnostics.some(({problem})=>problem==='missing_text_count'));
+  assert.deepEqual(Array.from(parse({...report,issues:[titleIssue,{...punctuation,textCount:{paragraph:3,token:'。',observed:2,expected:1}}]}).issues,
+    ({evidenceRef})=>evidenceRef),['P1.17']);
+  assert.throws(()=>parse({...report,issues:[titleIssue,{...punctuation,textCount:{quote:body,token:'。',observed:2,expected:0}}]}),error=>{
+    assert.deepEqual(JSON.parse(JSON.stringify(error.diagnostics[0])),
+      {field:'issues[1].textCount',problem:'incorrect_text_count',expected:1,received:2});
+    const merged=applyAssistantWordReviewRepair(JSON.stringify({issues:{1:{withdraw:'Word 原样条目仅含一个句号，符合要求。'}}}),error.reviewRepair);
+    assert.equal(parse(merged).issues.length,1);
+    assert.equal(parse(merged).issues[0].evidenceRef,'P1.17');
+    assert.equal(error.partialReport.partial,true);
+    assert.deepEqual(Array.from(error.partialReport.issues,({evidenceRef})=>evidenceRef),['P1.17']);
+    return true;
+  });
+  assert.throws(()=>parse({...report,issues:[{...punctuation,textCount:{quote:'记录完整。',token:'。',observed:2,expected:1}}]}),
+    error=>error.diagnostics[0].problem==='quoted_count_scope_not_found');
+  const actualMismatch={...punctuation,correction:'此条目只有一个句号，模板要求两个。',
+    textCount:{quote:body,token:'。',observed:1,expected:2}};
+  const numericRequirement=[{id:'E1',role:'instructions',text:'每个检查条目必须使用两个句号。'}];
+  assert.equal(parseAssistantWordReview(JSON.stringify({...report,issues:[actualMismatch]}),parts,numericRequirement,[],[],context)
+    .issues[0].textCount.observed,1);
+  const caption='图 1 检查记录布置';
+  const withDiagram=[{...parts[0],figures:[{caption,nodes:['核对设备','记录结果']}]}];
+  const layoutReport={...report,issues:[{part:1,area:'figures',anchor:caption,correction:'图 1 的宽度超过模板要求。'}]};
+  assert.throws(()=>parseAssistantWordReview(JSON.stringify(layoutReport),withDiagram,original,[],[],context),
+    error=>error.diagnostics[0].problem==='layout_evidence_unavailable');
+});
+
+test('review counts one numbered entry across the actual Word paragraphs in its authorized section', () => {
+  const paragraphs=['1.登记设备。','核对位置。','提交记录。','2.确认签名。','1.附录说明。','文档更新。'];
+  const parts=[{part:1,section:'检查条目',heading:'现场检查',body:paragraphs.slice(0,4).join('\n'),figures:[]},
+    {part:2,section:'附录',heading:'附录',body:paragraphs.slice(4).join('\n'),figures:[]}];
+  const source={id:'E1',role:'checklist',source:'现场检查写作规则',
+    text:'每个检查项中要有且仅有1个句号，不能少句号或多句号，且句号仅能出现在每个检查条目的末尾。'};
+  const report={parts:[1,2],checks:{scope:'Checked',structure:'Checked',evidence:'Checked',quantitative:'Checked',figures:'Checked'},
+    templateHeadings:[],issues:[],coverage:{}};
+  const parse=(current, sources=[source], actualParts=parts)=>parseAssistantWordReview(JSON.stringify(report),actualParts,sources,[],[],
+    {instructions:'交付现场检查记录。',acceptance:'',coverageEvidence:[],renderedDraft:{paragraphs:current,
+      paragraphSections:[0,0,0,0,1,1],sectionHeaders:['检查条目','附录']}});
+  const issues=parse(paragraphs).issues;
+  assert.deepEqual(Array.from(issues,({part,evidenceRef})=>[part,evidenceRef]),[[1,'E1']]);
+  assert.match(issues[0].correction,/编号 1.*第 1 至 3 段，合计 3 个句号.*恰好 1 个句号/);
+  assert.equal(parse(paragraphs,[{...source,role:'worked_example'}]).issues.length,0);
+  assert.equal(parse(paragraphs,[{...source,text:'建议每个检查项使用一个句号。'}]).issues.length,0);
+  const fixed=['1.登记设备；','核对位置；',...paragraphs.slice(2)];
+  assert.equal(parse(fixed,[source],[{...parts[0],body:fixed.slice(0,4).join('\n')},parts[1]]).issues.length,0);
+});
+
+test('numbered Word facts dismiss false findings, coverage corrections and carried objections while keeping a separate substantive issue', () => {
+  const section='现场检验条目';
+  const paragraphs=Array.from({length:12},(_,index)=>`${index+1}.核验设备并记录结果。`);
+  const parts=[{part:1,section,heading:section,body:paragraphs.join('\n'),figures:[]}];
+  const evidence=[{id:'E1',role:'checklist',text:'每个检验项中要有且仅有1个句号，且句号仅能出现在每个检验条目的末尾。'},
+    {id:'E2',role:'requirement',text:'现场检验条目的编号须从1至12连续编号。'},
+    {id:'E3',role:'original',text:'每条须说明仪器检查的引用基础。'}];
+  const anchor=assistantWordPartLocations(parts[0]).find(({kind})=>kind==='body').id;
+  const ordinal={area:'structure',part:1,anchor,evidence:'E2',correction:'检验条目序号缺4、7、10，应补齐第4、7、10项并按1至12连续编号。'};
+  const punctuation={area:'structure',part:1,anchor,evidence:'E1',correction:'检验条目1、3、4、5、7的内部句号数超过末尾一项的允许值。'};
+  const mixed={...ordinal,evidence:'E3',correction:'检验条目序号缺4、7、10，并补充第1项的引用基础。'};
+  const secondMixed={...ordinal,evidence:'E3',correction:'检验条目序号缺4、7、10并补充对比实验。'};
+  const attemptedObjection={part:1,anchor:paragraphs[0],reason:'保存的 Word 内有所有编号，条目各保留一个句号。',issues:[ordinal,punctuation]};
+  const report={parts:[1],checks:{scope:'Checked',structure:ordinal.correction,evidence:'Checked',quantitative:'Checked',figures:'Checked'},
+    templateHeadings:[],issues:[ordinal,punctuation,mixed,secondMixed],coverage:{C1:{part:1,correction:ordinal.correction},C2:{part:1,correction:punctuation.correction}},
+    objectionDecisions:[{part:1,decision:'rejected',reason:'仍认为序号有缺失，需要重新核对。'}]};
+  const context={instructions:'交付检验记录。',acceptance:'',renderedDraft:{paragraphs,paragraphSections:paragraphs.map(()=>0),sectionHeaders:[section]},
+    coverageEvidence:[{id:'C1',kind:'requirement',source:'E2',excerpt:evidence[1].text,optional:false},
+      {id:'C2',kind:'checklist',source:'E1',excerpt:evidence[0].text,optional:false}],reviewObjections:[attemptedObjection]};
+  const result=parseAssistantWordReview(JSON.stringify(report),parts,evidence,[],[],context);
+  assert.deepEqual(Array.from(result.issues,({correction})=>correction),[mixed.correction,secondMixed.correction]);
+  assert.deepEqual(Array.from(result.coverage,({disposition})=>disposition),['covered','covered']);
+  assert.equal(result.objectionDecisions[0].decision,'accepted');
+  const incomplete={...report,issues:[],coverage:{C1:report.coverage.C1}};
+  assert.throws(()=>parseAssistantWordReview(JSON.stringify(incomplete),parts,evidence,[],[],context),
+    error=>error.diagnostics.some(item=>item.field==='coverage.C2'));
+});
+
+test('Word paragraph facts dismiss a false standalone-heading finding while keeping a missing heading, style, order and content findings', () => {
+  const title='Field Inspection Report', section='Inspection Record';
+  const paragraphs=[title,'Method','The crew inspected devices.','Results','The crew recorded each observation.'];
+  const parts=[{part:1,documentTitle:title,section,heading:section,body:paragraphs.join('\n'),figures:[]}];
+  const evidence=[{id:'E1',role:'template',text:'The approved template has an inspection title, method, results, and approval.'}];
+  const issue=(correction)=>({area:'structure',part:1,anchor:'P1.0',evidence:'E1',correction});
+  const falseTitle=issue('按模板在“Inspection Record”栏目后先单列“Field Inspection Report”作为标题，其下依次单列“Method”“Results”两个独立子标题，并将现有正文分别归入对应标题之下。');
+  const substantive=[issue('“Method”“Approval”均应设为独立标题段落。'),issue('“Method”应单列作为标题，并增补关于检查条件的论述。'),
+    issue('“Method”须加粗并设为独立标题段落。'),issue('请依次单列“Results”“Method”两个独立标题段。'),
+    issue('Method 和 Approval 均缺少独立标题。')];
+  const report={parts:[1],checks:{scope:'Checked',structure:falseTitle.correction,evidence:'Checked',quantitative:'Checked',figures:'Checked'},
+    templateHeadings:[],issues:[falseTitle,...substantive],coverage:{}};
+  const context={instructions:'Submit the inspection record.',acceptance:'',coverageEvidence:[],renderedDraft:{paragraphs,
+    paragraphSections:paragraphs.map(()=>0),sectionHeaders:[section],template:{headings:['Method','Results','Approval'].map(text=>({section:0,text}))}}};
+  const parse=(value,run=context)=>parseAssistantWordReview(JSON.stringify(value),parts,evidence,[],[],run);
+  assert.deepEqual(Array.from(parse(report).issues,({correction})=>correction),substantive.map(({correction})=>correction));
+  assert.equal(parse({...report,issues:[falseTitle]}).issues.length,0);
+  const preface=['Draft metadata precedes the title.',...paragraphs];
+  assert.equal(parse({...report,issues:[falseTitle]},{...context,renderedDraft:{...context.renderedDraft,paragraphs:preface,
+    paragraphSections:preface.map(()=>0)}}).issues.length,1);
+});
+
+test('figure-number-only coverage offers substantive body references for repair', () => {
+  const parts=[{part:1,section:'Method',heading:'Method',body:'The layout shows the sequence for checking each device.',figures:[]},
+    {part:2,section:'Diagrams',heading:'Diagrams',body:'图 1',figures:[{caption:'图 1',nodes:['Inspect','Record']}]}];
+  const bare=assistantWordPartLocations(parts[1]).find(({kind})=>kind==='body').id;
+  const witness=assistantWordPartLocations(parts[0]).find(({kind})=>kind==='body').id;
+  const text='Describe the sequence for checking each device.';
+  const evidence=[{id:'E1',role:'requirement',text}];
+  const context={instructions:text,acceptance:'',coverageEvidence:[{id:'C1',source:'E1',kind:'requirement',excerpt:text,optional:false}]};
+  const report={parts:[1,2],checks:{scope:'Checked',structure:'Checked',evidence:'Checked',quantitative:'Checked',figures:'Checked'},
+    templateHeadings:[],issues:[],coverage:{C1:bare}};
+  const parse=(value)=>parseAssistantWordReview(JSON.stringify(value),parts,evidence,[],[],context);
+  assert.throws(()=>parse(report),error=>error.diagnostics[0].problem==='not_in_substantive_draft' &&
+    error.diagnostics[0].availableLocations.includes(witness));
+  assert.equal(parse({...report,coverage:{C1:witness}}).coverage[0].disposition,'covered');
+});
+
+test('Word review uses actual figure captions and requires gallery reuse when the task calls for it', () => {
+  const figures=[{caption:'Figure 1 Summary diagram',nodes:['Inspect','Confirm'],sectionIndex:1},
+    {caption:'Figure 2 Procedure diagram',nodes:['Review','Record'],sectionIndex:2}];
+  const draft={document:{title:'Safety check',sections:[{title:'Summary',group:'Summary',body:''},
+    {title:'Figure 2',group:'Figure plates',body:''}],figures},parts:[{sectionIndex:1,start:0,end:0,figures:[1]},
+      {sectionIndex:2,start:0,end:0,figures:[2]}]};
+  const parts=assistantWordReviewParts(parseAssistantWordReviewInput(draft));
+  const report={parts:figures.map(({caption},index)=>({part:index+1,anchor:caption})),templateHeadings:[],issues:[],
+    checks:Object.fromEntries(['scope','structure','evidence','quantitative','figures'].map(area=>[area,'Checked']))};
+  const review=(instructions,issues=[])=>parseAssistantWordReview(JSON.stringify({...report,issues}),parts,[],[],[],
+    {instructions,acceptance:'',coverageEvidence:[],renderedDraft:{paragraphs:figures.map(({caption})=>caption)}});
+  assert.equal(review('Summarize the verified procedures.').issues.length,0);
+  assert.match(review('Repeat all figures in the figure gallery.').issues[0].correction,/补齐 1 号图.*addFigures/);
+  assert.throws(()=>review('Check the placements.',[{part:2,area:'figures',anchor:figures[1].caption,
+    correction:'图2 当前未单独成页，请重新排版。'}]),error=>error.diagnostics.some(({problem})=>problem==='layout_evidence_unavailable'));
+  assert.throws(()=>assistantWordReviewParts(parseAssistantWordReviewInput({...draft,parts:[{...draft.parts[0],figures:[]},draft.parts[1]]})),
+    /requires prose or a placed figure/);
+});
+
+test('Word audit accepts a long part and its rendered paragraph while enforcing the document budget', () => {
+  const body='已核验'+'甲'.repeat(8230)+'。';
+  const first={title:'Findings',group:'Findings',body};
+  const draft={document:{title:'Inspection record',sections:[first]},parts:[{sectionIndex:1,start:0,end:body.length,figures:[]}]};
+  const parts=assistantWordReviewParts(parseAssistantWordReviewInput(draft));
+  assert.equal(parts[0].body,body);
+  assert.throws(()=>parseAssistantWordReviewInput({...draft,document:{...draft.document,
+    sections:[first,{title:'Second',group:'Second',body:'乙'.repeat(11_767)}]}}), /Invalid review document/);
+  const checks=Object.fromEntries(['scope','structure','evidence','quantitative','figures'].map(area=>[area,'Checked']));
+  const report={parts:[1],checks,templateHeadings:[],issues:[{part:1,area:'structure',anchor:'已核验甲甲甲甲',evidence:'E1',
+    correction:'该段应依据规定保留两个句号。',textCount:{paragraph:1,token:'。',observed:1,expected:2}}]};
+  const evidence=[{id:'E1',role:'instructions',text:'本段应使用两个句号。'}];
+  const reviewed=parseAssistantWordReview(JSON.stringify(report),parts,evidence,[],[],
+    {instructions:'按已确认体例写成稿。',acceptance:'',coverageEvidence:[],renderedDraft:{paragraphs:[body]}});
+  assert.equal(reviewed.issues[0].textCount.observed,1);
 });
 
 const task = {
@@ -491,12 +668,16 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
       : url.endsWith('task-sources') && pagedMaterials ? pagedMaterials : url.endsWith('task-sources') ? {files:[],
         ...(body.sessionId==='acceptcat-job-pdf-fixture'&&physicalTemplateScope==='unavailable'
           ? {templateOriginalStatus:'unavailable',templateOriginalMessage:'本机无法读取已授权模板原件'} : {}),
+        ...(body.sessionId==='acceptcat-job-pdf-fixture'&&physicalTemplateScope==='attached'
+          ? {templateSections:['Observations','Findings']} : {}),
         learnedGuidance:body.sessionId==='acceptcat-job-pdf-fixture'
         ? [{title:'Synthetic template',sourceRole:'template',guidelines:['将“Summary”和“Evidence”分别列为两个独立部分。', '用准确单位。'],
           references:[{summary:'「Summary → Measurement → Evidence → Sign-off。」',
-            sources:[{sourceRole:'template',excerpt:'# Summary\n# Evidence\n## Measurement'}]}],
+            sources:[{sourceRole:'template',excerpt:'# Summary\n# Evidence\n## Measurement'},
+              ...(physicalTemplateScope==='attached'?[{sourceRole:'template',excerpt:'Protocol scope\n## Boundaries\n## Outcomes'},
+                {sourceRole:'worked_example',excerpt:'Unverified outcome label'}]:[])]}],
           ...(physicalTemplateScope ? {wordSectionHeaders:['Summary','Evidence','Sign-off'],
-            ...(physicalTemplateScope==='whole' ? {wordSectionHeadersRequired:true} : {})} : {})}]
+            ...(['whole','attached'].includes(physicalTemplateScope) ? {wordSectionHeadersRequired:true} : {})} : {})}]
         : [{title:'Synthetic writing conventions'}]} : url.endsWith('task-review')
         ? reviewOverride ? reviewOverride(body) : ++reviewCalls===1
           ? {status:'revise',issues:[{part:3,area:'quantitative',anchor:'7 ms',evidence:'70 ms',correction:'Use the source value.'}]}
@@ -594,7 +775,8 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
       { section: 'Flow', goal: '绘制两示意，使用已支持的步骤。' },
       { section: 'Missing evidence', goal: 'Mark the unavailable reference.', figure: true },
     ];
-    await assert.rejects(writePdfWord({ wordDraft: { action: 'start', title, outline: outline.map(item => ({ ...item, figureCount: 3 })) } }), /总数超过 8 张/);
+    await assert.rejects(writePdfWord({ wordDraft: { action: 'start', title, outline: outline.map(item => ({ ...item, figureCount: 3 })) } }),
+      /计划展示 12 张图，全文最多嵌入 8 张/);
     await writePdfWord({ title, body: '', wordDraft: { action: 'start', title, outline, headings: [], body: '' } });
     await assert.rejects(writePdfWord({ wordDraft: { action: 'review' } }), /每步只执行一次/);
     await advancePdf();
@@ -666,7 +848,10 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     await assert.rejects(writePdfWord({wordDraft:{action:'start',title,outline:[{section:'Other',goal:'Replace the draft.'}]}}),
       /不能重新 start.*本步只修第 3 段/);
     await assert.rejects(finalize(),/独立全文审稿要求返工/);
-    await assert.rejects(writePdfWord({wordDraft:{action:'revise',changes:[{part:4,body:'Out of scope'}]}}),/本步只修第 3 段/);
+    const outOfScope=JSON.parse(await writePdfWord({wordDraft:{action:'revise',changes:[{part:4,body:'Out of scope'}]}}));
+    assert.equal(outOfScope.rejectedParts[0].reason,'unexpected_part');
+    assert.deepEqual(outOfScope.nextParts,[3]);
+    await advancePdf();
     await writePdfWord({wordDraft:{action:'revise',changes:[{part:3,body:'The measured duration was 70 ms on page 3.'}]}});
     await advancePdf();
     await finalize();
@@ -706,7 +891,9 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     await advancePdf();
     await writePdfWord({ wordDraft: { action: 'review' } });
     await advancePdf();
-    assert.match(taskContext.text({ scope: pdf }), /剩余 16 段.*19985 字.*不超过 1249 字/);
+    const draftingInstructions=taskContext.text({ scope: pdf });
+    assert.match(draftingInstructions, /剩余 16 段.*19985 字.*当前上限 19970 字/);
+    assert.match(draftingInstructions, /逐句对照原件.*相互矛盾.*目标语言习惯.*参照适用范文.*清单处理拆段、条目及标点/);
     for (const [index, entry] of merged.entries()) {
       await append(index + 1, `${entry.goal} Evidence from source page ${index + 1}.`);
       await advancePdf();
@@ -754,9 +941,19 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     assert.doesNotMatch(taskContext.text({scope:pdf}),/Issue for part 9/);
     assert.match(taskContext.text({scope:pdf}),/"body":"Initial content 2"/);
     assert.doesNotMatch(taskContext.text({scope:pdf}),/"body":"Initial content 9"/);
-    await assert.rejects(revise(1,1),/本步只修第 1、2 段/);
-    await assert.rejects(revise(1,9),/本步只修第 1、2 段/);
-    const followingBatch=JSON.parse(await revise(1,2));
+    const duplicate=JSON.parse(await revise(1,1));
+    assert.deepEqual(duplicate.acceptedParts,[]);
+    assert.equal(duplicate.rejectedParts[0].reason,'duplicate_part');
+    await advancePdf();
+    const mixed=JSON.parse(await writePdfWord({wordDraft:{action:'revise',changes:[change(1),{part:2}]}}));
+    assert.equal(mixed.status,'partial_revision');
+    assert.deepEqual(mixed.acceptedParts,[1]);
+    assert.equal(mixed.rejectedParts[0].part,2);
+    assert.match(mixed.rejectedParts[0].message,/只填写 part 不会写入/);
+    assert.deepEqual(mixed.nextParts,[2,3]);
+    await advancePdf();
+    assert.match(taskContext.text({scope:pdf}), /上次未写入的段及原因.*只填写 part 不会写入/);
+    const followingBatch=JSON.parse(await revise(2));
     assert.deepEqual(followingBatch.nextParts,[3,4]);
     assert.deepEqual(followingBatch.currentParts.map(({part,body})=>[part,body]),[[3,'Initial content 3'],[4,'Initial content 4']]);
     await advancePdf();
@@ -773,7 +970,8 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     assert.deepEqual(secondReview.currentParts.map(({part,body})=>[part,body]),[[2,'Revised content 2']]);
     await advancePdf();
     const secondRound=taskContext.text({scope:pdf});
-    assert.match(secondRound,/"currentParts":\[\{"part":2,.*?"body":"Revised content 2"\}\]/);
+    assert.match(secondRound,/连同前后句一起复核.*逐句对照原件.*实际标点字形与次数/);
+    assert.match(secondRound,/"currentParts":\[\{"part":2,.*?"body":"Revised content 2","bodyLimit":\d+\}\]/);
     assert.doesNotMatch(secondRound,/"body":"Initial content 2"/);
     const stale=JSON.parse(await revise(2));
     assert.equal(stale.status,'patch_conflict');
@@ -799,9 +997,12 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     assert.deepEqual(JSON.parse(await finalize()).nextParts,[1,2,3]);
 
     await prepareForReview(38);
-    assert.equal(JSON.parse(await finalize()).review,'blocked');
+    reviewOverride=()=>({status:'revise',draftFilename:'review-draft.docx',issues:affected.map(part=>({part,area:'evidence',correction:'Issue for part '+part}))});
+    const retained=JSON.parse(await finalize());
+    assert.equal(retained.review,'blocked');
+    assert.equal(retained.draftFilename,'review-draft.docx');
     await advancePdf();
-    await assert.rejects(finalize(),/全文审稿受阻.*第 1、2、3、4、5、7、9 段仍有未解决的审稿意见/);
+    await assert.rejects(finalize(),/全文审稿受阻.*第 1、2、3、4、5、7、9 段仍有未解决的审稿意见.*已保留待审 Word 草稿「review-draft\.docx」/);
 
     await restartPdf();
     await writePdfWord({wordDraft:{action:'start',title,outline:[
@@ -839,6 +1040,51 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     await advancePdf();
     assert.match(await writePdfWord({wordDraft:{action:'review'}}), /已确认目录/);
 
+    physicalTemplateScope = 'attached';
+    await restartPdf();
+    assert.match(taskContext.text({scope:pdf}), /模板一级 section.*Observations.*Findings/);
+    const actualSections=[{section:'Observations',heading:'Protocol scope',goal:'Describe the observation.'},
+      {section:'Findings',heading:'Unverified outcome label',goal:'Describe the result.'}];
+    await assert.rejects(writePdfWord({wordDraft:{action:'start',title,outline:separateSections}}),/Observations.*Findings/);
+    await advancePdf();
+    await assert.rejects(writePdfWord({wordDraft:{action:'start',title,outline:[...actualSections,separateSections[0]]}}),/Observations.*Findings/);
+    await advancePdf();
+    await writePdfWord({wordDraft:{action:'start',title,outline:actualSections}});
+    await advancePdf();
+    assert.match(await writePdfWord({wordDraft:{action:'review'}}), /已确认目录/);
+    await advancePdf();
+    await append(1,'## Boundaries\nThe authorized protocol applies to all observations.');
+    await advancePdf();
+    await append(2,'## Outcomes\nThe observations met the recorded threshold.');
+    await advancePdf();
+    let headingAudits=0;
+    reviewOverride=({draft})=>{
+      headingAudits++;
+      if(headingAudits===1)return {status:'revise',issues:[{part:1,area:'structure',correction:'Change the heading.'},
+        {part:2,area:'structure',correction:'Use the original heading.'}]};
+      assert.deepEqual(draft.document.sections.map(({title})=>title),['Protocol scope','Outcomes']);
+      assert.match(draft.document.sections[0].body,/meter checks/);
+      return {status:'pass'};
+    };
+    await finalize();
+    await advancePdf();
+    const attemptedHeadingSwap=JSON.parse(await writePdfWord({wordDraft:{action:'revise',changes:[
+      {part:1,heading:'Outcomes'}, {part:2,heading:'Outcomes',body:'The observations met the documented threshold.'},
+    ]}}));
+    assert.deepEqual(attemptedHeadingSwap.acceptedParts,[2]);
+    assert.equal(attemptedHeadingSwap.currentParts[0].heading,'Protocol scope');
+    assert.match(attemptedHeadingSwap.rejectedParts[0].message,/Protocol scope.*保留标题和位置/);
+    await advancePdf();
+    const removedBodyHeading=JSON.parse(await writePdfWord({wordDraft:{action:'revise',changes:[{part:1,body:'The authorized protocol applies to all meter checks.'}]}}));
+    assert.deepEqual(removedBodyHeading.acceptedParts,[]);
+    assert.match(removedBodyHeading.rejectedParts[0].message,/正文小节「Boundaries」/);
+    await advancePdf();
+    await writePdfWord({wordDraft:{action:'revise',changes:[{part:1,body:'## Boundaries\nThe authorized protocol applies to all meter checks.'}]}});
+    await advancePdf();
+    await finalize();
+    assert.equal(headingAudits,2);
+    physicalTemplateScope = 'partial';
+
     const longOutline = Array.from({length:10}, (_, index) => ({section:'Component '+(index+1), goal:'State the verified finding.'}));
     const beginOutline = async outline => {
       await restartPdf();
@@ -847,51 +1093,78 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
       await writePdfWord({wordDraft:{action:'review'}});
       await advancePdf();
     };
-    await beginOutline(longOutline);
-    for(let part=1;part<=8;part++){
+    await beginOutline([{section:'Field observations',goal:'Describe the scope and report the recorded figures.'}]);
+    const label='[0032] 记录检验范围。[0032] 同样，记录本期边界。参见[0032]核对界限。[0032] 记载了原始界限。';
+    const counts='[0033] 第一组存档数据分别为10101和20202与30303条。此处核对档案。';
+    const note='写作备注：请核对条目标题。';
+    assert.match(await append(1,[label,counts,note].join('\n')), /可能属于写作过程的备注/);
+    await advancePdf();
+    let duplicateAudits=0;
+    reviewOverride=({draft})=>{
+      duplicateAudits++;
+      const body=draft.document.sections[0].body;
+      if(duplicateAudits===1){
+        assert.match(body,/^\[0032\] 记录检验范围。同样，记录本期边界。参见\[0032\]核对界限。\[0032\] 记载了原始界限。/);
+        assert.ok(body.includes(note));
+        return {status:'revise',issues:[{part:1,area:'evidence',correction:'Remove the working note and clarify the archival comparison.'}]};
+      }
+      assert.doesNotMatch(body,/写作备注/);
+      assert.match(body,/参见\[0032\]核对界限/);
+      return {status:'pass'};
+    };
+    await finalize();
+    await advancePdf();
+    const changeOnlyPart=(changes)=>writePdfWord({wordDraft:{action:'revise',changes:[{part:1,...changes}]}});
+    const insertedBody=JSON.parse(await changeOnlyPart({patches:[{oldText:'[0033]',newText:'[0033] New explanation with the expanded facts.'}]}));
+    assert.match(insertedBody.rejectedParts[0].message,/仅用条目编号作锚点扩写/);
+    await advancePdf();
+    const repeatedLabel=JSON.parse(await changeOnlyPart({patches:[{oldText:'同样，记录本期边界。',newText:'[0032] 新写了不同的独立句子。'}]}));
+    assert.match(repeatedLabel.rejectedParts[0].message,/重复插入同一编号/);
+    await advancePdf();
+    const repeatedCounts=JSON.parse(await changeOnlyPart({patches:[{oldText:'此处核对档案。',
+      newText:'该说明额外引入各地区的观测分析并讨论存档方式。重新登记的同一组数字分别为10101和20202与30303条。此处再次核对档案。'}]}));
+    assert.match(repeatedCounts.rejectedParts[0].message,/重复引入成组数据/);
+    await advancePdf();
+    await changeOnlyPart({body:['[0032] 记录检验范围。参见[0032]核对界限。',counts].join('\n')});
+    await advancePdf();
+    await finalize();
+    assert.equal(duplicateAudits,2);
+
+    await beginOutline(longOutline.slice(0,5));
+    for(let part=1;part<=3;part++){
       await append(part,'Short verified finding '+part);
       await advancePdf();
     }
-    assert.match(taskContext.text({scope:pdf}), /第 9 段.*当前上限 4800 字/);
-    const ninth = '核对段落：' + '甲'.repeat(4255);
-    assert.equal(ninth.length,4260);
-    const oversizedNinth = ninth + '乙'.repeat(600);
-    const oversize = JSON.parse(await append(9,oversizedNinth));
-    assert.deepEqual({status:oversize.status,part:oversize.part,received:oversize.received,limit:oversize.limit,retries:oversize.retriesRemaining},
-      {status:'length_exceeded',part:9,received:4860,limit:4800,retries:2});
-    await assert.rejects(append(9,ninth), /每步只执行一次/);
+    assert.match(taskContext.text({scope:pdf}), /第 4 段.*不必均分.*当前上限 19\d{3} 字/);
+    const fourth = '核对段落：' + '甲'.repeat(8228);
+    assert.equal(fourth.length,8233);
+    assert.match(await append(4,fourth),/已暂存第 4 段/);
     await advancePdf();
-    assert.match(taskContext.text({scope:pdf}), /第 9 段正文收到 4860 字，上限 4800 字/);
-    await append(9,ninth);
-    await advancePdf();
-    await append(10,'Final verified finding.');
+    await append(5,'Final verified finding.');
     await advancePdf();
     let longAudits=0;
-    const revisedNinth = '修订记录：' + '丙'.repeat(4695);
+    const revisedFourth= '修订记录：' + '丙'.repeat(8995);
     reviewOverride=payload=>{
       longAudits++;
-      assert.equal(payload.draft.document.sections[8].body,longAudits===1?ninth:revisedNinth);
-      assert.equal(payload.draft.parts[8].end,longAudits===1?4260:4700);
-      return longAudits===1?{status:'revise',issues:[{part:9,area:'evidence',correction:'Clarify the finding.'}]}:{status:'pass'};
+      const parts=assistantWordReviewParts(parseAssistantWordReviewInput(payload.draft));
+      assert.equal(parts[3].body,longAudits===1?fourth:revisedFourth);
+      assert.equal(payload.draft.parts[3].end,longAudits===1?8233:9000);
+      return longAudits===1?{status:'revise',issues:[{part:4,area:'evidence',correction:'Clarify the finding.'}]}:{status:'pass'};
     };
     const longReview=JSON.parse(await finalize());
-    assert.equal(longReview.currentParts[0].body,ninth);
+    assert.equal(longReview.currentParts[0].body,fourth);
+    const {bodyLimit}=longReview.currentParts[0];
     await advancePdf();
-    const patchOver=JSON.parse(await writePdfWord({wordDraft:{action:'revise',changes:[{
-      part:9,patches:[{oldText:'核对段落：',newText:'丁'.repeat(600)}],
-    }]}}));
-    assert.equal(patchOver.received,4855);
-    assert.equal(patchOver.limit,4800);
+    const bodyOver=JSON.parse(await writePdfWord({wordDraft:{action:'revise',changes:[{part:4,body:fourth+'乙'.repeat(bodyLimit-fourth.length+1)}]}}));
+    assert.deepEqual([bodyOver.received,bodyOver.limit,bodyOver.retriesRemaining],[bodyLimit+1,bodyLimit,2]);
+    assert.match(bodyOver.instructions,/至少删减 1 字/);
     await advancePdf();
-    const bodyOver=JSON.parse(await writePdfWord({wordDraft:{action:'revise',changes:[{part:9,body:oversizedNinth}]}}));
-    assert.equal(bodyOver.retriesRemaining,1);
     assert.match(taskContext.text({scope:pdf}), /核对段落：/);
-    await advancePdf();
-    await writePdfWord({wordDraft:{action:'revise',changes:[{part:9,body:revisedNinth}]}});
+    await writePdfWord({wordDraft:{action:'revise',changes:[{part:4,body:revisedFourth}]}});
     await advancePdf();
     await finalize();
     assert.equal(longAudits,2);
-    assert.equal(requests.at(-1).body.document.sections[8].body,revisedNinth);
+    assert.equal(requests.at(-1).body.document.sections[3].body,revisedFourth);
 
     await beginOutline(longOutline.slice(0,5));
     for(let part=1;part<5;part++){
@@ -947,10 +1220,10 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     await advancePdf();
     await assert.rejects(implicitAppend({body:' '}), /请提供本段正文/);
     await advancePdf();
-    await assert.rejects(implicitAppend({part:3,body:'Unknown explicit paragraph.'}), /连续 4 步未推进.*成果未保存/);
+    await assert.rejects(implicitAppend({part:3,body:'Unknown explicit paragraph.'}), /连续 4 步未推进.*没有可用的 Word 草稿/);
     await advancePdf();
-    await assert.rejects(implicitAppend({body:'A last attempt after blocking.'}), /成果未保存/);
-    await assert.rejects(finalize(), /成果未保存/);
+    await assert.rejects(implicitAppend({body:'A last attempt after blocking.'}), /没有可用的 Word 草稿/);
+    await assert.rejects(finalize(), /没有可用的 Word 草稿/);
     assert.equal(finish(pdf,'completed'),undefined);
     assert.equal(requests.filter(request=>/task-(review|output)$/.test(request.url)).length,beforeNoProgress);
 
@@ -993,13 +1266,15 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     await advancePdf();
     const matchingCaption='Figure 2. Matching under equal counts';
     const validationCaption='Figure 3. Validation under matching conditions';
-    await assert.rejects(writePdfWord({wordDraft:{action:'revise',changes:[
+    const conflictingRevision=JSON.parse(await writePdfWord({wordDraft:{action:'revise',changes:[
       {part:2,figures:[{caption:matchingCaption,nodes:['Read records','Alter counts']}]},
       {part:3,figures:[{caption:validationCaption,reuse:'3'}]},
-    ]}}), /本批没有写入.*Read records/);
+    ]}}));
+    assert.deepEqual(conflictingRevision.acceptedParts,[3]);
+    assert.match(conflictingRevision.rejectedParts[0].message,/这项修改未写入.*Read records/);
+    await advancePdf();
     await writePdfWord({wordDraft:{action:'revise',changes:[
       {part:2,figures:[{caption:matchingCaption,reuse:'2'}]},
-      {part:3,figures:[{caption:validationCaption,reuse:'3'}]},
     ]}});
     await advancePdf();
     await finalize();
@@ -1019,6 +1294,31 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     await advancePdf();
     await finalize();
     assert.deepEqual(requests.at(-1).body.document.figures,[{caption:matchingCaption,nodes:matching.nodes,sectionIndex:1}]);
+
+    await restartPdf();
+    const gallery={section:'Supporting diagrams',heading:'Verification plates',goal:'Draw the figures in their original order.'};
+    const planFigures=outline=>writePdfWord({wordDraft:{action:'start',title,outline}});
+    await assert.rejects(planFigures([{...gallery,figureCount:9}]),/目录第 1 段「Supporting diagrams › Verification plates」计划展示 9 张图，全文最多嵌入 8 张.*原图号和顺序/);
+    await advancePdf();
+    await assert.rejects(planFigures([{...gallery,goal:'绘制九张流程图。'}]),/目录第 1 段.*计划展示 9 张图，全文最多嵌入 8 张/);
+    await advancePdf();
+    await assert.rejects(planFigures([{...gallery,figureCount:5},{section:gallery.section,goal:'Include the same section’s remaining diagrams.',figureCount:4}]),
+      /当前目录（第 1 段 5 张、第 2 段 4 张）计划展示 9 张图，全文最多嵌入 8 张/);
+    await advancePdf();
+    assert.match(await planFigures([{...gallery,figureCount:5}]),/Verification plates（图示 5 张）/);
+    await advancePdf();
+    await writePdfWord({wordDraft:{action:'review'}});
+    await advancePdf();
+    const sequences=Array.from({length:8},(_,index)=>({caption:'Figure '+(index+1)+' Verification',nodes:['Read checks','Record outcome '+(index+1)]}));
+    await append(1,'The diagrams show the eight verification steps in their original order.',{figures:sequences});
+    await advancePdf();
+    reviewOverride=({draft})=>{
+      const reviewed=assistantWordReviewParts(parseAssistantWordReviewInput(draft));
+      assert.deepEqual(Array.from(reviewed[0].figures,({caption})=>caption),sequences.map(({caption})=>caption));
+      return {status:'pass'};
+    };
+    await finalize();
+    assert.deepEqual(requests.at(-1).body.document.figures.map(({caption})=>caption),sequences.map(({caption})=>caption));
 
     await beginOutline([
       {section:'Prior result',goal:'Summarize the prior result.',figureCount:1},
@@ -1045,6 +1345,44 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
       return {status:'pass'};
     };
     await finalize();
+
+    await beginOutline([
+      {section:'Summary drawing',goal:'Show the verified summary figure.',figureCount:1},
+      {section:'Figure plates',heading:'Figure 2',goal:'Show the second verified figure.',figureCount:1},
+      {section:'Checks',goal:'State the individual checks.',figureCount:0},
+    ]);
+    const summaryFigure={caption:'Figure 1 Summary drawing',nodes:['Read the record','Check the result']};
+    const galleryFigure={caption:'Figure 2 Verification process',nodes:['Compare the results','File the record']};
+    await append(1,'Drafting note to remove.',{figures:[summaryFigure]});
+    await advancePdf();
+    await append(2,'',{figures:[galleryFigure],figuresComplete:true});
+    await advancePdf();
+    const replacements=Array.from({length:10},(_,index)=>({oldText:'Initial check '+(index+1)+'.',newText:'Verified check '+(index+1)+'.'}));
+    await append(3,replacements.map(({oldText})=>oldText).join('\n'));
+    await advancePdf();
+    let figureAudits=0;
+    reviewOverride=({draft})=>{
+      figureAudits++;
+      const reviewed=assistantWordReviewParts(parseAssistantWordReviewInput(draft));
+      assert.equal(reviewed[1].body,'');
+      if(figureAudits===1)return {status:'revise',issues:[{part:1,area:'structure',correction:'Remove the note and keep the diagram.'},
+        {part:2,area:'figures',correction:'Reuse Figure 1 here.'},{part:3,area:'evidence',correction:'Update the ten checks.'}]};
+      assert.equal(reviewed[0].body,'');
+      assert.deepEqual(Array.from(reviewed[1].figures,({caption})=>caption),[galleryFigure.caption,summaryFigure.caption]);
+      assert.equal(reviewed[1].heading,'Figures 1 through 2');
+      assert.equal(reviewed[2].body,replacements.map(({newText})=>newText).join('\n'));
+      return {status:'pass'};
+    };
+    const repairs=JSON.parse(await finalize());
+    const reuse=repairs.addFiguresExamples.find(({part})=>part===2).available[0];
+    assert.deepEqual(reuse,{part:2,addFigures:[{caption:summaryFigure.caption,reuse:'1'}]});
+    await advancePdf();
+    assert.deepEqual(JSON.parse(await writePdfWord({wordDraft:{action:'revise',changes:[{part:1,body:''},{...reuse,heading:'Figures 1 through 2'}]}})).acceptedParts,[1,2]);
+    await advancePdf();
+    assert.match(await writePdfWord({wordDraft:{action:'revise',changes:[{part:3,patches:replacements}]}}),/指定段已全部修订/);
+    await advancePdf();
+    await finalize();
+    assert.equal(figureAudits,2);
 
     await beginOutline([{section:'Inspection',goal:'Explain visible results.',figureCount:0}]);
     await assert.rejects(append(1,'先说明检查程序，再见下图。',{figuresComplete:true}),/仍缺 下图/);
@@ -1119,8 +1457,10 @@ test('the native task plugin denies arbitrary tools in managed jobs and only exp
     const revised=()=>writePdfWord({wordDraft:{action:'finish'}});
     assert.equal(JSON.parse(await revised()).review,'revise');
     await advancePdf();
-    await assert.rejects(writePdfWord({wordDraft:{action:'revise',changes:[{part:1,
-      objection:{anchor:'An invented excerpt',reason:'Confirm the exact punctuation inside the draft.'}}]}}),/逐字提供/);
+    const invalidObjection=JSON.parse(await writePdfWord({wordDraft:{action:'revise',changes:[{part:1,
+      objection:{anchor:'An invented excerpt',reason:'Confirm the exact punctuation inside the draft.'}}]}}));
+    assert.match(invalidObjection.rejectedParts[0].message,/逐字提供/);
+    await advancePdf();
     assert.match(await writePdfWord({wordDraft:{action:'revise',changes:[{part:1,
       objection:{anchor:exactDraft,reason:'There is exactly one period at the end of the sentence.'}}]}}),/有据异议已暂存/);
     await advancePdf();

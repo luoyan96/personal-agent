@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { nativeTaskContextPlugin, buildNativeTaskContextClient } from './native-task-context-plugin';
 import { workbenchWordTemplatePlugin } from './workbench-word-template-plugin';
 import { workbenchResearchSkillsPlugin } from './workbench-research-skills';
@@ -74,14 +74,40 @@ export async function prepareAccountProfile(home: string, gateway: { baseURL: st
   ];
   await fs.mkdir(home, { recursive: true });
   await fs.mkdir(plugin,{recursive:true});
-  await fs.writeFile(path.join(plugin,'index.mjs'), pluginEntry, { mode:0o600 });
-  await fs.writeFile(path.join(plugin,'task-context.mjs'), nativeTaskContextPlugin, { mode:0o600 });
-  await fs.writeFile(path.join(plugin,'word-template.mjs'), workbenchWordTemplatePlugin, { mode:0o600 });
-  await fs.writeFile(path.join(plugin,'research-skills.mjs'), workbenchResearchSkillsPlugin, { mode:0o600 });
-  const nativeTaskContextClient = buildNativeTaskContextClient(avatar ? workbenchBrandClient(avatar) : '');
-  await fs.writeFile(path.join(plugin,'client.mjs'), nativeTaskContextClient, { mode:0o600 });
-  const version='1.0.0-'+createHash('sha256').update(pluginEntry+nativeTaskContextPlugin+nativeTaskContextClient+workbenchWordTemplatePlugin+workbenchResearchSkillsPlugin).digest('hex').slice(0,16);
-  await fs.writeFile(path.join(plugin,'package.json'),JSON.stringify({name:'acceptcat-task-context',version,type:'module',main:'./index.mjs',exports:{'.':'./index.mjs','./client':'./client.mjs','./package.json':'./package.json'},dsh:{client:{inject:['@deepseek-ai/dsh-client-ui-workspace','@deepseek-ai/dsh-client-ui-layout','@deepseek-ai/dsh-client-ui-conversation',...(avatar ? ['@deepseek-ai/dsh-client-ui-sidebar'] : [])],platform:'web'}}}),{mode:0o600});
+  const modules = {
+    'index.mjs': pluginEntry,
+    'task-context.mjs': nativeTaskContextPlugin,
+    'word-template.mjs': workbenchWordTemplatePlugin,
+    'research-skills.mjs': workbenchResearchSkillsPlugin,
+    'client.mjs': buildNativeTaskContextClient(avatar ? workbenchBrandClient(avatar) : ''),
+  };
+  const manifest = {
+    name: 'acceptcat-task-context',
+    type: 'module',
+    main: './index.mjs',
+    exports: { '.': './index.mjs', './client': './client.mjs', './package.json': './package.json' },
+    files: Object.keys(modules),
+    dsh: { client: { inject: [
+      '@deepseek-ai/dsh-client-ui-workspace', '@deepseek-ai/dsh-client-ui-layout',
+      '@deepseek-ai/dsh-client-ui-conversation', ...(avatar ? ['@deepseek-ai/dsh-client-ui-sidebar'] : []),
+    ], platform: 'web' } },
+  };
+  const version = '1.0.0-' + createHash('sha256').update(JSON.stringify({ manifest, modules })).digest('hex').slice(0, 16);
+  // A pnpm directory dependency can hard-link these files into its installed
+  // tree. Replace each source file so an upgrade cannot mutate that tree.
+  async function writePluginFile(name: string, content: string) {
+    const destination = path.join(plugin, name);
+    const temp = destination + '.' + randomUUID() + '.tmp';
+    try {
+      await fs.writeFile(temp, content, { mode: 0o600, flag: 'wx' });
+      await fs.rename(temp, destination);
+    } finally {
+      await fs.rm(temp, { force: true });
+    }
+  }
+  await Promise.all(Object.entries(modules).map(([name, content]) =>
+    writePluginFile(name, content)));
+  await writePluginFile('package.json', JSON.stringify({ ...manifest, version }));
   await fs.writeFile(file + '.tmp', JSON.stringify(entries, null, 2), { mode: 0o600 });
   await fs.rename(file + '.tmp', file);
   return file;

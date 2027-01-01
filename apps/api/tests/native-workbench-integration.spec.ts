@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { crc32, deflateSync } from 'node:zlib'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { parseXml, XmlElement } from '@rgrove/parse-xml'
 import vm from 'node:vm'
 import ts from 'typescript'
 import { afterEach, expect, it } from 'vitest'
@@ -40,6 +41,9 @@ const officeArchive = path.join(client, 'tools/plugins/dsh-research-workbench-0.
 const desktopPdfInstalled = (() => {
   try { return Boolean(require.resolve('pdfjs-dist/build/pdf.js')) } catch { return false }
 })()
+const desktopXmlInstalled = (() => {
+  try { return Boolean(require.resolve('saxes')) } catch { return false }
+})()
 
 function wordDocument(title: string, body: string) {
   const zip = new AdmZip()
@@ -47,6 +51,14 @@ function wordDocument(title: string, body: string) {
   zip.addFile('_rels/.rels', Buffer.from('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'))
   zip.addFile('word/document.xml', Buffer.from('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>' + title + '</w:t></w:r></w:p><w:p><w:r><w:t>' + body + '</w:t></w:r></w:p></w:body></w:document>'))
   return zip.toBuffer() as Buffer
+}
+
+function inspectFixtureWordDraft(bytes: Buffer) {
+  const root = parseXml(new AdmZip(bytes).readAsText('word/document.xml')).root
+  const body = root?.children.find(node => node instanceof XmlElement && node.name === 'w:body') as XmlElement | undefined
+  if (!body) throw Error('Synthetic Word draft has no body')
+  const paragraphs = body.children.flatMap(node => node instanceof XmlElement && node.name === 'w:p' ? [node.text] : [])
+  return { paragraphs, sectionHeaders: [''], sectionCount: 1, figures: [], figureCount: 0, formulaCount: 0 }
 }
 
 function fourPagePdf() {
@@ -275,11 +287,12 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
       writeFileSync(path.join(directory, file), execFileSync('tar', ['-xOf', officeArchive, 'package/' + file]))
     }
   }
+  const wordTemplate = nativeModule('assistantWordTemplate.ts', { 'adm-zip': AdmZip })
   const output = nativeModule('assistantWorkbenchOutput.ts', {
     electron, './localDshRuntime': nativeRuntime, 'adm-zip': AdmZip,
     '../../../../integrations/deepseek-harness/desktop/assistant-word-layout': nativeRuntime,
     './assistantWordMath': nativeModule('assistantWordMath.ts', {}),
-    './assistantWordTemplate': nativeModule('assistantWordTemplate.ts', { 'adm-zip': AdmZip }),
+    './assistantWordTemplate': wordTemplate,
     '../utils/dshPlugin': { researchPlugin: officePlugin },
   })
   const localParser = (renderWord || bundledOffice) && nativeModule('../utils/localFolderParser.ts', {
@@ -298,6 +311,9 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
     '../utils/assistantWritingMaterials': writingMaterials,
     './localFolderManage': { authority: (event: any) => ({ contents: event.sender }),
       ...(localParser ? { parseIsolatedLocalDocument: localParser.parseLocalDocument } : {}) },
+    './assistantWordTemplate': renderWord && !desktopXmlInstalled ? {
+      ...wordTemplate, inspectAssistantWordDraft: inspectFixtureWordDraft,
+    } : wordTemplate,
     './assistantWorkbenchOutput': { ...output, ...(renderWord ? {
       // Foundation CI does not install the desktop plug-in. Its exporter is
       // the fixture boundary; delivery still verifies a real Word package.
@@ -538,28 +554,36 @@ it('loads the matching learned guide before the model writes a fileless private 
     reviews++
     const request=JSON.parse(String(init?.body))
     const payload=JSON.parse(request.messages[0].content)
+    const beforeReview = JSON.parse(await readFile(path.join(f.root,'task-workspaces',f.account.identity,`personal-${f.target.taskId}.json`),'utf8'))
+    const savedDraft = await readFile(path.join(beforeReview.directory,beforeReview.assistantWordDraft.name))
+    expect(payload.renderedDraft).toMatchObject({filename:'合成观察简报.docx',byteLength:savedDraft.length,
+      sha256:createHash('sha256').update(savedDraft).digest('hex'),paragraphs:expect.arrayContaining(['合成观察简报'])})
+    expect(beforeReview).not.toHaveProperty('assistantOutput')
     const reply = (value:unknown) => Response.json({stop_reason:'end_turn',content:[
       {type:'thinking',thinking:'unsaved synthetic private text'},
       {type:'text',text:'检查结果如下：\n```json\n'+JSON.stringify(value)+'\n```'},
     ]})
-    const patch = [2,3,5,8,9].includes(reviews)
+    const patch = [2,5,8,9].includes(reviews)
     if (patch) {
       expect(payload).not.toHaveProperty('guidance')
       expect(payload).not.toHaveProperty('files')
       expect(payload.sourceLocations).toContainEqual(expect.objectContaining({role:'template',source:'fieldwork.md',excerpt:evidence}))
     } else expect(payload.guidance[0].references[0].sources[0].excerpt).toBe(evidence)
     expect(payload.instructions).toContain('野外观察简报')
-    expect((payload.parts[0].locations??[]).every((location:{kind:string})=>location.kind!=='heading')).toBe(true)
+    if (!patch || payload.parts[0].locations)
+      expect(payload.parts[0].locations).toContainEqual(expect.objectContaining({id:'P1.17',kind:'heading'}))
     if (!patch) expect(request.system).toContain('C1(requirement)、C2(template，需具体对照说明)')
-    if (reviews===2 || reviews===3) {
+    if (reviews===2) {
       expect(payload.reviewFormatRetry).toMatchObject({failure:'report_shape',fields:[
         {field:'coverage.C1',problem:'missing_coverage_check'},{field:'coverage.C2',problem:'missing_coverage_check'},
       ],patchKeys:{issues:[],coverage:['C1','C2'],templateHeadings:[],fields:[]},previousPatch:{coverage:{C1:null,C2:null}}})
-      if (reviews===2) return reply({coverage:{C1:'P1.2'}})
-      expect(payload.reviewFormatRetry.previousReplyDiagnostics).toEqual([
+      return reply({coverage:{C1:'P1.2'}})
+    }
+    if (reviews===3) {
+      expect(payload.reviewFormatRetry.fields).toContainEqual(
         expect.objectContaining({problem:'expected_review_patch_targets'}),
-      ])
-      return reply({coverage:{C1:'P1.2',C2:{draft:['P1.2'],note:'模板要求在报告开头说明观察时段，本段提供时段信息。'}}})
+      )
+      expect(payload.reviewFormatRetry).not.toHaveProperty('patchKeys')
     }
     if (reviews===5) {
       expect(payload.reviewFormatRetry).toMatchObject({failure:'report_shape',
@@ -580,7 +604,7 @@ it('loads the matching learned guide before the model writes a fileless private 
       expect(payload.reviewFormatRetry.previousReplyDiagnostics).toEqual([{field:'reply.stop',problem:'output_limit'}])
       return reply({objectionDecisions:decisions})
     }
-    expect(payload).not.toHaveProperty('reviewFormatRetry')
+    if (reviews!==3) expect(payload).not.toHaveProperty('reviewFormatRetry')
     const heading = payload.templateHeadingEvidence.find((item:{title:string;level:number})=>item.title==='Observation period'&&item.level===1)
     const finding = (quote:string, correction:string) => {
       const id = payload.parts[0].locations.find((loc:{text:string})=>loc.text.includes(quote)).id
@@ -656,7 +680,7 @@ it('loads the matching learned guide before the model writes a fileless private 
   await stage({action:'revise',changes:[{part:1,objection:{anchor:objection.anchor,reason:objection.reason}}]})
   expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'unavailable',failure:'report_shape',
     diagnostics:[{field:'objectionDecisions',problem:'missing_objection_decisions',expected:1}]})
-  await expect(f.hooks.taskOutput(sessionId,document)).rejects.toThrow('最终文档需先通过全文审稿')
+  await expect(f.hooks.taskOutput(sessionId,document)).rejects.toThrow('全文审稿')
   expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'unavailable',failure:'report_truncated'})
   expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({filename:'合成观察简报.docx',review:{attempts:9,revisedParts:[1]}})
   expect(reviews).toBe(9)
@@ -669,6 +693,9 @@ it('loads the matching learned guide before the model writes a fileless private 
   expect(truncated).toMatchObject({result:'unavailable',failure:'report_truncated',changedParts:[],objections:[objection]})
   expect(accepted).toMatchObject({result:'pass',draft:disputed.draft,partDigests:disputed.partDigests,changedParts:[],
     objections:[objection],report:{objectionDecisions:decisions}})
+  expect(audit.assistantOutput.sha256).toBe(accepted.renderedSha256)
+  expect(accepted.renderedSha256).toBe(audit.assistantWordDraft.sha256)
+  expect(incomplete.renderedSha256).toBe(accepted.renderedSha256)
   expect(Buffer.byteLength(JSON.stringify(audit.assistantWordReview))).toBeLessThan(nativeRuntime.assistantWordReviewMaxAuditBytes)
   expect(JSON.stringify(audit)).not.toContain('synthetic private text')
 })
@@ -705,15 +732,23 @@ it.skipIf(!desktopPdfInstalled || !existsSync(officeArchive))('reads the full au
     const request = JSON.parse(String(init?.body))
     expect(request).toMatchObject({ stream: false, thinking: { type: 'disabled' } })
     expect(request).not.toHaveProperty('tools')
-    expect(request.system).toContain('保存时系统将其绘制并放入 Word')
+    expect(request.system).toContain('renderedDraft 来自已保存的 Word 本体')
     expect(request.system).toContain('起草批注、审稿对照表、自查记录或交付说明')
     const payload: ReviewPayload = JSON.parse(request.messages[0].content)
     reviewed.push(payload)
     expect(payload.coverageEvidence).toEqual([expect.objectContaining({kind:'requirement',excerpt:expect.stringContaining('可复核的流程示意图')}),
       expect.objectContaining({kind:'facts',excerpt:expect.stringContaining('Synthetic experiment record 1')})])
-    const issues = reviewed.length === 1 ? [{ area: 'quantitative', part: 4, anchor: '第四组记录', evidence: 'Synthetic experiment record 4',
-      correction: '第四组要与原件记录号四对应，避免不受支持的第七组编号。' }] : []
-    const coverage = payload.coverageEvidence.map(({id}) => ({ref:id,draft:['本报告汇总原件的四组实验记录。','逐页读取编号和记录。','第四组记录','图7　合成流程']}))
+    const issues = reviewed.length === 1 ? [
+      { area: 'quantitative', part: 4, anchor: '第四组记录', evidence: 'Synthetic experiment record 4',
+        correction: '第四组要与原件记录号四对应，避免不受支持的第七组编号。' },
+      { area: 'evidence', part: 4, anchor: '第四组来自第3页', evidence: 'Synthetic experiment record 4',
+        correction: '把第四组记录的出处改为原件第4页。' },
+      { area: 'structure', part: 4, anchor: '第四组记录', evidence: 'Synthetic experiment record 4',
+        correction: '这段有两个句号，应改为一个。', textCount: { quote: '第四组记录', token: '。', observed: 2, expected: 1 } },
+    ] : []
+    const coverage = payload.coverageEvidence.map(({id},index) => ({ref:id,
+      draft:['本报告汇总原件的四组实验记录。','逐页读取编号和记录。','第四组记录','图7　合成流程'],
+      ...(reviewed.length === 1 && index === 0 ? {note:'仍需补充适用场景。'} : {})}))
     const report = { parts: payload.parts.map(({ part, body }) => ({ part, anchor: body.slice(0, 8) })),
       checks: { scope: '核对摘要、方法、结果和流程图。', structure: '核对方法与结果一级标题及其小节。',
         evidence: '核对了原始四页记录号。', quantitative: '将报告分组编号与原始记录号逐一对应。', figures: '两幅实际图示分别对应图7与图9。' },
@@ -751,7 +786,7 @@ it.skipIf(!desktopPdfInstalled || !existsSync(officeArchive))('reads the full au
   const paragraphs = Array.from({ length: 5 }, (_, index) => `段落 ${index + 1}。` + '合成正文。'.repeat(360))
   paragraphs[0] = '本报告汇总原件的四组实验记录。' + paragraphs[0]
   paragraphs[1] = '逐页读取编号和记录。' + paragraphs[1]
-  paragraphs[3] = '第四组记录对应原件记录号四。' + paragraphs[3]
+  paragraphs[3] = '第四组记录对应原件记录号四；第四组来自第4页。' + paragraphs[3]
   const stage = async (wordDraft: unknown) => {
     await f.preStep(sessionId)
     return f.tools.get('acceptcat_workbench_write').execute({ title, wordDraft }, exec)
@@ -780,20 +815,22 @@ it.skipIf(!desktopPdfInstalled || !existsSync(officeArchive))('reads the full au
       expect(f.businessCalls.slice(authStart).map(({status})=>status)).toEqual([403])
       expect(f.toolGuard({ agent: exec.agent, name: 'acceptcat_workbench_write' })).toBeTruthy()
     }
-    await stage({ action: 'append', part: index + 1, body: `## ${item.heading ?? item.section}\n\n${index === 3 ? body.replace('记录号四', '记录号七') : body}`,
+    await stage({ action: 'append', part: index + 1, body: `## ${item.heading ?? item.section}\n\n${index === 3 ? body.replace('记录号四', '记录号七').replace('来自第4页','来自第3页') : body}`,
       ...(index===outline.length-1 ? { figures: [
         { caption: '图7　合成流程', nodes: ['原件数据', '核对依据', '形成记录'] },
       ] } : {}) })
   }
   await stage({ action: 'append', part: outline.length, figures: [{ caption: '图9　复核流程', nodes: ['读取记录', '检查原件'] }] })
   const first = JSON.parse(await stage({ action: 'finish' }))
-  expect(first).toMatchObject({ review: 'revise', issues: [{ area: 'quantitative', part: 4 }] })
+  expect(first).toMatchObject({ review: 'revise', issues: [{ part: 4, findings: [{area:'quantitative'}, {area:'evidence'}] }],
+    diagnostics: expect.arrayContaining([expect.objectContaining({problem:'quoted_count_scope_not_found'}),
+      expect.objectContaining({problem:'unresolved_finding_requires_correction'})]) })
   const readBinding = async () => JSON.parse(await readFile(path.join(f.root,'task-workspaces',f.account.identity,`personal-${taskId}.json`),'utf8'))
   const before = await readBinding()
   expect(before).not.toHaveProperty('assistantOutput')
-  expect(before.assistantWordReview.entries[0]).toMatchObject({ draft: expect.stringMatching(/^[a-f0-9]{64}$/), result: 'revise' })
+  expect(before.assistantWordReview.entries[0]).toMatchObject({ draft: expect.stringMatching(/^[a-f0-9]{64}$/), result: 'revise', report:{partial:true} })
   await expect(f.hooks.taskOutput(sessionId, { title, body: 'Unreviewed bypass' })).rejects.toThrow('全文审稿')
-  await stage({ action: 'revise', changes: [{ part: 4, patches: [{oldText:'记录号七',newText:'记录号四'}] }] })
+  await stage({ action: 'revise', changes: [{ part: 4, patches: [{oldText:'记录号七',newText:'记录号四'},{oldText:'来自第3页',newText:'来自第4页'}] }] })
   expect(JSON.parse(await stage({ action: 'finish' }))).toEqual({ filename: title + '.docx', review: { attempts: 2, revisedParts: [4], sections: 4 } })
   expect(reviewed).toHaveLength(2)
   expect(reviewed[0]!.instructions).toContain('实验报告')

@@ -2,12 +2,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, writeFile, readFile, realpath, rm, symlink } from "node:fs/promises";
+import { EventEmitter } from "node:events";
+import { mkdtemp, mkdir, writeFile, readFile, readdir, realpath, rm, symlink } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { tools } from "../../../scripts/desktop-tools.mjs";
 
@@ -22,6 +23,103 @@ const bundled = tools.find(entry => entry.name === name);
 const tarball = path.join(client, bundled.target, bundled.member);
 const upstream = path.join(client, "tools/.cache/dsh-research-workbench-0.7.2-upstream.tgz");
 const oldRef = "https://codeload.github.com/luoyan96/dsh-research-workbench/tar.gz/3d2805c87676505a635cbdc619bf85c95ee40bc4";
+
+for (const nodeLinker of ["isolated", "hoisted"]) {
+test(`real bundled pnpm repairs and upgrades the DeepChat extension (${nodeLinker} profile)`,
+  { skip: process.platform !== "win32", timeout: 60000 }, async t => {
+    assert(existsSync(path.join(runtime, "DeepSeek Harness.exe")), "stage the pinned DSH before running upgrade checks");
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "acceptcat-context-upgrade-")));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const home = path.join(root, "home");
+    const profile = path.join(home, "profiles", "web");
+    const packageName = "acceptcat-task-context";
+    const source = path.join(home, packageName);
+    const installed = path.join(profile, "node_modules", packageName);
+    await mkdir(profile, { recursive: true });
+    const other = path.join(root, "other-plugin");
+    await mkdir(other);
+    await writeFile(path.join(other, "package.json"), JSON.stringify({ name: "other-plugin", version: "1.0.0" }));
+    const profileManifest = path.join(profile, "package.json");
+    await writeFile(path.join(profile, "pnpm-workspace.yaml"), `nodeLinker: ${nodeLinker}\n`);
+    const profileSettings = { bundles: ["other-plugin"], custom: "preserve" };
+    await writeFile(profileManifest, JSON.stringify({
+      name: "synthetic-profile", private: true,
+      dependencies: { "other-plugin": "link:" + other.replaceAll("\\", "/") }, dsh: { profile: profileSettings },
+    }));
+    const retained = path.join(home, "session-history.json");
+    await writeFile(retained, "synthetic existing session");
+    const env = { ...process.env, pnpm_config_store_dir: path.join(root, "store") };
+    const installation = { exports: {} };
+    let failRepair = false;
+    vm.runInNewContext(compiled.outputFiles[0].text, { module: installation, exports: installation.exports,
+      require: id => id === "node:child_process" ? { spawn: (...args) => {
+        if (!failRepair || existsSync(installed)) return require(id).spawn(...args);
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
+        queueMicrotask(() => child.emit("close", 1));
+        return child;
+      } } : require(id), process: { platform: process.platform, env } });
+    const built = await esbuild.build({
+      entryPoints: [path.resolve(client, "../../integrations/deepseek-harness/desktop/account-profile.ts")],
+      bundle: true, platform: "node", format: "cjs", write: false,
+    });
+    const module = { exports: {} };
+    vm.runInNewContext(built.outputFiles[0].text, { module, exports: module.exports, require, process });
+    const gateway = { baseURL: "http://127.0.0.1:1", protocol: "openai-completions", model: "fixture", maxTokens: 1000 };
+    const prepare = avatar => module.exports.prepareAccountProfile(home, gateway, avatar);
+    const reconcile = () => installation.exports.ensureTaskContextPlugin({ runtime, home });
+    const omitted = ["task-context.mjs", "word-template.mjs", "research-skills.mjs"];
+    const manifestAt = async directory => JSON.parse(await readFile(path.join(directory, "package.json"), "utf8"));
+    const assertComplete = async () => {
+      const manifest = await manifestAt(source);
+      for (const name of ["package.json", ...manifest.files])
+        assert.deepEqual(await readFile(path.join(installed, name)), await readFile(path.join(source, name)), name);
+      return manifest.version;
+    };
+    await prepare();
+    const original = await manifestAt(source);
+    for (const name of omitted) await rm(path.join(source, name));
+    const pnpm = path.join(runtime, "resources/runtime/primary-runtime/dependencies/pnpm/bin/pnpm.mjs");
+    const installLegacy = () => promisify(execFile)(path.join(runtime, "DeepSeek Harness.exe"),
+      ["--expose-internals", pnpm, "add", `${packageName}@file:${source}`, "--offline", "--ignore-scripts"],
+      { cwd: profile, env: { ...env, ELECTRON_RUN_AS_NODE: "1" }, windowsHide: true });
+    await installLegacy();
+    await installLegacy();
+    assert.equal((await manifestAt(installed)).version, original.version);
+    for (const name of omitted) assert.equal(existsSync(path.join(installed, name)), false);
+    await prepare();
+    assert.equal((await reconcile()).changed, true);
+    assert.equal(await assertComplete(), original.version);
+    assert.equal((await import(pathToFileURL(path.join(installed, "index.mjs")).href)).name, packageName);
+    assert.equal((await reconcile()).changed, false);
+
+    const brokenModule = path.join(installed, "research-skills.mjs");
+    await rm(brokenModule);
+    await writeFile(brokenModule, "// truncated");
+    assert.equal((await reconcile()).changed, true);
+    assert.equal(await assertComplete(), original.version);
+
+    const files = ["package.json", ...original.files];
+    const previous = await Promise.all(files.map(name => readFile(path.join(installed, name))));
+    await prepare("data:image/png;base64,synthetic");
+    assert.equal((await manifestAt(installed)).version, original.version);
+    if (nodeLinker === "hoisted") {
+      failRepair = true;
+      await assert.rejects(reconcile, /pnpm 退出码 1/);
+      failRepair = false;
+      assert.deepEqual(await Promise.all(files.map(name => readFile(path.join(installed, name)))), previous);
+      assert(!(await readdir(profile)).some(name => name.startsWith(".deepchat-context-")));
+    }
+    assert.equal((await reconcile()).changed, true);
+    assert.notEqual(await assertComplete(), original.version);
+    assert.equal((await reconcile()).changed, false);
+    assert.equal(await readFile(retained, "utf8"), "synthetic existing session");
+    const profileAfter = JSON.parse(await readFile(profileManifest, "utf8"));
+    assert.deepEqual(profileAfter.dsh.profile, profileSettings);
+    assert.equal(profileAfter.dependencies["other-plugin"], "link:" + other.replaceAll("\\", "/"));
+    assert.match(await readFile(path.join(profile, "pnpm-lock.yaml"), "utf8"), /file:\.\.\/\.\.\/acceptcat-task-context/);
+  });
+}
 
 for (const scenario of ["installed 0.3.1", "previous failed upgrade", "unmodified upstream 0.7.2",
   "upstream installed through a Windows path alias", "upstream installed in a different virtual store"]) {
