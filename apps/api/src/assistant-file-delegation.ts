@@ -9,7 +9,8 @@ import { isMessageRetracted } from './chat-message-actions.js'
 import { assistantChatOriginal, assistantEditChatUploads, assistantEditNamesFile, isRecentAssistantChatMessage, readAssistantChatOriginal } from './assistant-chat-originals.js'
 import { assistantDeliveredOriginal, assistantWorkspaceResultNotice, assistantWorkspaceTextCurrent, precedingOwnerMessage, reviewedChatUpload, type AssistantWorkspaceSetup } from './assistant-workspace-setup.js'
 import { assistantHtmlEditCancelled, assistantHtmlEditSelection, assistantWorkspaceNamesLibraryOriginal, assistantWorkspaceOriginalName,
-  delegationFormatName, delegationOutputFilename, delegationPdfPages, personalFileDelegationRequest, workbenchRequestedMaterials } from './assistant-workbench-intent.js'
+  delegationFormatName, delegationOutputFilename, delegationPdfPages, personalFileDelegationRequest, workbenchRequestedMaterials,
+  workbenchRequiresGroupTemplate } from './assistant-workbench-intent.js'
 import { pageNumbersFromQuestion } from './agent-files.js'
 import { planningModelRuntime } from './planning-model.js'
 import { ResearchLibraryService } from './research-library.js'
@@ -150,7 +151,7 @@ export function assistantFileDelegationChat(s: ChatService, message: ChatMessage
     return answer
   }
   if (syntax?.unsupportedOutput) return say('我目前能交回 Word、PPT、Excel、PDF 和 TeX，也能修改已有的 HTML。你需要其中一种吗？')
-  const material = semanticIntent ? {groupTemplate:semanticIntent.needsGroupTemplate ?? false,
+  const material = semanticIntent ? {groupTemplate:workbenchRequiresGroupTemplate(originalText, semanticIntent),
     selectedFiles: semanticIntent.needsMultipleSources ? 'multiple' : semanticIntent.sourceName ? 'one' : undefined,
     namedFiles: semanticIntent.sourceName ? [semanticIntent.sourceName] : undefined,includesInputPath:false} : syntax?.material ?? workbenchRequestedMaterials(originalText)
   if (material?.groupTemplate) return say('我需要你先从团队资料里选择有权使用的模板，再继续处理。')

@@ -203,6 +203,46 @@ it('authorizes selected attachment metadata for semantic read and revision, then
   expect((await a.call('personalWorkTask',null,{id:turn.assistantReceipt.taskId})).value.data.workbenchJob).toMatchObject({format:'pdf',delegation:true})
 })
 
+it('accepts a team writing preference but requires an explicitly requested team template', async () => {
+  const a = await setupAssistantProject(headers)
+  const file = await a.file('research-note.txt','Synthetic observations for the report.')
+  const normal = '请根据这次上传的论文，按我们课题组平时的写法，重新写一份完整的中文报告，做好后把可编辑的 Word 文档发给我。'
+  const explicit = '请根据这次上传的论文，使用课题组统一模板写报告，做好后把可编辑的 Word 文档发给我。'
+  const concrete = '请用实验室去年的定稿作为排版底稿，根据这次上传的论文写报告并把 Word 文档发给我。'
+  const decline = '不要用实验室去年的定稿作为排版底稿，根据这次上传的论文写报告并把 Word 文档发给我。'
+  const cases = [
+    {request: normal, needsGroupTemplate: true, groupTemplateEvidence: '按我们课题组平时的写法', blocked: false},
+    {request: explicit, needsGroupTemplate: false, groupTemplateEvidence: undefined, blocked: true},
+    {request: concrete, needsGroupTemplate: true, groupTemplateEvidence: '用实验室去年的定稿作为排版底稿', blocked: true},
+    {request: decline, needsGroupTemplate: true, groupTemplateEvidence: '用实验室去年的定稿作为排版底稿', blocked: false},
+  ]
+  const answer = vi.fn(async () => result('Unexpected model call'))
+  for (const {request, needsGroupTemplate, groupTemplateEvidence, blocked} of cases) {
+    const sent = await a.send(request)
+    const classify = vi.fn(async (input: ModelInput) => {
+      expect(input.system).toContain("A team's usual writing style or conventions are preferences.")
+      return result(JSON.stringify({kind:'file',fileUsage:'create',format:'docx',fileSource:'attachment',fileMessageId:file.id,
+        evidence:request,needsGroupTemplate,groupTemplateEvidence}))
+    })
+    expect(await new ChatWorker(a.db,a.config,answer,undefined,Date.now,undefined,classify).tick()).toBe(true)
+    expect(classify).toHaveBeenCalledOnce()
+    const {value:{data:turn}} = await a.call('chatTurn',null,{id:sent.turn.id})
+    expect(turn.status).toBe('succeeded')
+    if (blocked) {
+      expect(turn).not.toHaveProperty('assistantReceipt')
+      const {value:{data:{message}}} = await a.call('chatMessageDetails',null,{id:a.own.conversation.id,messageId:turn.outputMessageId})
+      expect(message.text).toContain('先从团队资料里选择有权使用的模板')
+    } else {
+      expect(turn).toMatchObject({assistantReceipt:{kind:'work_task'}})
+      const work = (await a.call('personalWorkTask',null,{id:turn.assistantReceipt.taskId})).value.data
+      expect(work).toMatchObject({goal:request,workbenchJob:{format:'docx',delegation:true,
+        chatSource:{messageId:file.id,filename:'research-note.txt'}}})
+    }
+  }
+  expect(answer).not.toHaveBeenCalled()
+  expect(a.db.prepare('SELECT count(*) AS n FROM personal_work_tasks').get()?.n).toBe(2)
+})
+
 it('limits semantic specialist selection to the model-selected authorized role and rejects denied collaboration',async()=>{
   const a=await setupAssistantProject(headers)
   const other=(await a.call('createPersonalAgent',{displayName:'文字编辑助理',introduction:'修订文字',capabilityDescription:'编辑标题及通顺度',personality:'直接'})).value.data

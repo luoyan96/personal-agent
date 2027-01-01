@@ -66,7 +66,7 @@ function hasExpectedFormat(bytes: Buffer, format: AssistantWorkbenchFormat) {
     !zip.getEntries().some((entry: { entryName: string }) => /(?:vbaProject\.bin|activeX\/|embeddings\/)/i.test(entry.entryName)));
 }
 
-export async function verifyAssistantWorkbenchOutput(file: string, format: AssistantWorkbenchFormat, expectedDigest: string) {
+export async function readVerifiedAssistantWorkbenchOutput(file: string, format: AssistantWorkbenchFormat, expectedDigest: string) {
   const handle = await open(file, "r");
   try {
     const before = await handle.stat();
@@ -83,11 +83,15 @@ export async function verifyAssistantWorkbenchOutput(file: string, format: Assis
     const digest = createHash("sha256").update(bytes).digest("hex");
     if (digest !== expectedDigest) return;
     try {
-      if (hasExpectedFormat(bytes, format)) return digest;
+      if (hasExpectedFormat(bytes, format)) return bytes;
     } catch { /* An unparseable file stays local for manual recovery. */ }
   } finally {
     await handle.close();
   }
+}
+
+export async function verifyAssistantWorkbenchOutput(file: string, format: AssistantWorkbenchFormat, expectedDigest: string) {
+  if (await readVerifiedAssistantWorkbenchOutput(file, format, expectedDigest)) return expectedDigest;
 }
 
 type Section = { title: string; body: string; group?: string };
@@ -189,6 +193,7 @@ function wordFigures(value: unknown, sectionCount: number): Figure[] {
 type WordDiagram = { reference: string; xml: string };
 const wordFigureReferences = /(?:(?:附?[图圖]|插[图圖])\s*|\bfig(?:ure)?(?:\.\s*|\s+))\d+(?:[.\-‐‑–]\d+)*(?:[a-z](?![a-z]))?|(?:附?[图圖]|插[图圖])\s*[零〇一二两兩三四五六七八九十]+(?=$|[\s:、.,，。;；)\]】]|所示|中)/giu;
 function wordBodyWithDiagrams(blocks: WordBlock[], diagrams: WordDiagram[] = [], gallery = false) {
+  if (!blocks.length) return diagrams.map(diagram => diagram.xml).join('');
   if (!diagrams.length) return blocks.map(block => block.xml).join('');
   const locations = new Map<string, number>();
   let lastContent = 0;
@@ -246,6 +251,10 @@ function wordFigureLayout(figures: Figure[]) {
 
 type LabeledWordFigure = ReturnType<typeof wordFigureLayout>['figures'][number];
 
+class WordFigurePlacementError extends Error {
+  constructor(readonly sectionIndex: number, message: string) { super(message); }
+}
+
 function wordFigurePlacements(figures: LabeledWordFigure[], original: Figure[], sections: Section[] = [], check = false) {
   const bySection = new Map<number, LabeledWordFigure[]>();
   const explicit = new Map<string, Map<number, LabeledWordFigure>>();
@@ -263,14 +272,14 @@ function wordFigurePlacements(figures: LabeledWordFigure[], original: Figure[], 
   for (const [index, section] of sections.entries()) {
     const references = assistantWordGalleryNumbers(section.title, assistantWordMaxFigures);
     if (!references) continue;
-    if (!references.length) throw Error(`章节「${section.title}」的图号范围无效或超出可插入的图数。`);
+    if (!references.length) throw new WordFigurePlacementError(index + 1, `章节「${section.title}」的图号范围无效或超出可插入的图数。`);
     const position = index + 1;
     const local = bySection.get(position) ?? [];
     const placements = references.flatMap(reference => {
       const matches = local.filter(figure => figure.reference === reference);
       if (matches.length) return matches;
       const candidates = explicit.get(reference);
-      if (candidates?.size !== 1) throw Error(`章节「${section.title}」未找到可唯一对应的图 ${reference}。`);
+      if (candidates?.size !== 1) throw new WordFigurePlacementError(index + 1, `章节「${section.title}」未找到可唯一对应的图 ${reference}。`);
       const [source] = candidates.values();
       return [{ ...source, sectionIndex: position }];
     });
@@ -278,6 +287,15 @@ function wordFigurePlacements(figures: LabeledWordFigure[], original: Figure[], 
     galleries.add(position);
   }
   return { bySection, galleries };
+}
+
+export function assistantWordFigurePlacementProblem(document: Document) {
+  const submitted = wordFigures(document.figures, document.sections?.length ?? 0);
+  try { wordFigurePlacements(wordFigureLayout(submitted).figures, submitted, document.sections, true); }
+  catch (error) {
+    if (!(error instanceof WordFigurePlacementError)) throw error;
+    return { sectionIndex: error.sectionIndex, message: error.message };
+  }
 }
 
 const wordFigureWidth = 880;
@@ -495,6 +513,7 @@ function keepWordSectionLabels(blocks: WordBlock[]) {
 }
 
 function wordSectionBlocks(text: string, parentLevel: number): WordBlock[] {
+  if (!text.trim()) return [];
   const lines = text.split(/\r\n?|\n/u);
   const contents: WordBlock[] = [];
   const plain = (line: string) => ({ xml: wordParagraph('BodyText', line) });
@@ -841,14 +860,18 @@ export async function renderAssistantWorkbenchOutput(format: Exclude<AssistantWo
     return wordDocument(document, await officeExporters(home), options);
   }
   const sections = document.sections;
+  const drawnSections = format === 'docx' && Array.isArray(sections)
+    ? new Set(wordFigures(document.figures, sections.length).map(({ sectionIndex }) => sectionIndex)) : undefined;
+  const emptyDrawingSection = (section: Section, index: number) => drawnSections?.has(index + 1) &&
+    typeof section.body === 'string' && /^[\r\n]*$/u.test(section.body);
   if (!Array.isArray(sections) || !sections.length || sections.length > 30 ||
-    sections.some(section => !section || !text(section.title, 200) || !text(section.body,
-      format === 'pptx' ? 550 : format === 'docx' ? wordTextLimit : 8000)))
+    sections.some((section, index) => !section || !text(section.title, 200) || !emptyDrawingSection(section, index) &&
+      !text(section.body, format === 'pptx' ? 550 : format === 'docx' ? wordTextLimit : 8000)))
     throw Error('请提供每节有标题和正文的有效成果内容。');
   if (format === 'pdf') return printPdf(document.title, sections);
   if (format === 'tex') return typeset(document.title, sections);
   if (format === 'docx') {
-    if (sections.some(section => !wordText(section.title, 200) || !wordText(section.body, wordTextLimit) ||
+    if (sections.some((section, index) => !wordText(section.title, 200) || !emptyDrawingSection(section, index) && !wordText(section.body, wordTextLimit) ||
         (section.group !== undefined && !wordText(section.group, 200))) ||
         sections.reduce((length, section) => length + section.body.length, 0) > wordTextLimit)
       throw Error('Word 成果正文最多 20000 字，且必须可以完整写入。');

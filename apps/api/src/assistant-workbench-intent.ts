@@ -184,9 +184,46 @@ export function workbenchArtifactRequest(text: string): { format: WorkbenchArtif
   return undefined
 }
 
+const explicitTeamTemplate = /(?:课题组|组里|组内|本组|我们组|团队|实验室)(?:(?:的|里|内|资料库|共享盘|专用|统一|正式|标准|现有|指定|最新版)\s*)*(?:模板|模版|母版)|(?:现有)?组会(?:模板|模版|母版)|\b(?:team|group|lab)(?:['’]s)?\s+(?:(?:approved|standard|official|existing|current|shared)\s+)*(?:template|master)\b|\b(?:template|master)(?:\s+file)?\s+from\s+(?:(?:our|the)\s+)?(?:team|group|lab)\b/iu
+const groupMaterialOwner = /课题组|组里|组内|本组|我们组|团队|实验室|\b(?:team|group|lab)\b/iu
+const concreteFormatSource = /(?:模板|模版|母版|样稿|范本|底稿|版式(?:文件|规范|标准)|排版(?:文件|规范|标准)|格式(?:文件|规范|标准)|定稿|样例文件)|\b(?:template|master|reference (?:document|draft)|approved (?:draft|version)|style guide|layout file|formatting guide|sample (?:document|file)|final draft)\b/iu
+const applySource = /(?:选取|选用|取用|调取|拿|使用|用|采用|套用|沿用|引用|照(?:着|搬)?|参考|参照|依据|根据|基于|按(?:照)?)|\b(?:use|using|follow|apply|following|according to|based on|refer to|reuse|align (?:to|with)|match)\b/iu
+const requiredSource = /(?:必须|务必|要求|(?:要|需)(?:要)?用)|\b(?:must|required|mandatory)\b/iu
+const noTemplateSource = /(?:不用|无需|不必|不需要|不要|别|不要求|不得|禁止|勿|不采用)\s*(?:使用|用|改用|套用|采用|参考|依据|按|复用)?[^，,。；;\n]{0,20}(?:模板|模版|母版|样稿|范本|底稿|版式|排版|格式|定稿)|\b(?:without|(?:do not|don't|no need to)\s+(?:instead\s+)?(?:use|follow|apply|match))\b/iu
+const namedGroupFormat = /((?:课题组|组里|组内|本组|我们组|团队|实验室)(?:的|资料库(?:里|内|中)?的?|指定的)?\s*)[「『“《]([^「『“《」』”》\n]{0,60}?)(模板|模版|母版|样稿|范本|底稿|版式规范|排版规范|格式规范|定稿)[」』”》]/gu
+
+function requestsSource(clause: string, reference: RegExp) {
+  const matched = reference.exec(clause)
+  if (!matched || noTemplateSource.test(clause.slice(0, matched.index + matched[0].length))) return false
+  const before = clause.slice(0, matched.index)
+  const directive = before.split(creation).at(-1) ?? ''
+  const after = clause.slice(matched.index + matched[0].length)
+  return applySource.test(directive) || requiredSource.test(directive) || /^(?:\s*(?:为|作|作为|做)[^。；;]{0,12}(?:底稿|范本|参考|模板)|\s*(?:也|都)?(?:要|需|必须)用)/u.test(after) ||
+    (!before.trim() && !after.trim())
+}
+
+export function workbenchRequiresGroupTemplate(text: string, route?: {needsGroupTemplate?: boolean; groupTemplateEvidence?: string; evidence?: string}) {
+  const instruction = (value: string) => unquotedOwnerText(value.replace(namedGroupFormat, '$1$3'), true)
+  const clauses = (value: string) => value.split(/[，,。；;\n]|(?<=[.!?])\s+|(?=(?:而|但|不过)(?:请|要|需|改|用|按|依|参|采)|\bbut\s+(?:instead\s+)?(?:please|use|follow|apply|match)\b)/iu)
+  const owner = instruction(text)
+  const ownerClauses = clauses(owner)
+  if (ownerClauses.some(clause => requestsSource(clause, explicitTeamTemplate))) return true
+  const evidence = route?.needsGroupTemplate ? route.groupTemplateEvidence ?? route.evidence : undefined
+  if (!evidence || !text.includes(evidence)) return false
+  const cited = instruction(evidence)
+  if (!cited || !owner.includes(cited)) return false
+  // The model can recognize less literal names for existing template material.
+  // Its citation still needs to identify a concrete team source in the owner's instruction.
+  return clauses(cited).some(clause => {
+    const quote = clause.trim()
+    return quote && groupMaterialOwner.test(quote) && concreteFormatSource.test(quote) &&
+      ownerClauses.some(fullClause => fullClause.includes(quote) && requestsSource(fullClause, concreteFormatSource))
+  })
+}
+
 export function workbenchRequestedMaterials(text: string): { selectedFiles?: 'one' | 'multiple'; groupTemplate: boolean; namedFiles?: string[]; includesInputPath?: boolean } {
   const request = unquotedOwnerText(text, true).split(/[，,。；;\n]/u).filter(clause => !/^\s*(?:请|先)?\s*(?:不用|无需|不需要|不要|别|without\b)/iu.test(clause)).join(' ')
-  const groupTemplate = /(?:课题组|组里|团队|实验室)(?:的|专用|统一)?\s*(?:模板|母版)|(?:使用|用|参考|依据|按)\s*(?:现有)?组会(?:模板|母版)|\b(?:team|group|lab)(?:'s)?\s+(?:template|master)\b/iu.test(request)
+  const groupTemplate = workbenchRequiresGroupTemplate(text)
   const multiple = /(?:这|那|上述|已选的?)\s*(?:[两二三四五六七八九几]|[2-9]|\d{2,})\s*(?:篇|份|个|项)|(?:这|那|这些|那些|已选的?)\s*(?:几|多)\s*(?:篇|份|个)|(?:这些|那些)(?:论文|资料|文件|文档)|\b(?:these|those|both|selected)\s+(?:papers|documents|files|sources)\b/iu.test(request)
   const referenced = /(?:这|那|上述|已选的?|所选的?|我(?:已)?(?:上传|发过)的?)\s*一?(?:篇|份|个)?\s*(?:论文|稿子|文稿|文件|资料|文档|报告|PDF)|(?:使用|用|按|依据|根据|参考)\s*(?:聊天中的?|我发的)?\s*附件|\b(?:this|that|selected|attached)\s+(?:paper|draft|document|file|source|pdf)\b/iu.test(request)
   const outputVerb = creation.exec(request)

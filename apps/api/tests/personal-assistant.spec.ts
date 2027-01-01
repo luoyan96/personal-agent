@@ -21,7 +21,7 @@ import { reminderRequest } from '../src/personal-time.js'
 import { nextRecurring,scheduledRequest } from '../src/recurring-time.js'
 import { personalWorkRequest } from '../src/personal-assistant.js'
 import { teamTreeRequest } from '../src/assistant-team-tree-intent.js'
-import { assistantWorkspaceRequest, delegationPdfPages, workbenchArtifactRequest, workbenchRequestedMaterials } from '../src/assistant-workbench-intent.js'
+import { assistantWorkspaceRequest, delegationPdfPages, workbenchArtifactRequest, workbenchRequestedMaterials, workbenchRequiresGroupTemplate } from '../src/assistant-workbench-intent.js'
 import { readAssistantStickerReply } from '../src/assistant-sticker.js'
 import { agentCreationBoundary } from '../src/agent-creation.js'
 import { chatInputTokenBound } from '../src/chat-model-input.js'
@@ -2953,8 +2953,24 @@ describe('explicit native workbench file requests',()=>{
   expect(workbenchRequestedMaterials('请参考“Lab Notes.pdf”和补充记录.docx，做一份 result.pptx')).toEqual({selectedFiles:'multiple',groupTemplate:false,namedFiles:['Lab Notes.pdf','补充记录.docx']})
   expect(workbenchRequestedMaterials('Generate report.pptx from alpha.pdf and beta.pdf')).toEqual({selectedFiles:'multiple',groupTemplate:false,namedFiles:['alpha.pdf','beta.pdf']})
   expect(workbenchRequestedMaterials('请制作新模板.pptx')).toEqual({groupTemplate:false})
+  expect(workbenchRequestedMaterials('用这些材料做成一份团队标准模板.pptx').groupTemplate).toBe(false)
   expect(workbenchRequestedMaterials('不用组里的母版，做一版组会 PPT')).toEqual({groupTemplate:false})
   expect(workbenchRequestedMaterials('请做一版组会 PPT')).toEqual({groupTemplate:false})
+ })
+ it('grounds a semantic template requirement in the owner’s instructions about an existing file',()=>{
+  const existing='用实验室去年的定稿作为排版底稿'
+  const route={needsGroupTemplate:true,groupTemplateEvidence:existing}
+  expect(workbenchRequiresGroupTemplate(`请${existing}，整理后交回 Word。`,route)).toBe(true)
+  expect(workbenchRequiresGroupTemplate('请套用课题组的「现场周报模板」，交回可编辑 Word。')).toBe(true)
+  expect(workbenchRequiresGroupTemplate(`别人说“${existing}”，这回按平时的写法整理。`,route)).toBe(false)
+  expect(workbenchRequiresGroupTemplate(`不要${existing}，这回直接按平时的写法整理。`,route)).toBe(false)
+  expect(workbenchRequiresGroupTemplate(`不要改${existing}，按平时的写法整理。`,route)).toBe(false)
+  expect(workbenchRequiresGroupTemplate('不要用旧稿而请按我们组的团队模板写一份报告。')).toBe(true)
+  expect(workbenchRequiresGroupTemplate('按课题组平时的写法整理并发回 Word。',route)).toBe(false)
+  expect(workbenchRequiresGroupTemplate('Use the template from our lab and produce a Word document.')).toBe(true)
+  expect(workbenchRequiresGroupTemplate('Use the team template without adding charts.')).toBe(true)
+  expect(workbenchRequiresGroupTemplate('Use our usual lab writing style and produce a Word document.',{needsGroupTemplate:true,
+   groupTemplateEvidence:'Use our usual lab writing style'})).toBe(false)
  })
 })
 

@@ -6,7 +6,7 @@ import { isMessageRetracted } from './chat-message-actions.js'
 import { ApiError, fail } from './errors.js'
 import { ResearchLibraryService } from './research-library.js'
 import { sendProjectDecision } from './assistant-project-actions.js'
-import { workbenchRequestedMaterials } from './assistant-workbench-intent.js'
+import { workbenchRequestedMaterials, workbenchRequiresGroupTemplate } from './assistant-workbench-intent.js'
 import {assistantExecutionAwaitingApproval} from './assistant-workbench-authority.js'
 import { publishedLearnedProvenance, recordedLearnedSkillUses, workbenchLearnedSkillsCurrent } from './learned-skill-context.js'
 
@@ -22,7 +22,7 @@ export function initializeAssistantWorkbench(s:ChatService, input:PersonalAssist
  // Resolve a selected authorized file, or a unique exact basename among this
  // owner's active assistant bindings. Never interpret input paths or excerpts.
  const {coordinator,reference,chatAttachment,semanticRoute}=source
- const material=semanticRoute?{groupTemplate:semanticRoute.needsGroupTemplate,includesInputPath:/(?:[a-z]:[\\/]|\\\\)[^\s]/iu.test(ownerText),
+ const material=semanticRoute?{groupTemplate:workbenchRequiresGroupTemplate(ownerText,semanticRoute),includesInputPath:/(?:[a-z]:[\\/]|\\\\)[^\s]/iu.test(ownerText),
   selectedFiles:semanticRoute.needsMultipleSources?'multiple':semanticRoute.sourceName||['attachment','prior_reply'].includes(semanticRoute.fileSource??'')?'one':undefined,
   namedFiles:semanticRoute.sourceName?[semanticRoute.sourceName]:undefined}:workbenchRequestedMaterials(ownerText)
  const hasChatAttachment=Boolean(chatAttachment||input.sourceFileMessageIds.length)

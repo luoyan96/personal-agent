@@ -219,6 +219,8 @@ const Api: IElectronAPI = {
       taskImportTeamLibrary: (target, selection) => ipcRenderer.invoke('task-dsh-import-team-library', target, selection),
       taskImportTeamPapers: (target, selections, memberId) => ipcRenderer.invoke('task-dsh-import-team-papers', target, selections, memberId),
       taskReveal: (target, name) => ipcRenderer.invoke('task-dsh-reveal', target, name),
+      taskFailedWordDraft: (target, requestId, messageId, kind, action) =>
+        ipcRenderer.invoke('task-dsh-failed-word-draft', target, requestId, messageId, kind, action),
       taskArchive: (target, selection, rebase) => ipcRenderer.invoke('task-dsh-archive', target, selection, rebase),
       taskOpen: (target, pick) => ipcRenderer.invoke('task-dsh-open', target, pick),
       taskOpenDeliverySession: (target, messageId) => ipcRenderer.invoke('task-dsh-open-delivery-session', target, messageId),

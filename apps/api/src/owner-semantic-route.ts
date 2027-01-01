@@ -39,6 +39,7 @@ const Route = z.strictObject({
   sourceName: z.string().trim().min(1).max(200).optional(),
   needsMultipleSources: z.boolean().optional(),
   needsGroupTemplate: z.boolean().optional(),
+  groupTemplateEvidence: z.string().trim().min(4).max(500).optional(),
   cannotPreserveOriginal: z.boolean().optional(),
   workspaceKind: z.enum(['paper', 'document', 'handoff']).optional(),
   continuationIds: z.array(z.string()).max(8).optional(),

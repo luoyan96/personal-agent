@@ -452,6 +452,7 @@ test('delivery card uses exact historical files, prioritizes review, and folds t
  const navigations=[],located=[];
  const window={};
  const task={id:'work',title:'Synthetic report',status:'awaiting_review',summaryOnly:false,allowedActions:['review'],result:{messageId:'delivery',summary:'newer content'}};
+ let draft, readDraft;
  let shouldPoll, loaded=true;
  const imports={
   'react/jsx-runtime':jsxRuntime,antd:{Button:'Button'},'@ant-design/icons':{RollbackOutlined:'RollbackOutlined'},
@@ -459,7 +460,11 @@ test('delivery card uses exact historical files, prioritizes review, and folds t
   './NativeWorkbenchTaskButton':{NativeWorkbenchTaskButton:'NativeWorkbenchTaskButton'},
   './SafeMessageMarkdown':{__esModule:true,default:'SafeMessageMarkdown'},
   './TaskDeliveryDownload':{TaskDeliveryDownload:'TaskDeliveryDownload'},
-  './useResearchRead':{useResearchRead:(_reader,_identity,_enabled,options)=>{
+  './useResearchRead':{useResearchRead:(reader,identity,enabled,options)=>{
+   if(identity.startsWith('project-word-draft:')){
+    readDraft=enabled ? reader : undefined;
+    return {data:enabled ? draft : undefined};
+   }
    shouldPoll=options.poll;
    return {data:loaded ? {data:task} : undefined};
   }},
@@ -606,6 +611,32 @@ test('delivery card uses exact historical files, prioritizes review, and folds t
   assert.equal(blocked.find(node=>node.props.role==='status').props.children,'工作台无法读取这次要用的原件');
   assert.equal(blocked.find(node=>node.type==='Button').props.children,'查看任务');
  }
+ const calls=[];
+ const failureProps={...dispatchProps,kind:'workbench_failure',messageId:'failure',
+  text:'这次没有生成可交付的文件。可以打开任务查看原因。'};
+ task.workbenchJob={format:'docx',delegation:true,status:'blocked',failure:'missing_output',requestId:'current-request'};
+ window.electronAPI={localDsh:{taskFailedWordDraft:async(...args)=>{calls.push(args);return draft;}}};
+ assert.equal(nodes(ChatProjectDelivery(failureProps)).some(node=>node.props.children==='定位本机草稿'),false);
+ draft={filename:'已保存的草稿.docx'};
+ for (const current of [failureProps,dispatchProps]) {
+  const card=nodes(ChatProjectDelivery(current));
+  assert.equal(card.find(node=>node.props.role==='status').props.children.join(''),
+   '本机已保存 Word 草稿「已保存的草稿.docx」。本次委托未完成。');
+  assert.equal(card.some(node=>node.type==='SafeMessageMarkdown'||node.type==='TaskDeliveryDownload'),false);
+  await readDraft();
+  await card.find(node=>node.type==='Button'&&node.props.children==='定位本机草稿').props.onClick();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.slice(-2))),['describe','reveal'].map(action=>
+   [{kind:'personal',taskId:task.id},'current-request',current.messageId,current.kind,action]));
+ }
+ task.workbenchJob.failure='authority_changed';
+ assert.equal(nodes(ChatProjectDelivery(failureProps)).some(node=>node.props.children==='定位本机草稿'),false);
+ assert.equal(readDraft,undefined);
+ task.workbenchJob.failure='missing_output';
+ task.summaryOnly=true;
+ assert.equal(nodes(ChatProjectDelivery(failureProps)).some(node=>node.props.children==='定位本机草稿'),false);
+ task.summaryOnly=false;
+ delete task.workbenchJob.requestId;
+ draft=undefined;
  delete window.electronAPI;
  loaded=false;
  const loading=nodes(ChatProjectDelivery(dispatchProps));

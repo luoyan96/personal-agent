@@ -166,6 +166,39 @@ test("workbench saves UTF-8 drafts without replacing a newer file or opening sta
   await assert.rejects(store.readDocument(context, "../组会短稿.md"), /可见的文件/);
 });
 
+test("managed Word retains each rendered draft and promotes only the latest reviewed bytes", async (t) => {
+  const { store, restart } = await fixture(t);
+  const job = { ...context, kind: "personal", taskId: "managed-docx" };
+  const binding = await store.open(job, undefined, true);
+  const session = binding.sessionId;
+  const request = "word-request";
+  const authorize = async () => {};
+  await store.prompt(job, "Draft the task report", request);
+  const filename = "Task report.docx";
+  const first = Buffer.from("first synthetic render");
+  const second = Buffer.from("second synthetic render");
+  const draft = (character) => character.repeat(64);
+  const audit = (logical, renderedSha256, result) => ({ draft: logical, renderedSha256, result,
+    evidence: draft("f"), model: "fixture", completedAt: new Date().toISOString(), partDigests: [], changedParts: [] });
+  const initial = await store.recordAssistantWordDraft(job, session, request, filename, first, draft("a"), draft("c"), authorize);
+  await store.recordAssistantWordReview(job, session, request, audit(draft("a"), initial.receipt.sha256, "unavailable"), authorize);
+  await assert.rejects(store.recordAssistantOutput(job, session, request, filename, first, authorize, true, draft("a")), /全文审稿/);
+  const fromDisk = await restart().load(job);
+  assert.equal((await store.assistantWordDraftPath(fromDisk, request)).file, initial.file);
+  assert.equal(fromDisk.assistantOutput, undefined);
+  await fs.writeFile(initial.file, "user edited the old draft");
+  const updated = await store.recordAssistantWordDraft(job, session, request, filename, second, draft("b"), draft("c"), authorize);
+  assert.notEqual(initial.file, updated.file);
+  assert.equal(await fs.readFile(initial.file, "utf8"), "user edited the old draft");
+  await assert.rejects(store.recordAssistantWordReview(job, session, request, audit(draft("a"), initial.receipt.sha256, "pass"), authorize), /草稿版本/);
+  await store.recordAssistantWordReview(job, session, request, audit(draft("b"), updated.receipt.sha256, "pass"), authorize);
+  await assert.rejects(store.recordAssistantOutput(job, session, request, filename, first, authorize, true, draft("b")), /全文审稿/);
+  await store.recordAssistantOutput(job, session, request, filename, second, authorize, true, draft("b"));
+  const passed = (await restart().load(job)).assistantOutput;
+  assert.equal(passed.sha256, updated.receipt.sha256);
+  assert.deepEqual(await store.readOutput(job, passed.name), second);
+});
+
 test("workbench restores an exact revision once and reopens the same edited working copy", async (t) => {
   const { root, store } = await fixture(t);
   await store.open(context);

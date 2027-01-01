@@ -79,6 +79,7 @@ export type TaskSource = {
   localName: string;
 };
 export type AssistantComposerDraft = { text: string; changedAt: number };
+type AssistantWordDraft = { requestId: string; name: string; filename: string; sha256: string; draft: string; layout: string };
 export type TaskBinding = TaskTarget & {
   submissionOnly?: boolean;
   sessionId: string;
@@ -86,6 +87,7 @@ export type TaskBinding = TaskTarget & {
   assistantDelegation?: AssistantDelegation & { title: string; request?: string };
   namedAssistantSessionId?: string;
   assistantOutput?: { requestId: string; name: string; sha256: string; reviewedDraft?: string };
+  assistantWordDraft?: AssistantWordDraft;
   assistantWordReview?: { requestId: string; entries: AssistantWordReviewRecord[] };
   sessionTitle?: string;
   sessionHistory?: {sessionId:string;title:string;at:string}[];
@@ -894,14 +896,59 @@ export class DshTaskWorkspace {
     if(path.relative(expected,await realpath(workspace.directory)))return false;
     return (await readdir(expected)).every(name=>workspace.inputs.includes(name));
   }
+  async assistantWordDraftPath(binding: TaskBinding, requestId: string, draft?: string, sha256?: string) {
+    const receipt = binding.assistantWordDraft;
+    if (!receipt || !safeId.test(requestId) || receipt.requestId !== requestId ||
+        draft !== undefined && receipt.draft !== draft || sha256 !== undefined && receipt.sha256 !== sha256) return;
+    const [folder, revision, filename, ...extra] = receipt.name.split(path.sep);
+    if (folder !== `drafts-${requestId}` || !/^[a-f0-9-]{36}$/u.test(revision ?? '') || extra.length ||
+        filename !== receipt.filename || !filename?.match(/\.docx$/iu) || !/^[a-f0-9]{64}$/u.test(receipt.sha256))
+      throw Error('工作稿保存记录损坏。');
+    const file = await this.filePath(binding, receipt.name);
+    return { file, receipt };
+  }
+  async recordAssistantWordDraft(target: TaskTarget, sessionId: string, requestId: string, filename: string, bytes: Buffer,
+    draft: string, layout: string, reauthorize: (binding: TaskBinding) => Promise<void>) {
+    return this.exclusive(target, async () => {
+      const binding = await this.load(target);
+      if (!binding || binding.sessionId !== sessionId || !binding.assistantManaged || !safeId.test(requestId) ||
+          (binding.lastRequestId !== requestId && binding.pending?.requestId !== requestId) ||
+          binding.assistantOutput?.requestId === requestId) throw Error('工作台执行会话已变化。');
+      if (!/^(?![. ])[^<>:"/\\|?*\x00-\x1f\x7f]+\.docx$/iu.test(filename) || !bytes.length || bytes.length > 32 * 1024 * 1024)
+        throw Error('Word 草稿的文件名或大小无效。');
+      await reauthorize(binding);
+      const folder = `drafts-${requestId}`;
+      await mkdir(await this.filePath(binding, folder, true)).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'EEXIST') throw error;
+      });
+      const revision = path.join(folder, randomUUID());
+      await mkdir(await this.filePath(binding, revision, true));
+      const name = path.join(revision, filename);
+      const destination = await this.filePath(binding, name, true);
+      const receipt = { requestId, name, filename, sha256: createHash('sha256').update(bytes).digest('hex'), draft, layout };
+      await this.valid();
+      await writeFile(destination, bytes, { flag: 'wx', mode: 0o600 });
+      try {
+        binding.assistantWordDraft = receipt;
+        await this.save(binding, () => reauthorize(binding));
+        return { file: destination, receipt };
+      } catch (error) {
+        await unlink(destination).catch(() => {});
+        throw error;
+      }
+    });
+  }
   async recordAssistantWordReview(target: TaskTarget, sessionId: string, requestId: string, entry: AssistantWordReviewRecord,
     reauthorize: (binding: TaskBinding) => Promise<void>) {
     await this.exclusive(target, async () => {
       const binding = await this.load(target);
       if (!binding || binding.sessionId !== sessionId || !binding.assistantManaged ||
           (binding.lastRequestId !== requestId && binding.pending?.requestId !== requestId)) throw Error('工作台执行会话已变化。');
+      if (!entry.renderedSha256 || !await this.assistantWordDraftPath(binding, requestId, entry.draft, entry.renderedSha256))
+        throw Error('审稿对应的 Word 草稿版本已变化。');
       await reauthorize(binding);
-      const previous = binding.assistantWordReview?.requestId === requestId ? binding.assistantWordReview.entries : [];
+      const previous = binding.assistantWordReview?.requestId === requestId
+        ? binding.assistantWordReview.entries.filter(item => item.renderedSha256) : [];
       const review = { requestId, entries: [...previous, entry] };
       if (review.entries.length > assistantWordReviewMaxRequests || Buffer.byteLength(JSON.stringify(review)) > assistantWordReviewMaxAuditBytes)
         throw Error('全文审稿记录超过本轮保存上限。');
@@ -916,10 +963,13 @@ export class DshTaskWorkspace {
       if (!b || b.sessionId !== sessionId || !b.assistantManaged ||
         (b.lastRequestId !== requestId && b.pending?.requestId !== requestId)) throw Error('工作台执行会话已变化。');
       await reauthorize(b);
-      if (reviewedDraft && (b.assistantWordReview?.requestId !== requestId ||
-          b.assistantWordReview.entries.at(-1)?.result !== 'pass' || b.assistantWordReview.entries.at(-1)?.draft !== reviewedDraft))
-        throw Error('最终文档需先通过全文审稿。');
       const sha256 = createHash('sha256').update(bytes).digest('hex');
+      if (reviewedDraft || b.assistantWordDraft?.requestId === requestId) {
+        const review = b.assistantWordReview?.entries.at(-1);
+        if (b.assistantWordReview?.requestId !== requestId || review?.result !== 'pass' || review.draft !== reviewedDraft ||
+            review.renderedSha256 !== sha256 || !await this.assistantWordDraftPath(b, requestId, reviewedDraft, sha256))
+          throw Error('最终文档需使用通过全文审稿的 Word 文件。');
+      }
       const localName = separateDirectory ? path.join(`output-${requestId}`, name) : name;
       if (b.assistantOutput?.requestId === requestId) {
         if (b.assistantOutput.name === localName && b.assistantOutput.sha256 === sha256) return;

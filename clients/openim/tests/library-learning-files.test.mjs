@@ -156,6 +156,13 @@ test("workbench supplements verified template, teaching, checklist and example e
   assert.deepEqual(required.selected.sections, sections);
   assert.deepEqual(required.selected.bytes, template[1][1].docx);
   assert.equal(selectAssistantWritingDocx(expanded.guidance, new Map()).selected, undefined);
+  const plainTemplate = make("templates/Report.docx", "template", "Report title\n{{body}}\n", ["{{body}}"], {}, Buffer.from("synthetic single-section Word"));
+  const plainOriginals = new Map([plainTemplate[1]]);
+  const plain = selectAssistantWritingDocx([plainTemplate[0], teaching[0]], plainOriginals);
+  assert.equal(plain.selected.filename, "Report.docx");
+  assert.equal(plain.selected.sections, undefined);
+  assert.deepEqual(plain.selected.bytes, plainTemplate[1][1].docx);
+  assert.equal(selectAssistantWritingDocx([plainTemplate[0]], new Map()).required, true);
 });
 
 test("Word document text cannot impersonate a parser-owned section marker", async () => {

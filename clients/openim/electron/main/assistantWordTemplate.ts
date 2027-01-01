@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { inflateRawSync } from 'node:zlib';
 
 const wordNs = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
@@ -223,6 +224,54 @@ export function readAssistantWordTemplate(bytes: Buffer): TemplateDocument {
   } catch { throw Error(templateError); }
 }
 
+export function inspectAssistantWordDraft(bytes: Buffer) {
+  const { body, sections, xml, assets } = readAssistantWordTemplate(bytes);
+  const relations = xml.get(relationPart);
+  const imageIds = new Map(relations ? xmlTree(relations).children.filter(node => /\/image$/u.test(node.attributes.Type ?? ''))
+    .map(({ attributes: { Id, Target } }) => [Id, Target.startsWith('/') ? Target.slice(1) : path.posix.join('word', Target)]) : []);
+  const imageDigests = new Map<string, string>();
+  const figures: { caption: string; paragraph: number; pageBreakBefore: boolean; widthEmu?: number; heightEmu?: number; imageSha256?: string }[] = [];
+  const paragraphs: string[] = [];
+  const paragraphSections: number[] = [];
+  const paragraphHeadings: number[] = [];
+  let sectionIndex = 0;
+  const paragraphText = (node: Node): string => {
+    if (node.name === 'w:t' || node.name === 'm:t') return node.text;
+    if (node.name === 'w:tab') return '\t';
+    if (node.name === 'w:br') return '\n';
+    return node.children.map(paragraphText).join('');
+  };
+  for (const paragraph of descendants(body, 'w:p')) {
+    const properties = child(paragraph, 'w:pPr');
+    const currentSection = sectionIndex;
+    if (child(properties, 'w:sectPr')) sectionIndex++;
+    const text = paragraphText(paragraph).trim();
+    const drawings = descendants(paragraph, 'w:drawing');
+    if (!text && !drawings.length) continue;
+    paragraphs.push(text);
+    paragraphSections.push(currentSection);
+    if (headingStyle.test(child(properties, 'w:pStyle')?.attributes['w:val'] ?? '') || child(properties, 'w:outlineLvl'))
+      paragraphHeadings.push(paragraphs.length - 1);
+    const pageBreak = child(child(paragraph, 'w:pPr'), 'w:pageBreakBefore');
+    for (const drawing of drawings) {
+      const refs = descendants(drawing, 'a:blip');
+      if (refs.some(ref => !imageIds.has(ref.attributes['r:embed']))) throw Error(templateError);
+      const target = refs.length === 1 ? imageIds.get(refs[0].attributes['r:embed']) : undefined;
+      const asset = target ? assets.get(target) : undefined;
+      if (target && !imageDigests.has(target) && asset) imageDigests.set(target, createHash('sha256').update(asset).digest('hex'));
+      const extent = descendants(drawing, 'wp:extent')[0]?.attributes;
+      const widthEmu = Number(extent?.cx), heightEmu = Number(extent?.cy);
+      figures.push({ caption: descendants(drawing, 'wp:docPr')[0]?.attributes.descr ?? '', paragraph: paragraphs.length,
+        ...(Number.isSafeInteger(widthEmu) && Number.isSafeInteger(heightEmu) && widthEmu > 0 && heightEmu > 0 ? { widthEmu, heightEmu } : {}),
+        ...(target && imageDigests.has(target) ? { imageSha256: imageDigests.get(target) } : {}),
+        pageBreakBefore: Boolean(pageBreak && !['off', 'false', '0'].includes(pageBreak.attributes['w:val'])) });
+    }
+  }
+  if (!paragraphs.some(Boolean)) throw Error(templateError);
+  return { paragraphs, paragraphSections, paragraphHeadings, sectionHeaders: sections.map(({ header, bodyHeading }) => header ?? bodyHeading ?? ''), sectionCount: sections.length,
+    figures, figureCount: figures.length, formulaCount: descendants(body, 'm:oMath').length };
+}
+
 export function assistantWordTemplateLayout(template: TemplateDocument, sections: DraftSection[], expected?: readonly string[]) {
   const originals = template.sections;
   const groups = sections.map(section => key(section.group ?? section.title));
@@ -348,6 +397,9 @@ function sectionContents(section: PhysicalSection, drafts: AssistantWordTemplate
   const first = candidates.find(paragraph => paragraph !== titleProfile && paragraph.text);
   const numberedSection = !headings.length && (first?.numbered || literalSequence && decimalMarker.test(first?.text ?? ''));
   const caption = candidates.find(paragraph => paragraph.caption) ?? candidates.find(paragraph => paragraph.centered && normal(paragraph)) ?? body;
+  const labelKeys = (text: string) => text.split(/[;；]/u).map(key);
+  const plannedLabels = new Set(drafts.flatMap(draft => labelKeys(draft.title)));
+  const renderedLabels = new Set<string>();
   let output = titleProfile ? makeHeading(title, titleProfile) : '';
   let prior = '', priorGroup = '', figures = 0;
   const addHeading = (text: string, groupKey = '') => {
@@ -362,15 +414,22 @@ function sectionContents(section: PhysicalSection, drafts: AssistantWordTemplate
         output += formatParagraph(blank, xmlTree(blank), candidates[id], 'body');
       }
       output += makeHeading(text, exact ?? headings[0] ?? body);
+      renderedLabels.add(normalized);
     }
     prior = normalized;
   };
   for (const draft of drafts) {
     const groupKey = key(draft.group ?? '');
+    if (groupKey !== priorGroup) renderedLabels.clear();
     if (draft.group && groupKey !== priorGroup && !numberedSection && !draft.figurePage) addHeading(draft.group);
     priorGroup = groupKey;
-    if (!draft.figurePage && !numberedSection && !draft.literalBody) addHeading(draft.title, draft.title !== draft.group ? '' : groupKey);
+    // A writing batch may name sections that its preceding batch already wrote.
+    // Keep authored body headings and omit only the redundant structural label.
     const original = named(draft.title);
+    const redundantLabel = groupKey && (renderedLabels.has(key(draft.title)) ||
+      !original && labelKeys(draft.title).every(label => renderedLabels.has(label)));
+    if (!draft.figurePage && !numberedSection && !draft.literalBody && !redundantLabel)
+      addHeading(draft.title, draft.title !== draft.group ? '' : groupKey);
     const following = original && candidates.slice(candidates.indexOf(original) + 1);
     const localBody = following?.[0] && normal(following[0]) ? following[0] : body;
     const fragments = `<root>${draft.contents}</root>`;
@@ -385,11 +444,19 @@ function sectionContents(section: PhysicalSection, drafts: AssistantWordTemplate
       } else {
         const generatedHeading = /^Heading\d$/u.test(child(child(node, 'w:pPr'), 'w:pStyle')?.attributes['w:val'] ?? '');
         const text = textOf(node);
+        const label = key(text);
+        const templateHeading = named(text);
+        const hasEquation = descendants(node, 'm:oMath').length > 0;
+        // An authored heading can arrive as a plain paragraph, including in literal
+        // content. Use its matching template paragraph's direct formatting.
+        const useHeading = !numberedSection && (generatedHeading || Boolean(templateHeading && !hasEquation));
+        if (!draft.literalBody && (generatedHeading || (plannedLabels.has(label) || templateHeading) && !hasEquation))
+          renderedLabels.add(label);
         const marker = literalSequence && decimalMarker.exec(text);
         const literalNumber = marker ? literalNumbers.get(Number(marker[1] ?? marker[2])) ?? literalNumbers.get(2) : undefined;
-        const source = generatedHeading && !numberedSection ? named(text) ?? headings[0] ?? localBody :
+        const source = useHeading ? templateHeading ?? headings[0] ?? localBody :
           number && listMarker.test(text) ? number : literalNumber ?? localBody;
-        output += formatParagraph(fragments, node, source, generatedHeading && !numberedSection ? 'heading' : 'body');
+        output += formatParagraph(fragments, node, source, useHeading ? 'heading' : 'body');
       }
     }
   }

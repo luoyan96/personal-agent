@@ -6,7 +6,7 @@ import type {
   ResearchReadReceipt,
   WorkbenchResultReceipt,
 } from "@research-agent-platform/contracts";
-import { Button } from "antd";
+import { Button, message } from "antd";
 import { useNavigate } from "react-router-dom";
 
 import { researchApi } from "./api";
@@ -62,6 +62,21 @@ export function ChatProjectDelivery({
   const result = task?.result?.messageId === messageId ? task.result : undefined;
   const isWorkbenchResult = kind === "workbench_result";
   const isWorkbenchFailure = kind === "workbench_failure";
+  const draftKind = kind === "receipt" || isWorkbenchFailure ? kind : undefined;
+  const draftRequest = draftKind && !task?.summaryOnly && job?.format === "docx" && job.delegation &&
+    job.status === "blocked" && job.failure !== "authority_changed" ? job.requestId : undefined;
+  const draftBridge = window.electronAPI?.localDsh?.taskFailedWordDraft;
+  const readDraft = (action: "describe" | "reveal") =>
+    draftRequest && draftKind && draftBridge
+      ? draftBridge({ taskId, kind: "personal" }, draftRequest, messageId, draftKind, action)
+      : Promise.resolve(undefined);
+  const draftRead = useResearchRead(
+    () => readDraft("describe"),
+    `project-word-draft:${taskId}:${messageId}:${draftRequest ?? ""}`,
+    Boolean(draftRequest && draftBridge),
+    { poll: false },
+  );
+  const draft = draftRead.data;
   // An exact receipt with an empty list can mean its original was revoked.
   // Older servers lack exact receipts. A current grant is safe when its message matches.
   const files =
@@ -75,6 +90,7 @@ export function ChatProjectDelivery({
     kind === "receipt" &&
     job &&
     !result &&
+    !draft &&
     (!automaticDispatch ||
       job.authorizationRequired ||
       ["pending_device", "running", "blocked", "cancelled"].includes(job.status));
@@ -158,7 +174,7 @@ export function ChatProjectDelivery({
   const references = learnedDeliveryReferences(
     learnedSources ?? result?.learnedSources,
   );
-  const actions = (files.length > 0 || openDeliverySession || showTaskLink) && (
+  const actions = (files.length > 0 || openDeliverySession || showTaskLink || draft) && (
     <>
       {files.map(({ locator, label }) => (
         <TaskDeliveryDownload
@@ -174,6 +190,19 @@ export function ChatProjectDelivery({
           onClick={() => navigate(nativeWorkbenchDeliveryPath(taskId, messageId))}
         >
           去工作台查看
+        </Button>
+      )}
+      {draft && (
+        <Button
+          onClick={async () => {
+            const located = await readDraft("reveal").catch(() => undefined);
+            if (!located) {
+              void message.error("这份草稿当前无法定位。");
+              void draftRead.refresh();
+            }
+          }}
+        >
+          定位本机草稿
         </Button>
       )}
       {showTaskLink && (
@@ -201,10 +230,11 @@ export function ChatProjectDelivery({
         }
         actions={actions}
         status={
-          (summary || status || showJobStatus || unavailableFiles || read.error) && (
+          (summary || status || draft || showJobStatus || unavailableFiles || read.error) && (
             <>
               {summary && <p>{summary}</p>}
               {status && <p>{status}</p>}
+              {draft && <p role="status">本机已保存 Word 草稿「{draft.filename}」。本次委托未完成。</p>}
               {showJobStatus && (
                 <p role="status">
                   {job.status === "running" && !job.authorizationRequired
@@ -218,7 +248,7 @@ export function ChatProjectDelivery({
           )
         }
       >
-        {!fileDelivery && text.trim() && <SafeMessageMarkdown text={text} />}
+        {!fileDelivery && !draft && text.trim() && <SafeMessageMarkdown text={text} />}
         {showDeliveryDetails && (
           <DeliveryDetails label="交付说明">
             <SafeMessageMarkdown text={text} />

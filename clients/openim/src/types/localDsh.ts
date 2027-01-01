@@ -31,6 +31,8 @@ export type LocalDshBridge = {
   taskImportTeamLibrary: (target: import('../../../../integrations/deepseek-harness/desktop/task-workspace').TaskTarget, selection: import('./teamLibrary').TeamLibrarySelection) => Promise<{count:number;revision:string}>;
   taskImportTeamPapers?: (target: TaskTarget, selections: (import('./teamLibrary').TeamLibraryPathSelection & { repository: string })[], memberId: string) => Promise<import('../../../../integrations/deepseek-harness/desktop/task-workspace').TaskPaperReceipt[]>;
   taskReveal: (target: import('../../../../integrations/deepseek-harness/desktop/task-workspace').TaskTarget, name?: string) => Promise<void>;
+  taskFailedWordDraft?: (target: TaskTarget, requestId: string, messageId: string,
+    kind: 'receipt' | 'workbench_failure', action: 'describe' | 'reveal') => Promise<{ filename: string } | undefined>;
   taskArchive: (target: import('../../../../integrations/deepseek-harness/desktop/task-workspace').TaskTarget,
     selection: import('../../../../integrations/deepseek-harness/desktop/material-archive').ArchiveSelection,
     rebase?: boolean) => Promise<import('../../../../integrations/deepseek-harness/desktop/material-archive').ArchiveReceipt>;
