@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import vm from 'node:vm';
 import ts from 'typescript';
-import {AssistantStickerExtension,assistantReplyText,assistantStickerFallback,OpenImResearchPointer,PersonalWorkTask,personalStickerInputPrefix} from '@research-agent-platform/contracts';
+import {AssistantStickerExtension,assistantReplyText,assistantStickerFallback,isTemporaryPreferenceRequest,OpenImResearchPointer,PersonalWorkTask,personalStickerInputPrefix} from '@research-agent-platform/contracts';
 
 async function load(file,imports={},window={}){
  const source=await readFile(new URL(file,import.meta.url),'utf8'),module={exports:{}};
@@ -69,7 +69,7 @@ async function renderMessage(projectNotice,messageFact=fact,turn,previousMessage
   'react/jsx-runtime':{jsx,jsxs:jsx,Fragment:'Fragment'},
   antd:{Alert:'Alert',Button:'Button'},
   clsx:(...classNames)=>classNames.filter(Boolean).join(' '),
-  '@research-agent-platform/contracts':{AssistantStickerExtension,assistantStickerFallback,OpenImResearchPointer},
+  '@research-agent-platform/contracts':{AssistantStickerExtension,assistantStickerFallback,isTemporaryPreferenceRequest,OpenImResearchPointer},
   './api':{researchApi:async()=>({data:projectNotice}),supportsTranscriptSync:()=>true},
   './ChatSourceQuote':{ChatSourceQuote:'ChatSourceQuote'},
   './useResearchRead':{useResearchRead(_read,identity,enabled,options){
