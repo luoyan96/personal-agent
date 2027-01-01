@@ -777,6 +777,17 @@ export function DesktopWorkbench() {
               onRootCreationHandled={() => setTeamRootCreation(undefined)}
               layout={layout === "week" ? "week" : "list"}
               projectView={teamProjectView(params)}
+              requestedProject={params.get("project") || undefined}
+              onProjectSelection={(projectId) => {
+                const next = new URLSearchParams(params);
+                if (projectId) next.set("project",projectId);
+                else next.delete("project");
+                next.delete("task");
+                next.delete("taskKind");
+                next.delete("detail");
+                next.delete("chain");
+                setParams(next);
+              }}
               onProjectViewChange={(view) => {
                 const next = new URLSearchParams(params);
                 if (view === "tree") next.delete("projectView");

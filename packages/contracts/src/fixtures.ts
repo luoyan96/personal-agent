@@ -114,6 +114,11 @@ export const endpointExamples = Object.fromEntries(Object.entries(routes).map(([
   if (name.startsWith('save') && name.endsWith('ScopedMemory'))
     (request as { body: unknown }).body = memoryEntry
   const response = name === 'content' || name === 'researchFileContent' || name === 'assistantWorkbenchChatSourceContent' ? new Uint8Array([120]) : sample(z.toJSONSchema(route.response, { unrepresentable: 'any' }) as JsonShape)
+  if (name === 'teamProjectChanges') (response as { data: unknown }).data = {
+    since: null, checkedAt: at, snapshot: 'synthetic_snapshot',
+    projects: [{ id: 'project_synthetic', title: 'Synthetic project', progress: 'unknown' }],
+    changes: [], truncated: false,
+  }
   if (name === 'standaloneWorkbenchLearnedGuidance') {
     (request as {body:unknown}).body = {request:'Compare the replicate reports before drafting the results.'}
     ;(response as {data:unknown}).data = null
@@ -178,6 +183,35 @@ export const endpointExamples = Object.fromEntries(Object.entries(routes).map(([
       finding: '重复测量未改善拟合', findingKind: 'negative' }
     if (name === 'saveTaskExploration') (request as {body:unknown}).body = { ...example, expectedVersion: 0 }
     ;(response as {data:unknown}).data = { ...example, version: 1 }
+  }
+  if (name === 'saveTeamTaskResearch' || name === 'teamTaskResearch') {
+    const research = {
+      question: '重复测量能否改善拟合？', conditions: '仅比较合成样本',
+      findingKind: 'negative', finding: '重复测量未改善拟合',
+      decisions: '保留现有记录', openQuestions: '离群点是否有效？', nextStep: '复核原始表格', materials: [],
+    }
+    if (name === 'saveTeamTaskResearch') {
+      (request as {body:unknown}).body = { ...research, expectedVersion: 0 }
+      ;(response as {data:unknown}).data = { id: task.id, version: 1 }
+    } else {
+      (response as {data:unknown}).data = { ...research, version: 1, paused: true, pauseReason: '等待材料', canEdit: false, canPause: false }
+    }
+  }
+  if (name === 'setTeamTaskResearchPause') {
+    (request as {body:unknown}).body = { action: 'pause', reason: '等待材料', expectedVersion: 1, expectedTaskVersion: task.version }
+    ;(response as {data:unknown}).data = { id: task.id, version: 2 }
+  }
+  if (name === 'projectHandoffs') {
+    (response as {data:unknown}).data = { candidates: [], offers: [] }
+  }
+  if (name === 'createProjectHandoff') {
+    (request as {body:unknown}).body = { receiverId: member.id, tasks: [{ taskId: task.id, taskVersion: task.version, researchVersion: 1 }],
+      note: '请复核合成研究记录', expiresInDays: 7 }
+    ;(response as {data:unknown}).data = { id: 'handoff_synthetic', version: 1 }
+  }
+  if (name === 'decideProjectHandoff') {
+    (request as {body:unknown}).body = { action: 'accept', expectedVersion: 1 }
+    ;(response as {data:unknown}).data = { id: 'handoff_synthetic', version: 2 }
   }
   if (name === 'probePersonalModel') {
     const probeRequest = request as { body: unknown }

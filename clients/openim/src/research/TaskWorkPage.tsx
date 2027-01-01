@@ -19,6 +19,7 @@ import { taskEventRows } from "./task-dsh-events";
 import { TaskResultReview } from "./TaskResultReview";
 import { AssistantProgressScope } from "./AssistantProgressSettings";
 import { TaskExploration } from "./TaskExploration";
+import { TeamTaskResearch } from "./TeamTaskResearch";
 import { deliveryFilename, deliveryDisplaySummary, stagedDeliveryNames } from "./task-delivery-command";
 import { useWorkspaceConversation } from "./workspace-api";
 import { TaskDeliveryPanel } from "./TaskDeliveryPanel";
@@ -27,6 +28,7 @@ import { taskWorkState } from "./task-work-state";
 import { Section, TaskBrief } from "./TaskWorkSections";
 import { TaskArchivePanel } from "./TaskArchivePanel";
 import { TaskOutcomeArchive } from "./TaskOutcomeArchive";
+import { TaskProjectReferences } from "./TeamProjectReferences";
 import { TaskExecutionStatus } from "./TaskExecutionStatus";
 import { TaskWorkingFilesSync } from "./TaskWorkingFilesSync";
 import { TaskKnowledgePanel } from "./TaskKnowledgePanel";
@@ -960,6 +962,7 @@ export function TaskWorkPage({
         )}
         {task?.version && archiveCandidates.length > 0 && <TaskOutcomeArchive
           taskId={taskId} kind="research" taskVersion={task.version} candidates={archiveCandidates} />}
+        {teamTask && <TaskProjectReferences key={taskId} taskId={taskId} onChanged={onChanged} />}
         {task?.version && personalSource && personalResult?.accepted && personalOwner?.kind === "human" &&
           personalOwner.memberId === operation.actorId && <TaskOutcomeArchive taskId={taskId} kind="personal"
             taskVersion={task.version} candidates={[{ id: personalSource, version: task.version, summary: personalResult.summary }]} />}
@@ -1496,6 +1499,8 @@ export function TaskWorkPage({
       {kind === "research" && (
         <aside className="team-task-work-corner">
           {executionRecords}
+          {teamTask && <TeamTaskResearch taskId={taskId} taskVersion={teamTask.version}
+            artifacts={detail.data?.artifacts || []} onChanged={refreshTeamTask} />}
           {teamTask && (
             <section className="team-task-progress">
               {detail.data?.progressEntries ? <TaskProgressTimeline key={operation.scope}

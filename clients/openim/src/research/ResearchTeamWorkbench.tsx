@@ -26,7 +26,7 @@ import type { TeamProjectView } from "./workbench-view";
 import { collectTeamTaskTree, teamParentOptions } from "./team-task-tree";
 import { projectDependencies, projectTaskMember } from "./team-project";
 import { TeamAssignmentBatch } from "./TeamAssignmentBatch";
-import { supportsTeamCoordination } from "./service-version";
+import { supportsResearchCollaboration, supportsTeamCoordination } from "./service-version";
 
 type Filter = "all" | "review" | "deadline";
 
@@ -42,6 +42,8 @@ export function ResearchTeamWorkbench({
   onRootCreationHandled,
   projectView,
   onProjectViewChange,
+  requestedProject,
+  onProjectSelection,
 }: {
   onCreate?: () => void;
   refresh?: number;
@@ -54,6 +56,8 @@ export function ResearchTeamWorkbench({
   onRootCreationHandled: () => void;
   projectView: TeamProjectView;
   onProjectViewChange: (view: TeamProjectView) => void;
+  requestedProject?: string;
+  onProjectSelection: (id?: string) => void;
 }) {
   const actor = useResearchStore((s) => s.actor),
     generation = useResearchStore((s) => s.generation);
@@ -83,7 +87,7 @@ export function ResearchTeamWorkbench({
           signal,
         );
         if (!treeMode) return { ...workspace, tree: undefined };
-        const tree = await collectTeamTaskTree(
+        const treePromise = collectTeamTaskTree(
           (query, signal) => researchApi("teamTaskTree", {
             params: { id: actor!.member.labId },
             query,
@@ -92,7 +96,11 @@ export function ResearchTeamWorkbench({
           workspace.snapshot.token,
           signal,
         );
-        return { ...workspace, tree };
+        const [tree, references] = await Promise.all([treePromise, supportsResearchCollaboration()
+          ? researchApi("labProjectTaskReferences", {
+            params:{ id:actor!.member.labId },query:{ snapshot:workspace.snapshot.token },signal,
+          }).then(result => result.data) : undefined]);
+        return { ...workspace, tree: { ...tree, references } };
       };
       try {
         return await readWorkspace();
@@ -132,6 +140,7 @@ export function ResearchTeamWorkbench({
     setFiltersOpen(false);
   }, [generation]);
   useLayoutEffect(() => { setDirection(undefined); }, [treeMode]);
+  useLayoutEffect(() => { setBatchOpen(false); }, [projectView,requestedProject]);
   const refreshTree = () => {
     read.invalidate();
     void read.refresh();
@@ -144,6 +153,7 @@ export function ResearchTeamWorkbench({
   const projectNodes = read.data?.tree?.nodes.filter(node => node.kind === "project") || [];
   const projectIds = new Set(projectNodes.map(node => node.id));
   const projectOptions = teamParentOptions(read.data?.tree?.nodes || []).filter(node => projectIds.has(node.value));
+  const currentProject = requestedProject && projectIds.has(requestedProject) ? requestedProject : undefined;
   const directions = useMemo(() => teamDirections(rows), [read.data]);
   const assignments = useMemo(() => {
     const counts = new Map<
@@ -268,12 +278,10 @@ export function ResearchTeamWorkbench({
     items: [
       { key: "refresh", label: "刷新" },
       { key: "members", label: "成员分工", disabled: !read.data },
-      ...(supportsTeamCoordination() ? [{ key: "batch", label: "批量分派", disabled: !read.data }] : []),
     ],
     onClick: ({ key }: { key: string }) => {
       if (key === "refresh") void read.refresh();
       else if (key === "members") setMembersOpen(true);
-      else if (key === "batch") setBatchOpen(true);
     },
   };
   const toolbar = (quickCreate?: ReactNode, previewing = false) => (
@@ -318,17 +326,16 @@ export function ResearchTeamWorkbench({
         onChange={(value) => { setFilter(value as Filter); setPage(1); }} />
     </div>
   );
-  const projectSwitcher = (previewing?: boolean) => projectOptions.length > 1 && (
+  const projectSwitcher = (previewing?: boolean) => projectOptions.length > 0 && (
     <div className="blue-team-filters">
       <Select aria-label="搜索并切换项目" showSearch optionFilterProp="label" allowClear
-        placeholder="全部项目 · 搜索切换" value={direction} options={projectOptions} disabled={previewing}
+        placeholder="全部项目 · 搜索切换" value={currentProject} options={projectOptions} disabled={previewing}
         onChange={(value) => {
-          setDirection(value);
+          onProjectSelection(value);
           setProjectMember(undefined);
           setSearch("");
           setStage("all");
           setFilter("all");
-          onSelectTask();
         }} />
     </div>
   );
@@ -376,7 +383,7 @@ export function ResearchTeamWorkbench({
             )}
             people={people}
             search={query}
-            parentId={direction}
+            parentId={currentProject}
             view={projectView}
             onViewChange={onProjectViewChange}
             draftMatches={(node) => filter === "all" && (stage === "all" || stage === "planned") &&
@@ -393,8 +400,13 @@ export function ResearchTeamWorkbench({
               setFilter("all");
               setSearch("");
               setProjectMember(undefined);
-              setDirection(undefined);
+              onProjectSelection();
             }}
+            renderBatchAssignment={supportsTeamCoordination() ? (tasks) => <>
+              <Button disabled={!tasks.length} onClick={() => setBatchOpen(true)}>批量分派</Button>
+              {batchOpen && <TeamAssignmentBatch labId={actor.member.labId} actorId={actor.member.id} tasks={tasks} members={people}
+                onClose={() => setBatchOpen(false)} onDispatched={refreshTree} />}
+            </> : undefined}
             renderToolbar={(quickCreate, previewing) => <>{toolbar(quickCreate, previewing)}{projectSwitcher(previewing)}{!previewing && filters}{notices}</>}
             rowsTruncated={Boolean(read.data?.truncated)}
           />
@@ -483,8 +495,6 @@ export function ResearchTeamWorkbench({
         ))}
         {!assignments.size && <p>当前没有已承接、待审阅或待接受的分工。</p>}
       </Drawer>
-      {batchOpen && <TeamAssignmentBatch labId={actor.member.labId} actorId={actor.member.id} tasks={rows} members={people}
-        onClose={()=>setBatchOpen(false)} onDispatched={refreshTree} />}
     </>
   );
 }

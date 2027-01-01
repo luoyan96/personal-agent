@@ -5,6 +5,7 @@ import type { ChatService, ChatCommand, ChatRequest } from './chat.js'
 import { hasLabMembership } from './lab-access.js'
 import { fail } from './errors.js'
 import {noticeView,withdrawNotice} from './group-notices.js'
+import { stopGroupOrganization } from './group-organization.js'
 
 export const groupCommands = ['groupLabChoices','groupSettings','updateGroupLab','transferGroupOwner','leaveChatGroup','groupNotices','withdrawGroupNotice','groupNotice'] as const
 export const groupAssistantPrincipal = (id:string) => `group:${id}`
@@ -44,7 +45,7 @@ export function groupAssistantContact(s:ChatService,id:string):Contact|null {
   const group=JSON.parse(String(row.document))
   return Contact.parse({id,labId:row.lab_id,groupConversationId:row.group_id,displayName:'群助理',version:group.version,
     identity:{kind:'public_agent',ownerMemberId:row.owner_id,capability:null},availability:s.availability(),
-    profile:{role:'public_capability',version:group.version,introduction:'本群固定助理，只在被提及时回应。',
+    profile:{role:'public_capability',version:group.version,introduction:'本群固定助理。可在群聊中提及，也可由群主限时开启讨论整理。',
       capabilityDescription:'只读本群与获准课题组信息，通知实名转达；不批准、不代改任务或共享资产。',personality:''},
     relationship:{status:'none',requestId:null,version:0},allowedActions:[]})
 }
@@ -58,6 +59,7 @@ function audit(s:ChatService,groupId:string,kind:string,document:unknown) {
 function transfer(s:ChatService,group:Conversation,memberId:string) {
   const next=s.db.prepare("SELECT m.contact_id FROM chat_members m JOIN chat_contacts c ON c.id=m.contact_id AND c.kind='human' JOIN auth_accounts a ON a.member_id=c.owner_id AND a.disabled=0 WHERE m.conversation_id=? AND m.status='joined' AND c.owner_id=?").get(group.id,memberId)
   if(!next||memberId===group.ownerMemberId)fail('VALIDATION_ERROR')
+  stopGroupOrganization(s, group.id)
   const before=group.ownerMemberId
   s.db.prepare("UPDATE chat_members SET role=CASE WHEN contact_id=? THEN 'owner' ELSE 'member' END,version=version+1 WHERE (conversation_id=? AND role='owner') OR (conversation_id=? AND contact_id=?)")
     .run(next.contact_id!,group.id,group.id,next.contact_id!)
@@ -106,6 +108,7 @@ export function handleGroupCommand(s:ChatService,name:ChatCommand,req:ChatReques
     s.c.checkVersion(group.version,body.expectedVersion)
     const labId=chooseGroupLab(s,body.labId)
     if(labId!==group.labId){
+      stopGroupOrganization(s, group.id)
       const previous=group.labId;group.labId=labId;group.version++
       s.db.prepare('UPDATE chat_conversations SET lab_id=? WHERE id=?').run(labId,group.id);s.saveConversation(group)
       s.db.prepare("UPDATE chat_contacts SET lab_id=? WHERE principal=? AND kind='public_agent'").run(labId,groupAssistantPrincipal(group.id))

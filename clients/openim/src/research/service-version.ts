@@ -37,6 +37,11 @@ export function supportsIndependentProjectFollowup() {
   const [major, minor] = version.split('.').map(Number);
   return major === 0 && minor >= 85;
 }
+export function supportsResearchCollaboration() {
+  if (!version) return false;
+  const [major, minor] = version.split(".").map(Number);
+  return major === 0 && minor >= 86;
+}
 export function supportsTeamCoordination() {
   if (!version) return false;
   const [major, minor] = version.split(".").map(Number);

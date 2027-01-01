@@ -127,6 +127,7 @@ export class Coordination {
     })
   }
   dependenciesReady(task: TaskModel, bind = false, stage: 'overview'|'start'|'submit' = 'overview') {
+    if (stage !== 'overview' && this.c.researchHandoffs.paused(task.id)) return false
     const bindings: [string, string, number][] = []
     let ready = true
     for (const d of task.dependencies) {

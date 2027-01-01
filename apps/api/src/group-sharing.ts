@@ -1,9 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { GroupAssistantSharingOutput, routes, type GroupSharedReference, type RequestFor, type groupSharingRoutes } from '@research-agent-platform/contracts'
+import { GroupAssistantSharingOutput, Plan, routes, type GroupDraftAssignment, type GroupSharedReference, type RequestFor, type groupSharingRoutes } from '@research-agent-platform/contracts'
 import type { z } from 'zod'
 import type { ChatService } from './chat.js'
 import { fail } from './errors.js'
-import { groupAudience, groupBoundary, groupDerivedMessageCurrent, groupSourceMessagesCurrent, groupVersionCurrent, groupVersionRow, personalGroupQuoteReceipt, storeGroupMessageSources } from './group-sharing-sources.js'
+import { groupOrganizationState, startGroupOrganization, stopGroupOrganization } from './group-organization.js'
+import { hasLabMembership } from './lab-access.js'
+import { clearWithdrawnGroupDerivations, groupAudience, groupBoundary, groupDerivedMessageCurrent, groupSourceMessagesCurrent, groupVersionCurrent, groupVersionRow, personalGroupQuoteReceipt, storeGroupMessageSources } from './group-sharing-sources.js'
 
 export type GroupSharingCommand = keyof typeof groupSharingRoutes
 type GroupOutput = z.infer<typeof GroupAssistantSharingOutput>
@@ -37,20 +39,21 @@ function sharedRefs(row: Entry) {
   return JSON.parse(String(row.shared_refs)) as GroupSharedReference[]
 }
 
-function publication(s: ChatService, groupId: string, version: number, row: Entry, floor: number) {
+function publication(s: ChatService, groupId: string, version: number, row: Entry, boundary: NonNullable<ReturnType<typeof groupBoundary>>) {
   return { version, text: String(row.body), createdAt: String(row.version_at), sourceMessageIds: sources(row)
-    .filter(id => groupSourceMessagesCurrent(s.db,groupId,[id],floor)) }
+    .filter(id => groupSourceMessagesCurrent(s.db,groupId,[id],boundary.messageFloor,boundary.joinedAtMs)) }
 }
 
-function putVersion(s: ChatService, entryId: string, version: number, text: string, ids: string[], refs: GroupSharedReference[]) {
-  s.db.prepare(`INSERT INTO group_shared_versions(entry_id,version,body,source_ids,shared_refs,authored_by,created_at) VALUES (?,?,?,?,?,?,?)`)
-    .run(entryId,version,text,JSON.stringify(ids),JSON.stringify(refs),s.c.actor.id,now(s))
+function putVersion(s: ChatService, entryId: string, version: number, text: string, ids: string[], refs: GroupSharedReference[], assignments?: GroupDraftAssignment[]) {
+  s.db.prepare(`INSERT INTO group_shared_versions(entry_id,version,body,source_ids,shared_refs,authored_by,created_at,assignment_draft) VALUES (?,?,?,?,?,?,?,?)`)
+    .run(entryId,version,text,JSON.stringify(ids),JSON.stringify(refs),s.c.actor.id,now(s),assignments ? JSON.stringify(assignments) : null)
 }
 
-function createEntry(s: ChatService, groupId: string, item: GroupOutput['entries'][number], refs: GroupSharedReference[] = []) {
+function createEntry(s: ChatService, groupId: string, item: GroupOutput['entries'][number], refs: GroupSharedReference[] = [], sessionId?: string) {
   const id = randomUUID()
-  s.db.prepare('INSERT INTO group_shared_entries VALUES (?,?,?, ?,1,1,NULL,?)').run(id,groupId,s.c.actor.id,item.kind,now(s))
-  putVersion(s,id,1,item.text,item.sourceMessageIds,refs)
+  s.db.prepare(`INSERT INTO group_shared_entries(id,conversation_id,manager_id,kind,version,publication_version,withdrawn_at,created_at,organization_session_id)
+    VALUES (?,?,?,?,1,1,NULL,?,?)`).run(id,groupId,s.c.actor.id,item.kind,now(s),sessionId??null)
+  putVersion(s,id,1,item.text,item.sourceMessageIds,refs,item.assignments)
   return { id,version: 1 }
 }
 
@@ -65,12 +68,12 @@ function readGroup(s: ChatService, id: string) {
     const ownRef = s.db.prepare('SELECT selected_version FROM group_personal_references WHERE member_id=? AND entry_id=?').get(s.c.actor.id,ref.id)
     const history = s.db.prepare('SELECT version FROM group_shared_versions WHERE entry_id=? AND version<? ORDER BY version DESC').all(ref.id,ref.version).flatMap(value => {
       const old = { id: ref.id, version: Number(value.version) }
-      return groupVersionCurrent(s.db,id,old,boundary,false) ? [publication(s,id,old.version,groupVersionRow(s.db,old)!,boundary.messageFloor)] : []
+      return groupVersionCurrent(s.db,id,old,boundary,false) ? [publication(s,id,old.version,groupVersionRow(s.db,old)!,boundary)] : []
     }).slice(0,20)
     const corrections = s.db.prepare(`SELECT id,target_version,body,created_at FROM group_shared_corrections WHERE entry_id=? AND status='pending'
       AND target_version=? AND (? OR proposed_by=?) ORDER BY created_at DESC LIMIT 20`).all(ref.id,ref.version,Number(canManage),s.c.actor.id)
       .map(r => ({ id: r.id,expectedVersion: r.target_version,text:r.body,createdAt:r.created_at }))
-    return [{ ...publication(s,id,ref.version,row,boundary.messageFloor),id:ref.id,kind:entry.kind,canManage,
+    return [{ ...publication(s,id,ref.version,row,boundary),id:ref.id,kind:entry.kind,canManage,
       canWithdraw:canManage||group.ownerMemberId===s.c.actor.id, selectedVersion:ownRef?.selected_version ?? null,
       republished:Number(row.publication_version)>1,history,corrections }]
   }).slice(0,100)
@@ -79,6 +82,12 @@ function readGroup(s: ChatService, id: string) {
 
 function groupWrite(s: ChatService, id: string, body: GroupChange): Receipt {
   const { group,boundary } = groupAccess(s,id)
+  if (body.action==='start_organization') return startGroupOrganization(s,group,body.minutes)
+  if (body.action==='stop_organization') {
+    if (group.ownerMemberId!==s.c.actor.id) fail('FORBIDDEN')
+    stopGroupOrganization(s,id,body.sessionId)
+    return { id:body.sessionId }
+  }
   if (body.action==='publish') {
     if (group.ownerMemberId!==s.c.actor.id) fail('FORBIDDEN')
     const audience = groupAudience(s.db,id)
@@ -92,10 +101,11 @@ function groupWrite(s: ChatService, id: string, body: GroupChange): Receipt {
   if (body.action==='republish' || body.action==='withdraw') {
     if (!manager && group.ownerMemberId!==s.c.actor.id) fail('FORBIDDEN')
     if (body.action==='republish') {
-      putVersion(s,entryId,next,String(row.body),sources(row),sharedRefs(row))
+      putVersion(s,entryId,next,String(row.body),sources(row),sharedRefs(row),draftAssignments(row))
       s.db.prepare('UPDATE group_shared_entries SET version=?,publication_version=? WHERE id=?').run(next,next,entryId)
     } else {
       s.db.prepare('UPDATE group_shared_entries SET withdrawn_at=? WHERE id=?').run(now(s),entryId)
+      clearWithdrawnGroupDerivations(s.db,id,{kind:'entry',id:entryId},now(s))
     }
     s.db.prepare("UPDATE group_shared_corrections SET status='stale' WHERE entry_id=? AND status='pending'").run(entryId)
     return { id: entryId }
@@ -140,6 +150,8 @@ function groupWrite(s: ChatService, id: string, body: GroupChange): Receipt {
   if (!manager || row.kind!=='task_draft') fail('FORBIDDEN')
   if (group.labId && group.labId!==s.c.labId) fail('FORBIDDEN')
   if (!groupVersionCurrent(s.db,id,body.entry,boundary)) fail('NOT_FOUND')
+  if (body.action==='dispatch_group_assignment_draft') return dispatchGroupDraft(s,id,body)
+  if (s.db.prepare('SELECT 1 FROM group_assignment_batches WHERE entry_id=?').get(entryId)) fail('INVALID_STATE')
   const existing = s.db.prepare(`SELECT s.plan_id FROM group_shared_plan_sources s JOIN plans p ON p.id=s.plan_id
     WHERE s.entry_id=? AND s.entry_version=? AND p.owner_id=?`).get(entryId,body.entry.version,s.c.actor.id)
   if (existing) return { id:String(existing.plan_id) }
@@ -150,6 +162,70 @@ function groupWrite(s: ChatService, id: string, body: GroupChange): Receipt {
       schedule:{suggested:null,hardDeadline:null,committed:null,estimatedHumanHours:null,checkpoint:null},inputArtifactIds:[],budget:null }] } }))
   s.db.prepare('INSERT INTO group_shared_plan_sources VALUES (?,?,?)').run(result.data.id,entryId,body.entry.version)
   return { id: result.data.id }
+}
+
+function draftAssignments(row: Entry) {
+  return typeof row.assignment_draft==='string' ? JSON.parse(row.assignment_draft) as GroupDraftAssignment[] : undefined
+}
+
+function draftMembers(s: ChatService, groupId: string, entry: GroupSharedReference) {
+  return s.db.prepare(`SELECT DISTINCT c.owner_id AS id, p.display_name FROM chat_members m
+    JOIN chat_contacts c ON c.id=m.contact_id AND c.kind='human'
+    JOIN members p ON p.id=c.owner_id JOIN auth_accounts a ON a.member_id=p.id AND a.disabled=0
+    WHERE m.conversation_id=? AND m.status='joined' AND c.owner_id<>? ORDER BY p.display_name,p.id`).all(groupId,s.c.actor.id)
+    .filter(member=>{
+      const id=String(member.id), boundary=groupBoundary(s.db,groupId,id)
+      return !!boundary && hasLabMembership(s.db,id,s.c.labId) && groupVersionCurrent(s.db,groupId,entry,boundary)
+    })
+    .map(member=>({ id:String(member.id), displayName:String(member.display_name) }))
+}
+
+function groupDraftEntry(s: ChatService, groupId: string, entry: GroupSharedReference) {
+  const { group } = groupAccess(s,groupId)
+  const row = activeEntry(s,groupId,entry)
+  if (row.kind!=='task_draft' || row.manager_id!==s.c.actor.id || group.labId && group.labId!==s.c.labId) fail('FORBIDDEN')
+  return row
+}
+
+function readGroupDraft(s: ChatService, groupId: string, entryId: string) {
+  groupAccess(s,groupId)
+  const row = s.db.prepare('SELECT version FROM group_shared_entries WHERE id=? AND conversation_id=?').get(entryId,groupId)
+  if (!row) fail('NOT_FOUND')
+  const entry = { id:entryId, version:Number(row.version) }
+  const draft = groupDraftEntry(s,groupId,entry)
+  const members = draftMembers(s,groupId,entry), eligible = new Set(members.map(member=>member.id))
+  const batch = s.db.prepare('SELECT assignment_count FROM group_assignment_batches WHERE entry_id=?').get(entryId)
+  const assignments = draftAssignments(draft) ?? []
+  return { entry, assignments:assignments.map(item=>({ ...item, memberId:item.memberId && eligible.has(item.memberId)?item.memberId:null })),
+    members, sentCount:Number(batch?.assignment_count??0) }
+}
+
+function dispatchGroupDraft(s: ChatService, groupId: string, body: Extract<GroupChange,{action:'dispatch_group_assignment_draft'}>) {
+  const { entry, assignments } = body
+  const digest = createHash('sha256').update(JSON.stringify(assignments)).digest('hex')
+  const prior = s.db.prepare('SELECT * FROM group_assignment_batches WHERE entry_id=?').get(entry.id)
+  if (prior) {
+    if (prior.entry_version!==entry.version || prior.request_hash!==digest) fail('VERSION_CONFLICT')
+    return { id:String(prior.plan_id) }
+  }
+  const eligible = new Set(draftMembers(s,groupId,entry).map(member=>member.id))
+  if (assignments.some(item=>!eligible.has(item.memberId))) fail('FORBIDDEN')
+  if (new Set(assignments.map(item=>JSON.stringify([item.memberId,item.title,item.scope]))).size!==assignments.length) fail('VALIDATION_ERROR')
+  const legacyDrafts = s.db.prepare(`SELECT p.document FROM group_shared_plan_sources s JOIN plans p ON p.id=s.plan_id WHERE s.entry_id=? AND p.owner_id=?`)
+    .all(entry.id,s.c.actor.id).map(row=>Plan.parse(JSON.parse(String(row.document))))
+  if (legacyDrafts.some(plan=>plan.status==='confirmed')) fail('INVALID_STATE')
+  const planInput = { labId:s.c.labId, goal:'群讨论分工', unresolvedQuestions:[], proposedItems:assignments.map((item,index)=>({
+    id:`assignment_${index+1}`, title:item.title, goal:item.timingNote ? `${item.scope}\n讨论时间备注：${item.timingNote}` : item.scope,
+    deliverable:item.timingNote ? `${item.scope}\n讨论时间备注：${item.timingNote}` : item.scope, acceptanceCriteria:item.acceptanceCriteria,
+    allocation:{ kind:'invitation' as const, memberId:item.memberId }, dependencies:[], inputArtifactIds:[], budget:null,
+    schedule:{ suggested:item.suggestedDate ? { value:item.suggestedDate, source:'suggestion' as const, confirmed:false } : null,
+      hardDeadline:null, committed:null, estimatedHumanHours:null, checkpoint:null },
+  })) }
+  const plan = routes.createPlan.response.parse(s.c.handlers.createPlan({ params:{},query:{},headers:{},body:planInput })).data
+  s.c.handlers.confirmPlan({ params:{id:plan.id},query:{},headers:{},body:{expectedVersion:plan.version} })
+  for (const draft of legacyDrafts) if (draft.status==='draft') s.c.savePlan({ ...draft, status:'superseded', version:draft.version+1 })
+  s.db.prepare('INSERT INTO group_assignment_batches VALUES (?,?,?,?,?)').run(entry.id,entry.version,plan.id,assignments.length,digest)
+  return { id:plan.id }
 }
 
 export function readPersonalGroupReferences(s: ChatService) {
@@ -246,10 +322,13 @@ export function runGroupSharing(s: ChatService, name: GroupSharingCommand, raw: 
     return {data:{messageFloor,joinedAtMs}}
   }
   if (name==='groupSharing') return { data:readGroup(s,id) }
+  if (name==='groupOrganization') return { data:groupOrganizationState(s,groupAccess(s,id).group) }
+  if (name==='groupAssignmentDraft') return { data:readGroupDraft(s,id,(raw as RequestFor<'groupAssignmentDraft'>).params.entryId) }
   if (name==='taskCommunication') return { data:readTask(s,id) }
   if (name==='changeGroupSharing') {
     groupAccess(s,id)
     const input = raw as RequestFor<'changeGroupSharing'>
+    if (input.body.action==='dispatch_group_assignment_draft') groupDraftEntry(s,id,input.body.entry)
     return { data:keyed(s,name,id,input.headers['Idempotency-Key'],input.body,() => groupWrite(s,id,input.body)) }
   }
   s.c.task(id)
@@ -283,19 +362,76 @@ export function groupAssistantSharingMode(text: string, mentions: {contactId:str
     /^把.{0,40}(?:讨论|群聊|聊天|决定|决策|约束|未决|问题|下一步|纪要|共识).{0,30}(整理|梳理|归纳|总结|汇总)/.test(request))return 'organize'
 }
 
-export function saveGroupAssistantEntries(s: ChatService, groupId: string, mode: 'organize'|'task_draft', output: GroupOutput,
-  requestId: string, evidence: string[], refs: GroupSharedReference[]) {
+export function saveGroupAssistantEntries(s: ChatService, groupId: string, mode: 'organize'|'task_draft'|'automatic', output: GroupOutput,
+  requestId: string, evidence: string[], refs: GroupSharedReference[], newEvidence: string[] = [], sessionId?: string) {
   const audience = groupAudience(s.db,groupId), allowed = new Set(evidence)
   if (!groupSourceMessagesCurrent(s.db,groupId,evidence,audience.messageFloor,audience.joinedAtMs) || evidence.some(id => !groupDerivedMessageCurrent(s.db,id,s.c.actor.id,true)) ||
     refs.some(ref => !groupVersionCurrent(s.db,groupId,ref,audience))) fail('VERSION_CONFLICT')
   const kinds = new Set(['decision','constraint','open_question','next_step'])
-  const entries = output.entries.filter(entry => mode==='task_draft'?entry.kind==='task_draft':kinds.has(entry.kind))
-  if (entries.length!==output.entries.length || entries.some(entry => entry.sourceMessageIds.some(id => !allowed.has(id)))) fail('VALIDATION_ERROR')
-  return entries.map(entry => {
-    const sourceMessageIds = [...new Set([requestId,...entry.sourceMessageIds])].slice(0,12)
+  const entries = output.entries.filter(entry => mode==='task_draft'?entry.kind==='task_draft':kinds.has(entry.kind) || mode==='automatic'&&entry.kind==='task_draft')
+  if (entries.length!==output.entries.length || entries.filter(entry=>entry.kind==='task_draft').length>1 ||
+    entries.some(entry => entry.sourceMessageIds.some(id => !allowed.has(id)) || entry.kind!=='task_draft'&&entry.assignments)) fail('VALIDATION_ERROR')
+  const recent = new Set(newEvidence)
+  return entries.filter(entry=>mode!=='automatic'||entry.sourceMessageIds.some(id=>recent.has(id))).flatMap(entry => {
+    if (sessionId && entry.kind==='task_draft') return saveAutomaticDraft(s,groupId,sessionId,entry)
+    const sourceMessageIds = mode==='automatic'?entry.sourceMessageIds:[...new Set([requestId,...entry.sourceMessageIds])].slice(0,12)
     const existing = s.db.prepare(`SELECT e.id,e.version FROM group_shared_entries e JOIN group_shared_versions v ON v.entry_id=e.id AND v.version=e.version
-      WHERE e.conversation_id=? AND e.kind=? AND e.withdrawn_at IS NULL AND v.body=? AND v.source_ids=? AND v.shared_refs=? LIMIT 1`)
-      .get(groupId,entry.kind,entry.text,JSON.stringify(sourceMessageIds),JSON.stringify(refs))
-    return existing ? {id:String(existing.id),version:Number(existing.version)} : createEntry(s,groupId,{...entry,sourceMessageIds},refs)
+      WHERE e.conversation_id=? AND e.kind=? AND e.withdrawn_at IS NULL AND v.body=? AND
+      ((v.source_ids=? AND v.shared_refs=?) OR e.organization_session_id=?) LIMIT 1`)
+      .get(groupId,entry.kind,entry.text,JSON.stringify(sourceMessageIds),JSON.stringify(refs),sessionId??null)
+    return [existing ? {id:String(existing.id),version:Number(existing.version)} : createEntry(s,groupId,{...entry,sourceMessageIds},refs,sessionId)]
   })
+}
+
+function draftAssignmentKey(item: Pick<GroupDraftAssignment,'title'|'memberId'>) {
+  const title = item.title.normalize('NFKC').toLocaleLowerCase().replace(/\s+/gu,'')
+  return `${item.memberId??''}:${title}`
+}
+
+function saveAutomaticDraft(s: ChatService, groupId: string, sessionId: string, proposal: GroupOutput['entries'][number]) {
+  if (!proposal.assignments?.length) return []
+  const seen = new Set<string>()
+  const handled = s.db.prepare(`SELECT e.id,v.assignment_draft,p.document FROM group_shared_entries e
+    LEFT JOIN group_assignment_batches b ON b.entry_id=e.id
+    JOIN group_shared_versions v ON v.entry_id=e.id AND v.version=coalesce(b.entry_version,e.version)
+    LEFT JOIN plans p ON p.id=b.plan_id WHERE e.organization_session_id=? AND e.kind='task_draft'
+      AND (b.entry_id IS NOT NULL OR e.withdrawn_at IS NOT NULL)`).all(sessionId)
+  for (const row of handled) {
+    if (typeof row.assignment_draft==='string') {
+      for (const item of JSON.parse(row.assignment_draft) as GroupDraftAssignment[]) seen.add(draftAssignmentKey(item))
+    }
+    if (typeof row.document==='string') {
+      for (const item of Plan.parse(JSON.parse(row.document)).proposedItems) if (item.allocation.kind==='invitation')
+        seen.add(draftAssignmentKey({title:item.title,memberId:item.allocation.memberId}))
+    }
+  }
+  const incoming = proposal.assignments.filter(item=>!seen.has(draftAssignmentKey(item)))
+  if (!incoming.length) return []
+  const candidate = s.db.prepare(`SELECT e.id,e.version FROM group_shared_entries e JOIN group_shared_versions v ON v.entry_id=e.id AND v.version=e.version
+    WHERE e.organization_session_id=? AND e.kind='task_draft' AND e.withdrawn_at IS NULL AND v.assignment_draft IS NOT NULL
+      AND NOT EXISTS(SELECT 1 FROM group_assignment_batches b WHERE b.entry_id=e.id)
+      AND NOT EXISTS(SELECT 1 FROM group_shared_plan_sources p WHERE p.entry_id=e.id)
+    ORDER BY e.rowid DESC LIMIT 1`).get(sessionId)
+  if (candidate) {
+    const ref = {id:String(candidate.id),version:Number(candidate.version)}
+    const audience = groupAudience(s.db,groupId)
+    if (groupVersionCurrent(s.db,groupId,ref,audience)) {
+      const previous = groupVersionRow(s.db,ref)!, oldAssignments = draftAssignments(previous)!
+      const merged = new Map(oldAssignments.map(item=>[draftAssignmentKey(item),item]))
+      for (const item of incoming) merged.set(draftAssignmentKey(item),item)
+      const assignments = [...merged.values()]
+      if (JSON.stringify(assignments)===JSON.stringify(oldAssignments)) return []
+      const sourceMessageIds = [...new Set([...sources(previous),...proposal.sourceMessageIds])]
+      if (assignments.length<=20 && sourceMessageIds.length<=12) {
+        const next = ref.version+1
+        putVersion(s,ref.id,next,assignments.map(item=>item.title).join('\n').slice(0,1200),sourceMessageIds,[],assignments)
+        s.db.prepare('UPDATE group_shared_entries SET version=? WHERE id=?').run(next,ref.id)
+        s.db.prepare("UPDATE group_shared_corrections SET status='stale' WHERE entry_id=? AND status='pending'").run(ref.id)
+        return [{id:ref.id,version:next}]
+      }
+      const distinct = incoming.filter(item=>!oldAssignments.some(old=>draftAssignmentKey(old)===draftAssignmentKey(item)))
+      return distinct.length ? [createEntry(s,groupId,{...proposal,assignments:distinct},[],sessionId)] : []
+    }
+  }
+  return [createEntry(s,groupId,{...proposal,assignments:incoming},[],sessionId)]
 }

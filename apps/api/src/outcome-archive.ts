@@ -5,6 +5,7 @@ import { canonical } from './ai.js'
 import { hash } from './auth.js'
 import type { ChatService } from './chat.js'
 import { ApiError, fail } from './errors.js'
+import { groupPlanSourceCurrent } from './group-sharing-sources.js'
 import { hasLabMembership } from './lab-access.js'
 import { ResearchLibraryService } from './research-library.js'
 import { personalWork } from './workspace.js'
@@ -32,7 +33,7 @@ function sourceFingerprint(source: Source) {
     originals: source.originals, artifacts: source.artifacts.map(({ id, version, sha256 }) => ({ id, version, sha256 })) }))
 }
 
-class OutcomeArchive {
+export class OutcomeArchive {
   constructor(readonly chat: ChatService) {}
 
   get c() { return this.chat.c }
@@ -90,6 +91,15 @@ class OutcomeArchive {
     const row = this.db.prepare('SELECT * FROM archived_task_outcomes WHERE id=?').get(id)
     if (!row) fail('NOT_FOUND')
     return row
+  }
+
+  researchReference(id: string) {
+    const row = this.row(id)
+    if (row.scope !== 'task_scoped' || row.task_kind !== 'research') fail('NOT_FOUND')
+    const task = requireVisible(() => this.c.task(String(row.task_id)))
+    if (!groupPlanSourceCurrent(this.db,task.planId,this.actor)) fail('NOT_FOUND')
+    const result = requireVisible(() => this.live(row))
+    return { id, title: result.title, revision: result.source.revision! }
   }
 
   private live(row: Row) {

@@ -100,6 +100,177 @@ const insightModelResult = (value: unknown) => ({
 })
 const syntheticPersonalModel = { name: '合成分析模型', provider: 'deepseek', model: 'deepseek-flash', enabled: true, apiKey: 'synthetic-analysis-only' }
 
+async function activateSelfTask(s: Awaited<ReturnType<typeof setup>>, projectId: string, title: string) {
+  const node = await s.create('task',title,projectId)
+  const params = { ...lab,nodeId:node.id }
+  const draft = await s.edit(node.id, { expectedVersion:node.version,
+    draft:{ memberId:'member_A',deliverable:'核对记录',acceptanceCriteria:'说明样本和证据' } })
+  const { data } = await s.ok('activateTeamTaskNode', { params,body:{ expectedVersion:draft.version } })
+  return data.taskId!
+}
+
+async function acceptedOutcome(s: Awaited<ReturnType<typeof setup>>, id: string) {
+  const params = { id }
+  const taskVersion = async () => {
+    const { data } = await s.ok('task',{ params })
+    if (!('task' in data)) throw new Error('Expected full task')
+    return data.task.version
+  }
+  const start = await s.ok('start',{ params,body:{ expectedVersion:await taskVersion() } })
+  const { data:delivery } = await s.ok('submit', { params,body:{
+    expectedVersion:start.data.version,summary:'保留对照样本和实测结论',artifactRefs:[],sources:[],
+  } })
+  const { data:accepted } = await s.ok('review', { params:{ id:delivery.id },body:{
+    expectedVersion:delivery.version,expectedTaskVersion:await taskVersion(),revision:delivery.revision,
+    decision:'accepted',comment:'已核对记录',
+  } })
+  const { data:archive } = await s.ok('archiveTaskOutcome',{ params:{ kind:'research',id },body:{
+    expectedTaskVersion:await taskVersion(),source:{ id:accepted.id,version:accepted.version },scope:'task_scoped',confirm:true,
+  } })
+  return { accepted,archive }
+}
+
+it('keeps one source task, deduplicates project progress and leaves the accepted version intact when references change', async () => {
+  const s = await setup()
+  const direction = await s.create('direction','成像',null)
+  const first = await s.create('project','合成论文',direction.id)
+  const other = await s.create('project','合成专利',null)
+  const unrelated = await s.create('project','缺少进展的项目',null)
+  const id = await activateSelfTask(s,first.id,'显微测量验证')
+  const params = { id }
+  const attach = { params,body:{ kind:'project',targetId:other.id,linked:true },key:randomUUID() }
+  await s.ok('changeTaskResearchReference',attach)
+  await s.ok('changeTaskResearchReference',attach)
+  await s.ok('changeTaskResearchReference',{ ...attach,key:randomUUID() })
+  expect((await s.ok('taskResearchReferences',{ params })).data).toMatchObject({
+    primaryProject:{ id:first.id },projects:expect.arrayContaining([{ id:other.id,title:other.title,linked:true,canChange:true }]),
+  })
+  const before = await s.tree()
+  expect(before.data.filter(node => node.taskId === id)).toHaveLength(1)
+  expect((await s.ok('labProjectTaskReferences',{ params:lab,query:{ snapshot:before.snapshot.token } })).data.references)
+    .toEqual([{ taskId:id,projectId:other.id }])
+  expect((await s.ok('labProjectTaskReferences',{ actor:'B',params:lab,query:{ snapshot:(await s.tree('B')).snapshot.token } })).data.references)
+    .toEqual([])
+
+  const { accepted,archive } = await acceptedOutcome(s,id)
+  const reuse = { params,body:{ kind:'outcome',targetId:archive.id,linked:true },key:randomUUID() }
+  await s.ok('changeTaskResearchReference',reuse)
+  const changes = (await s.ok('teamProjectChanges',{ params:lab })).data
+  expect(changes.since).toBeNull()
+  expect(changes.projects).toEqual(expect.arrayContaining([
+    { id:first.id,title:first.title,progress:'recorded' },
+    { id:other.id,title:other.title,progress:'recorded' },
+    { id:unrelated.id,title:unrelated.title,progress:'unknown' },
+  ]))
+  expect(changes.changes.filter(item => item.kind === 'accepted_outcome')).toMatchObject([{
+    taskId:id,projectIds:expect.arrayContaining([first.id,other.id]),
+    source:{ id:accepted.id,revision:accepted.revision,version:accepted.version },
+  }])
+  await s.ok('markTeamProjectChangesViewed', { params:lab,body:{ snapshot:changes.snapshot } })
+  const later = (await s.ok('teamProjectChanges',{ params:lab })).data
+  expect(later.since).toBe(changes.checkedAt)
+  expect(later.changes).toEqual([])
+  expect((await s.ok('teamProjectChanges',{ actor:'B',params:lab })).data.since).toBeNull()
+
+  await s.ok('changeTaskResearchReference',{ params,body:{ ...attach.body,linked:false } })
+  expect((await s.ok('taskResearchReferences',{ params })).data.outcomes).toEqual([
+    { id:archive.id,title:'显微测量验证',revision:accepted.revision,linked:true,canChange:true },
+  ])
+  expect((await s.ok('teamProjectChanges',{ params:lab,query:{ projectId:other.id } })).data.changes).toEqual([])
+  expect((await s.ok('teamProjectChanges',{ params:lab,query:{ projectId:first.id } })).data.changes)
+    .toEqual(expect.arrayContaining([expect.objectContaining({ kind:'accepted_outcome',taskId:id })]))
+  await s.ok('withdrawArchivedOutcome',{ params:{ id:archive.id } })
+  expect((await s.ok('taskResearchReferences',{ params })).data.outcomes).toEqual([])
+  expect((await s.call('changeTaskResearchReference',reuse)).status).toBe(404)
+  expect(s.db.prepare('SELECT count(*) n FROM tasks').get()?.n).toBe(1)
+  expect(s.db.prepare('SELECT version FROM deliverables WHERE id=?').get(accepted.id)?.version).toBe(accepted.version)
+})
+
+it('scopes project group links and group-derived evidence to the current group membership', async () => {
+  const s = await setup()
+  const projects = [await s.create('project','项目一',null),await s.create('project','项目二',null)]
+  const contacts = (await s.ok('chatContacts')).data
+  const createGroup = async (name: string, member: 'B'|'C') => {
+    const contact = contacts.find(item => item.identity.kind === 'human' && item.identity.memberId === `member_${member}`)!
+    return (await s.ok('imCreateGroup',{ body:{ title:name,contactIds:[contact.id],labId:lab.id,
+      plan:null,sharedContext:{ selectedText:null,artifactRefs:[] } } })).data
+  }
+  const first = await createGroup('论文小群','B')
+  const second = await createGroup('课题组群','C')
+  const project = { ...lab,projectId:projects[0]!.id }
+  for (const group of [first,second])
+    await s.ok('changeProjectGroupReference',{ params:project,body:{ targetId:group.id,linked:true } })
+  await s.ok('changeProjectGroupReference',{ params:{ ...lab,projectId:projects[1]!.id },body:{ targetId:first.id,linked:true } })
+  expect((await s.ok('groupProjectReferences',{ params:{ id:first.id } })).data).toHaveLength(2)
+  expect((await s.ok('projectGroupReferences',{ actor:'C',params:project })).data)
+    .toEqual([{ id:second.id,title:second.title,linked:true,canChange:false }])
+  expect((await s.call('groupProjectReferences',{ actor:'C',params:{ id:first.id } })).status).toBe(404)
+  expect((await s.call('changeProjectGroupReference',{ actor:'B',params:project,body:{ targetId:first.id,linked:false } })).status).toBe(403)
+
+  const taskId = await activateSelfTask(s,projects[0]!.id,'仅源群可用的合成结论')
+  const taskParams = { id:taskId }
+  for (const group of [first,second]) {
+    const current = (await s.ok('chatConversation',{ params:{ id:group.id } })).data
+    await s.ok('changeTaskCommunication',{ params:taskParams,body:{
+      action:'link',groupId:group.id,expectedVersion:current.version,
+    } })
+  }
+  expect((await s.ok('taskCommunication',{ params:taskParams })).data.groups.filter(group => group.linked)).toHaveLength(2)
+  expect((await s.call('taskCommunication',{ actor:'C',params:taskParams })).status).toBe(404)
+  const planId = String(s.db.prepare('SELECT plan_id FROM tasks WHERE id=?').get(taskId)!.plan_id)
+  const message = (await s.ok('sendChatMessage',{ params:{ id:first.id },body:{ intent:'chat',text:'合成讨论原文' } })).data.message
+  const shared = (await s.ok('changeGroupSharing',{ params:{ id:first.id },body:{
+    action:'publish',kind:'decision',text:'合成决定',sourceMessageIds:[message.id],
+  } })).data
+  s.db.prepare('INSERT INTO group_shared_plan_sources(plan_id,entry_id,entry_version) VALUES (?,?,1)').run(planId,shared.id)
+  s.db.prepare("INSERT INTO task_access VALUES (?,?,'full')").run(taskId,'member_B')
+  const reference = { params:taskParams,body:{ kind:'project',targetId:projects[1]!.id,linked:true } }
+  await s.ok('changeTaskResearchReference',reference)
+  await s.ok('createTeamTaskProgress',{ params:taskParams,body:{ text:'源群任务的自有进展' } })
+  const before = (await s.ok('teamProjectChanges',{ actor:'B',params:lab })).data.changes
+  expect(before.find(item => item.taskId === taskId)?.detail).toBe('源群任务的自有进展')
+  const live = (await s.ok('chatConversation',{ actor:'B',params:{ id:first.id } })).data
+  await s.ok('leaveChatGroup',{ actor:'B',params:{ id:first.id },body:{ expectedVersion:live.version } })
+  expect((await s.call('taskResearchReferences',{ actor:'B',params:taskParams })).status).toBe(404)
+  expect((await s.ok('teamProjectChanges',{ actor:'B',params:lab })).data.changes).toEqual([])
+  expect((await s.ok('labProjectTaskReferences',{ actor:'B',params:lab,query:{ snapshot:(await s.tree('B')).snapshot.token } })).data.references).toEqual([])
+  expect((await s.ok('projectGroupReferences',{ actor:'B',params:project })).data).toEqual([])
+  expect((await s.ok('groupProjectReferences',{ params:{ id:second.id } })).data).toEqual([{ id:projects[0]!.id,title:projects[0]!.title }])
+})
+
+it('reports a confirmed deadline and an explicit research pause and open question after the previous view',async () => {
+  const s = await setup()
+  const project = await s.create('project','待决定项目',null)
+  const node = await s.create('task','选择对照条件',project.id)
+  const at = new Date(Date.now() + 86_400_000).toISOString()
+  const draft = await s.edit(node.id,{ expectedVersion:1,draft:{ memberId:'member_A',
+    deliverable:'对照结果',acceptanceCriteria:'记录条件',deadline:{ kind:'instant',at },
+  } })
+  const { data:taskNode } = await s.ok('activateTeamTaskNode',{ params:{ ...lab,nodeId:node.id },body:{ expectedVersion:draft.version } })
+  const params = { id:taskNode.taskId! }
+  const query = { projectId:project.id }
+  const previous = (await s.ok('teamProjectChanges',{ params:lab,query })).data
+  expect(previous.projects[0]?.progress).toBe('unknown')
+  expect(previous.changes).toMatchObject([{ kind:'deadline',deadline:{ kind:'instant',at } }])
+  await s.ok('markTeamProjectChangesViewed',{ params:lab,query,body:{ snapshot:previous.snapshot } })
+  const notes = (await s.ok('saveTeamTaskResearch',{ params,body:{
+    expectedVersion:0,question:'比较两个合成条件',conditions:'单次测量',findingKind:null,finding:'',
+    decisions:'',openQuestions:'需决定是否增加独立对照',nextStep:'复核条件',materials:[],
+  } })).data
+  const task = (await s.ok('task',{ params })).data
+  if (!('task' in task)) throw new Error('Expected full task access')
+  const pause = (await s.ok('setTeamTaskResearchPause',{ params,body:{
+    action:'pause',reason:'等待对照条件确认',expectedVersion:notes.version,expectedTaskVersion:task.task.version,
+  } })).data
+  const current = (await s.ok('teamProjectChanges',{ params:lab,query })).data
+  expect(current.since).toBe(previous.checkedAt)
+  expect(current.changes).toMatchObject([
+    { kind:'dependency',detail:'已暂停研究：等待对照条件确认',source:{ kind:'research_record',id:params.id,version:pause.version } },
+    { kind:'decision',detail:'需决定是否增加独立对照',source:{ kind:'research_record',id:params.id,version:pause.version } },
+    { kind:'deadline',deadline:{ kind:'instant',at } },
+  ])
+})
+
 it('analyzes a selected project from current visible facts and rejects unissued citation keys without changing work', async () => {
   const model = vi.fn<ModelCall>().mockResolvedValueOnce(insightModelResult({
     risks: [{ text: '检查已确认的计划日期', refs: ['t1'] }], suggestions: [{ text: '先考虑可以准备的部分', refs: ['t1'] }],

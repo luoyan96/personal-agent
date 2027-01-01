@@ -28,6 +28,7 @@ import {
 } from "react";
 import type {
   ResearchWorkspaceRow,
+  TeamProjectTaskReference,
   TeamTaskNodeModel,
 } from "@research-agent-platform/contracts";
 import OIMAvatar from "@/components/OIMAvatar";
@@ -35,11 +36,17 @@ import { useContactStore, useConversationStore, useUserStore } from "@/store";
 import { researchApi } from "./api";
 import { AssistantProgressScope, useProjectInsights } from "./AssistantProgressSettings";
 import { ProjectAnalysisButton } from "./ProjectInsights";
+import { ProjectHandoffs } from "./ProjectHandoffs";
+import { ProjectGroupReferences, TeamProjectChanges } from "./TeamProjectReferences";
+import { supportsResearchCollaboration } from "./service-version";
 import { isFullTask } from "./research-team";
 import { useResearchStore } from "./store";
 import { taskDate, taskDateTime, taskDeadline } from "./TaskWeekSchedule";
 import {
+  defaultClosedProjects,
   filterTeamTaskForest,
+  includeProjectTaskReferences,
+  isProjectReferenceNode,
   layoutTeamTaskForest,
   overlayTeamTreePreview,
   splitTeamTaskRoots,
@@ -205,7 +212,7 @@ type UnclassifiedTask = {
 type TeamTaskTreeProps = {
   labId: string;
   actorId: string;
-  data?: { nodes: TeamTaskNodeModel[]; truncated: boolean };
+  data?: { nodes: TeamTaskNodeModel[]; truncated: boolean; references?: { references: TeamProjectTaskReference[]; truncated: boolean } };
   rows: ResearchWorkspaceRow[];
   matchingRows: Map<string, ResearchWorkspaceRow>;
   people: Map<string, string>;
@@ -222,6 +229,7 @@ type TeamTaskTreeProps = {
   onRefresh: () => void;
   onClearFilters: () => void;
   renderToolbar: (quickCreate: ReactNode, previewing?: boolean) => ReactNode;
+  renderBatchAssignment?: (tasks: ResearchWorkspaceRow[]) => ReactNode;
   rowsTruncated: boolean;
 };
 
@@ -248,6 +256,7 @@ export function TeamTaskTree({
   onRefresh,
   onClearFilters,
   renderToolbar,
+  renderBatchAssignment,
   rowsTruncated,
 }: TeamTaskTreeProps) {
   const nodes = data?.nodes || noNodes;
@@ -259,7 +268,8 @@ export function TeamTaskTree({
     [rows],
   );
   const placedIds = useMemo(() => new Set(nodes.map((node) => node.taskId)), [nodes]);
-  const forest = useMemo(() => teamTaskForest(nodes), [nodes]);
+  const forest = useMemo(() => teamTaskForest(includeProjectTaskReferences(nodes,data?.references?.references ?? [],rows)),
+    [nodes,data?.references,rows]);
   const avatars = useTeamAvatars(actorId);
   const rootCreation = useRef(onRootCreationHandled);
   rootCreation.current = onRootCreationHandled;
@@ -273,7 +283,8 @@ export function TeamTaskTree({
   const [lastOpenedTask, setLastOpenedTask] = useState<{ parentId?: string; id: string }>();
   const highlightedTask = selectedTask ?? (lastOpenedTask?.parentId === parentId ? lastOpenedTask?.id : undefined);
   const filterKey = JSON.stringify([search, parentId, filterTasks]);
-  const closed = collapse?.filterKey === filterKey ? collapse.ids : noClosedNodes;
+  const closed = collapse?.filterKey === filterKey ? collapse.ids
+    : defaultClosedProjects(nodes,Boolean(parentId || search || filterTasks));
   const [quickTitle, setQuickTitle] = useState("");
   const [quickBusy, setQuickBusy] = useState(false);
   const [quickError, setQuickError] = useState("");
@@ -344,7 +355,7 @@ export function TeamTaskTree({
     for (const { row, node } of unclassified) countTask(row, node);
   }
   const dependencies = projectDependencies(rows, visibleIds);
-  const currentView = overlay || view === "dependencies" && !dependencies.edges.length ? "tree" : view;
+  const currentView = overlay ? "tree" : view;
 
   const editing = editingId ? byId.get(editingId) : undefined;
   const placing = placingId ? byTaskId.get(placingId) : undefined;
@@ -497,6 +508,7 @@ export function TeamTaskTree({
               )}
               <Icon aria-hidden />
               <button type="button" className="team-project-title" onClick={() => openNode(node)}>{node.title}</button>
+              {isProjectReferenceNode(node) && <span className="team-project-kind">引用</span>}
               {parentTask && <Button type="link" onClick={()=>openTask(parentTask.id)}>父任务 · {parentTask.title}</Button>}
               {!task && <span className="team-project-kind">{teamNodeLabel[node.kind]}</span>}
             </div>
@@ -569,21 +581,34 @@ export function TeamTaskTree({
         onClose={() => setAssistResult(undefined)} />}
       {quickError && <Alert type="error" message={quickError} />}
       {data?.truncated && <Alert type="warning" message="当前只显示已读取的任务树节点。" />}
+      {data?.references?.truncated && <Alert type="warning" message="当前只显示已读取的项目引用。" />}
       {data && !overlay && (
         <div className="team-project-view">
           <div className="team-project-tabs" role="group" aria-label="项目视图">
             <Button aria-pressed={currentView === "tree"} onClick={() => onViewChange("tree")}>归属树</Button>
             <Button aria-pressed={currentView === "allocation"} onClick={() => onViewChange("allocation")}>分工表</Button>
-            {dependencies.edges.length > 0 && <Button aria-pressed={currentView === "dependencies"}
-              onClick={() => onViewChange("dependencies")}>依赖图</Button>}
-            {projectInsights && projectId && <>
-              <ProjectAnalysisButton key={projectId} labId={labId} projectId={projectId} onOpenTask={openTask} />
-              <AssistantProgressScope kind="project" id={projectId} />
-            </>}
-            {projectInsights && <Link to="/contact?view=research-group">课题组通讯录</Link>}
+            <Button aria-pressed={currentView === "dependencies"}
+              onClick={() => onViewChange("dependencies")}>依赖图</Button>
+            {supportsResearchCollaboration() &&
+              <TeamProjectChanges key={projectId ?? ""} labId={labId} projectId={projectId} onOpenTask={openTask} />}
+            {(projectInsights || (supportsResearchCollaboration() && projectId)) && <details className="team-project-more">
+              <summary>更多</summary>
+              <div className="team-project-more-actions">
+                {supportsResearchCollaboration() && projectId && <>
+                  <ProjectGroupReferences key={`group:${projectId}`} labId={labId} projectId={projectId} />
+                  <ProjectHandoffs key={`handoff:${projectId}`} labId={labId} projectId={projectId} actorId={actorId}
+                    members={Array.from(people, ([id,displayName]) => ({ id,displayName }))} onOpenTask={openTask} onChanged={onRefresh} />
+                </>}
+                {projectInsights && projectId && <>
+                  <ProjectAnalysisButton key={`analysis:${projectId}`} labId={labId} projectId={projectId} onOpenTask={openTask} />
+                  <AssistantProgressScope kind="project" id={projectId} />
+                </>}
+                {projectInsights && <Link to="/contact?view=research-group">课题组通讯录</Link>}
+              </div>
+            </details>}
           </div>
           {statusCounts.size > 0 && <details className="team-project-progress" aria-label="读到的任务状态">
-            <summary>项目进度</summary>
+            <summary>任务状态</summary>
             {total > 0 && <span className="team-project-completed">已完成 {completed} 项，共 {total} 项正式任务</span>}
             {Array.from(statusCounts, ([label, count]) => label !== "已完成" && <span key={label}>{label} {count}</span>)}
           </details>}
@@ -622,6 +647,9 @@ export function TeamTaskTree({
           )}
         </section>
       )}
+      {currentView === "allocation" && data && renderBatchAssignment && <div className="team-project-allocation-actions">
+        {renderBatchAssignment(rows.filter(row => visibleIds.has(row.task.id)))}
+      </div>}
       {currentView === "allocation" && hierarchy.length > 0 && (
         <div className="team-project-table-wrap" tabIndex={0} role="region" aria-label="项目分工表，可滚动">
           <table className="team-project-table" aria-label="项目分工表">
@@ -631,11 +659,12 @@ export function TeamTaskTree({
           </table>
         </div>
       )}
-      {currentView === "dependencies" && (
-        <ProjectDependencyGraph edges={dependencies.edges} tasks={rows.flatMap(({ task }) => visibleIds.has(task.id) ? [task] : [])}
+      {currentView === "dependencies" && data && <>
+        {!dependencies.edges.length && <p className="workspace-task-list-note">当前选择没有可查看的依赖关系。</p>}
+        {visibleIds.size > 0 && <ProjectDependencyGraph edges={dependencies.edges} tasks={rows.flatMap(({ task }) => visibleIds.has(task.id) ? [task] : [])}
           visibleIds={visibleIds} selectedTask={highlightedTask}
-          details={task => taskDetails(byTaskId.get(task.id))} onOpenTask={openTask} />
-      )}
+          details={task => taskDetails(byTaskId.get(task.id))} onOpenTask={openTask} />}
+      </>}
       {currentView === "tree" && hierarchy.length > 0 && (
         <TreeCanvas
           layout={layoutTeamTaskForest(hierarchy, overlay ? noClosedNodes : closed)}
@@ -657,6 +686,7 @@ export function TeamTaskTree({
               >
                 <Icon className="team-canvas-node-icon" aria-hidden />
                 {!root && <span className="team-canvas-kind">{teamNodeLabel[node.kind]}</span>}
+                {isProjectReferenceNode(node) && <span className="team-project-kind">引用</span>}
                 {overlay ? <strong className="team-canvas-node-title" title={node.title}>{node.title}</strong> :
                   <button type="button" className="team-canvas-node-title"
                     title={node.taskId ? `打开任务工作页：${node.title}` : node.title} onClick={() => openNode(node)}>{node.title}</button>}
@@ -775,7 +805,7 @@ function ProjectDependencyGraph({ edges, tasks, visibleIds, selectedTask, detail
           })}
         </div>
       </div>
-      <details className="team-project-graph-edges">
+      {edges.length > 0 && <details className="team-project-graph-edges">
         <summary>查看依赖关系（{edges.length} 条）</summary>
         <ul>{edges.map(({ from, to, condition }) => (
           <li key={JSON.stringify([from.id, to.id, condition.kind])}>
@@ -785,7 +815,7 @@ function ProjectDependencyGraph({ edges, tasks, visibleIds, selectedTask, detail
             <span> · {projectDependencyLabel(condition)}</span>
           </li>
         ))}</ul>
-      </details>
+      </details>}
     </section>
   );
 }

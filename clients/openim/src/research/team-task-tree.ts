@@ -1,6 +1,7 @@
 import type {
   ResearchWorkspaceRow,
   ResponseFor,
+  TeamProjectTaskReference,
   TeamTaskNodeModel,
   TeamTreePreview,
 } from "@research-agent-platform/contracts";
@@ -151,6 +152,40 @@ export function teamTaskForest(nodes: TeamTaskNodeModel[]) {
     else if (!branch.node.parentId) roots.push(branch);
   }
   return roots;
+}
+
+export const isProjectReferenceNode = (node: TeamTaskNodeModel) => node.id.startsWith("reference:");
+
+export function includeProjectTaskReferences(
+  nodes: TeamTaskNodeModel[],
+  references: TeamProjectTaskReference[],
+  rows: ResearchWorkspaceRow[],
+) {
+  if (!references.length) return nodes;
+  const byId = new Map(nodes.map(node => [node.id,node]));
+  const byTask = new Map(nodes.flatMap(node => node.taskId ? [[node.taskId,node] as const] : []));
+  const tasks = new Map(rows.map(row => [row.task.id,row.task]));
+  const nearestProject = (node: TeamTaskNodeModel | undefined) => {
+    const visited = new Set<string>();
+    let parentId = node?.parentId;
+    while (parentId && !visited.has(parentId)) {
+      const parent = byId.get(parentId);
+      if (parent?.kind === "project") return parent.id;
+      visited.add(parentId);
+      parentId = parent?.parentId;
+    }
+  };
+  return nodes.concat(references.flatMap(({ taskId,projectId }): TeamTaskNodeModel[] => {
+    const task = tasks.get(taskId);
+    if (!task || byId.get(projectId)?.kind !== "project" || nearestProject(byTask.get(taskId)) === projectId) return [];
+    return [{ id:`reference:${projectId}:${taskId}`,parentId:projectId,kind:"task",title:task.title,
+      version:task.version,createdBy:task.initiatorId,canEdit:false,taskId,draft:null }];
+  }));
+}
+
+export function defaultClosedProjects(nodes: TeamTaskNodeModel[], focused: boolean) {
+  const projects = nodes.filter(node => node.kind === "project");
+  return new Set(focused || projects.length < 3 ? [] : projects.map(project => project.id));
 }
 
 /** Overlay the signed proposal on the visible tree for review only. These objects

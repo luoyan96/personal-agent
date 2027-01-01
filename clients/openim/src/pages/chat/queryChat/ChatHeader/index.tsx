@@ -30,6 +30,7 @@ import { WorkbenchTaskInbox } from "@/research/WorkbenchTaskInbox";
 import { useGroupChatRoster } from "@/research/GroupChatRoster";
 import { AssistantMemoryControls } from "@/research/AssistantMemoryControls";
 import { subscribeServiceVersion, supportsPlatformKnowledge } from "@/research/service-version";
+import { GroupOrganizationBadge } from "@/research/GroupOrganization";
 
 const menuList = [
   {
@@ -183,6 +184,7 @@ const ChatHeader = () => {
                       : "正在读取成员"
                     : currentGroupInfo?.memberCount}
                 </span>
+                {researchMode&&roster.conversation&&<GroupOrganizationBadge groupId={roster.conversation.id} onOpen={()=>setDetails(true)}/>}
               </div>
             )}
           </div>

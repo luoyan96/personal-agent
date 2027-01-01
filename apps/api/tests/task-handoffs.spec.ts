@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { Task, TaskEvent } from '@research-agent-platform/contracts'
+import { Task, TaskEvent, routes } from '@research-agent-platform/contracts'
 import { openDatabase, migrate, seed } from '../src/database.js'
 import { provisionTestAccounts } from '../src/auth.js'
 import { readConfig } from '../src/config.js'
@@ -134,7 +134,7 @@ describe('reviewed handoff integration',{timeout:30000},()=>{
  })
 
  it('enforces explicit dependency phases and preserves accepted source versions and open parent work',async()=>{
-  const s=await setup(),up=await s.create(),down=await s.create(),parent=await s.create()
+  const s=await setup(),up=await s.create(),down=await s.create(),parent=await s.create(),another=await s.create()
   const upstream='tasks/'+up,downstream='tasks/'+down
   const terms=async(id:string,dependencies:unknown[])=>{
    const task=await s.task(id)
@@ -144,7 +144,7 @@ describe('reviewed handoff integration',{timeout:30000},()=>{
   expect((await terms(down,[edge('before_start')])).statusCode).toBe(201)
   expect((await s.call(downstream+'/start',{expectedVersion:(await s.task(down)).version})).statusCode).toBe(409)
   expect((await terms(up,[{...edge('reference'),taskId:down}])).statusCode).toBe(400)
-  expect((await terms(down,[edge('before_submit')])).statusCode).toBe(201)
+  expect((await terms(down,[edge('before_submit'),{...edge('before_submit'),taskId:another}])).statusCode).toBe(201)
   await s.execution(downstream+'/parent',{expectedVersion:(await s.task(down)).version,parentTaskId:parent})
   await s.ok(downstream+'/start',{expectedVersion:(await s.task(down)).version})
   const submit=(path:string,version:number)=>s.ok(path+'/deliverables',{expectedVersion:version,summary:'Synthetic delivery',artifactRefs:[],sources:[]})
@@ -153,22 +153,197 @@ describe('reviewed handoff integration',{timeout:30000},()=>{
   await s.ok(upstream+'/start',{expectedVersion:(await s.task(up)).version})
   const first=await submit(upstream,(await s.task(up)).version)
   await approve(first,(await s.task(up)).version)
+  expect((await s.call(downstream+'/deliverables',{expectedVersion:(await s.task(down)).version,summary:'Still waiting',artifactRefs:[],sources:[]})).statusCode).toBe(409)
+  const remaining='tasks/'+another
+  await s.ok(remaining+'/start',{expectedVersion:(await s.task(another)).version})
+  const additional=await submit(remaining,(await s.task(another)).version)
+  await approve(additional,(await s.task(another)).version)
   const dependent=await submit(downstream,(await s.task(down)).version)
   await approve(dependent,(await s.task(down)).version)
   expect(await s.execution('tasks/'+parent)).toMatchObject({task:{status:'ready'},parentGoalReady:true})
   expect((await terms(up,[])).statusCode).toBe(201)
   const second=await submit(upstream,(await s.task(up)).version)
   const pinned=await s.execution(downstream)
-  expect(pinned.dependencyVersions).toMatchObject([{taskId:up,currentRevision:1,latestRevision:2,latestAcceptedRevision:1,currentUsable:true,usedByRevisions:[{revision:1,upstreamRevision:1}]}])
+  expect(pinned.dependencyVersions.find((value:any)=>value.taskId===up)).toMatchObject({currentRevision:1,latestRevision:2,latestAcceptedRevision:1,currentUsable:true,usedByRevisions:[{revision:1,upstreamRevision:1}]})
   const adopt=(expectedVersion:number)=>s.call(downstream+'/dependencies/version',{expectedVersion,upstreamTaskId:up,revision:2,reason:'Use accepted replacement'},0,randomUUID(),true,true)
   expect((await adopt(pinned.task.version)).statusCode).toBe(409)
   await approve(second,(await s.task(up)).version)
   expect((await adopt((await s.task(down)).version)).statusCode).toBe(200)
-  expect((await s.execution(downstream)).dependencyVersions).toMatchObject([{currentRevision:2,usedByRevisions:[{revision:1,upstreamRevision:1}]}])
+  expect((await s.execution(downstream)).dependencyVersions.find((value:any)=>value.taskId===up))
+   .toMatchObject({currentRevision:2,usedByRevisions:[{revision:1,upstreamRevision:1}]})
   const reference=await s.create(),unready=await s.create()
   expect((await terms(reference,[{...edge('reference'),taskId:unready}])).statusCode).toBe(201)
   await s.ok('tasks/'+reference+'/start',{expectedVersion:(await s.task(reference)).version})
   await submit('tasks/'+reference,(await s.task(reference)).version)
+ })
+
+ it('keeps collaborator contributions on the team task and binds each review to the exact submitted version', async () => {
+  const s = await setup(), id = await s.create(), path = 'tasks/' + id
+  const assignment = await s.execution('labs/lab_synthetic/team-assignments/dispatch', {
+   tasks: [{ taskId: id, expectedVersion: 1, invitations: [
+    { memberId: 'member_B', role: 'collaborator', scope: 'Check measurements', schedule },
+   ] }],
+  })
+  await s.execution(`invitations/${assignment.assignments[0].id}/decision`, {
+   expectedVersion: 1, expectedTaskVersion: 2, decision: 'accepted', comment: null,
+  }, 1)
+  await s.ok(path + '/start', { expectedVersion: 3 })
+  const old = await s.ok(path + '/deliverables', { expectedVersion: 4, summary: 'First draft', artifactRefs: [], sources: [] })
+  const file = await s.ok('artifacts', { taskId: id, expectedVersion: 5, filename: 'measurements.txt', mediaType: 'text/plain',
+   contentBase64: Buffer.from('Synthetic results').toString('base64') }, 1)
+  const pinned = { id: old.id, version: old.version }
+  const supplement = { expectedVersion: 6, summary: 'Draft and measurements', artifactRefs: [file.id], sources: [], replaces: pinned }
+  expect((await s.call(path + '/deliverables', supplement, 1, randomUUID(), true, true)).statusCode).toBe(403)
+  const second = await s.execution(path + '/deliverables', supplement)
+  const reviewPath = (delivery: typeof old) => `deliverables/${delivery.id}/review`
+  const reviewVersion = (delivery: typeof old, expectedTaskVersion: number) => ({
+   expectedVersion: delivery.version, expectedTaskVersion, revision: delivery.revision,
+  })
+  expect((await s.call(reviewPath(old), { ...reviewVersion(old, 7), decision: 'accepted', comment: '' })).statusCode).toBe(409)
+  const session = await s.execution(reviewPath(second) + '/start', reviewVersion(second, 7))
+  await s.execution(reviewPath(second), { ...reviewVersion(second, 7), decision: 'changes_requested',
+   reviewSessionId: session.id, comment: 'Check the units' })
+  const third = await s.execution(path + '/deliverables', {
+   expectedVersion: 8, summary: 'Corrected units', artifactRefs: [file.id], sources: [],
+  })
+  const prior = await s.execution(path)
+  expect(prior.reviewSession).toBeUndefined()
+  expect(prior.deliverables).toMatchObject([
+   { revision: 1, artifactRefs: [], review: null },
+   { revision: 2, artifactRefs: [file.id], review: { decision: 'changes_requested', comment: 'Check the units' } },
+   { revision: 3, artifactRefs: [file.id], review: null },
+  ])
+  const thirdSession = await s.execution(reviewPath(third) + '/start', reviewVersion(third, 9))
+  expect((await s.call(reviewPath(third), { ...reviewVersion(third, 9), decision: 'accepted', reviewSessionId: session.id,
+   comment: '' }, 0, randomUUID(), true, true)).statusCode).toBe(409)
+  expect((await s.execution(reviewPath(third), { ...reviewVersion(third, 9), decision: 'accepted', reviewSessionId: thirdSession.id,
+   comment: '' })).review).toMatchObject({ revision: 3, comment: '' })
+ })
+
+ it('transfers a paused research project only after acceptance and fences old grants and private sources', async () => {
+  const s = await setup(), first = await s.create(true), second = await s.create(true)
+  const tree = 'labs/lab_synthetic/team-task-tree'
+  const project = await s.ok(tree, { kind: 'project', title: 'Synthetic study', parentId: null })
+  const direction = await s.ok(tree, { kind: 'direction', title: 'Synthetic methods', parentId: project.id })
+  const other = await s.ok(tree, { kind: 'project', title: 'Independent study', parentId: project.id })
+  const unrelatedTask = await s.create()
+  await s.ok(tree + '/place', { taskId: first, parentId: direction.id })
+  await s.ok(tree + '/place', { taskId: second, parentId: project.id })
+  await s.ok(tree + '/place', { taskId: unrelatedTask, parentId: other.id })
+  await s.decide(first, 1)
+  await s.decide(second, 1)
+  for (const id of [first, second]) await s.ok(`tasks/${id}/start`, { expectedVersion: (await s.task(id, 1)).version }, 1)
+  const research = `tasks/${first}/research`, path = `labs/lab_synthetic/projects/${project.id}/handoffs`
+  const material = await s.ok('artifacts', { taskId: first, expectedVersion: (await s.task(first, 1)).version,
+   filename: 'shared-measurements.txt', mediaType: 'text/plain', contentBase64: Buffer.from('shared evidence').toString('base64') }, 1)
+  const researchNotes = { question: 'Can a repeat of the synthetic test improve fit?', findingKind: 'negative',
+   finding: 'Repeats did not improve fit', conditions: 'Synthetic control held constant', decisions: 'Keep control data',
+   openQuestions: 'Check calibration', nextStep: 'Verify units', materials: [{ id: material.id, version: material.version }] }
+  await s.ok(research, { ...researchNotes, expectedVersion: 0 }, 1)
+  const pendingCollaborator = (await s.execution('labs/lab_synthetic/team-assignments/dispatch', {
+   tasks: [{ taskId: second, expectedVersion: (await s.task(second)).version, invitations: [
+    { memberId: 'member_C', role: 'collaborator', scope: 'Help check units', schedule },
+   ] }],
+  })).assignments[0]
+  const pause = { action: 'pause', reason: 'Waiting for calibration', expectedVersion: 1, expectedTaskVersion: (await s.task(first, 1)).version }
+  await s.ok(research + '/pause', pause, 1)
+  expect((await s.task(first, 1)).allowedActions).not.toContain('submit')
+  expect((await s.call(`work-execution/research/${first}/claim`, {
+   requestId: randomUUID(), deviceId: randomUUID(), expectedVersion: (await s.task(first, 1)).version,
+  }, 1, randomUUID(), true, true)).statusCode).toBe(403)
+  expect((await s.call(`tasks/${first}/deliverables`, {
+   expectedVersion: (await s.task(first, 1)).version, summary: 'While paused', artifactRefs: [], sources: [],
+  }, 1)).statusCode).toBe(409)
+  const privateChat = await s.ok('chat/personal-conversation', {}, 1)
+  const privateTask = await s.ok('work/todos', { title: 'PRIVATE_WORK_SENTINEL' }, 1)
+  const privateFiles = `work/tasks/personal/${privateTask.id}/files`
+  await s.execution(privateFiles, { name: 'private.txt', contentBase64: Buffer.from('PRIVATE_SOURCE_SENTINEL').toString('base64'), base: null }, 1)
+  const work = `work-execution/research/${second}`
+  const task = await s.task(second, 1)
+  const start = { requestId: randomUUID(), deviceId: randomUUID(), expectedVersion: task.version, scope: {
+   fingerprint: 'a'.repeat(64), goal: task.goal, taskVersion: task.version, materials: [], writes: 'task_workspace', tools: [],
+  } }
+  const previousGrant = await s.execution(work + '/claim', start, 1)
+  const preview = async () => {
+   const view = await s.ok(path + '?receiverId=member_C')
+   expect(view.candidates.map((candidate: any) => candidate.taskId).sort()).toEqual([first, second].sort())
+   expect(view.candidates.every((candidate: any) => candidate.research === null)).toBe(true)
+   return { receiverId: 'member_C', note: 'Continue the shared study', expiresInDays: 7,
+    tasks: view.candidates.map(({ taskId, taskVersion, researchVersion }: any) => ({ taskId, taskVersion, researchVersion })) }
+  }
+  const issue = async () => s.ok(path, await preview())
+  const decision = (offerId: string) => path + '/' + offerId + '/decision'
+  const firstOffer = await issue()
+  expect(await s.ok(path, undefined, 1)).toMatchObject({ offers: [] })
+  expect((await s.ok(path, undefined, 2)).offers[0]).toMatchObject({ id: firstOffer.id, state: 'pending',
+   tasks: [{ canOpen: false, research: null }, { canOpen: false, research: null }] })
+  expect((await s.call(decision(firstOffer.id), { expectedVersion: 1, action: 'accept' }, 1)).statusCode).toBe(404)
+  expect((await s.task(first, 1)).leadId).toBe('member_B')
+  await s.ok(decision(firstOffer.id), { expectedVersion: 1, action: 'decline' }, 2)
+  expect((await s.task(first, 1)).leadId).toBe('member_B')
+  const expired = await issue()
+  s.db.prepare('UPDATE project_handoffs SET expires_at=? WHERE id=?').run('2000-01-01T00:00:00.000Z', expired.id)
+  expect((await s.ok(path, undefined, 2)).offers.find((offer: any) => offer.id === expired.id)?.state).toBe('expired')
+  expect((await s.call(decision(expired.id), { expectedVersion: 1, action: 'accept' }, 2)).statusCode).toBe(409)
+  expect((await s.task(second, 1)).leadId).toBe('member_B')
+  const outdated = await issue()
+  await s.ok(research, { ...researchNotes, expectedVersion: 2 }, 1)
+  expect((await s.call(decision(outdated.id), { expectedVersion: 1, action: 'accept' }, 2)).statusCode).toBe(409)
+  expect((await s.task(second, 1)).leadId).toBe('member_B')
+  await s.ok(decision(outdated.id), { expectedVersion: 1, action: 'cancel' })
+  const final = await issue()
+  const key = randomUUID(), accept = { expectedVersion: 1, action: 'accept' }
+  expect(await s.ok(decision(final.id), accept, 2, key)).toEqual({ id: final.id, version: 2 })
+  expect(await s.ok(decision(final.id), accept, 2, key)).toEqual({ id: final.id, version: 2 })
+  expect((await s.task(first, 2)).leadId).toBe('member_C')
+  expect((await s.task(second, 2)).leadId).toBe('member_C')
+  expect(s.db.prepare('SELECT status FROM assignments WHERE id=?').get(pendingCollaborator.id)?.status).toBe('cancelled')
+  expect((await s.call(`invitations/${pendingCollaborator.id}/decision`, {
+   expectedVersion: pendingCollaborator.version, expectedTaskVersion: (await s.task(second, 2)).version, decision: 'accepted', comment: null,
+  }, 2)).statusCode).toBe(409)
+  expect(s.db.prepare('SELECT phase FROM work_executions WHERE id=?').get(previousGrant.id)?.phase).toBe('revoked')
+  expect((await s.call(work + '/claim', start, 1, randomUUID(), true, true)).statusCode).toBeGreaterThanOrEqual(400)
+  expect((await s.call(`tasks/${second}/deliverables`, { expectedVersion: task.version, summary: 'Late upload', artifactRefs: [], sources: [] }, 1)).statusCode).toBe(404)
+  const accepted = (await s.ok(path, undefined, 2)).offers.find((offer: any) => offer.id === final.id)
+  expect(accepted.tasks.find((entry: any) => entry.taskId === first).research).toMatchObject({
+   ...researchNotes, paused: true, pauseReason: pause.reason, materials: [{ id: material.id, version: material.version, filename: material.filename }],
+  })
+  expect((await s.call(`chat/conversations/${privateChat.conversation.id}/messages`, undefined, 2)).statusCode).toBe(404)
+  expect((await s.call(privateFiles, undefined, 2, randomUUID(), true, true)).statusCode).toBe(404)
+  await s.ok(research + '/pause', { action: 'resume', reason: '', expectedVersion: 3, expectedTaskVersion: (await s.task(first, 2)).version }, 2)
+  expect(await s.ok(research, undefined, 2)).toMatchObject({ paused: false, findingKind: 'negative', pauseReason: pause.reason, nextStep: researchNotes.nextStep })
+  expect((await s.task(first, 2)).allowedActions).toContain('submit')
+  await s.ok(`artifacts/${material.id}/revoke`, { expectedVersion: material.version, reason: 'Withdraw shared data' })
+  expect((await s.ok(path, undefined, 2)).offers.find((offer: any) => offer.id === final.id).tasks
+   .find((entry: any) => entry.taskId === first).research.materials).toEqual([])
+ })
+
+ it('rechecks source visibility when a pending project handoff includes a group-derived task', async () => {
+  const s = await setup(), id = await s.create(true)
+  await s.decide(id, 1)
+  const tree = 'labs/lab_synthetic/team-task-tree'
+  const project = await s.ok(tree, { kind: 'project', title: 'Synthetic project', parentId: null })
+  await s.ok(tree + '/place', { taskId: id, parentId: project.id })
+  const handoffs = `labs/lab_synthetic/projects/${project.id}/handoffs`
+  const task = await s.task(id)
+  const offered = await s.ok(handoffs, { receiverId: 'member_C', expiresInDays: 7, note: '',
+   tasks: [{ taskId: id, taskVersion: task.version, researchVersion: 0 }] })
+  const contacts = await s.ok('chat/contacts')
+  const colleague = contacts.find((contact: any) => contact.identity.kind === 'human' && contact.identity.memberId === 'member_B')
+  const group = await s.ok(routes.imCreateGroup.path.slice('/api/v1/'.length), {
+   title: 'PRIVATE_SOURCE_GROUP_SENTINEL', contactIds: [colleague.id], sharedContext: { selectedText: null, artifactRefs: [] },
+   plan: null, labId: 'lab_synthetic',
+  })
+  const { message } = await s.ok(`chat/conversations/${group.id}/messages`, { intent: 'chat', text: 'PRIVATE_SOURCE_TEXT_SENTINEL' })
+  const source = await s.ok(routes.changeGroupSharing.path.replace('{id}', group.id).slice('/api/v1/'.length),
+   { action: 'publish', kind: 'decision', text: 'PRIVATE_SOURCE_TEXT_SENTINEL', sourceMessageIds: [message.id] })
+  s.db.prepare('INSERT INTO group_shared_plan_sources VALUES (?,?,1)').run(task.planId, source.id)
+  const restricted = await s.ok(handoffs, undefined, 2)
+  expect(restricted.offers[0]).toMatchObject({ id: offered.id, tasks: [] })
+  expect(JSON.stringify(restricted)).not.toContain('PRIVATE_SOURCE')
+  const denied = await s.call(handoffs + '/' + offered.id + '/decision', { expectedVersion: 1, action: 'accept' }, 2)
+  expect(denied.statusCode).toBe(403)
+  expect((await s.task(id, 1)).leadId).toBe('member_B')
  })
  it('persists private to-do notes independently of task status and supports upgraded historical rows',async()=>{
   const s=await setup(),todo=await s.ok('work/todos',{title:'Synthetic personal plan'}),path='work/tasks/'+todo.id
@@ -177,7 +352,7 @@ describe('reviewed handoff integration',{timeout:30000},()=>{
   s.db.exec(rewindAssistantProgressMigration + 'DROP TABLE task_progress_entries; DELETE FROM schema_migrations WHERE version>=59')
   migrate(s.db);migrate(s.db)
   expect(s.db.prepare('SELECT * FROM personal_work_tasks WHERE id=?').get(todo.id)).toEqual(before)
-  expect(s.db.prepare('SELECT max(version) n FROM schema_migrations').get()!.n).toBe(77)
+  expect(s.db.prepare('SELECT max(version) n FROM schema_migrations').get()!.n).toBe(80)
   expect(s.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
   const reference={label:'Synthetic source',url:'https://example.invalid/source'}
   const planItems=[{id:'milestone_1',text:'Review sample',completed:true,dueDate:null}]
@@ -346,7 +521,14 @@ describe('reviewed handoff integration',{timeout:30000},()=>{
   expect(await s.task(id,1)).toMatchObject({leadId:'member_B',participantIds:['member_C']})
  })
  it('successor acceptance ends the former lead access; explicit revocation never gets undone by cancellation',async()=>{
-  const s=await setup(),id=await s.create(true);await s.decide(id,1);await s.transfer(id,1,'member_C');await s.decide(id,2)
+  const s=await setup(),id=await s.create(true);await s.decide(id,1)
+  const path=`tasks/${id}`
+  await s.ok(path+'/start',{expectedVersion:(await s.task(id,1)).version},1)
+  const draft=await s.ok(path+'/deliverables',{expectedVersion:(await s.task(id,1)).version,summary:'Original material',artifactRefs:[],sources:[]},1)
+  await s.transfer(id,1,'member_C');await s.decide(id,2)
+  const supplement={expectedVersion:(await s.task(id,2)).version,summary:'Continued material',artifactRefs:[],sources:[],replaces:{id:draft.id,version:draft.version}}
+  expect((await s.call(path+'/deliverables',supplement,1)).statusCode).toBe(404)
+  expect(await s.execution(path+'/deliverables',supplement,2)).toMatchObject({revision:2,submittedBy:'member_C'})
   expect((await s.call('tasks/'+id,undefined,1)).statusCode).toBe(404);expect((await s.task(id,2)).leadId).toBe('member_C')
   const declined=await s.create(true);await s.decide(declined,1);await s.transfer(declined,1,'member_C');await s.decide(declined,2,'declined')
   expect((await s.task(declined,1)).leadId).toBe('member_B')

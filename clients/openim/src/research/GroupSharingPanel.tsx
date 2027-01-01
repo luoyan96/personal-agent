@@ -1,5 +1,5 @@
 import { Alert, Button, Input, Modal, Select, Spin, Tag } from 'antd';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import type { Conversation, RequestFor } from '@research-agent-platform/contracts';
 import { useConversationStore } from '@/store';
@@ -10,25 +10,35 @@ import { usePersonalOperation } from './usePersonalOperation';
 import { useResearchRead } from './useResearchRead';
 import { useWorkspaceAvailability } from './useWorkspaceAvailability';
 import { useWorkspaceConversation } from './workspace-api';
+import { GroupAssignmentDraft } from './GroupAssignmentDraft';
+import { notifyGroupOrganizationChanged, useGroupOrganization } from './GroupOrganization';
+import { GroupProjectReferences } from './TeamProjectReferences';
 
 type Change = RequestFor<'changeGroupSharing'>['body'];
 const kindNames = { decision:'决定', constraint:'约束', open_question:'未决问题', next_step:'下一步', task_draft:'任务草案' };
 
 export function GroupSharingPanel({group}:{group:Conversation}) {
-  const supported = useWorkspaceAvailability(true).supports(79);
+  const service = useWorkspaceAvailability(true);
+  const supported = service.supports(79);
+  const organizationSupported = service.supports(86);
   const [open,setOpen] = useState(false);
   const [busy,setBusy] = useState(false);
+  const inFlight = useRef(false);
   const [error,setError] = useState('');
   const [draft,setDraft] = useState<{kind:Exclude<keyof typeof kindNames,'task_draft'>;text:string;sourceMessageIds:string[]}>({kind:'decision',text:'',sourceMessageIds:[]});
   const [publishing,setPublishing] = useState(false);
   const [correction,setCorrection] = useState<{id:string;version:number;text:string}>();
   const [sourceId,setSourceId] = useState<string>();
+  const [assignmentId,setAssignmentId] = useState<string>();
+  const [minutes,setMinutes] = useState<30|60|120>(30);
   const navigate = useNavigate();
   const openConversation = useWorkspaceConversation();
   const generation = useResearchStore(s=>s.generation);
   const imId = useConversationStore(s=>s.currentConversation?.conversationID);
   const operation = usePersonalOperation(open,`group-sharing:${group.id}`);
   const read = useResearchRead(signal=>researchApi('groupSharing',{params:{id:group.id},signal}),`group-sharing:${group.id}`,open&&supported);
+  const organization = useGroupOrganization(group.id,open&&organizationSupported);
+  const orgSession = organization.data?.data.session;
   const evidence = useResearchRead(signal=>researchApi('chatMessages',{params:{id:group.id},query:{limit:100,afterSequence:Math.max(0,group.lastSequence-100)},signal}),
     `group-sharing-evidence:${group.id}`,open&&publishing);
   const source = useResearchRead(signal=>researchApi('chatMessageDetails',{params:{id:group.id,messageId:sourceId!},signal}),
@@ -36,7 +46,8 @@ export function GroupSharingPanel({group}:{group:Conversation}) {
   const sourceMessage=source.data?.data.message;
   const change = async (body:Change, after?:(data:{id:string;conversationId?:string},isCurrent:()=>boolean)=>void|Promise<void>) => {
     const scope=operation.capture();
-    if(!scope.isCurrent()||busy)return;
+    if(!scope.isCurrent()||inFlight.current)return;
+    inFlight.current=true;
     setError('');setBusy(true);
     try {
       const result=await researchApi('changeGroupSharing',{params:{id:group.id},body});
@@ -45,14 +56,34 @@ export function GroupSharingPanel({group}:{group:Conversation}) {
         if(scope.isCurrent())await after?.(result.data,scope.isCurrent);
       }
     } catch(cause) { if(scope.isCurrent())setError(cause instanceof Error?cause.message:'处理失败，请重试。'); }
-    finally { if(scope.isCurrent())setBusy(false); }
+    finally { inFlight.current=false;if(scope.isCurrent())setBusy(false); }
   };
-  const close=()=>{setOpen(false);setBusy(false);setError('');setCorrection(undefined);setSourceId(undefined);setPublishing(false);setDraft({kind:'decision',text:'',sourceMessageIds:[]});};
+  const refreshOrganization=async()=>{notifyGroupOrganizationChanged(group.id);await organization.refresh();};
+  const close=()=>{setOpen(false);setBusy(false);setError('');setCorrection(undefined);setSourceId(undefined);setAssignmentId(undefined);setPublishing(false);setDraft({kind:'decision',text:'',sourceMessageIds:[]});};
   if(!supported)return null;
   return <>
     <Button className="mb-3" block onClick={()=>setOpen(true)}>群共享记录</Button>
     <Modal title="群共享记录" open={open} onCancel={close} footer={null} width={620}>
       <p className="text-[var(--sub-text)]">在群聊中 @群助理 并请它整理讨论，或请它起草任务。</p>
+      {organizationSupported&&<section className="my-3 space-y-2 rounded border border-[var(--gap-text)] p-3" aria-label="讨论整理">
+        {organization.error&&<Alert type="error" message={organization.error} action={<Button size="small" onClick={()=>void organization.refresh()}>重试</Button>}/>}
+        {organization.loading&&!organization.data&&!organization.error&&<Spin size="small"/>}
+        {organization.data&&<>
+          <Tag color={orgSession?'blue':undefined}>{orgSession?'讨论整理中':'讨论整理已关闭'}</Tag>
+          {orgSession?<>
+            <p>授权范围为本群自 {new Date(orgSession.startedAt).toLocaleTimeString()} 起的讨论，{new Date(orgSession.endsAt).toLocaleTimeString()} 自动结束。整理结果会出现在这里。</p>
+            {organization.data.data.canManage&&<Button size="small" disabled={busy} onClick={()=>void change({action:'stop_organization',sessionId:orgSession.id},refreshOrganization)}>停止整理</Button>}
+          </>:organization.data.data.canManage&&<>
+            <p>从开启时起整理本群讨论。群成员可查看状态和共享记录。</p>
+            <div className="flex flex-wrap gap-2">
+              <Select aria-label="整理时长" size="small" value={minutes} onChange={setMinutes} disabled={busy}
+                options={[{value:30,label:'30 分钟'},{value:60,label:'1 小时'},{value:120,label:'2 小时'}]}/>
+              <Button size="small" disabled={busy} onClick={()=>void change({action:'start_organization',minutes},refreshOrganization)}>开启讨论整理</Button>
+            </div>
+          </>}
+        </>}
+      </section>}
+      {open&&<GroupProjectReferences groupId={group.id}/>}
       {read.loading&&!read.data&&<Spin size="small"/>}
       {(error||read.error)&&<Alert type="error" message={error||read.error} action={<Button onClick={()=>void read.refresh()}>刷新</Button>}/>}
       {read.data?.data.canPublish&&<Button size="small" onClick={()=>setPublishing(v=>!v)}>{publishing?'收起发布表单':'发布共享条目'}</Button>}
@@ -89,9 +120,13 @@ export function GroupSharingPanel({group}:{group:Conversation}) {
             <Button size="small" disabled={busy} onClick={()=>setCorrection({...ref,text:entry.text})}>提出纠错</Button>
             {entry.canWithdraw&&<Button size="small" disabled={busy} onClick={()=>Modal.confirm({title:'重新发布给当前群成员？',content:entry.text,okText:'重新发布',onOk:()=>change({action:'republish',entry:ref})})}>重新发布</Button>}
             {entry.canWithdraw&&<Button size="small" danger disabled={busy} onClick={()=>Modal.confirm({title:'撤回这条共享记录？',content:'新的引用和已有摘录读取将停止。',okText:'撤回',onOk:()=>change({action:'withdraw',entry:ref})})}>撤回</Button>}
-            {entry.kind==='task_draft'&&entry.canManage&&<Button size="small" disabled={busy} onClick={()=>Modal.confirm({title:'在任务模块准备这份草案？',content:entry.text,
+            {entry.kind==='task_draft'&&entry.canManage&&organizationSupported&&
+              <Button size="small" disabled={busy} onClick={()=>setAssignmentId(value=>value===entry.id?undefined:entry.id)}>{assignmentId===entry.id?'收起分工草案':'核对分工草案'}</Button>}
+            {entry.kind==='task_draft'&&entry.canManage&&!organizationSupported&&<Button size="small" disabled={busy} onClick={()=>Modal.confirm({title:'在任务模块准备这份草案？',content:entry.text,
               okText:'准备草案',onOk:()=>change({action:'open_task_draft',entry:ref},data=>navigate(`/workbench?view=history&plan=${encodeURIComponent(data.id)}`))})}>打开任务草案</Button>}
           </div>
+          {open&&assignmentId===entry.id&&<GroupAssignmentDraft groupId={group.id} entry={ref} summary={entry.text} busy={busy}
+            onClose={()=>setAssignmentId(undefined)} onDispatch={(body,onSent)=>void change(body,onSent)}/>}
           {correction?.id===entry.id&&<div className="space-y-2">
             <Input.TextArea aria-label="纠错建议" value={correction.text} maxLength={1200} onChange={e=>setCorrection({...correction,text:e.target.value})}/>
             {correction.version!==entry.version&&<Alert type="warning" message="条目已有新版本。请重新打开纠错表单核对内容。"/>}

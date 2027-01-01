@@ -78,6 +78,7 @@ import { chatTextProjection, legacyDisplayProgress } from './chat-text-compat.js
 import { analyzeProject, assistReview, suggestLabWorkRule } from './project-insights.js'
 import { runOutcomeArchive } from './outcome-archive.js'
 import { projectInsightStateCommands, runProjectInsightState } from './project-insight-settings.js'
+import { runTeamProjectCollaboration } from './team-project-collaboration.js'
 
 export function createServer(config: Config, options:{imClient?:OpenImClient;externalCall?:ExternalAgentCall;feishuTransport?:FeishuTransport;dshTransport?:DshTransport;literatureSearch?:ArxivSearch;literatureModel?:ModelCall;priorityModel?:ModelCall;teamTreeModel?:ModelCall;personalModelProbeTransport?:PersonalModelProbeTransport;projectInsightModel?:ModelCall;learnedGuidanceModel?:ModelCall}={}) {
   if(options.learnedGuidanceModel&&config.mode!=='test')throw new Error('Injected learned guidance provider is test-only')
@@ -475,6 +476,11 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
           const result = runProjectInsightState(chat, name as Parameters<typeof runProjectInsightState>[1],
             parsed.data as Parameters<typeof runProjectInsightState>[2])
           return route.response.parse(result)
+        }
+        if (route.stage === 'PROJECT2') {
+          const chat = new ChatService(new Collaboration(connection, actor, config.blobRoot), config)
+          return route.response.parse(runTeamProjectCollaboration(chat, name as Parameters<typeof runTeamProjectCollaboration>[1],
+            parsed.data as Parameters<typeof runTeamProjectCollaboration>[2]))
         }
         if (name === 'confirmTeamTaskTree') return confirmTeamTree(new ChatService(new Collaboration(connection, actor, config.blobRoot), config), parsed.data as RequestFor<'confirmTeamTaskTree'>)
         if (name === 'prepareTeamTaskHandoff') {

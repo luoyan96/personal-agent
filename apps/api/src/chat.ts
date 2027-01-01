@@ -16,6 +16,7 @@ import {authorizeGroupCommand,handleGroupCommand,chooseGroupLab,ensureGroupAssis
 import { groupReplyLabSourceCurrent, type GroupReplyLabSource } from './group-assistant-context.js'
 import { groupNoticeRulesCurrent } from './group-notices.js'
 import { groupAudience, groupBoundary, groupDerivedMessageCurrent, groupMessageInScope, groupSourceMessagesCurrent, personalGroupQuote, personalGroupQuoteReceipt } from './group-sharing-sources.js'
+import { activeGroupOrganization, queueGroupOrganization } from './group-organization.js'
 import {chatMessageDetails,withdrawChatMessage,isMessageRetracted,linkMessageReply} from './chat-message-actions.js'
 import { syncTranscript } from './chat-transcript.js'
 import {hasLabMembership} from './lab-access.js'
@@ -73,6 +74,7 @@ export type ChatCommand = keyof typeof chatRoutes | keyof typeof agentIntegratio
 type Resource = z.infer<typeof ChatResource>
 export type TurnInput = DialogueSelection & {
   groupPersonalQuoteId?: string
+  groupOrganizationSessionId?: string
   groupHabitSourceIds?: string[]
   longMemoryRefs?: LongMemoryRef[]
   ownerSemanticRouteSources?: import('./owner-semantic-route.js').OwnerSemanticRouteSources
@@ -294,6 +296,8 @@ export class ChatService {
     const input = decode(row.request_json) as TurnInput, turn = this.materializedTurn(row, input)
     if(exact && (input.continuous?.messageIds ?? [turn.inputMessageId]).some(id=>isMessageRetracted(this,id)))fail('VERSION_CONFLICT')
     const group = this.conversation(turn.conversationId, false)
+    if (exact && input.groupOrganizationSessionId && (group.ownerMemberId!==this.c.actor.id ||
+        activeGroupOrganization(this, group)?.id!==input.groupOrganizationSessionId)) fail('VERSION_CONFLICT')
     if (exact && input.groupPersonalQuoteId && personalGroupQuote(this.db,input.groupPersonalQuoteId,group.id,this.c.actor.id)?.status!=='available')fail('VERSION_CONFLICT')
     if (exact && group.kind==='group') {
       const audience=groupAudience(this.db,group.id)
@@ -904,6 +908,7 @@ export class ChatService {
       const active=continuous||name==='agentFileMessage'?this.db.prepare("SELECT * FROM chat_turns WHERE owner_id=? AND conversation_id=? AND status IN ('queued','running','waiting_input') ORDER BY rowid DESC").all(this.c.actor.id,id):[]
       let pending=continuous&&!external?active.find(row=>row.status==='queued'&&(decode(row.request_json) as TurnInput).continuous&&this.clock()<=(decode(row.request_json) as TurnInput).continuous!.dueAt&&(decode(row.request_json) as TurnInput).continuous!.messageIds.length<100):undefined
       const message = this.message(id, { senderContactId: this.human().id, origin: 'human', text: input.text, mentions: input.mentions, resources: input.context, actionIds: [], turnId: null })
+      if (group.kind==='group' && input.intent==='chat') queueGroupOrganization(this, group, message)
       const agent=input.agentContactId?this.contact(input.agentContactId):null
       const ownsAssistant = ['agentChatMessage','agentFileMessage'].includes(name) && !external && !skill && !pageContext &&
         group.kind === 'personal' && group.ownerMemberId === this.c.actor.id && agent?.identity.kind === 'personal_agent' &&

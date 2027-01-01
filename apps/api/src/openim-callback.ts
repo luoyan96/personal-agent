@@ -7,6 +7,7 @@ import { serviceFor } from './execution-worker.js'
 import { OpenImBridge } from './openim-bridge.js'
 import { ApiError, fail } from './errors.js'
 import { retractMessage } from './chat-message-actions.js'
+import { queueGroupOrganization } from './group-organization.js'
 import { nativeChatOriginalRevokeKey } from './assistant-chat-originals.js'
 
 type Body=Record<string,unknown>
@@ -162,6 +163,8 @@ export class OpenImCallbacks {
     this.db.prepare("UPDATE im_message_outbox SET status='mirrored' WHERE message_id=?").run(result.id)
     this.db.prepare('UPDATE im_callback_receipts SET research_message_id=? WHERE event_key=?').run(result.id,key)
     if(this.db.prepare('SELECT 1 FROM im_callback_receipts WHERE event_key=?').get(hash(`revoke:${id}:${body.sendID}:${messageID}`)))retractMessage(chat,id,result.id)
+    else if (body.groupID && typeof body.sendTime==='number' && Number.isSafeInteger(body.sendTime) && body.sendTime>0)
+      queueGroupOrganization(chat,chat.conversation(id,false),result)
     return {errCode:0,errMsg:''}
   }
   revoke(body:Body,context:ImOperator){

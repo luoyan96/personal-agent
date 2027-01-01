@@ -1,6 +1,7 @@
 import type { TaskModel, InsightEvidence } from '@research-agent-platform/contracts'
 import type { Collaboration } from './collaboration.js'
 import { fail } from './errors.js'
+import { groupPlanSourceCurrent } from './group-sharing-sources.js'
 import { scheduleOverdue } from './research-team.js'
 import { TeamTaskTree } from './team-task-tree.js'
 
@@ -27,6 +28,7 @@ export function projectTaskEvidence(c: Collaboration, task: TaskModel, at: strin
   const lead = task.leadId && c.db.prepare('SELECT display_name FROM members WHERE id=?').get(task.leadId)?.display_name
   const reviewer = c.db.prepare('SELECT display_name FROM members WHERE id=?').get(task.reviewerId)?.display_name
   const versions = c.coordination.dependencyVersions({ ...task, dependencies: task.dependencies.filter(edge => !excludedIds?.has(edge.taskId)) })
+    .filter(version => groupPlanSourceCurrent(c.db,c.task(version.taskId).planId,c.actor.id))
   const edges = versions.slice(0, 8).map(version => {
     const edge = task.dependencies.find(item => item.taskId === version.taskId)!
     const upstream = c.task(edge.taskId)
@@ -69,10 +71,15 @@ export function projectEvidence(c: Collaboration, labId: string, projectId: stri
     SELECT id,kind,task_id,title,version FROM team_task_nodes WHERE parent_id=? AND lab_id=? AND kind!='project'
     UNION SELECT n.id,n.kind,n.task_id,n.title,n.version FROM team_task_nodes n
       JOIN project_nodes p ON n.parent_id=p.id WHERE n.lab_id=? AND n.kind!='project'
-  ), authorized AS (SELECT t.id,acl.access ${visible.sql})
-  SELECT p.id,p.task_id,p.title,p.version,a.access FROM project_nodes p LEFT JOIN authorized a ON a.id=p.task_id
+  ), authorized AS (SELECT t.id,t.plan_id,acl.access,t.version ${visible.sql}), all_nodes AS (
+    SELECT id,kind,task_id,title,version FROM project_nodes
+    UNION ALL
+    SELECT a.id,'task',a.id,NULL,a.version FROM team_task_project_references r JOIN authorized a ON a.id=r.task_id
+    WHERE r.project_id=? AND a.access='full' AND NOT EXISTS(SELECT 1 FROM project_nodes p WHERE p.task_id=a.id)
+  )
+  SELECT p.id,p.task_id,p.title,p.version,a.access,a.plan_id FROM all_nodes p LEFT JOIN authorized a ON a.id=p.task_id
   WHERE p.kind='task' AND (p.task_id IS NULL OR a.id IS NOT NULL) ORDER BY p.id LIMIT ?`)
-    .all(projectId, labId, labId, ...visible.values, limit + 1)
+    .all(projectId, labId, labId, ...visible.values, projectId, limit + 1)
   const evidence: InsightEvidence[] = []
   const versions: unknown[] = [project.version]
   const summaries: Omit<InsightEvidence, 'ref'>[] = []
@@ -80,6 +87,7 @@ export function projectEvidence(c: Collaboration, labId: string, projectId: stri
   const gaps: string[] = []
   let partial = false
   for (const row of rows.slice(0, limit)) {
+    if (row.plan_id && !groupPlanSourceCurrent(c.db,String(row.plan_id),c.actor.id)) continue
     versions.push([row.id,row.version,row.access])
     if (!row.task_id) {
       summaries.push({ title: String(row.title), detail: '计划草稿，尚未形成正式分工', sourceKind: 'task' })

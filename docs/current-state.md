@@ -1,5 +1,11 @@
 # DeepChat 当前状态
 
+## 2027-01-01 · DeepChat 1.3.0 第四批课题组协作（本地开发）
+
+第三批已提交 [PR #459](https://github.com/luoyan96/personal-agent/pull/459)。第四批从 9ecbdbde 创建 `feat/1.3.0-research-collaboration`。接口 0.86.0，数据库迁移 078–080。未打包、发布或更改线上服务。
+
+群主可以临时授权整理讨论，群内核对分工后一次发出邀请。项目按归属树、分工表和依赖图查看，引用复用同一任务。项目变化附记录来源。研究记录支持暂停、恢复和按权限交接。详见[行为边界](development/assistant-rules.md)、[迁移说明](migration.md)和[本地验收](project-log.md)。
+
 ## 2027-01-01 · DeepChat 1.3.0 第三批任务与委托（本地开发）
 
 第二批已提交 [PR #458](https://github.com/luoyan96/personal-agent/pull/458)，远端四项检查通过。第三批分支 `feat/1.3.0-task-flow` 基于 6eb84dd1。接口 0.85.0，数据库 077。安装版和线上服务未变。

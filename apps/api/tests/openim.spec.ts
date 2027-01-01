@@ -1211,6 +1211,53 @@ describe('OpenIM bridge with explicit synthetic management adapter, not live ser
     expect((await s.callback('callbackBeforeSendGroupMsgCommand',msg)).value.nextCode).toBe(1)
     await s.callback('callbackAfterDisMissGroupCommand',{groupID:mapped.groupID});expect(s.db.prepare('SELECT status FROM im_conversations WHERE conversation_id=?').get(group.id)!.status).toBe('pending')
   })
+  it('organizes opted-in native group messages without including delayed pre-authorization chat',async()=>{
+    const s=await setup()
+    expect((await s.request('imSession',{platformID:5},{},1)).value.data.status).toBe('available')
+    const create=await s.request('imCreateGroup',{title:'整理范围群',contactIds:[s.human('member_B').id],labId:'lab_synthetic',sharedContext:context,plan:null})
+    const group=create.value.data as Conversation
+    expect(create.status,create.raw).toBe(200)
+    const mapped=(await s.request('imSyncConversation',{}, {id:group.id})).value.data
+    expect(mapped.transportStatus).toBe('ready')
+    expect((await s.request('updateLabAiSettings',{expectedVersion:0,enabled:true,model:'deepseek-flash',apiKey:'sk-synthetic-only'}, {id:'lab_synthetic'})).status).toBe(200)
+    const joinedAt=Number(s.db.prepare('SELECT max(joined_at_ms) boundary FROM group_join_boundaries WHERE conversation_id=?').get(group.id)?.boundary)
+    const authorizedAt=Math.max(Date.now(),joinedAt)+10000
+    vi.useFakeTimers({toFake:['Date']})
+    cleanup.push(()=>vi.useRealTimers())
+    vi.setSystemTime(authorizedAt)
+    expect((await s.request('changeGroupSharing',{action:'start_organization',minutes:30},{id:group.id})).status).toBe(200)
+    const state=(await s.request('groupOrganization',null,{id:group.id})).value.data
+    const start=Date.parse(state.session.startedAt)
+    expect(start).toBe(authorizedAt)
+    vi.setSystemTime(start+2000)
+    const msg={groupID:mapped.groupID,sendID:s.identity(s.human('member_B').id),senderPlatformID:5,msgFrom:100,contentType:101}
+    const delayed={...msg,sendTime:start-5000,clientMsgID:'native-delayed',content:JSON.stringify({content:'DELAYED_CANARY'})}
+    expect((await s.callback('callbackAfterSendGroupMsgCommand',delayed)).status).toBe(200)
+    const untimed={...msg,clientMsgID:'native-untimed',content:JSON.stringify({content:'UNTIMED_CANARY'})}
+    const invalid={...msg,sendTime:'invalid',clientMsgID:'native-invalid-time',content:JSON.stringify({content:'INVALID_TIME_CANARY'})}
+    for (const message of [untimed,invalid]) expect((await s.callback('callbackAfterSendGroupMsgCommand',message)).status).toBe(200)
+    expect(s.db.prepare('SELECT count(*) n FROM chat_turns WHERE conversation_id=?').get(group.id)?.n).toBe(0)
+    const current={...msg,sendTime:Date.now(),clientMsgID:'native-current',content:JSON.stringify({content:'需要确认仪器预约时间'})}
+    expect((await s.callback('callbackBeforeSendGroupMsgCommand',current)).value.nextCode).toBe(0)
+    expect((await s.callback('callbackAfterSendGroupMsgCommand',current)).status).toBe(200)
+    expect((await s.callback('callbackAfterSendGroupMsgCommand',current)).status).toBe(200)
+    expect(s.db.prepare('SELECT count(*) n FROM chat_turns WHERE conversation_id=?').get(group.id)?.n).toBe(1)
+    const local=await s.request('sendChatMessage',{intent:'chat',text:'需要本地确认材料清单'},{id:group.id})
+    expect(local.status,local.raw).toBe(201)
+    const call=vi.fn<ModelCall>(async input=>{
+      expect(input.prompt).not.toMatch(/DELAYED_CANARY|UNTIMED_CANARY|INVALID_TIME_CANARY/)
+      const {organizationEvidence}=JSON.parse(input.prompt)
+      expect(organizationEvidence).toMatchObject([{text:'需要确认仪器预约时间'},{text:'需要本地确认材料清单'}])
+      return {text:JSON.stringify({answer:'',entries:[{kind:'open_question',text:'确认仪器预约时间',sourceMessageIds:[organizationEvidence[0].id]}]}),
+        failure:null,inputTokens:80,outputTokens:20,elapsedMs:1}
+    })
+    const worker=new ChatWorker(s.db,s.config,call)
+    expect(await worker.tick()).toBe(true)
+    expect(await worker.tick()).toBe(false)
+    expect(call).toHaveBeenCalledTimes(1)
+    expect((await s.request('groupSharing',null,{id:group.id},1)).value.data.entries).toMatchObject([{kind:'open_question',text:'确认仪器预约时间'}])
+    expect((await s.request('chatMessages',null,{id:group.id})).value.data.some((message:{origin:string})=>message.origin==='model')).toBe(false)
+  })
   it('mirrors controlled research messages as authorized pointers, never copies AI private answer, and handles unknown send outcomes',async()=>{
     const s=await setup()
     const settings=await s.request('updateLabAiSettings',{expectedVersion:0,enabled:true,model:'deepseek-flash',apiKey:'sk-synthetic-only'}, {id:'lab_synthetic'})
@@ -1488,7 +1535,7 @@ describe('OpenIM bridge with explicit synthetic management adapter, not live ser
     const names=['001-foundation.sql','002-collaboration.sql','003-invitation-decisions.sql','004-discovery.sql','005-coordination.sql','006-execution.sql','007-authorized-reuse.sql','008-pilot-operations.sql','009-invite-registration.sql','010-lab-invite-management.sql','011-lab-ai-settings.sql','012-research-chat.sql','013-chat-viewer-state.sql','014-agent-contacts.sql']
     for(const [index,name] of names.entries()){const sql=readFileSync(new URL(`../migrations/${name}`,import.meta.url),'utf8');db.exec(sql);db.prepare('INSERT INTO schema_migrations VALUES (?,?,?)').run(index+1,createHash('sha256').update(sql).digest('hex'),'2026-01-01T00:00:00Z')}
     seed(db,'test');db.prepare("INSERT INTO chat_conversations VALUES ('old','lab_synthetic','member_A','personal','old_scope','{}')").run();db.prepare("INSERT INTO chat_messages VALUES ('old_message','old',1,'{}')").run()
-    migrate(db);migrate(db);checkDatabase(db);expect(db.prepare('SELECT count(*) n FROM schema_migrations').get()!.n).toBe(77)
+    migrate(db);migrate(db);checkDatabase(db);expect(db.prepare('SELECT count(*) n FROM schema_migrations').get()!.n).toBe(80)
     expect(db.prepare('SELECT count(*) n FROM chat_messages').get()!.n).toBe(1);expect(db.prepare('SELECT count(*) n FROM im_message_outbox').get()!.n).toBe(0)
   }, 60_000)
 })

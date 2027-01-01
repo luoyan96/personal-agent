@@ -1,5 +1,9 @@
 # 初始迁移记录
 
+## 1.3.0 第四批协作数据（开发分支）
+
+接口 0.86.0。按顺序执行 [078](../apps/api/migrations/078-group-discussion-organization.sql)、[079](../apps/api/migrations/079-team-project-collaboration.sql)、[080](../apps/api/migrations/080-research-handoffs.sql)。新增讨论授权、草案和邀请批次，项目与任务、群、成果的引用和个人查看位置，以及研究记录与项目交接快照。原有群默认不自动整理，不回填历史邀请或重新分派已有任务。新增功能要求服务端支持相应接口。旧服务端不能直接使用新迁移的数据库。
+
 ## 科研方法目录
 
 2026-12-31 对照 [dsh-research-skills 的 8a06028](https://github.com/luoyan96/dsh-research-skills/tree/8a06028354601baca7546ded2c6e0ba4fadb38bb) 与本体 `21328720`。上游 7 类、27 个科研入口下有 70 个专项，其中 18 个沿用本体的方法名。原名直接指向相应专项，保留旧版安装和手选所需的包。剩下的 `task-decomposition` 单列为通用任务拆解。上游助手分类仅用于组织方法，不新增角色，也不迁入其关键词路由脚本。

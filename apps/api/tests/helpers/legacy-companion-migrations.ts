@@ -1,5 +1,22 @@
 /** Use only when simulating a historical schema from a fully migrated fixture. */
 export const rewindProgressPolicyMigrations = `
+  DROP TABLE project_handoff_tasks;
+  DROP TABLE project_handoffs;
+  DROP TABLE team_task_research;
+  DROP INDEX task_events_by_task_sequence;
+  DROP TABLE team_project_change_views;
+  DROP TABLE team_project_group_references;
+  DROP TABLE team_task_outcome_references;
+  DROP TABLE team_task_project_references;
+  DROP TABLE group_assignment_batches;
+  DROP INDEX group_session_assignment_drafts;
+  ALTER TABLE group_shared_entries DROP COLUMN organization_session_id;
+  ALTER TABLE group_shared_versions DROP COLUMN assignment_draft;
+  DROP TRIGGER group_organization_account_revoked;
+  DROP TRIGGER group_organization_lab_removed;
+  DROP TRIGGER group_organization_legacy_lab_removed;
+  DROP TABLE group_organization_sessions;
+  DELETE FROM schema_migrations WHERE version BETWEEN 78 AND 80;
   DROP TRIGGER assistant_progress_receipt_outbox;
   DROP TABLE assistant_progress_receipts;
   ALTER TABLE assistant_progress_deliveries DROP COLUMN review_hints;
