@@ -115,4 +115,39 @@ describe('model-decided assistant progress', () => {
       expect(hangingModel).toHaveBeenCalledTimes(1)
     } finally { vi.useRealTimers() }
   })
+
+  it('preserves changed evidence, linked work and applicable rules when the input is full', async () => {
+    const t = await setupAssistantProject()
+    const linked = { ...task, ref: 'p_linked', kind: 'team_task', title: '环境版本' } as const
+    const changed = { ...task, relatedTaskRefs: [linked.ref] }
+    const noise = Array.from({ length: 60 }, (_, i): AssistantProgressEvidence => ({ ...task, ref: `p_other_${i}`,
+      text: '与本事项无关的其他近况'.repeat(28) }))
+    const source = { ...context([...noise, linked, changed]), rules: { text: '必须保留本项目适用的审核要求。'.repeat(20), versions: ['synthetic@1'] } }
+    const eligible = source.evidence.map(item => item.ref)
+    const result = await decideAssistantProgress(t.db, t.config, t.s.c.actor, source, async input => {
+      const parsed = JSON.parse(input.prompt)
+      expect(Buffer.byteLength(input.system + input.prompt)).toBeLessThanOrEqual(32 * 1024)
+      expect(input.system).toContain(source.rules.text)
+      expect(parsed.evidence.length).toBeLessThan(source.evidence.length)
+      expect(parsed.evidence).toEqual(expect.arrayContaining([changed, linked]))
+      expect(parsed.review).toMatchObject({ changes: [{ evidenceRef: changed.ref }] })
+      expect(parsed.review.availableRefs).toContain(changed.ref)
+      return response(message)
+    }, undefined, undefined, { cause: 'change', changes: [{ kind: 'dependency_clear', evidenceRef: changed.ref, occurredAt: source.now }],
+      waits: [], availableRefs: eligible, contactableRefs: eligible })
+    expect(result).toMatchObject({ kind: 'message', evidenceRef: changed.ref })
+  })
+
+  it('allows two grounded updates in one message and retries a mixed repeated and fresh proposal', async () => {
+    const t = await setupAssistantProject()
+    const next = { ...task, kind: 'team_task', ref: 'p_next', projectTitle: '复现实验方案', title: '新到校验表' } as const
+    const first = { ...task, kind: 'team_task', projectTitle: next.projectTitle } as const
+    const combined = { ...message, text: '试跑记录可补上环境版本，新到校验表可一起核对。',
+      relatedEvidence: [{ evidenceRef: next.ref, anchor: next.title }] }
+    const availableRefs = [first.ref, next.ref]
+    const run = (contactableRefs: string[]) => decideAssistantProgress(t.db, t.config, t.s.c.actor, context([first, next]), async () =>
+      response(combined), undefined, undefined, { cause: 'change', changes: [], waits: [], availableRefs, contactableRefs })
+    expect(await run(availableRefs)).toMatchObject({ kind: 'message', relatedEvidence: combined.relatedEvidence })
+    expect(await run([next.ref])).toEqual({ kind: 'unavailable', reason: 'invalid_output' })
+  })
 })

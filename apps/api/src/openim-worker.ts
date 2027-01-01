@@ -2,6 +2,7 @@ import { AssistantStickerId, OpenImResearchPointer } from '@research-agent-platf
 import { randomUUID } from 'node:crypto'
 import { authorizeAssistantProactiveDelivery } from './personal-priority-worker.js'
 import { transaction } from './database.js'
+import { ApiError } from './errors.js'
 import { serviceFor } from './execution-worker.js'
 import { OpenImBridge } from './openim-bridge.js'
 import { imConfiguration } from './openim-client.js'
@@ -9,6 +10,8 @@ import type { DatabaseSync } from 'node:sqlite'
 import type { Config } from './config.js'
 import { OpenImClient } from './openim-client.js'
 import { isDatabaseBusy, waitForWorkerDatabase } from './worker-database.js'
+
+const progressTransportAttempts = 3
 
 export class OpenImWorker {
   readonly owner=randomUUID()
@@ -61,15 +64,22 @@ export class OpenImWorker {
     const claim=await write(()=>{
       // Only an expired claim with no persisted submission can be reclaimed.
       // Historic/restored uncertain rows remain quarantined, even with no ID.
-      this.db.prepare("UPDATE im_message_outbox SET status=CASE WHEN operation_id IS NULL THEN 'pending' ELSE 'uncertain' END,lease_until=NULL WHERE status='sending' AND lease_until<=?").run(Date.now())
-      const row=this.db.prepare("SELECT message_id,attempts FROM im_message_outbox WHERE status='pending' AND operation_id IS NULL ORDER BY rowid LIMIT 1").get();if(!row)return null
+      const now=Date.now()
+      this.db.prepare(`UPDATE im_message_outbox SET status=CASE WHEN operation_id IS NOT NULL THEN 'uncertain'
+        WHEN attempts>=? AND EXISTS (SELECT 1 FROM assistant_progress_deliveries p WHERE p.message_id=im_message_outbox.message_id)
+        THEN 'denied' ELSE 'pending' END,lease_until=NULL,updated_at=? WHERE status='sending' AND lease_until<=?`)
+        .run(progressTransportAttempts,new Date(now).toISOString(),now)
+      const row=this.db.prepare(`SELECT o.message_id,o.attempts,p.message_id IS NOT NULL progress
+        FROM im_message_outbox o LEFT JOIN assistant_progress_deliveries p ON p.message_id=o.message_id
+        WHERE o.status='pending' AND o.operation_id IS NULL AND coalesce(p.retry_at,0)<=? ORDER BY o.rowid LIMIT 1`).get(now)
+      if(!row)return null
       try{this.snapshot(String(row.message_id))}catch(error){if(isDatabaseBusy(error))throw error;this.db.prepare("UPDATE im_message_outbox SET status='denied' WHERE message_id=?").run(row.message_id!);return ''}
       const leaseUntil=Date.now()+120000,attempt=Number(row.attempts)+1
       const changed=this.db.prepare("UPDATE im_message_outbox SET status='sending',lease_until=?,attempts=?,updated_at=? WHERE message_id=? AND status='pending' AND operation_id IS NULL AND attempts=?").run(leaseUntil,attempt,new Date().toISOString(),row.message_id!,row.attempts!)
-      return changed.changes===1?{id:String(row.message_id),attempt,leaseUntil}:null
+      return changed.changes===1?{id:String(row.message_id),attempt,leaseUntil,progress:row.progress===1}:null
     })
     if(claim===null)return false;if(!claim)return true
-    const {id,attempt,leaseUntil}=claim
+    const {id,attempt,leaseUntil,progress}=claim
     let sending=false,operationID:string|null=null
     try{
       const value=await write(()=>this.snapshot(id))
@@ -94,7 +104,18 @@ export class OpenImWorker {
       await write(()=>this.db.prepare("UPDATE im_message_outbox SET status='sent',lease_until=NULL,server_message_id=coalesce(nullif(?,''),server_message_id),updated_at=? WHERE message_id=? AND attempts=? AND operation_id=? AND status IN ('sending','uncertain','sent')").run(String(response.serverMsgID??''),new Date().toISOString(),id,attempt,operationID))
     }catch(error){
       // A lost send response is not proof of failure: never blindly replay and duplicate an IM message.
-      await write(()=>this.db.prepare("UPDATE im_message_outbox SET status=?,lease_until=NULL,updated_at=? WHERE message_id=? AND status='sending' AND attempts=? AND lease_until=? AND operation_id IS ?").run(sending?'uncertain':'pending',new Date().toISOString(),id,attempt,leaseUntil,sending?operationID:null))
+      const at=Date.now()
+      const revoked=error instanceof ApiError && ['FORBIDDEN','NOT_FOUND'].includes(error.code) ||
+        error instanceof Error && error.message==='AUTHORITY_REVOKED'
+      const abandoned=progress && !sending && (revoked || attempt>=progressTransportAttempts)
+      const status=sending?'uncertain':abandoned?'denied':'pending'
+      await write(()=>{
+        const result=this.db.prepare("UPDATE im_message_outbox SET status=?,lease_until=NULL,updated_at=? WHERE message_id=? AND status='sending' AND attempts=? AND lease_until=? AND operation_id IS ?")
+          .run(status,new Date(at).toISOString(),id,attempt,leaseUntil,sending?operationID:null)
+        if(progress && status==='pending' && result.changes===1)
+          this.db.prepare('UPDATE assistant_progress_deliveries SET retry_at=? WHERE message_id=?').run(at+60_000*2**(attempt-1),id)
+      })
+      if(progress)return true
       if(!sending){if(!isDatabaseBusy(error))this.retryAfter=Date.now()+10000;return false}
     }
     return true

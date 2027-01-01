@@ -229,6 +229,7 @@ export function safeRelationshipText(text: string) {
 export function privateRelationshipMessage(s: ChatService, message: ChatMessage, { excludePageContext = false, completionOnly = false, allowTaskReferences = false } = {}) {
   if (legacyOwnerReadFallback(message) || !message.text || message.resources.some(ref => !allowTaskReferences || ref.kind !== 'task') || message.mentions.length ||
     !safeRelationshipText(message.text) || declinedPersonalManagement(message.text, completionOnly) || sensitiveFact.test(message.text) || relationshipSourceSuppressed(s, message.id)) return false
+  if (message.origin === 'model' && s.db.prepare('SELECT 1 FROM assistant_progress_deferred WHERE reply_message_id=?').get(message.id)) return false
   if (message.turnId) {
     const receipt = s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(message.turnId)
     if (receipt) {

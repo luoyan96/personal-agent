@@ -67,8 +67,10 @@ function policy(chat: ChatService) {
 function pausedTask(chat: ChatService, item: Review, labId: string) {
   if (!item.taskId) return false
   const owner = chat.c.actor.id
-  return item.source === 'research_task' ? taskProjectFollowupPaused(chat.db, owner, item.taskId, labId)
-    : progressScope(chat.db, owner, 'personal_project', item.taskId).reduced
+  return item.source === 'research_task' ? progressScope(chat.db, owner, 'task', item.taskId).refused ||
+    taskProjectFollowupPaused(chat.db, owner, item.taskId, labId)
+    : progressScope(chat.db, owner, 'personal_task', item.taskId).refused ||
+      progressScope(chat.db, owner, 'personal_project', item.taskId).reduced
 }
 
 /** Shared transport authorization. A team grant, deadline or private-chat policy

@@ -5,6 +5,8 @@ import { assistantPrivateHtmlEditChat, assistantWorkspaceChat } from './assistan
 import { assistantFileDelegationChat, type FileDelegationProposal } from './assistant-file-delegation.js'
 import { adjacentAssistantChatUpload, nativeChatOriginalRevokeKey, retainAssistantChatOriginal } from './assistant-chat-originals.js'
 import { assistantProactiveSettings } from './assistant-greetings.js'
+import { progressDeferredReplyCurrent } from './assistant-progress-events.js'
+import { applyProgressReply } from './assistant-progress-policy.js'
 import { checkIntakeOutputRecovery } from './intake-output-recovery.js'
 import { checkProjectExecution,projectMessageNotice,type ProjectExecution } from './assistant-project-actions.js'
 import { checkDelegatedAssistantTurn, retryDelegatedAssistantRelay } from './assistant-delegated-work.js'
@@ -208,7 +210,7 @@ export class ChatService {
     const unreadCount = this.db.prepare('SELECT id,document FROM chat_messages WHERE conversation_id=? AND sequence>? ORDER BY sequence').all(group.id, readSequence).filter(row => {
       const message = ChatMessage.parse(decode(row.document))
       if (message.origin === 'human' && message.senderContactId === self) return false
-      try { this.projectedMessage(String(row.id)); return true } catch { return false }
+      try { this.projectedMessage(String(row.id), true); return true } catch { return false }
     }).length
     return ConversationViewerState.parse({ readSequence, unreadCount, pinned: group.kind === 'personal' || stored?.pinned === 1, version: Number(stored?.version ?? 1) })
   }
@@ -458,10 +460,13 @@ export class ChatService {
     group.lastSequence++; group.updatedAt = message.createdAt; this.saveConversation(group)
     return message
   }
-  projectedMessage(id: string): ChatMessage {
+  projectedMessage(id: string, requireProgressDelivery = false): ChatMessage {
     const row = this.db.prepare('SELECT document FROM chat_messages WHERE id=?').get(id); if (!row) fail('NOT_FOUND')
     const { learnedSources:_learnedSources, ...m } = ChatMessage.parse(decode(row.document))
     const group = this.conversation(m.conversationId, false)
+    if(requireProgressDelivery && group.kind==='personal' && this.db.prepare(`SELECT 1 FROM assistant_progress_deliveries d
+      LEFT JOIN im_message_outbox o ON o.message_id=d.message_id
+      WHERE d.message_id=? AND coalesce(o.status,'pending') NOT IN ('sent','mirrored')`).get(id))fail('NOT_FOUND')
     if(group.kind==='group' && !groupMessageInScope(this.db,id,m.sequence,groupBoundary(this.db,group.id,this.c.actor.id)))fail('NOT_FOUND')
     if(isMessageRetracted(this,id))return {...m,text:'这条消息已撤回',mentions:[],resources:[],actionIds:[],turnId:null,files:undefined}
     const learned = recordedLearnedSkillUses(this.db,id)
@@ -479,6 +484,8 @@ export class ChatService {
     }
     if (m.origin === 'model' && m.turnId) {
       const {turn,input}=this.checkTurnInput(m.turnId,false)
+      if (group.kind === 'personal' && !progressDeferredReplyCurrent(this, group.id, turn.agentContactId, m.id, this.clock()))
+        return {...m,text:'这条回复所用的记录已变化，可重新查询。',resources:[],actionIds:[],turnId:null}
       if(group.kind==='group'){
         const boundary=groupBoundary(this.db,group.id,this.c.actor.id)!
         const messages=[turn.inputMessageId,...(input.dialogueSources??[]).map(source=>source.id)]
@@ -856,7 +863,7 @@ export class ChatService {
     if (name === 'chatMessages') {
       if (req.query.cursor && req.query.afterSequence !== undefined) fail('VALIDATION_ERROR')
       const floor = this.rawConversation(id).kind==='group' ? groupBoundary(this.db,id,this.c.actor.id)?.messageFloor??Number.MAX_SAFE_INTEGER : 0
-      return this.page(name, { ...req.query, search: id }, this.db.prepare('SELECT id FROM chat_messages WHERE conversation_id=? AND sequence>? ORDER BY sequence').all(id, Math.max(floor,req.query.afterSequence??0)).map(r => String(r.id)), id => this.projectedMessage(id))
+      return this.page(name, { ...req.query, search: id }, this.db.prepare('SELECT id FROM chat_messages WHERE conversation_id=? AND sequence>? ORDER BY sequence').all(id, Math.max(floor,req.query.afterSequence??0)).map(r => String(r.id)), id => this.projectedMessage(id,true))
     }
     if (name === 'sendChatMessage'||name==='agentChatMessage'||name==='agentFileMessage') {
       const group=this.conversation(id)
@@ -927,6 +934,27 @@ export class ChatService {
           !(error instanceof ApiError) || !['VALIDATION_ERROR', 'NOT_FOUND', 'FORBIDDEN'].includes(error.code)) throw error
         replyTo = undefined
         replyUnavailable = true
+      }
+      if (ownsAssistant && agent && name === 'agentChatMessage' && input.intent === 'ask_agent' && !replyUnavailable && !input.context.length) {
+        const feedback = applyProgressReply(this.db, this.c.actor.id, group.id, agent.id, message.sequence, replyTo, input.text, this.clock())
+        if (feedback) {
+          if (pending) supersedeTurn(this, String(pending.id))
+          const turn = this.newTurn(group, message, agent.id, {
+            budget: input.budget!, context: [], conversationVersion: group.version, inputSequence: message.sequence, dailyChat: true, personalAssistant: true,
+          })
+          const response = this.message(group.id, { senderContactId: agent.id, origin: 'service',
+            text: feedback === 'stopped' ? '已暂停这件事的主动跟进。' : '已恢复跟进，之后有新进展时再判断是否联系你。',
+            mentions: [], resources: [], actionIds: [], turnId: turn.id })
+          turn.status = 'succeeded'
+          turn.failure = null
+          turn.outputMessageId = response.id
+          turn.version++
+          turn.updatedAt = instant()
+          this.saveTurn(turn)
+          message.turnId = turn.id
+          this.db.prepare('UPDATE chat_messages SET document=? WHERE id=?').run(encode(legacyChatMessage(message)), message.id)
+          return { data: { message: this.projectedMessage(message.id), turn: this.turn(turn.id) } }
+        }
       }
       if(ownsAssistant&&agent&&replyTo&&!input.context.length){
         const quote=personalGroupQuote(this.db,replyTo,group.id,this.c.actor.id)

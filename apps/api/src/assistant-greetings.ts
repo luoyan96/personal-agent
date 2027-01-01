@@ -2,7 +2,8 @@ import { AssistantProactiveSettings, QuietHours, Timezone, type ChatMessage, typ
 import type { DatabaseSync } from 'node:sqlite'
 import { modelAgentProfile } from './agent-roles.js'
 import { currentOutreach } from './assistant-outreach.js'
-import { followupReady } from './assistant-progress-policy.js'
+import { assistantProgressPolicy, followupReady, invalidateProgressWork } from './assistant-progress-policy.js'
+import { cancelProgressContinuations } from './assistant-progress-events.js'
 import { currentResearchContinuation, groundedContinuationText, isResearchContinuation, nextResearchContinuation } from './assistant-research-continuation.js'
 import { safeRelationshipText } from './assistant-relationship-memory.js'
 import { ChatService } from './chat.js'
@@ -113,20 +114,27 @@ export function updateAssistantProactiveSettings(chat: ChatService, body: Reques
   const learnFromChat = body.learnFromChat ?? current.learnFromChat
   if (body.mode === current.mode && learnFromChat === current.learnFromChat &&
     chat.db.prepare('SELECT 1 FROM assistant_proactive_settings WHERE member_id=?').get(memberId)) return current
+  const at = chat.clock()
+  const progressBefore = assistantProgressPolicy(chat.db, memberId, at)
   chat.db.prepare(`INSERT INTO assistant_proactive_settings(member_id,mode,learn_from_chat,version) VALUES (?,?,?,?)
     ON CONFLICT(member_id) DO UPDATE SET mode=excluded.mode,learn_from_chat=excluded.learn_from_chat,version=excluded.version`)
     .run(memberId, body.mode, learnFromChat ? 1 : 0, current.version + 1)
+  const progressAfter = assistantProgressPolicy(chat.db, memberId, at)
+  if (progressBefore.enabled !== progressAfter.enabled || progressBefore.includeChat !== progressAfter.includeChat) {
+    invalidateProgressWork(chat.db, memberId, at, progressAfter.enabled && !progressBefore.enabled)
+    cancelProgressContinuations(chat.db, memberId, undefined, at)
+  }
   chat.db.prepare('DELETE FROM assistant_outreach_drafts WHERE member_id=?').run(memberId)
   if (body.mode !== 'contextual' || !learnFromChat) {
     chat.db.prepare(`UPDATE im_message_outbox SET status='denied',lease_until=NULL
       WHERE operation_id IS NULL AND status IN ('pending','sending') AND message_id IN (
-        SELECT message_id FROM assistant_proactive_deliveries d WHERE member_id=? AND (?='off' OR context_key IS NOT NULL
-          OR EXISTS (SELECT 1 FROM assistant_progress_deliveries p WHERE p.message_id=d.message_id))
+        SELECT message_id FROM assistant_proactive_deliveries d WHERE member_id=? AND (?='off' OR context_key IS NOT NULL)
+          AND NOT EXISTS (SELECT 1 FROM assistant_progress_deliveries p WHERE p.message_id=d.message_id)
       )`).run(memberId, body.mode)
     chat.db.prepare(`UPDATE android_assistant_push_jobs SET status='discarded',lease_id=NULL
       WHERE status='pending' AND message_id IN (
-        SELECT message_id FROM assistant_proactive_deliveries d WHERE member_id=? AND (?='off' OR context_key IS NOT NULL
-          OR EXISTS (SELECT 1 FROM assistant_progress_deliveries p WHERE p.message_id=d.message_id))
+        SELECT message_id FROM assistant_proactive_deliveries d WHERE member_id=? AND (?='off' OR context_key IS NOT NULL)
+          AND NOT EXISTS (SELECT 1 FROM assistant_progress_deliveries p WHERE p.message_id=d.message_id)
       )`).run(memberId, body.mode)
   }
   if (body.mode !== 'contextual') {
@@ -136,7 +144,7 @@ export function updateAssistantProactiveSettings(chat: ChatService, body: Reques
     chat.db.prepare(`UPDATE android_assistant_push_jobs SET status='discarded',lease_id=NULL
       WHERE status='pending' AND message_id IN (SELECT message_id FROM personal_priority_notices WHERE owner_id=?)`).run(memberId)
   }
-  if (body.mode !== current.mode) rescheduleAssistantGreeting(chat.db, memberId, chat.clock())
+  if (body.mode !== current.mode) rescheduleAssistantGreeting(chat.db, memberId, at)
   return assistantProactiveSettings(chat.db, memberId)
 }
 
@@ -291,12 +299,15 @@ export function hasMatchingReminder(db: DatabaseSync, memberId: string, subject:
 
 function recentContextualDelivery(db: DatabaseSync, memberId: string, date: string, at: number) {
   return db.prepare(`SELECT 1 FROM assistant_proactive_deliveries d WHERE member_id=? AND (local_date=? OR recorded_at>?)
-    AND (context_key IS NOT NULL OR EXISTS (SELECT 1 FROM assistant_progress_deliveries p WHERE p.message_id=d.message_id)) LIMIT 1`)
+    AND (context_key IS NOT NULL OR EXISTS (SELECT 1 FROM assistant_progress_deliveries p
+      JOIN im_message_outbox o ON o.message_id=p.message_id AND o.status IN ('sent','mirrored') WHERE p.message_id=d.message_id)) LIMIT 1`)
     .get(memberId, date, iso(at - 20 * hour))
 }
 
 export function recentAssistantProgressDelivery(db: DatabaseSync, memberId: string, at: number) {
-  return db.prepare('SELECT 1 FROM assistant_progress_deliveries WHERE member_id=? AND created_at>? LIMIT 1')
+  return db.prepare(`SELECT 1 FROM assistant_progress_deliveries d
+    JOIN im_message_outbox o ON o.message_id=d.message_id AND o.status IN ('sent','mirrored')
+    WHERE d.member_id=? AND d.created_at>? LIMIT 1`)
     .get(memberId, iso(at - 3 * hour))
 }
 

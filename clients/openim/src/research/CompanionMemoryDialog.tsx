@@ -19,6 +19,7 @@ import { useResearchRead } from "./useResearchRead";
 import {
   subscribeServiceVersion,
   supportsCompanionPersonalFacts,
+  supportsIndependentProjectFollowup,
 } from "./service-version";
 
 type Episode = ResponseFor<"assistantRelationshipMemories">["data"][number];
@@ -59,6 +60,7 @@ export function CompanionSettings({
     subscribeServiceVersion,
     supportsCompanionPersonalFacts,
   );
+  const independentFollowup = useSyncExternalStore(subscribeServiceVersion, supportsIndependentProjectFollowup);
   const memoryKinds = personalFacts ? "all" : undefined;
   const [pagination, setPagination] = useState<{
     personalFacts: boolean;
@@ -199,7 +201,9 @@ export function CompanionSettings({
             <Typography.Text type="secondary">
               {policy.mode === "greeting"
                 ? "助理可能在当地时间上午九点左右，用你配置的默认模型写一句早安。"
-                : policy.learnFromChat
+                : independentFollowup
+                  ? "开启后，助理可以在问候中接续近期的话题。项目跟进在个人助理设置中单独管理。"
+                  : policy.learnFromChat
                   ? "支持项目跟进的服务会用你的默认模型判断是否、何时适合私聊跟进。跟进只发送消息，项目变更由你决定。"
                   : "关闭自动记忆时，助理仍可问候。开启后，支持项目跟进的服务可用你的默认模型判断是否、何时主动跟进。"}
             </Typography.Text>

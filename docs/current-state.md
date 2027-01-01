@@ -1,5 +1,11 @@
 # DeepChat 当前状态
 
+## 2027-01-01 · DeepChat 1.3.0 第二批主动跟进（本地开发）
+
+第一批已提交 [PR #457](https://github.com/luoyan96/personal-agent/pull/457)。第二批在其提交 f746028e 上另开 `feat/1.3.0-proactive-followup`。接口 0.85.0，数据库 077。现有安装和线上服务保持原样。
+
+项目跟进可独立启用。交付、依赖和问题变化可唤醒模型，模型可决定现在联系、等待事件、留到相关对话、改期或保持安静。新设置保留旧版停用意愿，支持调整主动程度、临时重点与免打扰。发送结果不确定时等待回执，避免重发。详见[行为约定](development/assistant-rules.md)、[迁移说明](migration.md)和[验证记录](project-log.md)。
+
 ## 2027-01-01 · DeepChat 1.3.0 第一批（本地开发）
 
 在 main 的 1413c55c 基础上调整[规则和记忆](development/assistant-rules.md)。当前工作分支为 `feat/1.3.0-rules-memory`，接口版本 0.84.0。未更改现有安装包、发布版本或线上服务。

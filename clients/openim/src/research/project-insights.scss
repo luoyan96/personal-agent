@@ -32,7 +32,7 @@
   margin-block: 12px;
 }
 
-.project-insight-form label {
+.project-insight-form label:not(.ant-checkbox-wrapper) {
   display: flex;
   flex-direction: column;
   gap: 5px;

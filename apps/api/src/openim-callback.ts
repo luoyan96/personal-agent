@@ -5,7 +5,7 @@ import { authorizeAssistantProactiveDelivery } from './personal-priority-worker.
 import { hash } from './auth.js'
 import { serviceFor } from './execution-worker.js'
 import { OpenImBridge } from './openim-bridge.js'
-import { fail } from './errors.js'
+import { ApiError, fail } from './errors.js'
 import { retractMessage } from './chat-message-actions.js'
 import { nativeChatOriginalRevokeKey } from './assistant-chat-originals.js'
 
@@ -56,7 +56,18 @@ export class OpenImCallbacks {
     const server=body.msgFrom===200&&body.senderPlatformID===10
     if(server&&!operator.admin)fail('FORBIDDEN')
     const canonical=server?this.serverPointer(body):null
-    if(beforeSend&&canonical)authorizeAssistantProactiveDelivery(canonical.chat,canonical.message)
+    if(beforeSend&&canonical){
+      try{authorizeAssistantProactiveDelivery(canonical.chat,canonical.message)}catch(error){
+        // This authenticated before-send callback can prove that the fenced
+        // request was rejected before the transport accepted the message.
+        if(error instanceof ApiError && ['FORBIDDEN','NOT_FOUND'].includes(error.code))this.db.prepare(`UPDATE im_message_outbox
+          SET status='denied',lease_until=NULL,updated_at=? WHERE message_id=? AND operation_id=?
+          AND status IN ('sending','uncertain') AND EXISTS (
+            SELECT 1 FROM assistant_progress_deliveries p WHERE p.message_id=im_message_outbox.message_id
+          )`).run(new Date().toISOString(),canonical.message.id,String(body.operationID))
+        throw error
+      }
+    }
     if(!server){if(operator.admin||operator.userID!==body.sendID||body.msgFrom!==100||body.senderPlatformID!==(operator.platform==='Windows'?3:5))fail('FORBIDDEN');this.actor(body.sendID,body.senderPlatformID)}
     if(body.groupID){const {chat,group,members}=this.group(body.groupID),mapping=this.bridge.mapping(chat,group.id);if(mapping.transportStatus!=='ready')fail('FORBIDDEN');if(!members.includes(String(body.sendID)))fail('FORBIDDEN');if(canonical&&canonical.message.conversationId!==group.id)fail('FORBIDDEN');chat.contact(this.contact(body.sendID).id)}
     else if(canonical){
@@ -136,7 +147,7 @@ export class OpenImCallbacks {
     const key=hash(`${command}:${body.sendID}:${messageID}`),fingerprint=hash(JSON.stringify(body)),previous=this.db.prepare('SELECT body_hash FROM im_callback_receipts WHERE event_key=?').get(key)
     if(previous){if(previous.body_hash!==fingerprint)fail('IDEMPOTENCY_CONFLICT');return {errCode:0,errMsg:''}}
     this.db.prepare('INSERT INTO im_callback_receipts VALUES (?,?,?,NULL)').run(key,fingerprint,new Date().toISOString())
-    if(body.contentType===110&&body.msgFrom===200){const pointer=this.pointer(body);if(pointer.success)this.db.prepare("UPDATE im_message_outbox SET status='sent',lease_until=NULL,server_message_id=coalesce(nullif(?,''),server_message_id),updated_at=? WHERE message_id=? AND status IN ('sending','uncertain')").run(String(body.serverMsgID??''),new Date().toISOString(),pointer.data.messageId);return {errCode:0,errMsg:''}}
+    if(body.contentType===110&&body.msgFrom===200){const pointer=this.pointer(body);if(pointer.success)this.db.prepare("UPDATE im_message_outbox SET status='sent',lease_until=NULL,server_message_id=coalesce(nullif(?,''),server_message_id),updated_at=? WHERE message_id=? AND operation_id=? AND status IN ('sending','uncertain')").run(String(body.serverMsgID??''),new Date().toISOString(),pointer.data.messageId,String(body.operationID));return {errCode:0,errMsg:''}}
     if(body.contentType!==101&&body.contentType!==106)return {errCode:0,errMsg:''}
     let text:unknown
     try{const content=typeof body.content==='string'?JSON.parse(body.content):body.content as Body,value=(content?.atTextElem??content?.textElem??content) as Body;text=body.contentType===106?value?.text:value?.content}catch{return {errCode:0,errMsg:''}}

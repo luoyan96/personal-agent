@@ -17,6 +17,15 @@ const Exploration = z.strictObject({ ...explorationInput.shape, version: expecte
 const ProgressSettingsInput = z.strictObject({ enabled: z.boolean(), timeZone: Timezone, quietHours: QuietHours.nullable() })
 const ProgressScope = z.strictObject({ reduced: z.boolean(), version: expected })
 const ProgressSettings = ProgressSettingsInput.extend({ version: expected })
+const ProgressIntensity = z.enum(['quiet', 'balanced', 'active'])
+const ProgressFocus = scope.extend({ until: Instant })
+const ProgressPolicyInput = ProgressSettingsInput.extend({ intensity: ProgressIntensity, focus: ProgressFocus.nullable() })
+const ProgressPolicy = ProgressPolicyInput.extend({
+  version: expected,
+  focusTitle: Title.nullable(),
+  includeChat: z.boolean(),
+  modelStatus: z.enum(['ready', 'service_disabled', 'model_missing', 'model_disabled', 'model_unavailable']),
+})
 
 export const InsightEvidence = z.strictObject({
   ref: z.string().regex(/^[a-z][1-9]\d{0,2}$/), title: Title, detail: z.string().min(1).max(2400),
@@ -42,6 +51,8 @@ export const AssistedReview = z.strictObject({
 export const LabDirectoryEntry = z.strictObject({ id: Id, displayName: Title, capabilityDescription: z.string().max(2000).nullable() })
 export const ReviewBinding = z.strictObject({ taskVersion: Version, deliveryVersion: Version, revision: Version, reviewSessionId: Id })
 export type ProgressScopeKind = z.infer<typeof scope>['kind']
+export type ProgressFocus = z.infer<typeof ProgressFocus>
+export type ProgressIntensity = z.infer<typeof ProgressIntensity>
 export type InsightEvidence = z.infer<typeof InsightEvidence>
 export type ReviewBinding = z.infer<typeof ReviewBinding>
 
@@ -62,6 +73,11 @@ export const projectInsightRoutes = {
     'Own project follow-up policy, or existing defaults if absent.'),
   saveAssistantProgressPreferences: route('POST', '/me/assistant-progress/preferences', empty, empty,
     ProgressSettingsInput.extend({ expectedVersion: expected }), data(ProgressSettings), 'Owner-only versioned autonomous follow-up policy.', keyed),
+  assistantProgressPolicy: route('GET', '/me/assistant-progress/policy', empty, empty, z.null(), data(ProgressPolicy),
+    'Own independent project follow-up switch, authorized temporary focus, and selected model availability.'),
+  saveAssistantProgressPolicy: route('POST', '/me/assistant-progress/policy', empty, empty,
+    ProgressPolicyInput.extend({ expectedVersion: expected }), data(ProgressPolicy),
+    'Owner-only versioned project follow-up policy. Rechecks authorization and expiry of temporary focus.', keyed),
   assistantProgressScope: route('GET', '/me/assistant-progress/scopes/{kind}/{id}', scope, empty, z.null(), data(ProgressScope),
     'Current authorized target and own scoped autonomy policy.'),
   saveAssistantProgressScope: route('POST', '/me/assistant-progress/scopes/{kind}/{id}', scope, empty,

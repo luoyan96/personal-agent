@@ -72,9 +72,12 @@ export class AndroidPushWorker {
 
   private claim(at: number): Claim | null | undefined {
     this.db.prepare(`UPDATE android_assistant_push_jobs SET status='discarded',lease_id=NULL
-      WHERE status='pending' AND expires_at<=?`).run(at)
-    const job = this.db.prepare(`SELECT message_id,installation_id,binding_id,provider,expires_at,attempts
-      FROM android_assistant_push_jobs WHERE status='pending' AND available_at<=?
+      WHERE status='pending' AND (expires_at<=? OR EXISTS (SELECT 1 FROM assistant_progress_deliveries p
+        JOIN im_message_outbox o ON o.message_id=p.message_id AND o.status='denied' WHERE p.message_id=android_assistant_push_jobs.message_id))`).run(at)
+    const job = this.db.prepare(`SELECT j.message_id,j.installation_id,j.binding_id,j.provider,j.expires_at,j.attempts
+      FROM android_assistant_push_jobs j WHERE j.status='pending' AND j.available_at<=?
+        AND (NOT EXISTS (SELECT 1 FROM assistant_progress_deliveries p WHERE p.message_id=j.message_id)
+          OR EXISTS (SELECT 1 FROM im_message_outbox o WHERE o.message_id=j.message_id AND o.status IN ('sent','mirrored')))
         AND ((provider='fcm' AND ?) OR (provider='jpush' AND ?))
       ORDER BY available_at,rowid LIMIT 1`).get(at, Number(!!this.providers.fcm), Number(!!this.providers.jpush)) as Job | undefined
     if (!job) return
@@ -105,6 +108,8 @@ export class AndroidPushWorker {
       LEFT JOIN chat_viewer_states v ON v.member_id=p.member_id AND v.conversation_id=m.conversation_id
       LEFT JOIN chat_message_retractions r ON r.message_id=m.id
       WHERE j.message_id=? AND j.binding_id=? AND j.lease_id=? AND j.status='pending'
+        AND (NOT EXISTS (SELECT 1 FROM assistant_progress_deliveries p WHERE p.message_id=j.message_id)
+          OR EXISTS (SELECT 1 FROM im_message_outbox o WHERE o.message_id=j.message_id AND o.status IN ('sent','mirrored')))
         AND j.available_at>? AND j.expires_at>? AND m.sequence>COALESCE(v.read_sequence,0) AND r.message_id IS NULL`)
       .get(claim.message_id, claim.binding_id, claim.lease, at, at)
     if (row && typeof row.registration_token === 'string') {

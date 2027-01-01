@@ -1,5 +1,43 @@
 /** Use only when simulating a historical schema from a fully migrated fixture. */
-export const rewindStructuredMemoryMigrations = `
+export const rewindProgressPolicyMigrations = `
+  DROP TRIGGER assistant_progress_receipt_outbox;
+  DROP TABLE assistant_progress_receipts;
+  ALTER TABLE assistant_progress_deliveries DROP COLUMN review_hints;
+  ALTER TABLE assistant_progress_deliveries DROP COLUMN retry_at;
+  DROP TRIGGER assistant_progress_confirmation_candidate_wake;
+  DROP TRIGGER assistant_progress_task_note_removed_wake;
+  DROP TRIGGER assistant_progress_task_note_changed_wake;
+  DROP TRIGGER assistant_progress_task_note_wake;
+  DROP TRIGGER assistant_progress_personal_task_state_wake;
+  DROP TRIGGER assistant_progress_memory_changed_wake;
+  DROP TRIGGER assistant_progress_memory_added_wake;
+  DROP TRIGGER assistant_progress_problem_changed_wake;
+  DROP TRIGGER assistant_progress_problem_added_wake;
+  DROP TRIGGER assistant_progress_dependency_removed_wake;
+  DROP TRIGGER assistant_progress_dependency_changed_wake;
+  DROP TRIGGER assistant_progress_dependency_added_wake;
+  DROP TRIGGER assistant_progress_task_state_wake;
+  DROP TRIGGER assistant_progress_delivery_review_wake;
+  DROP TRIGGER assistant_progress_delivery_wake;
+  DROP VIEW assistant_progress_task_watchers;
+  DROP TABLE assistant_progress_deferred;
+  DROP TABLE assistant_progress_waits;
+  DROP TABLE assistant_progress_event_observations;
+  ALTER TABLE assistant_progress_reviews DROP COLUMN wake_version;
+  DROP TABLE assistant_progress_legacy_optouts;
+  DROP TABLE assistant_progress_subject_stops;
+  ALTER TABLE assistant_progress_deliveries DROP COLUMN subject_key;
+  ALTER TABLE assistant_progress_scopes DROP COLUMN refused;
+  ALTER TABLE assistant_progress_scopes DROP COLUMN resumed_at;
+  ALTER TABLE assistant_progress_reviews DROP COLUMN resumed_at;
+  ALTER TABLE assistant_progress_preferences DROP COLUMN focus_until;
+  ALTER TABLE assistant_progress_preferences DROP COLUMN focus_target_id;
+  ALTER TABLE assistant_progress_preferences DROP COLUMN focus_kind;
+  ALTER TABLE assistant_progress_preferences DROP COLUMN intensity;
+  ALTER TABLE assistant_progress_preferences DROP COLUMN project_enabled;
+  DELETE FROM schema_migrations WHERE version BETWEEN 75 AND 77;
+`
+export const rewindStructuredMemoryMigrations = rewindProgressPolicyMigrations + `
   ALTER TABLE assistant_topic_entries DROP COLUMN resolution_message_id;
   ALTER TABLE assistant_topic_entries DROP COLUMN resolution_reason;
   ALTER TABLE assistant_topic_entries DROP COLUMN decision_option;

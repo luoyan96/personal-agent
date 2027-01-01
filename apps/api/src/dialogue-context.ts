@@ -80,7 +80,7 @@ export function readableDialogueMessage(s:ChatService,id:string,fileMessageId?:s
    if(m.origin==='model'){
     // Read-loop answers can summarize team-scoped records. Reacquire those records
     // on demand; do not implicitly carry their contents into another model turn.
-    if(input.ownerReadReceipts?.length)return null
+    if(input.ownerReadReceipts?.length || s.db.prepare('SELECT 1 FROM assistant_progress_deferred WHERE reply_message_id=?').get(id))return null
     if(!relationshipDerivedContextCurrent(s,input))return null
     if(input.scopedMemoryRefs?.length&&!scopedMemoryReferencesCurrent(s,input.scopedMemoryRefs))return null
     if(input.longMemoryRefs?.length&&(!m.senderContactId||!longMemoryRefsCurrent(s,m.senderContactId,input.longMemoryRefs)))return null
