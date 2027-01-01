@@ -1,5 +1,9 @@
 # DeepChat 当前状态
 
+## 2027-01-02 · DeepChat 1.3.0 发布候选
+
+客户端 1.3.0 汇总 [第一批](https://github.com/luoyan96/personal-agent/pull/457) 至 [第六批](https://github.com/luoyan96/personal-agent/pull/462)。完整功能需要配套 API 0.88.0，数据库迁移至 084。个人助理的记忆和主动跟进、课题组分工、资料方法、工作台交付和投稿返修在本次范围内。移动端和云端无人值守执行暂缓。以下按完成时间保留分批开发与验证记录。
+
 ## 2027-01-01 · DeepChat 1.3.0 第六批工作台与返修（本地开发）
 
 第五批已提交 [PR #461](https://github.com/luoyan96/personal-agent/pull/461)。第六批第 39–44 项位于 `feat/1.3.0-workbench-revisions`，接口 0.88.0，尚未发布或部署。
