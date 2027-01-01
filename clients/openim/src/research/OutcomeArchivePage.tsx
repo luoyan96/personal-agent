@@ -1,13 +1,16 @@
 import type { ArchivedOutcome, ArchivedOutcomeReuseInput } from '@research-agent-platform/contracts';
-import { Alert, Button, Input, Modal, Popconfirm, Select, Space } from 'antd';
+import { Alert, Button, Checkbox, Input, Modal, Popconfirm, Select, Space } from 'antd';
 import { useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { researchApi } from './api';
+import { archiveFileRoles } from './OutcomeArchiveLinkPicker';
+import { OutcomeRevisionReview } from './OutcomeRevisionReview';
 import { ResearchFileDownload } from './ResearchFileDownload';
 import { TaskArtifactDownload } from './TaskArtifactDownload';
 import { deliveryDisplaySummary } from './task-delivery-command';
 import { usePersonalOperation } from './usePersonalOperation';
 import { useResearchRead } from './useResearchRead';
+import { useWorkspaceAvailability } from './useWorkspaceAvailability';
 import { workbenchTaskPath } from './workbench-links';
 
 const scopeLabel = { owner_private: '仅自己', task_scoped: '有权查看本任务的成员' } as const;
@@ -30,10 +33,15 @@ function ArchivedOriginal({ id, version, hash, authorize }: { id: string; versio
 }
 
 function ArchiveDetail({ id }: { id: string }) {
-  const read = useResearchRead(signal => researchApi('archivedOutcome', { params: { id }, signal }), `archived-outcome:${id}`);
+  const service = useWorkspaceAvailability(true);
+  const evidenceQuery = service.supports(87) ? { evidence: '1' as const } : undefined;
+  const read = useResearchRead(signal => researchApi('archivedOutcome', { params: { id }, query: evidenceQuery, signal }),
+    `archived-outcome:${evidenceQuery ? 'evidence:' : ''}${id}`);
   const current = read.data?.data;
   const operation = usePersonalOperation(Boolean(current), `archived-outcome:${id}`);
   const [draft, setDraft] = useState<ArchivedOutcomeReuseInput>();
+  const [shareMethod, setShareMethod] = useState(false);
+  const [appliesWhen, setAppliesWhen] = useState('');
   const [openOriginal, setOpenOriginal] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -83,11 +91,13 @@ function ArchiveDetail({ id }: { id: string }) {
 
   const saveReuse = async () => {
     if (!draft) return;
-    const fingerprint = JSON.stringify([id, draft]);
+    const body = { ...draft, confirm: true as const,
+      ...(shareMethod ? { teamSkillAppliesWhen: appliesWhen.trim() } : {}) };
+    const fingerprint = JSON.stringify([id, body]);
     const key = retry.current?.fingerprint === fingerprint ? retry.current.key : crypto.randomUUID();
     retry.current = { fingerprint, key };
     await mutate(
-      () => researchApi('createArchivedOutcomeReuse', { params: { id }, body: { ...draft, confirm: true }, idempotencyKey: key }),
+      () => researchApi('createArchivedOutcomeReuse', { params: { id }, body, idempotencyKey: key }),
       () => { retry.current = undefined; setDraft(undefined); },
     );
   };
@@ -126,16 +136,40 @@ function ArchiveDetail({ id }: { id: string }) {
           </div>;
         })}
       </section>}
+      {!!current.evidence?.links.length && <section aria-label="关联项目、资料与成果">
+        <h3>关联项目、资料与成果</h3>
+        {current.evidence.links.map(item => {
+          const key = `${item.kind}:${item.id}:${item.version}`;
+          if (item.kind === 'project') return <p key={key}>项目 · {item.title}</p>;
+          if (item.kind === 'outcome') return <p key={key}>成果档案 · <Link to={archiveLink(item.id)}>{item.title} · v{item.version}</Link></p>;
+          const authorizeLink = async (signal: AbortSignal) => {
+            const fresh = await researchApi('archivedOutcome', { params: { id }, query: { evidence: '1' }, signal });
+            if (!fresh.data.evidence?.links.some(link => 'sha256' in link && link.kind === item.kind &&
+              link.id === item.id && link.version === item.version && link.sha256 === item.sha256)) throw new Error('当前无法读取这条关联。');
+          };
+          return <div className="outcome-archive-original" key={key}>
+            <Button type="link" aria-expanded={openOriginal === key}
+              onClick={() => setOpenOriginal(openOriginal === key ? undefined : key)}>
+              {archiveFileRoles[item.kind]} · {item.title} · v{item.version}
+            </Button>
+            {openOriginal === key && <ArchivedOriginal id={item.id} version={item.version} hash={item.sha256}
+              authorize={authorizeLink} />}
+          </div>;
+        })}
+      </section>}
+      {current.evidence?.learningAllowed && <OutcomeRevisionReview archive={current} evidence={current.evidence} refresh={read.refresh} />}
       <section aria-label="人工提炼">
         <div className="outcome-archive-controls">
           <h3>人工提炼</h3>
-          <Button onClick={() => { setError(''); setDraft({ kind: 'method', title: '', content: '' }); }}>提炼方法或模板…</Button>
+          <Button onClick={() => { setError(''); setShareMethod(false); setAppliesWhen('');
+            setDraft({ kind: 'method', title: '', content: '' }); }}>提炼方法或模板…</Button>
         </div>
         {error && !draft && <Alert type="error" message={error} />}
         {!current.reuses.length && <p>这份成果还没有人工提炼的方法或模板。</p>}
         {current.reuses.map(item => <article className="outcome-archive-card" key={item.id}>
           <h4>{reuseLabel[item.kind]} · {item.title}</h4>
           <p className="outcome-archive-text">{item.content}</p>
+          {item.appliesWhen && <p>已授权团队使用 · {item.appliesWhen}</p>}
           <Space wrap>
             <Button onClick={() => void copy(item.id)} disabled={busy}>复制正文</Button>
             {item.canWithdraw && <Popconfirm title="撤回这条提炼？" okText="撤回" cancelText="取消"
@@ -146,7 +180,8 @@ function ArchiveDetail({ id }: { id: string }) {
         </article>)}
       </section>
       <Modal title="从已入藏成果提炼" open={!!draft} okText="保存提炼" cancelText="取消" confirmLoading={busy}
-        closable={!busy} maskClosable={!busy} okButtonProps={{ disabled: !draft?.title.trim() || !draft?.content.trim() }}
+        closable={!busy} maskClosable={!busy} okButtonProps={{ disabled: !draft?.title.trim() || !draft?.content.trim() ||
+          (shareMethod && appliesWhen.trim().length < 2) }}
         onCancel={() => !busy && setDraft(undefined)} onOk={() => void saveReuse()}>
         {draft && <div className="research-library-form">
           <p>可见范围为{scopeLabel[current.scope]}。写下可复用的步骤或模板，正文从空白开始。</p>
@@ -157,6 +192,11 @@ function ArchiveDetail({ id }: { id: string }) {
             onChange={event => setDraft({ ...draft, title: event.target.value })} /></label>
           <label>正文<Input.TextArea aria-label="提炼正文" maxLength={8000} rows={6} disabled={busy} value={draft.content}
             onChange={event => setDraft({ ...draft, content: event.target.value })} /></label>
+          {current.evidence && current.canWithdraw && current.scope === 'task_scoped' &&
+            <Checkbox checked={shareMethod} disabled={busy}
+              onChange={event => setShareMethod(event.target.checked)}>允许有权查看该任务和原件的成员按需使用此方法</Checkbox>}
+          {shareMethod && <label>团队使用范围<Input disabled={busy} maxLength={120} value={appliesWhen}
+            onChange={event => setAppliesWhen(event.target.value)} /></label>}
           {error && <Alert type="error" message={error} />}
         </div>}
       </Modal>

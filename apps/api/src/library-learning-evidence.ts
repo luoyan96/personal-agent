@@ -7,6 +7,10 @@ const checkLanguage = /(?:检查|核查|复核|核对|清单|自查|应当|必�
 
 export const sanitizeLearningText = (value: string) => value.replace(localPath, match=>'█'.repeat(match.length))
 
+export const maskExampleNumbers = (value: string) => value
+  .replace(/\p{N}|[零〇一二两三四五六七八九十百千万亿点]+(?=\s*(?:%|％|毫秒|秒|分钟|小时|毫米|厘米|米|克|毫升|升|摄氏度|个样本|倍))/gu,
+    part=>'□'.repeat(part.length))
+
 type Quote = { start:number; end:number; excerpt:string }
 type FileEvidence = {
   role:'template'|'checklist'|'worked_example'

@@ -29,6 +29,14 @@
 .library-learning-muted { color: #526274; }
 .library-learning-source summary { cursor: pointer; }
 
+.library-learning-index { margin: 12px 0; }
+.library-learning-index > summary { margin-bottom: 8px; }
+.library-learning-document {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--library-border, #dbe3ea);
+}
+.library-learning-document .library-learning-files p { margin: 2px 0 0; }
+
 .library-learning-skills,
 .library-learning-files {
   list-style: none;

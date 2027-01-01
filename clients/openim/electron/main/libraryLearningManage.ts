@@ -7,6 +7,8 @@ import type { LearningLocalSource } from "../../src/types/libraryLearning";
 import { writingRevisionKey, type WritingOriginal, type WritingRevision } from "../utils/assistantWritingMaterials";
 import {
   authorizeLearningFolder, extractLearningFile, readLearningOriginal, resolveLearningSourceFile, scanLearningFolder, verifyLearningFiles,
+  LearningFolderUnavailableError, LearningScanLimitError,
+  learningExtractionVersion,
   type LearningExcerpt, type LearningFolder,
 } from "../utils/libraryLearningFiles";
 import { planLearningChanges, type LearningFileCheckpoint } from "../utils/libraryLearningSync";
@@ -42,6 +44,7 @@ function jsonRequest<T>(
   endpoint: string,
   signal: AbortSignal,
   write?: { body: object; csrf: string },
+  observeVersion?: (value: string) => void,
 ): Promise<T> {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
@@ -74,6 +77,9 @@ function jsonRequest<T>(
     signal.addEventListener("abort", cancel, { once: true });
     request.on("error", () => fail(new ServiceError(503)));
     request.on("response", (response) => {
+      const advertised = response.headers?.["x-contract-version"];
+      const version = Array.isArray(advertised) ? advertised[0] : advertised;
+      if (typeof version === "string") observeVersion?.(version);
       if (response.statusCode !== 200) {
         fail(new ServiceError(response.statusCode));
         return;
@@ -131,6 +137,7 @@ type Account = {
   identity: string;
   sources: SavedSource[];
   runtime: Map<string, SourceRuntime>;
+  documentIndex?: boolean;
   saveTail: Promise<void>;
   path: string;
   valid: (event?: IpcMainInvokeEvent) => Promise<void>;
@@ -168,11 +175,11 @@ export async function readWorkbenchLearningOriginals(
   if (!revisions.length) return originals;
   if (!/^[a-f0-9]{64}$/u.test(account.identity)) throw new Error("工作台资料账号无效。");
   const load = () => loadSources(path.join(app.getPath("userData"), `learning-sources-${account.identity}.json`));
-  const find = (sources: SavedSource[], { relativePath, revision }: WritingRevision) => {
+  const find = (sources: SavedSource[], { relativePath, revision, sourceId }: WritingRevision) => {
     const id = createHash("sha256").update(relativePath).digest("hex");
     const matches = sources.flatMap(source => {
       const file = source.files[id];
-      return !source.revoking && file?.relativePath === relativePath && file.revision === revision &&
+      return (!sourceId || source.id === sourceId) && !source.revoking && file?.relativePath === relativePath && file.revision === revision &&
         typeof file.stamp === "string" && (file.status === "synced" || file.status === "excerpt")
         ? [{ source, file: { relativePath, revision, stamp: file.stamp } }] : [];
     });
@@ -284,7 +291,10 @@ async function openAccount(credentials: DesktopCredentials): Promise<Account> {
 
 async function currentVersion(account: Account, id: string) {
   try {
-    return await jsonRequest<LearningSource>(account.credentials, prefix + id, account.controller.signal);
+    return await jsonRequest<LearningSource>(account.credentials, prefix + id, account.controller.signal, undefined, version => {
+      const match = /^0\.(\d+)\.\d+$/u.exec(version);
+      account.documentIndex = !!match && Number(match[1]) >= 87;
+    });
   } catch (error) {
     if (error instanceof ServiceError && error.status === 404) return undefined;
     throw error;
@@ -303,11 +313,12 @@ async function syncSource(account: Account, source: SavedSource, state: SourceRu
   if (!remote)
     await jsonRequest(account.credentials, prefix.slice(0, -1) + "?limit=1", account.controller.signal);
   const { files, skipped } = await scanLearningFolder(source, signal);
+  const documentIndex = account.documentIndex === true;
   const changes = await planLearningChanges(
     files, remote ? source.files : {},
-    file => extractLearningFile(source, file, parseIsolatedLocalDocument, runLearningOcr, signal),
+    file => extractLearningFile(source, file, parseIsolatedLocalDocument, runLearningOcr, signal, documentIndex),
     error => safeFilesystemError(error, "文件无法读取，可能已变化、损坏或使用了不支持的格式。"),
-    signal, Boolean(state.force),
+    signal, Boolean(state.force), Date.now, documentIndex ? learningExtractionVersion : 6,
   );
   const { upserts, removeIds, next, waiting, unreadable } = changes;
   const changedIds = new Set(upserts.map(file => file.id));
@@ -405,7 +416,9 @@ export function registerLibraryLearningBridge() {
         account.runtime.delete(source.id);
       } catch (error) {
         if (account.controller.signal.aborted) return;
-        state.status = source.revoking ? "revoking" : "failed";
+        state.status = source.revoking ? "revoking" :
+          error instanceof LearningScanLimitError ? "limited" :
+          error instanceof LearningFolderUnavailableError || (error instanceof ServiceError && error.status >= 500) ? "offline" : "failed";
         state.message = source.revoking && controller.signal.aborted ? undefined :
           error instanceof ServiceError ? error.message :
             safeFilesystemError(error, "本机读取或保存未完成，请检查文件夹后刷新。");
@@ -435,7 +448,7 @@ export function registerLibraryLearningBridge() {
       return {
         id: source.id, name: source.name, lastScan: source.lastScan,
         status: runtime.status, message: runtime.message,
-        files: Object.entries(source.files).map(([id, { relativePath, status, reason }]) => ({ id, relativePath, status, reason })),
+        files: Object.entries(source.files).map(([id, { relativePath, status, reason, revision }]) => ({ id, relativePath, status, reason, revision })),
       };
     });
   });
@@ -501,15 +514,18 @@ export function registerLibraryLearningBridge() {
     }
     void pump();
   });
-  ipcMain.handle("library-learning-reveal-source-file", async (event, sourceId: unknown, fileId: unknown) => {
+  ipcMain.handle("library-learning-reveal-source-file", async (event, sourceId: unknown, fileId: unknown, revision?: unknown) => {
     const account = await getAccount(event);
     const source = account.sources.find(item => item.id === sourceId && !item.revoking);
     const file = source && typeof fileId === "string" && /^[0-9a-f]{64}$/.test(fileId) && source.files[fileId];
     if (!source || !file) throw new Error("此设备没有这份已授权的资料。");
-    const absolute = await resolveLearningSourceFile(source, file.relativePath)
+    if (revision !== undefined && (typeof revision !== "string" || file.revision !== revision))
+      throw new Error("本机文件版本已变化，请刷新资料索引。");
+    const absolute = await resolveLearningSourceFile(source, file.relativePath, revision !== undefined ? file.stamp : undefined)
       .catch(() => { throw new Error("这份资料无法定位，请刷新来源后重试。"); });
     await account.valid(event);
-    if (source.revoking || !account.sources.includes(source))
+    if (source.revoking || !account.sources.includes(source) ||
+      (revision !== undefined && source.files[String(fileId)] !== file))
       throw new Error("这份资料的学习授权已经撤回。");
     shell.showItemInFolder(absolute);
   });

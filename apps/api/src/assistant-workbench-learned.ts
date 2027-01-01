@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type { RequestFor } from '@research-agent-platform/contracts'
 import type { DatabaseSync } from 'node:sqlite'
 import { assistantWorkbenchJob } from './assistant-workbench.js'
@@ -6,7 +7,7 @@ import type { ChatService } from './chat.js'
 import { transaction } from './database.js'
 import { fail } from './errors.js'
 import { callHarness, type ModelCall } from './execution-worker.js'
-import { assessObservedWorkbenchSources, chooseLearnedSkills, learnedConversationIsPrivate, learnedSelectionInput, readLearnedSkills, recordLearnedSkillUses, workbenchLearnedGuidance, workbenchLearnedSkillUses } from './learned-skill-context.js'
+import { assessObservedWorkbenchSources, chooseLearnedSkills, learnedConversationIsPrivate, learnedSelectionInput, readLearnedSkills, recordLearnedSkillUses, workbenchLearnedGuidance, workbenchLearnedSkillUses, type LearnedSkillRef } from './learned-skill-context.js'
 import { workbenchLearnedSkillCandidates } from './library-learning.js'
 import { modelRoute } from './model-route.js'
 import { personalModelKey, personalModelRuntime } from './personal-models.js'
@@ -72,7 +73,7 @@ export async function assistantWorkbenchLearnedGuidance(db: DatabaseSync, input:
     const request = `${job.instructions}\n${job.acceptanceCriteria}\n${job.format}`
     const currentRequest = selectionText(job)
     const selection = learnedSelectionInput(db,owner,currentRequest,{maxTokens:20000,timeoutMs:9000,workbench:true,
-      research:researchSkills ? true : undefined,library:existing ? false : undefined})
+      research:researchSkills ? true : undefined,library:existing ? false : undefined,lab:s.c.labId})
     if (!selection) return {existing:{data:null}}
     return {owner,version,request,currentRequest,runtime,selection,credential:{apiKey:personalModelKey(db,s.c.actor,s.config)}}
   })
@@ -140,6 +141,17 @@ export async function assistantWorkbenchLearnedGuidance(db: DatabaseSync, input:
   return response(completed)
 }
 
+export function consumeStandaloneLearnedSelection(db:DatabaseSync, owner:string, fingerprint:string, selectionId:string) {
+  return transaction(db,()=>{
+    const decision = db.prepare('DELETE FROM learned_workbench_selections WHERE id=? AND owner_id=? RETURNING *').get(selectionId,owner)
+    if (!decision || Number(decision.expires_at)<=Date.now() || decision.runtime_fingerprint!==fingerprint) return undefined
+    const {refs,requiredWordStructure} = JSON.parse(String(decision.decision)) as {refs:LearnedSkillRef[];requiredWordStructure?:string}
+    const skills = readLearnedSkills(db,owner,refs)
+    if (!skills?.length) return undefined
+    return {refs,guidance:workbenchLearnedGuidance(skills,requiredWordStructure,false)}
+  })
+}
+
 export async function standaloneWorkbenchLearnedGuidance(db: DatabaseSync,input: RequestFor<'standaloneWorkbenchLearnedGuidance'>,
   authorized: () => ChatService,signal: AbortSignal,call: ModelCall = callHarness) {
   const session = () => {
@@ -147,14 +159,21 @@ export async function standaloneWorkbenchLearnedGuidance(db: DatabaseSync,input:
     const s = authorized(), owner = s.c.actor.id
     return {s,owner,runtime:personalModelRuntime(db,s.c.actor,s.config)}
   }
+  const body = input.body
+  if ('selectionId' in body) {
+    const {owner,runtime} = session()
+    const selected = consumeStandaloneLearnedSelection(db,owner,runtime.fingerprint,body.selectionId)
+    return selected ? {data:selected.guidance} : {data:null,availability:'authorization_changed' as const}
+  }
+  const unavailable = (availability:'no_match'|'model_unavailable'|'authorization_changed') => body.selection ? {data:null,availability} : {data:null}
   const prepared = transaction(db,()=>{
     const {s,owner,runtime} = session()
-    if (runtime.source !== 'personal' || !runtime.enabled) return undefined
-    const selection = learnedSelectionInput(db,owner,input.body.request,{maxTokens:20000,timeoutMs:9000,workbench:true})
-    if (!selection) return undefined
+    if (runtime.source !== 'personal' || !runtime.enabled) return 'model_unavailable'
+    const selection = learnedSelectionInput(db,owner,body.request,{maxTokens:20000,timeoutMs:9000,workbench:true,lab:s.c.labId})
+    if (!selection) return 'no_match'
     return {owner,runtime,selection,credential:{apiKey:personalModelKey(db,s.c.actor,s.config)}}
   })
-  if (!prepared) return {data:null}
+  if (typeof prepared==='string') return unavailable(prepared)
   const {selection,runtime,credential} = prepared
   const route = {...modelRoute(runtime),model:runtime.model,system:selection.system,prompt:selection.prompt,
     maxTokens:selection.maxTokens,timeoutMs:selection.timeoutMs}
@@ -162,9 +181,18 @@ export async function standaloneWorkbenchLearnedGuidance(db: DatabaseSync,input:
   return transaction(db,()=>{
     const {owner,runtime} = session()
     if (owner !== prepared.owner || runtime.fingerprint !== prepared.runtime.fingerprint) fail('VERSION_CONFLICT')
-    if (!choice.available) fail('MODEL_UNAVAILABLE')
+    if (!choice.available) return body.selection ? unavailable('model_unavailable') : fail('MODEL_UNAVAILABLE')
     const skills = readLearnedSkills(db,owner,choice.refs)
-    if (!skills) fail('VERSION_CONFLICT')
-    return {data:skills.length ? workbenchLearnedGuidance(skills,choice.requiredWordStructure) : null}
+    if (!skills) return body.selection ? unavailable('authorization_changed') : fail('VERSION_CONFLICT')
+    if (!skills.length) return unavailable('no_match')
+    if (!body.selection) return {data:workbenchLearnedGuidance(skills,choice.requiredWordStructure,false)}
+    const selectionId = randomUUID(), now = Date.now()
+    db.prepare('DELETE FROM learned_workbench_selections WHERE expires_at<=?').run(now)
+    db.prepare(`DELETE FROM learned_workbench_selections WHERE id IN (
+      SELECT id FROM learned_workbench_selections WHERE owner_id=? ORDER BY expires_at DESC,id LIMIT -1 OFFSET 31
+    )`).run(owner)
+    db.prepare('INSERT INTO learned_workbench_selections VALUES (?,?,?,?,?)').run(selectionId,owner,now+30_000,runtime.fingerprint,
+      JSON.stringify({refs:choice.refs,requiredWordStructure:choice.requiredWordStructure}))
+    return {data:null,selectionId}
   })
 }

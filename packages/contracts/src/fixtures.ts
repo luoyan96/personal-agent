@@ -114,6 +114,30 @@ export const endpointExamples = Object.fromEntries(Object.entries(routes).map(([
   if (name.startsWith('save') && name.endsWith('ScopedMemory'))
     (request as { body: unknown }).body = memoryEntry
   const response = name === 'content' || name === 'researchFileContent' || name === 'assistantWorkbenchChatSourceContent' ? new Uint8Array([120]) : sample(z.toJSONSchema(route.response, { unrepresentable: 'any' }) as JsonShape)
+  if (name === 'recordOutcomeRevision' || name === 'adoptOutcomeRevisionMethod' || name === 'previewOutcomeRevisionMethod' ||
+      name === 'compareOutcomeRevisionVersions') {
+    const before = { id:'draft_synthetic', version:1, sha256:'a'.repeat(64), pageNumber:1, quote:'Kit compared against the baseline.' }
+    const after = { id:'draft_synthetic', version:2, sha256:'b'.repeat(64), pageNumber:1, quote:'Kit compared to the baseline using a matched incubation time.' }
+    const draft = { title:'State the comparison conditions', appliesWhen:'Comparative experiment reports',
+      method:'State which conditions were matched before describing the difference.' }
+    const rationale = 'The same interpretation risk arises in other reports of matched comparisons.'
+    const change = { id:'revision_synthetic', actorId:'member_B', before, after, origin:'human', createdAt:at }
+    const input = request as { body: unknown }
+    const result = response as { data: unknown }
+    if (name === 'recordOutcomeRevision') {
+      input.body = { before,after,origin:'human',personallyEdited:true,confirm:true }
+      result.data = { ...change, adoption:null }
+    } else if (name === 'adoptOutcomeRevisionMethod') {
+      input.body = { ...draft,rationale,confirm:true }
+      result.data = { ...change, adoption:{ ...draft,rationale,skillId:'skill_synthetic',adoptedBy:'member_A',adoptedAt:at } }
+    } else if (name === 'compareOutcomeRevisionVersions') {
+      const ref = ({ id,version,sha256 }: typeof before) => ({ id,version,sha256 })
+      input.body = { before:ref(before),after:ref(after) }
+      result.data = { before,after }
+    } else {
+      result.data = { draft }
+    }
+  }
   if (name === 'teamProjectChanges') (response as { data: unknown }).data = {
     since: null, checkedAt: at, snapshot: 'synthetic_snapshot',
     projects: [{ id: 'project_synthetic', title: 'Synthetic project', progress: 'unknown' }],
@@ -143,6 +167,19 @@ export const endpointExamples = Object.fromEntries(Object.entries(routes).map(([
     const input = request as { body: unknown; params: { id?: string } }
     if (name === 'learningSources') data.data = [source]
     if (name === 'learningSource') data.data = source
+    if (name === 'learningDocuments') {
+      input.params.id = sourceId
+      data.data = [{
+        id:'00000000-0000-4000-8000-000000000003',purpose:'method',truncated:false,liveSourceCount:1,related:[],
+        references:[{sourceId,sourceName:source.name,fileId:file.id,revision:file.revision,
+          relativePath:file.relativePath,uploadedAt:at,latest:true,designation:'unconfirmed'}],
+      }]
+    }
+    if (name === 'setLearningDocumentDesignation') {
+      input.params.id = sourceId
+      input.body = {expectedVersion:1,fileId:file.id,revision:file.revision,designation:'formal'}
+      data.data = {...source,version:2}
+    }
     if (name === 'syncLearningSource' || name === 'retryLearningSource') {
       if (name === 'syncLearningSource') input.body = { expectedVersion:0, name:source.name, upserts:[file], removeIds:[] }
       data.data = { ...source, learningStatus:'pending', pendingCount:1, processedCount:0, skillCount:0 }
@@ -152,7 +189,8 @@ export const endpointExamples = Object.fromEntries(Object.entries(routes).map(([
       fileCount:0, processedCount:0, skillCount:0,
     }
     if (name === 'learnedSkills') data.data = [skill]
-    if (name === 'learnedSkill' || name === 'setLearnedSkillEnabled') input.params.id = skillId
+    if (name === 'learnedSkill' || name === 'setLearnedSkillEnabled' || name === 'learnedSkillRevisions' ||
+        name === 'correctLearnedSkill' || name === 'restoreLearnedSkill') input.params.id = skillId
     if (name === 'learnedSkill') data.data = {
       ...skill, guidelines:[file.text], examples:[],
       references:[{ title:'Replicate check', text:'Look at the difference in means.', sourceIndexes:[0] }],
@@ -161,6 +199,15 @@ export const endpointExamples = Object.fromEntries(Object.entries(routes).map(([
     if (name === 'setLearnedSkillEnabled') {
       input.body = { expectedVersion:1, enabled:false }
       data.data = { ...skill, enabled:false, version:2 }
+    }
+    if (name === 'learnedSkillRevisions') data.data = [{version:1,updatedAt:at,corrected:false}]
+    if (name === 'correctLearnedSkill') {
+      input.body = {expectedVersion:1,correction:{title:skill.title,description:skill.description,appliesWhen:skill.appliesWhen,guidelines:[file.text]}}
+      data.data = {...skill,version:2}
+    }
+    if (name === 'restoreLearnedSkill') {
+      input.body = {expectedVersion:2,revision:1}
+      data.data = {...skill,version:3}
     }
   }
   if (name === 'createPersonalTodo' || name === 'updatePersonalTodo' || name === 'completePersonalTodo' || name === 'reopenPersonalTodo') {

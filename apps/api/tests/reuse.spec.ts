@@ -321,7 +321,7 @@ describe('B4a A14a–f: actual HTTP processes, durable DB and explicit determini
    expect(String(legacy.prepare("SELECT version FROM public_capabilities WHERE lab_id='lab_synthetic'").get()!.version)).toBe(before)
    expect(legacy.prepare('SELECT id,kind,status,version,request_json FROM execution_jobs ORDER BY id').all()).toEqual(jobs)
       expect(legacy.prepare("SELECT count(*) n FROM assignments WHERE role != 'lead'").get()!.n).toBe(0)
-      expect(legacy.prepare('SELECT count(*) n FROM schema_migrations').get()!.n).toBe(80)
+      expect(legacy.prepare('SELECT count(*) n FROM schema_migrations').get()!.n).toBe(83)
    expect(legacy.prepare('SELECT action,generation FROM method_events').all()).toEqual([{action:'legacy_import',generation:Number(before)}])
    const origin=JSON.parse(String(legacy.prepare('SELECT document FROM public_methods WHERE version=1').get()!.document));expect(origin.origin).toBe('legacy_b3');expect(origin.createdBy).toBeNull()
    expect(legacy.prepare("SELECT count(*) n FROM execution_jobs WHERE kind='capability' AND json_extract(document,'$.methodVersion')=1").get()!.n).toBeGreaterThan(0)

@@ -24,7 +24,7 @@ async function fixture(file) {
       useRef(initial) { return slots[hook++] ??= { current: initial }; },
     },
     'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
-    antd: { Alert: 'Alert', Button: 'Button', Input: { TextArea: 'TextArea', Search: 'Search' },
+    antd: { Alert: 'Alert', Button: 'Button', Checkbox: 'Checkbox', Input: { TextArea: 'TextArea', Search: 'Search' },
       Modal: 'Modal', Popconfirm: 'Popconfirm', Select: 'Select', Space: 'Space' },
     'react-router-dom': { Link: 'Link' },
     './api': { researchApi: async (name, request) => {
@@ -42,6 +42,8 @@ async function fixture(file) {
     './task-delivery-command': { deliveryDisplaySummary: value => value },
     './workbench-links': { workbenchTaskPath: id => `/workbench?task=${id}` },
     './ResearchFileDownload': { ResearchFileDownload: 'Download' },
+    './OutcomeArchiveLinkPicker': { OutcomeArchiveLinkPicker: 'LinkPicker', archiveFileRoles: { code: '代码' } },
+    './OutcomeRevisionReview': { OutcomeRevisionReview: 'RevisionReview' },
     './research-library.scss': {},
     './TaskArtifactDownload': { TaskArtifactDownload: 'Artifact' },
   };
@@ -89,6 +91,25 @@ test('requires a version and audience choice before sending an archive request',
     source: { id: 'first', version: 2 }, scope: 'owner_private', confirm: true }));
   assert.equal(f.calls[0].request.idempotencyKey, f.calls[1].request.idempotencyKey);
   assert.equal(find(render(), 'Link').props.to, '/library?panel=outcomes&archive=saved_archive');
+});
+
+test('sends only linked version references and separately confirmed learning permission', async () => {
+  const f = await fixture('TaskOutcomeArchive');
+  const props = { taskId: 'task_a', kind: 'research', taskVersion: 9,
+    candidates: [{ id: 'approved', version: 2, revision: 1, summary: '合成结果' }] };
+  const render = () => f.render(f.component, props);
+  find(render(), 'Button', props => props.children === '将已验收成果入藏…').props.onClick();
+  find(render(), 'Select', props => props['aria-label'] === '已验收版本').props.onChange('approved');
+  find(render(), 'Select', props => props['aria-label'] === '档案可见范围').props.onChange('task_scoped');
+  assert.equal(find(render(), 'Checkbox').props.checked, false);
+  find(render(), 'LinkPicker').props.onChange([{ kind: 'code', id: 'file_a', version: 3, sha256: 'a'.repeat(64), title: 'synthetic-script.txt' }]);
+  find(render(), 'Checkbox').props.onChange({ target: { checked: true } });
+  find(render(), 'Modal').props.onOk();
+  await settle();
+  const { links, allowRevisionLearning, scope } = f.calls[0].request.body;
+  assert.equal(JSON.stringify(links), JSON.stringify([{ kind: 'code', id: 'file_a', version: 3, sha256: 'a'.repeat(64) }]));
+  assert.equal(allowRevisionLearning, true);
+  assert.equal(scope, 'task_scoped');
 });
 
 test('keeps archive detail forms distinct and retries a manual draft using the same key', async () => {

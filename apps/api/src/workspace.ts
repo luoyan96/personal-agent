@@ -605,6 +605,10 @@ export function workspaceHandle(s:ChatService,name:string,req:ChatRequest):unkno
     :s.message(s.conversation(String(row.conversation_id),false).id,{senderContactId:s.human().id,origin:'human',text:String(body.text),mentions:[],resources:[],actionIds:[],turnId:null}).id
    if(edit&&typeof body.workbenchRequestId==='string')edit.resultMessageId=messageId
    if(job&&!edit&&body.workbenchRequestId===undefined)recordManualWorkbenchResult(s,id,messageId)
+   if(typeof body.workbenchRequestId==='string'){
+    const markModelOutput=s.db.prepare('INSERT OR IGNORE INTO outcome_model_versions(owner_id,sha256) VALUES (?,?)')
+    for(const source of sources)markModelOutput.run(s.c.actor.id,source.locator.split(':').at(-1)!)
+   }
    if(learned.length){
     recordLearnedSkillUses(s.db,s.c.actor.id,messageId,learned)
     for(const source of sources){

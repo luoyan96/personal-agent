@@ -1,5 +1,11 @@
 # 初始迁移记录
 
+## 1.3.0 第五批资料、方法与成果（开发分支）
+
+接口 0.87.0。按序应用 [081](../apps/api/migrations/081-learning-document-index.sql)、[082](../apps/api/migrations/082-learned-skill-versions.sql)、[083](../apps/api/migrations/083-outcome-evidence.sql)。分别建立资料与来源索引、方法版本与选用记录、成果关联与修订证据。旧资料只有摘录摘要时保留独立来源，兼容客户端重新扫描后才按完整摘要去重。原件不会随迁移上传。旧归档不因升级自动共享或获得学习权限。
+
+升级前备份数据库和文件存储。验证迁移后外键、原有成员、未完成的学习任务及历史归档读取。回退需匹配原版本和备份，避免对已写入新数据的库直接删除列。
+
 ## 1.3.0 第四批协作数据（开发分支）
 
 接口 0.86.0。按顺序执行 [078](../apps/api/migrations/078-group-discussion-organization.sql)、[079](../apps/api/migrations/079-team-project-collaboration.sql)、[080](../apps/api/migrations/080-research-handoffs.sql)。新增讨论授权、草案和邀请批次，项目与任务、群、成果的引用和个人查看位置，以及研究记录与项目交接快照。原有群默认不自动整理，不回填历史邀请或重新分派已有任务。新增功能要求服务端支持相应接口。旧服务端不能直接使用新迁移的数据库。

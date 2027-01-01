@@ -15,4 +15,9 @@ export const LocalDshCompletion = z.strictObject({
   fingerprint: z.string().min(1).max(512),
   protocol: z.enum(['anthropic-messages', 'openai-completions']),
   request: z.record(z.string(), z.unknown()),
+  learnedMethod: z.strictObject({
+    selectionId:z.uuidv4(),
+    marker:z.string().regex(/^acceptcat-learned:[a-f0-9]{64}$/),
+    callId:z.string().regex(/^[A-Za-z0-9_:-]{1,128}$/),
+  }).optional(),
 })

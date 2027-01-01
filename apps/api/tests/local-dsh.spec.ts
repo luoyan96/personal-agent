@@ -9,17 +9,19 @@ import { migrate, openDatabase, seed } from '../src/database.js'
 import { provisionTestAccounts } from '../src/auth.js'
 import { createServer } from '../src/server.js'
 import type { DshTransport } from '../src/local-dsh.js'
+import { LibraryLearningWorker } from '../src/library-learning-worker.js'
+import type { ModelCall } from '../src/execution-worker.js'
 
 const cleanup: (() => unknown | Promise<unknown>)[] = []
 afterEach(async () => { for (const f of cleanup.splice(0).reverse()) await f() })
-async function setup(transport: DshTransport) {
+async function setup(transport: DshTransport, learnedGuidanceModel?:ModelCall) {
   const root = mkdtempSync(join(tmpdir(), 'local-dsh-')); cleanup.push(() => rmSync(root, { recursive: true, force: true }))
   const master = join(root, 'key'); writeFileSync(master, randomBytes(32).toString('hex'), { mode: 0o600 })
   const config = readConfig({ NODE_ENV: 'test', DATABASE_PATH: join(root, 'db'), BLOB_ROOT: join(root, 'blobs'), APP_ORIGIN: 'http://127.0.0.1:4498', B3_AI_ENABLED: '1', LAB_CREDENTIAL_KEY_FILE: master })
   mkdirSync(config.blobRoot); const db = openDatabase(config.databasePath, true); cleanup.push(() => db.close()); migrate(db); seed(db, 'test')
   const password = randomBytes(24).toString('hex')
   await provisionTestAccounts(db, 'test', ['A','B'].map(x => ({ memberId: `member_${x}`, username: `synthetic_dsh_${x}`, password })))
-  const app = createServer(config, { dshTransport: transport }), url = await app.listen({ host: '127.0.0.1', port: 0 }); cleanup.push(() => app.close())
+  const app = createServer(config, { dshTransport: transport, learnedGuidanceModel }), url = await app.listen({ host: '127.0.0.1', port: 0 }); cleanup.push(() => app.close())
   const people: { cookie: string; csrf: string }[] = []
   for (const letter of ['A','B']) {
     const login = await app.inject({ method: 'POST', url: '/api/v1/auth/login', headers: { origin: config.origin }, payload: { username: `synthetic_dsh_${letter}`, password } })
@@ -39,6 +41,49 @@ async function setup(transport: DshTransport) {
   const input = (meta: any) => ({ fingerprint: meta.fingerprint, protocol: meta.protocol, request: { model: meta.model, stream: true, max_tokens: 8192, messages: [{ role: 'user', content: 'Synthetic local tools request' }], tools: meta.protocol === 'anthropic-messages' ? [{ name: 'read_file', input_schema: { type: 'object' } }] : [{ type: 'function', function: { name: 'read_file', parameters: { type: 'object' } } }] } })
   return { db, config, people, url, app, call, model, input }
 }
+
+it('redeems a private method only in its current tool response and rechecks evidence at provider dispatch', async () => {
+  const messages:unknown[][]=[]
+  const evidence='Place the affected services before the recovery timeline.'
+  const output = (value:unknown) => ({text:JSON.stringify(value),failure:null,inputTokens:100,outputTokens:20,elapsedMs:1})
+  const s=await setup(async (_url,init)=>{
+    const payload=JSON.parse(String(init?.body))
+    expect(payload).not.toHaveProperty('learnedMethod')
+    messages.push(payload.messages)
+    return new Response('data: [DONE]\n\n',{headers:{'content-type':'text/event-stream'}})
+  },async()=>output({use:[1]}))
+  const meta=await s.model(), source=randomUUID()
+  expect((await s.call(`library-learning/sources/${source}/sync`,{expectedVersion:0,name:'Synthetic references',removeIds:[],
+    upserts:[{id:'guidance',relativePath:'style.md',revision:'a'.repeat(64),text:evidence}]})).statusCode).toBe(200)
+  const worker=new LibraryLearningWorker(s.db,s.config,Date.now,async()=>output({sourceKind:'guidance',skills:[{
+    title:'Timeline presentation',description:'Present a service incident.',appliesWhen:'Writing an incident report.',
+    sourceRole:'instructions',guidelines:[evidence],references:[],examples:[],evidence,
+  }]}))
+  expect(await worker.tick()).toBe(true)
+  const select=async()=>{
+    const request={request:'Write up the recent outage and its resolution.',selection:'live-v1'}
+    const selected=await s.call('me/workbench-learned-guidance',request)
+    expect(selected.statusCode,selected.body).toBe(200)
+    expect(selected.json().data).toBeNull()
+    return {selectionId:selected.json().selectionId,callId:'synthetic_call',marker:`acceptcat-learned:${'b'.repeat(64)}`}
+  }
+  const send=(learnedMethod:Awaited<ReturnType<typeof select>>,callId=learnedMethod.callId)=>{
+    const input=s.input(meta)
+    return s.call('local-dsh/completion',{...input,learnedMethod,request:{...input.request,messages:[
+      {role:'assistant',content:null}, {role:'tool',tool_call_id:callId,content:learnedMethod.marker},
+    ]}})
+  }
+  const chosen=await select()
+  expect((await send(chosen,'different_call')).statusCode).toBe(400)
+  expect((await send(chosen)).statusCode).toBe(200)
+  expect(JSON.stringify(messages.at(-1))).toContain(evidence)
+  expect(JSON.stringify(messages.at(-1))).not.toContain(chosen.marker)
+  const obsolete=await select()
+  expect((await s.call(`library-learning/sources/${source}/revoke`,{expectedVersion:1})).statusCode).toBe(200)
+  expect((await send(obsolete)).statusCode).toBe(200)
+  expect(JSON.stringify(messages.at(-1))).toContain('当前资料学习授权已变化')
+  expect(JSON.stringify(messages.at(-1))).not.toContain(evidence)
+})
 
 it('relays tool-call SSE with owned credentials; rejects anonymous, CSRF, wrong model, endpoint injection and stale selection', async () => {
   const seen: { url: string; body: any; headers: Headers }[] = []

@@ -42,6 +42,11 @@ export function supportsResearchCollaboration() {
   const [major, minor] = version.split(".").map(Number);
   return major === 0 && minor >= 86;
 }
+export function supportsLearningDocumentIndex() {
+  if (!version) return false;
+  const [major, minor] = version.split(".").map(Number);
+  return major === 0 && minor >= 87;
+}
 export function supportsTeamCoordination() {
   if (!version) return false;
   const [major, minor] = version.split(".").map(Number);

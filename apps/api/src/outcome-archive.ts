@@ -1,19 +1,26 @@
 import { randomUUID } from 'node:crypto'
 import type { SQLOutputValue } from 'node:sqlite'
-import { ArchivedOutcome, ArchivedOutcomeReuse, WorkResultSource, type RequestFor, type outcomeArchiveRoutes } from '@research-agent-platform/contracts'
+import { ArchivedOutcome, ArchivedOutcomeReuse, OutcomeRevisionLearning, WorkResultSource, type ArchivedOutcomeLink,
+  type ArchivedOutcomeLinkInput, type RequestFor, type outcomeArchiveRoutes } from '@research-agent-platform/contracts'
 import { canonical } from './ai.js'
 import { hash } from './auth.js'
 import type { ChatService } from './chat.js'
+import { Collaboration } from './collaboration.js'
 import { ApiError, fail } from './errors.js'
 import { groupPlanSourceCurrent } from './group-sharing-sources.js'
 import { hasLabMembership } from './lab-access.js'
+import { activeOutcomeActor, adoptOutcomeRevision, compareOutcomeVersions, exactOutcomeFile, outcomeOriginalRef, outcomeRevisionVisible, recordOutcomeRevision,
+  validateOutcomeGuidance } from './outcome-revision-evidence.js'
+import { authorizeTeamProject } from './project-analysis-evidence.js'
 import { ResearchLibraryService } from './research-library.js'
+import { primaryProjectId } from './team-project-membership.js'
 import { personalWork } from './workspace.js'
 
 type Command = keyof typeof outcomeArchiveRoutes
 type Row = Record<string, SQLOutputValue>
 type TaskKind = ArchivedOutcome['taskKind']
 type Source = Pick<ArchivedOutcome, 'title' | 'source' | 'summary' | 'artifacts' | 'originals'>
+type FrozenLink = ArchivedOutcomeLinkInput | { kind: 'project'; id: string; version: number }
 
 const instant = () => new Date().toISOString()
 
@@ -34,30 +41,35 @@ function sourceFingerprint(source: Source) {
 }
 
 export class OutcomeArchive {
-  constructor(readonly chat: ChatService) {}
+  readonly c: Collaboration
+  readonly chat?: ChatService
+  constructor(service: ChatService | Collaboration) {
+    this.c = 'c' in service ? service.c : service
+    this.chat = 'c' in service ? service : undefined
+  }
 
-  get c() { return this.chat.c }
-  get db() { return this.chat.db }
+  get db() { return this.c.db }
   get actor() { return this.c.actor.id }
 
-  private source(kind: TaskKind, taskId: string, sourceId: string): Source & { taskVersion: number; canArchive: boolean } {
+  private source(kind: TaskKind, taskId: string, sourceId: string, c = this.c): Source & { taskVersion: number; canArchive: boolean } {
     if (kind === 'personal') {
       const owner = this.db.prepare('SELECT owner_id FROM personal_work_tasks WHERE id=?').get(taskId)?.owner_id
-      if (owner !== this.actor) fail('NOT_FOUND')
+      if (owner !== this.actor || !this.chat) fail('NOT_FOUND')
       const task = personalWork(this.chat, taskId)
       const result = task.result
       if (task.status !== 'completed' || !result?.accepted || (result.deliverableId ?? result.messageId) !== sourceId) fail('INVALID_STATE')
-      this.checkOriginals(result.sources)
+      this.checkOriginals(result.sources, c)
       return { title: task.title, source: { id: sourceId, version: task.version, revision: null },
         summary: result.summary, artifacts: [], originals: result.sources, taskVersion: task.version, canArchive: true }
     }
-    const task = this.c.task(taskId)
-    const delivery = this.c.deliverable(sourceId)
+    const task = c.task(taskId)
+    if (!groupPlanSourceCurrent(this.db, task.planId, c.actor.id)) fail('NOT_FOUND')
+    const delivery = c.deliverable(sourceId)
     if (delivery.taskId !== taskId) fail('NOT_FOUND')
     if (task.status !== 'completed' || delivery.review?.decision !== 'accepted') fail('INVALID_STATE')
     const artifactVersions = this.db.prepare('SELECT artifact_id,artifact_version FROM deliverable_artifacts WHERE deliverable_id=?').all(sourceId)
     const artifacts = delivery.artifactRefs.map(id => {
-      const { model } = this.c.coordination.artifact(id)
+      const { model } = c.coordination.artifact(id)
       const version = artifactVersions.find(row => row.artifact_id === id)?.artifact_version
       // Legacy deliverables predate the version join. Their original was v1;
       // revocation is the only operation that increases an artifact version.
@@ -70,20 +82,16 @@ export class OutcomeArchive {
       if (source.locator.startsWith('research-library:')) fail('NOT_FOUND')
       return []
     })
-    this.checkOriginals(originals)
+    this.checkOriginals(originals, c)
     return { title: task.title, source: { id: sourceId, version: delivery.version, revision: delivery.revision },
       summary: delivery.summary, artifacts, originals, taskVersion: task.version,
-      canArchive: task.reviewerId === this.actor && delivery.review.reviewerId === this.actor }
+      canArchive: task.reviewerId === c.actor.id && delivery.review.reviewerId === c.actor.id }
   }
 
-  private checkOriginals(originals: Source['originals']) {
-    const library = new ResearchLibraryService(this.db, this.c.actor)
+  private checkOriginals(originals: Source['originals'], c: Collaboration) {
+    const library = new ResearchLibraryService(this.db, c.actor)
     for (const original of originals) {
-      const [, id, version, sha256] = /^research-library:([A-Za-z0-9_-]+):v([1-9][0-9]*):([a-f0-9]{64})$/.exec(original.locator)!
-      library.file(id!)
-      const row = this.db.prepare("SELECT 1 FROM research_file_versions WHERE file_id=? AND version=? AND json_extract(document,'$.sha256')=?")
-        .get(id!, Number(version), sha256!)
-      if (!row) fail('NOT_FOUND')
+      exactOutcomeFile(library, outcomeOriginalRef(original.locator)!)
     }
   }
 
@@ -102,33 +110,152 @@ export class OutcomeArchive {
     return { id, title: result.title, revision: result.source.revision! }
   }
 
-  private live(row: Row) {
-    if (row.withdrawn_at || (row.scope === 'owner_private' && row.owner_id !== this.actor)) fail('NOT_FOUND')
+  private live(row: Row, c = this.c) {
+    if (row.withdrawn_at || (row.scope === 'owner_private' && row.owner_id !== c.actor.id)) fail('NOT_FOUND')
+    const kind = row.task_kind as TaskKind, taskId = String(row.task_id), sourceId = String(row.source_id)
     if (row.task_kind === 'research') {
-      const lab = this.c.labId
+      const lab = c.labId
       const owner = String(row.owner_id)
-      if (row.lab_id !== lab || !hasLabMembership(this.db, owner, lab) || !this.db.prepare(`
-        SELECT 1 FROM task_access a WHERE a.task_id=? AND a.member_id=? AND a.access='full'
-          AND NOT EXISTS(SELECT 1 FROM reuse_denials d WHERE d.target_kind='task' AND d.target_id=a.task_id AND d.member_id=a.member_id)`)
-        .get(String(row.task_id), owner)) fail('NOT_FOUND')
+      if (row.lab_id !== lab || !hasLabMembership(this.db, owner, lab) || !hasLabMembership(this.db, c.actor.id, lab)) fail('NOT_FOUND')
+      if (owner !== c.actor.id) {
+        const ownerSource = this.source(kind, taskId, sourceId, new Collaboration(this.db, activeOutcomeActor(this.db, owner, lab)))
+        if (!ownerSource.canArchive || sourceFingerprint(ownerSource) !== row.source_fingerprint) fail('NOT_FOUND')
+      }
     }
-    const source = this.source(row.task_kind as TaskKind, String(row.task_id), String(row.source_id))
+    const source = this.source(kind, taskId, sourceId, c)
     if (source.source.version !== row.source_version || sourceFingerprint(source) !== row.source_fingerprint) fail('NOT_FOUND')
     return source
   }
 
-  private reuseView(row: Row) {
+  private reuseView(row: Row, evidence = false) {
     return ArchivedOutcomeReuse.parse({ id: row.id, kind: row.kind, title: row.title, content: row.content,
-      createdAt: row.created_at, canWithdraw: row.author_id === this.actor })
+      createdAt: row.created_at, canWithdraw: row.author_id === this.actor,
+      ...(evidence && row.share_for_team_skills ? { appliesWhen: row.applies_when } : {}) })
   }
 
-  private view(row: Row) {
+  private resolveLink(link: FrozenLink, c = this.c): ArchivedOutcomeLink {
+    if (link.kind === 'project') {
+      const project = authorizeTeamProject(c, c.labId, link.id)
+      if (project.version !== link.version) fail('NOT_FOUND')
+      return { ...link, title: project.title }
+    }
+    if (link.kind === 'outcome') {
+      const source = this.live(this.row(link.id), c)
+      if (source.source.version !== link.version) fail('NOT_FOUND')
+      return { ...link, title: source.title }
+    }
+    const library = new ResearchLibraryService(this.db, c.actor)
+    return { ...link, title: exactOutcomeFile(library, link).metadata.filename }
+  }
+
+  private frozenLinks(id: string): FrozenLink[] {
+    return this.db.prepare(`SELECT kind,target_id,target_version,sha256 FROM archived_outcome_links
+      WHERE archive_id=? ORDER BY kind,target_id,target_version`).all(id).map(row => ({
+      kind: row.kind, id: row.target_id, version: row.target_version, ...(row.sha256 ? { sha256: row.sha256 } : {}),
+    }) as FrozenLink)
+  }
+
+  private evidence(row: Row) {
+    const owner = row.owner_id === this.actor
+    const c = owner ? this.c : new Collaboration(this.db, activeOutcomeActor(this.db, String(row.owner_id), this.c.labId))
+    const links = this.frozenLinks(String(row.id)).flatMap(link => {
+      if (link.kind === 'revision' && !owner && row.allow_revision_learning !== 1) return []
+      try {
+        return [requireVisible(() => {
+          if (!owner) this.resolveLink(link, c)
+          return this.resolveLink(link)
+        })]
+      } catch (error) {
+        if (error instanceof ApiError && error.code === 'NOT_FOUND') return []
+        throw error
+      }
+    })
+    const learningAllowed = row.allow_revision_learning === 1
+    const library = new ResearchLibraryService(this.db, this.c.actor)
+    const revisions = learningAllowed ? this.db.prepare(`SELECT document FROM outcome_revision_evidence
+      WHERE archive_id=? AND withdrawn_at IS NULL ORDER BY created_at DESC,id`).all(String(row.id))
+      .map(item => OutcomeRevisionLearning.parse(JSON.parse(String(item.document))))
+      .filter(item => (owner || item.actorId === this.actor) && this.revisionVisible(row, item, library))
+      .map(item => this.revisionView(item, owner)) : undefined
+    return { learningAllowed, canAdopt: owner && learningAllowed, links, revisions }
+  }
+
+  private revisionVisible(row: Row, item: OutcomeRevisionLearning, library: ResearchLibraryService) {
+    return outcomeRevisionVisible(library, item, String(row.task_id), typeof row.lab_id === 'string' ? row.lab_id : undefined)
+  }
+
+  private revisionView(item: OutcomeRevisionLearning, owner: boolean) {
+    const actorName = this.db.prepare('SELECT display_name FROM members WHERE id=?').get(item.actorId)?.display_name
+    return { ...item, ...(typeof actorName === 'string' ? { actorName } : {}), adoption: owner ? item.adoption : null }
+  }
+
+  private revision(row: Row, id: string, humanOnly = false) {
+    requireVisible(() => this.live(row))
+    if (row.allow_revision_learning !== 1) fail('NOT_FOUND')
+    const found = this.db.prepare('SELECT document FROM outcome_revision_evidence WHERE id=? AND archive_id=? AND withdrawn_at IS NULL')
+      .get(id, String(row.id))
+    if (!found) fail('NOT_FOUND')
+    const item = OutcomeRevisionLearning.parse(JSON.parse(String(found.document)))
+    if (row.owner_id !== this.actor && item.actorId !== this.actor) fail('NOT_FOUND')
+    if (!this.revisionVisible(row, item, new ResearchLibraryService(this.db, this.c.actor))) fail('NOT_FOUND')
+    if (humanOnly && (row.owner_id !== this.actor || item.origin !== 'human' || item.adoption)) fail('FORBIDDEN')
+    return this.revisionView(item, row.owner_id === this.actor)
+  }
+
+  revisionForPreview(archiveId: string, revisionId: string) {
+    return this.revision(this.row(archiveId), revisionId, true)
+  }
+
+  private revisionFiles(row: Row, refs: { id: string; version: number; sha256: string }[]) {
+    const source = requireVisible(() => this.live(row))
+    if (row.allow_revision_learning !== 1) fail('FORBIDDEN')
+    const originals = source.originals.map(item => outcomeOriginalRef(item.locator)!)
+    const links = this.evidence(row).links
+    for (const ref of refs) {
+      if (![...originals, ...links].some(item => 'sha256' in item && item.id === ref.id &&
+        item.version === ref.version && item.sha256 === ref.sha256)) fail('NOT_FOUND')
+    }
+    return new ResearchLibraryService(this.db, this.c.actor)
+  }
+
+  private selectedLinks(kind: TaskKind, id: string, chosen: ArchivedOutcomeLinkInput[]) {
+    const matched: FrozenLink[] = [...chosen]
+    const seen = new Set(chosen.map(link => canonical([link.kind, link.id, link.version])))
+    if (seen.size !== chosen.length) fail('VALIDATION_ERROR')
+    for (const link of chosen) this.resolveLink(link)
+    const add = (link: FrozenLink) => {
+      const key = canonical([link.kind, link.id, link.version])
+      if (seen.has(key) || matched.length >= 100) return
+      try {
+        requireVisible(() => this.resolveLink(link))
+        seen.add(key)
+        matched.push(link)
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.code !== 'NOT_FOUND') throw error
+      }
+    }
+    if (kind === 'research') {
+      const projectId = primaryProjectId(this.c, id)
+      const projects = this.db.prepare(`SELECT id,version FROM team_task_nodes WHERE id=? OR id IN
+        (SELECT project_id FROM team_task_project_references WHERE task_id=?) ORDER BY id LIMIT 75`).all(projectId, id)
+      for (const project of projects)
+        add({ kind: 'project', id: String(project.id), version: Number(project.version) })
+      const related = this.db.prepare(`SELECT a.id,a.source_version FROM team_task_outcome_references r
+        JOIN archived_task_outcomes a ON a.id=r.outcome_id WHERE r.task_id=? AND a.withdrawn_at IS NULL ORDER BY a.id LIMIT 75`).all(id)
+      for (const outcome of related)
+        add({ kind: 'outcome', id: String(outcome.id), version: Number(outcome.source_version) })
+    }
+    return matched
+  }
+
+  private view(row: Row, evidence = false) {
     const source = requireVisible(() => this.live(row))
     const reuses = this.db.prepare(`SELECT * FROM archived_outcome_reuses
-      WHERE archive_id=? AND withdrawn_at IS NULL ORDER BY created_at,id`).all(String(row.id)).map(reuse => this.reuseView(reuse))
+      WHERE archive_id=? AND withdrawn_at IS NULL ORDER BY created_at,id`).all(String(row.id)).map(reuse => this.reuseView(reuse, evidence))
     return ArchivedOutcome.parse({ id: row.id, taskId: row.task_id, taskKind: row.task_kind,
       scope: row.scope, createdAt: row.created_at, canWithdraw: row.owner_id === this.actor, reuses,
-      title: source.title, source: source.source, summary: source.summary, artifacts: source.artifacts, originals: source.originals })
+      title: source.title, source: source.source, summary: source.summary, artifacts: source.artifacts, originals: source.originals,
+      ...(evidence ? { evidence: this.evidence(row) } : {}) })
   }
 
   private list(query: RequestFor<'archivedOutcomes'>['query']) {
@@ -193,23 +320,66 @@ export class OutcomeArchive {
         const existing = this.db.prepare(`SELECT id FROM archived_task_outcomes
           WHERE task_kind=? AND task_id=? AND source_id=? AND source_version=? AND owner_id=? AND scope=? AND withdrawn_at IS NULL`)
           .get(kind, id, body.source.id, body.source.version, this.actor, body.scope)
-        if (existing) return String(existing.id)
+        if (existing) {
+          const stored = this.row(String(existing.id))
+          if (body.links === undefined && body.allowRevisionLearning === undefined) return String(existing.id)
+          const prior = this.frozenLinks(String(existing.id))
+          const links = body.links ?? []
+          if (stored.allow_revision_learning !== Number(body.allowRevisionLearning === true) ||
+              links.some(link => !prior.some(item => canonical(item) === canonical(link)))) fail('INVALID_STATE')
+          return String(existing.id)
+        }
+        const links = this.selectedLinks(kind, id, body.links ?? [])
         const archiveId = randomUUID()
-        this.db.prepare('INSERT INTO archived_task_outcomes VALUES (?,?,?,?,?,?,?,?,?,?,NULL)')
+        this.db.prepare(`INSERT INTO archived_task_outcomes
+          (id,task_kind,task_id,lab_id,owner_id,source_id,source_version,source_fingerprint,scope,created_at,allow_revision_learning,source_original_refs)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
           .run(archiveId, kind, id, kind === 'research' ? this.c.labId : null, this.actor, body.source.id,
-            body.source.version, sourceFingerprint(source), body.scope, instant())
+            body.source.version, sourceFingerprint(source), body.scope, instant(),
+            Number(body.allowRevisionLearning === true), JSON.stringify(source.originals.map(item => outcomeOriginalRef(item.locator))))
+        const insert = this.db.prepare('INSERT INTO archived_outcome_links VALUES (?,?,?,?,?)')
+        for (const link of links) insert.run(archiveId, link.kind, link.id, link.version, 'sha256' in link ? link.sha256 : null)
         return archiveId
       }, archiveId => this.view(this.row(archiveId)))
     }
     const { id } = request.params as { id: string }
     const row = this.row(id)
-    if (command === 'archivedOutcome') return { data: this.view(row) }
+    if (command === 'archivedOutcome') return { data: this.view(row, (request as RequestFor<'archivedOutcome'>).query.evidence === '1') }
+    if (command === 'previewOutcomeRevisionMethod') fail('INVALID_STATE')
     const withdrawn = (id: string) => ({ id, withdrawn: true as const })
     if (command === 'withdrawArchivedOutcome') {
       if (row.owner_id !== this.actor) fail('NOT_FOUND')
       return this.save(command, id, request, () => {
         this.db.prepare('UPDATE archived_task_outcomes SET withdrawn_at=? WHERE id=? AND withdrawn_at IS NULL').run(instant(), id)
         return id
+      }, withdrawn)
+    }
+    if (command === 'compareOutcomeRevisionVersions') {
+      const { body } = request as RequestFor<'compareOutcomeRevisionVersions'>
+      return { data: compareOutcomeVersions(this.revisionFiles(row, [body.before, body.after]), body.before, body.after) }
+    }
+    if (command === 'recordOutcomeRevision') {
+      const { body } = request as RequestFor<'recordOutcomeRevision'>
+      const library = this.revisionFiles(row, [body.before, body.after])
+      return this.save(command, id, request, () => recordOutcomeRevision(library,
+        id, String(row.owner_id), body, instant()), revisionId => this.revision(row, revisionId))
+    }
+    if (command === 'adoptOutcomeRevisionMethod') {
+      const { params: { revisionId }, body } = request as RequestFor<'adoptOutcomeRevisionMethod'>
+      if (row.owner_id !== this.actor) fail('NOT_FOUND')
+      return this.save(command, `${id}:${revisionId}`, request, () => adoptOutcomeRevision(
+        new ResearchLibraryService(this.db, this.c.actor), this.revision(row, revisionId, true), body, instant()),
+      savedId => this.revision(row, savedId))
+    }
+    if (command === 'withdrawOutcomeRevision') {
+      const { params: { revisionId } } = request as RequestFor<'withdrawOutcomeRevision'>
+      const record = this.db.prepare('SELECT * FROM outcome_revision_evidence WHERE id=? AND archive_id=?').get(revisionId, id)
+      if (!record || (record.owner_id !== this.actor &&
+        OutcomeRevisionLearning.parse(JSON.parse(String(record.document))).actorId !== this.actor)) fail('NOT_FOUND')
+      return this.save(command, `${id}:${revisionId}`, request, () => {
+        this.db.prepare('UPDATE outcome_revision_evidence SET withdrawn_at=? WHERE id=? AND withdrawn_at IS NULL')
+          .run(instant(), revisionId)
+        return revisionId
       }, withdrawn)
     }
     if (command === 'createArchivedOutcomeReuse') {
@@ -219,14 +389,20 @@ export class OutcomeArchive {
         const reuse = this.db.prepare('SELECT * FROM archived_outcome_reuses WHERE id=? AND archive_id=? AND withdrawn_at IS NULL')
           .get(reuseId, id)
         if (!reuse) fail('NOT_FOUND')
-        return this.reuseView(reuse)
+        return this.reuseView(reuse, body.teamSkillAppliesWhen !== undefined)
       }
       return this.save(command, id, request, () => {
         const count = Number(this.db.prepare('SELECT count(*) n FROM archived_outcome_reuses WHERE archive_id=? AND withdrawn_at IS NULL').get(id)!.n)
         if (count >= 100) fail('INVALID_STATE')
         const reuseId = randomUUID()
-        this.db.prepare('INSERT INTO archived_outcome_reuses VALUES (?,?,?,?,?,?,?,NULL)')
-          .run(reuseId, id, this.actor, body.kind, body.title, body.content, instant())
+        if (body.teamSkillAppliesWhen) {
+          if (row.task_kind !== 'research' || row.scope !== 'task_scoped' || row.owner_id !== this.actor) fail('FORBIDDEN')
+          validateOutcomeGuidance([body.title, body.content, body.teamSkillAppliesWhen])
+        }
+        this.db.prepare(`INSERT INTO archived_outcome_reuses
+          (id,archive_id,author_id,kind,title,content,created_at,share_for_team_skills,applies_when) VALUES (?,?,?,?,?,?,?,?,?)`)
+          .run(reuseId, id, this.actor, body.kind, body.title, body.content, instant(),
+            Number(!!body.teamSkillAppliesWhen), body.teamSkillAppliesWhen ?? null)
         return reuseId
       }, read)
     }
@@ -237,8 +413,44 @@ export class OutcomeArchive {
       return reuseId
     }, withdrawn)
   }
+
+  teamMethods(ids?: string[]) {
+    if (ids?.length === 0 || !hasLabMembership(this.db, this.actor, this.c.labId)) return []
+    const matched = []
+    const rows = this.db.prepare(`SELECT r.* FROM archived_outcome_reuses r JOIN archived_task_outcomes a
+      ON a.id=r.archive_id AND a.owner_id=r.author_id AND a.scope='task_scoped' AND a.lab_id=? AND a.withdrawn_at IS NULL
+      JOIN task_access t ON t.task_id=a.task_id AND t.member_id=? AND t.access='full'
+      WHERE r.share_for_team_skills=1 AND r.withdrawn_at IS NULL AND
+        (? IS NULL OR r.id IN (SELECT value FROM json_each(?))) ORDER BY r.created_at DESC,r.id`)
+      .iterate(this.c.labId, this.actor, ids ? JSON.stringify(ids) : null, ids ? JSON.stringify(ids) : null)
+    for (const row of rows) {
+      try {
+        const archiveId = String(row.archive_id)
+        this.researchReference(archiveId)
+        const owner = new Collaboration(this.db, activeOutcomeActor(this.db, String(row.author_id), this.c.labId))
+        requireVisible(() => {
+          for (const link of this.frozenLinks(archiveId)) {
+            if (link.kind === 'outcome' || 'sha256' in link && link.kind !== 'revision') {
+              this.resolveLink(link, owner)
+              this.resolveLink(link)
+            }
+          }
+        })
+        matched.push({ id: String(row.id), version: 1 as const, archiveId, title: String(row.title),
+          content: String(row.content), kind: row.kind as 'method' | 'template', appliesWhen: String(row.applies_when) })
+        if (!ids && matched.length >= 50) break
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.code !== 'NOT_FOUND') throw error
+      }
+    }
+    return matched
+  }
 }
 
 export function runOutcomeArchive(chat: ChatService, command: Command, request: RequestFor<Command>) {
   return new OutcomeArchive(chat).run(command, request)
+}
+
+export function currentTeamArchiveMethods(c: Collaboration, ids?: string[]) {
+  return new OutcomeArchive(c).teamMethods(ids)
 }

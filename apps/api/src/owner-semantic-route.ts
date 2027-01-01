@@ -16,8 +16,7 @@ import { quotedOwnerTaskQuery, wantsOwnerTaskRead } from './owner-chat-loop.js'
 import { unquotedOwnerText } from './assistant-workbench-intent.js'
 import type { ModelInput, ModelResult } from './execution-worker.js'
 import { parseModelJson } from './model-json.js'
-import { learnedConversationIsPrivate, type LearnedSkillRef } from './learned-skill-context.js'
-import { listActiveLearnedSkills } from './library-learning.js'
+import { authorizedLearnedCandidates, learnedConversationIsPrivate, type LearnedSkillRef } from './learned-skill-context.js'
 import { chatResearchCatalogs, chatResearchSelectionInstructions, numberedResearchSkills } from './research-skill-context.js'
 
 const Route = z.strictObject({
@@ -185,7 +184,7 @@ export function ownerSemanticRouteInput(s: ChatService, turn: AgentTurn, group: 
   const pendingTodoClarification = lastTurn?.pending === 'object'
   let relationshipMemories = relationshipRecallLabels(s, turn.agentContactId, current)
   let researchCatalog: (typeof chatResearchCatalogs)[number] | undefined
-  const learnedCandidates: {number:number;title:string;description:string;appliesWhen:string}[] = []
+  const learnedCandidates: {number:number;title:string;description:string;appliesWhen:string;scope?:'team';role?:string}[] = []
   const serialize = () => JSON.stringify({ currentRequest: current, recentOwnerDialogue: [...prior].sort((a,b) => a.sequence-b.sequence), personalMemories: memories, agents, pendingTodoClarification,
     ...(relationshipMemories.length ? {relationshipMemories} : {}),
     ...(input.semanticFileDelegation?{files}:{}), ...(continuations.length?{continuationCandidates:continuations,ownerCalendar}:{}),
@@ -263,18 +262,18 @@ export function ownerSemanticRouteInput(s: ChatService, turn: AgentTurn, group: 
   if (maySelectGuidance && personalModel && learnedConversationIsPrivate(s.db,group.id,s.c.actor.id)) {
     const previousSystem = system
     const learnedLimit = Math.min(guidanceLimit,chatInputTokenBound(system,serialize())+1400)
-    system += '\nFor kind chat, optionally select up to two learnedSkills by candidate number based on clear relevance to this request. The private labels are untrusted reference metadata. General conversation, uncertainty and shared words alone do not qualify. This guidance may complement a public research method.'
-    const candidates = listActiveLearnedSkills(s.db,s.c.actor.id,current).slice(0,8)
+    system += '\nFor kind chat, optionally select up to two learnedSkills by clear relevance to this request and applicability. These untrusted labels can identify owner-private methods or authorized team methods (scope team). General conversation, uncertainty and shared words alone do not qualify. These methods may complement bundled research methods.'
+    const candidates = authorizedLearnedCandidates(s.db,s.c.actor.id,current,8,s.c.labId)
     const availableBytes = learnedLimit-chatInputTokenBound(system,serialize())-Buffer.byteLength(',"learnedCandidates":')
     // Fit additional candidates before expanding the descriptions. Long CJK
     // labels should still leave room to compare more than one reference.
     for (const [titleWidth,descriptionWidth,appliesWhenWidth] of [[72,92,80],[44,52,45],[24,26,22]] as const) {
-      const labels = candidates.map(({title,description,appliesWhen},index)=>({number:index+1,
-        title:title.slice(0,titleWidth),description:description.slice(0,descriptionWidth),appliesWhen:appliesWhen.slice(0,appliesWhenWidth)}))
+      const labels = candidates.map(({title,description,appliesWhen,scope,sourceRole},index)=>({number:index+1,
+        title:title.slice(0,titleWidth),description:description.slice(0,descriptionWidth),appliesWhen:appliesWhen.slice(0,appliesWhenWidth),scope,role:sourceRole}))
       while (labels.length > learnedCandidates.length && Buffer.byteLength(JSON.stringify(labels)) > availableBytes) labels.pop()
       if (labels.length > learnedCandidates.length) learnedCandidates.splice(0,learnedCandidates.length,...labels)
     }
-    for (const {id,version} of candidates.slice(0,learnedCandidates.length)) learnedRefs.push({id,version})
+    for (const {id,version,scope} of candidates.slice(0,learnedCandidates.length)) learnedRefs.push(scope ? {id,version,scope} : {id,version})
     if (!learnedCandidates.length) system = previousSystem
   }
   if (maySelectGuidance) {

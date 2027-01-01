@@ -26,7 +26,7 @@ const compiled = await esbuild.build({ entryPoints: [new URL('../electron/main/l
 const module = { exports: {} };
 let clockOffset = 0;
 class RelayDate extends Date { static now() { return Date.now() + clockOffset; } }
-vm.runInNewContext(compiled.outputFiles[0].text, { module, exports: module.exports, require: name => name === './localDshRuntime' ? runtime.exports : require(name), Buffer,TextEncoder, URL, AbortController, Date: RelayDate, setTimeout, clearTimeout });
+vm.runInNewContext(compiled.outputFiles[0].text, { module, exports: module.exports, require: name => name === './localDshRuntime' ? runtime.exports : require(name), Buffer,TextEncoder, URL, AbortController, AbortSignal, Date: RelayDate, setTimeout, clearTimeout });
 const { createDshRelay } = module.exports;
 
 test('loopback relay rejects browser-origin, wrong and non-ASCII tokens, restricts routes, fences accounts and closes sockets', async t => {
@@ -382,7 +382,7 @@ test('staged Cordis research tools load canonical modules and redeem library met
   const home = mkdtempSync(path.join(tmpdir(), 'dsh-research-methods-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const selectionRequests = [], completions = [];
-  const privateMethod = 'OWNER METHOD FROM A SYNTHETIC LIBRARY';
+  const selectionId = '00000000-0000-4000-8000-000000000100';
   const upstream = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -391,12 +391,12 @@ test('staged Cordis research tools load canonical modules and redeem library met
     if (req.url === '/api/v1/me/workbench-learned-guidance') {
       selectionRequests.push(body);
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ data: JSON.stringify([{ title: privateMethod }]) }));
+      res.end(JSON.stringify({ data:null,selectionId }));
       return;
     }
     assert.equal(req.url, '/api/v1/local-dsh/completion');
     assert.equal(req.headers['x-acceptcat-workbench-session'], undefined);
-    completions.push(body.request);
+    completions.push(body);
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.end('data: [DONE]\n\n');
   });
@@ -468,8 +468,7 @@ test('staged Cordis research tools load canonical modules and redeem library met
   enabledPlugins.pop();
   const handle = await learn.execute({}, exec);
   assert.match(handle, /^acceptcat-learned:[a-f0-9]{64}$/);
-  assert.doesNotMatch(handle, new RegExp(privateMethod));
-  assert.deepEqual(selectionRequests, [{ request: credentials.request }]);
+  assert.deepEqual(selectionRequests, [{ request: credentials.request, selection:'live-v1' }]);
   assert.match(await learn.execute({}, exec), /已查询/);
 
   const prepare = handlers.get('llm-pi-ai/request-headers');
@@ -486,23 +485,26 @@ test('staged Cordis research tools load canonical modules and redeem library met
     });
     assert.equal(res.status, 200);
     await res.text();
-    return completions.at(-1).messages[0].content;
+    return completions.at(-1).request.messages[0].content;
   };
   assert.match(await completion('different-session'), /仅供本次获准请求/);
   assert.match(await completion(session.id, 'different-call'), /仅供本次获准请求/);
   assert.match(await completion(session.id, exec.callId, 'different-model'), /仅供本次获准请求/);
   assert.match(await completion(session.id, exec.callId, model, handle, true), /仅供本次获准请求/);
-  assert.match(await completion(session.id), new RegExp(privateMethod));
+  assert.equal(await completion(session.id), handle);
+  assert.deepEqual(completions.at(-1).learnedMethod, { selectionId, callId:exec.callId, marker:handle });
+  assert.equal(selectionRequests.length, 1);
   assert.match(await completion(session.id), /仅供本次获准请求/);
+  assert.equal(completions.at(-1).learnedMethod, undefined);
   await nextStep(agent, route, 2);
   const expired = await learn.execute({}, exec);
   clockOffset = 31000;
   try { assert.match(await completion(session.id, exec.callId, model, expired), /仅供本次获准请求/); }
   finally { clockOffset = 0; }
   await nextStep(agent, route, 3);
-  const revoked = await learn.execute({}, exec);
+  const changedProfile = await learn.execute({}, exec);
   privateProfile = false;
-  assert.match(await completion(session.id, exec.callId, model, revoked), /仅供本次获准请求/);
+  assert.match(await completion(session.id, exec.callId, model, changedProfile), /仅供本次获准请求/);
   assert.equal((await direct(credentials)).status, 403);
   valid = false;
   assert.equal((await direct(credentials)).status, 403);

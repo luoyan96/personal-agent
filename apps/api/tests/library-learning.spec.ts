@@ -3,12 +3,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { routes, type LearnedSkill, type LearnedSkillSummary, type LearningSource, type RouteName } from '@research-agent-platform/contracts'
+import { routes, type LearnedSkill, type LearnedSkillSummary, type LearningDocument, type LearningSource, type RouteName } from '@research-agent-platform/contracts'
 import { provisionTestAccounts } from '../src/auth.js'
 import { readConfig } from '../src/config.js'
 import { migrate, openDatabase, seed } from '../src/database.js'
 import type { ModelCall } from '../src/execution-worker.js'
-import { workbenchLearnedGuidance } from '../src/learned-skill-context.js'
+import { learnedGuidance, workbenchLearnedGuidance } from '../src/learned-skill-context.js'
 import { getActiveLearnedSkill, learnedSkillCategoryKey, listActiveLearnedSkills } from '../src/library-learning.js'
 import { LibraryLearningWorker } from '../src/library-learning-worker.js'
 import { createServer } from '../src/server.js'
@@ -89,6 +89,146 @@ async function setup() {
 }
 
 describe('private folder learning over local HTTP', { timeout:20_000 }, () => {
+  it('merges equivalent methods across authorized directories and restores only valid evidence', async () => {
+    const s = await setup()
+    await s.configureModel()
+    const first = s.sourceId, second = randomUUID(), variant = randomUUID()
+    const scope = 'Calibrating instruments before a reading.'
+    const worker = new LibraryLearningWorker(s.db,s.config,Date.now,async input=>{
+      if (input.system.startsWith('Group reusable methods')) return result({matches:[0]})
+      const { excerpt } = JSON.parse(input.prompt)
+      return result({sourceKind:'guidance',skills:[{
+        ...fragment(excerpt===calibration ? 'Reference adjustment' : 'Baseline verification',excerpt),
+        appliesWhen:excerpt===review ? 'Checking an editorial change.' : scope,
+      }]})
+    })
+    for (const [index, source, text] of [[1,first,calibration],[2,second,repeatCalibration],[3,variant,review]] as const) {
+      expect((await s.call('syncLearningSource',{expectedVersion:0,name:`Directory ${index}`,removeIds:[],
+        upserts:[file(`record_${index}`,`notes/ref_${index}.md`,text)]},source)).status).toBe(200)
+      expect(await worker.tick()).toBe(true)
+    }
+    const methods = (await s.call<LearnedSkillSummary[]>('learnedSkills')).data
+    expect(methods).toHaveLength(2)
+    const merged = methods.find(method=>method.appliesWhen===scope)!
+    expect(merged.sourceIds).toEqual(expect.arrayContaining([first,second]))
+    const initial = (await s.call<LearnedSkill>('learnedSkill',undefined,merged.id)).data
+    expect(initial.sources.map(source=>source.sourceId ?? initial.sourceId).sort()).toEqual([first,second].sort())
+    expect(initial.guidelines).toEqual([repeatCalibration,calibration])
+    const amendment = {title:'Confirm both baseline readings',description:'Retain the calibration baseline.',appliesWhen:scope,
+      guidelines:['Save the prior reference and compare both readings.']}
+    const correct = await s.call<LearnedSkillSummary>('correctLearnedSkill',{expectedVersion:merged.version,correction:amendment},merged.id)
+    expect(correct.status).toBe(200)
+    expect(getActiveLearnedSkill(s.db,owner,merged.id,merged.version)).toBeUndefined()
+    expect(getActiveLearnedSkill(s.db,owner,merged.id,correct.data.version)?.guidelines).toEqual(amendment.guidelines)
+    expect((await s.call('learnedSkillRevisions',undefined,merged.id,1)).status).toBe(404)
+    const disable = await s.call<LearnedSkillSummary>('setLearnedSkillEnabled',{expectedVersion:correct.data.version,enabled:false},merged.id)
+    const restore = await s.call<LearnedSkillSummary>('restoreLearnedSkill',{expectedVersion:disable.data.version,revision:merged.version},merged.id)
+    expect(restore.data.enabled).toBe(false)
+    expect((await s.call<LearnedSkill>('learnedSkill',undefined,merged.id)).data.guidelines).toEqual(initial.guidelines)
+    expect((await s.call('revokeLearningSource',{expectedVersion:1},first)).status).toBe(200)
+    const remaining = (await s.call<LearnedSkill>('learnedSkill',undefined,merged.id)).data
+    expect(remaining).toMatchObject({sourceId:second,enabled:false,guidelines:[repeatCalibration]})
+    expect((await s.call('restoreLearnedSkill',{expectedVersion:remaining.version,revision:merged.version},merged.id)).status).toBe(409)
+    expect((await s.call<LearnedSkillSummary[]>('learnedSkills',undefined,undefined,1)).data).toEqual([])
+  })
+
+  it('indexes byte-identical originals once and keeps authorized aliases after revocation', async () => {
+    const s = await setup()
+    await s.configureModel()
+    const aliasSource = randomUUID()
+    const primary = { ...file('a','protocol/replication.md',calibration),originalDigest:'c'.repeat(64) }
+    const alias = { ...primary,id:'b',relativePath:'notes/copy.md' }
+    const sync = (sourceId: string, upserts: (typeof primary)[], expectedVersion = 0) =>
+      s.call('syncLearningSource',{expectedVersion,name:sourceId,upserts,removeIds:[]},sourceId)
+    await sync(s.sourceId,[primary])
+    const copy = await sync(aliasSource,[alias])
+    expect(copy.data).toMatchObject({ fileCount:1,pendingCount:1 })
+    expect((await s.call('learningDocuments',undefined,aliasSource,1)).status).toBe(404)
+    const search = async (sourceId: string, query: string) => {
+      const response = await s.raw(routes.learningDocuments.path.replace('{id}',sourceId)+'?query='+encodeURIComponent(query),
+        'GET',undefined,s.clients[0])
+      expect(response.status).toBe(200)
+      return (await response.json()).data as LearningDocument[]
+    }
+    const [first] = await search(s.sourceId,'Where are the readings?')
+    expect(first).toMatchObject({
+      liveSourceCount:2,
+      references:[
+        { sourceId:s.sourceId,relativePath:primary.relativePath,latest:true },
+        { sourceId:aliasSource,relativePath:alias.relativePath,latest:true },
+      ],
+    })
+    expect((await search(aliasSource,'notes/copy'))[0]?.id).toBe(first?.id)
+    const call = vi.fn<ModelCall>(async () => result({ sourceKind:'guidance',skills:[fragment('Instrument calibration',calibration)] }))
+    const worker = new LibraryLearningWorker(s.db,s.config,Date.now,call)
+    expect(await worker.tick()).toBe(true)
+    expect(await worker.tick()).toBe(false)
+    expect(call).toHaveBeenCalledTimes(1)
+    expect((await s.call('learningSource',undefined,aliasSource)).data).toMatchObject({ processedCount:1,skillCount:1 })
+    const [skill] = listActiveLearnedSkills(s.db,owner)
+    expect((await s.call('revokeLearningSource',{ expectedVersion:1 },s.sourceId)).status).toBe(200)
+    expect((await s.call('learningDocuments',undefined,s.sourceId)).status).toBe(404)
+    const [survivor] = await search(aliasSource,'readings')
+    expect(survivor).toMatchObject({id:first?.id,liveSourceCount:1,references:[{ sourceId:aliasSource,relativePath:alias.relativePath }]})
+    expect(await worker.tick()).toBe(false)
+    expect(getActiveLearnedSkill(s.db,owner,skill!.id,skill!.version)).toBeUndefined()
+    const [promoted] = listActiveLearnedSkills(s.db,owner)
+    expect(promoted).toMatchObject({id:skill?.id,sourceId:aliasSource})
+    expect(getActiveLearnedSkill(s.db,owner,promoted!.id,promoted!.version)?.sources[0])
+      .toMatchObject({relativePath:alias.relativePath,fileId:alias.id})
+  })
+
+  it('keeps near revisions and flags identical excerpts from different originals as separate documents', async () => {
+    const s = await setup()
+    const source = s.sourceId
+    const prefix = 'A synthetic result register reports replicate windows, controls, labels, comparable conditions and an uncertainty section.'
+    const original = { ...file('report','reports/review-v1.docx',prefix), originalDigest:'b'.repeat(64), truncated:true }
+    const sameExcerpt = { ...original,id:'other',relativePath:'elsewhere/review-v1.docx',originalDigest:'c'.repeat(64) }
+    const updated = { ...file(original.id,original.relativePath,prefix+' Add a closing sentence.'),originalDigest:'d'.repeat(64) }
+    const sync = (version: number, upserts: typeof original[]) => s.call('syncLearningSource',{
+      expectedVersion:version,name:'Synthetic report revisions',upserts,removeIds:[],
+    },source)
+    expect((await sync(0,[original,sameExcerpt])).status).toBe(200)
+    expect((await s.call('setLearningDocumentDesignation',{
+      expectedVersion:1,fileId:original.id,revision:original.revision,designation:'formal',
+    },source)).data.version).toBe(2)
+    expect((await sync(2,[{ ...updated,truncated:false }])).status).toBe(200)
+    const index = await s.call<LearningDocument[]>('learningDocuments',undefined,source)
+    expect(index.status).toBe(200)
+    expect(index.data).toHaveLength(3)
+    const find = (fileId: string, revision: string) => index.data.find(document =>
+      document.references.some(ref=>ref.fileId===fileId && ref.revision===revision))!
+    const historic = find(original.id,original.revision)
+    const latest = find(updated.id,updated.revision)
+    const other = find(sameExcerpt.id,sameExcerpt.revision)
+    expect(historic).toMatchObject({truncated:true,references:[{latest:false,designation:'formal'}]})
+    expect(latest).toMatchObject({truncated:false,references:[{latest:true,designation:'unconfirmed'}],
+      related:expect.arrayContaining([{id:historic.id,relativePath:original.relativePath}])})
+    expect(other).toMatchObject({truncated:true,references:[{latest:true,relativePath:sameExcerpt.relativePath}]})
+    expect(historic.id).not.toBe(other.id)
+    const reused = await sync(3,[{...original,originalDigest:'e'.repeat(64)}])
+    expect(reused.error?.code).toBe('VERSION_CONFLICT')
+  })
+
+  it('keeps example measurements in exact evidence but masks them in chat guidance', async () => {
+    const s = await setup()
+    await s.configureModel()
+    const quote = 'Every claim is paired with its measured value, for example 72.42%, before the discussion.'
+    const sample = file('sample','reading/example.md',quote)
+    await s.call('syncLearningSource',{expectedVersion:0,name:'Synthetic samples',upserts:[sample],removeIds:[]},s.sourceId)
+    const call = vi.fn<ModelCall>(async () => result({sourceKind:'worked_example',skills:[{
+      ...fragment('Pair claims and evidence',quote),sourceRole:'worked_example',
+      guidelines:['Present 72.42% in the comparison column.'],
+    }]}))
+    const worker = new LibraryLearningWorker(s.db,s.config,Date.now,call)
+    expect(await worker.tick()).toBe(true)
+    const [skill] = listActiveLearnedSkills(s.db,owner)
+    const loaded = getActiveLearnedSkill(s.db,owner,skill!.id,skill!.version)!
+    expect(loaded.sourceExcerpts).toEqual([quote])
+    expect(JSON.stringify(learnedGuidance([loaded]))).not.toContain('72.42')
+    expect(workbenchLearnedGuidance([loaded])).toContain(quote)
+  })
+
   it('learns multiple subjects, associates related files, and fences older skill versions on edit and disable', async () => {
     const s = await setup()
     await s.configureModel()

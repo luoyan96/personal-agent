@@ -109,7 +109,8 @@ const Api: IElectronAPI = {
     pick: () => ipcRenderer.invoke("library-learning-pick-source"),
     refresh: (id: string) => ipcRenderer.invoke("library-learning-refresh-source", id),
     revoke: (id: string) => ipcRenderer.invoke("library-learning-revoke-source", id),
-    reveal: (sourceId: string, fileId: string) => ipcRenderer.invoke("library-learning-reveal-source-file", sourceId, fileId),
+    reveal: (sourceId: string, fileId: string, revision?: string) =>
+      ipcRenderer.invoke("library-learning-reveal-source-file", sourceId, fileId, revision),
   } } : {}),
   getFilePath: (file: File) => file instanceof File ? webUtils.getPathForFile(file) : '',
   openFeishuLibrary: (url) => ipcRenderer.invoke("open-feishu-library", url),

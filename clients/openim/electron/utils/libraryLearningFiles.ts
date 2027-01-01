@@ -23,7 +23,7 @@ const legacyExtensions = new Set([".xls", ".ppt", ".rtf"]);
 type LearningFileKind = "text" | "image" | "legacy" | IsolatedDocumentKind;
 
 const idFor = (value: string) => createHash("sha256").update(value).digest("hex");
-export const learningExtractionVersion = 6;
+export const learningExtractionVersion = 7;
 const rootStamp = (info: Stats) => `${info.dev}:${info.ino}:${info.birthtimeMs}`;
 const fileStamp = (info: Stats) =>
   `${rootStamp(info)}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`;
@@ -42,9 +42,13 @@ export type LearningExcerpt = {
   id: string;
   relativePath: string;
   revision: string;
+  originalDigest?: string;
   text: string;
   truncated?: boolean;
 };
+
+export class LearningScanLimitError extends Error {}
+export class LearningFolderUnavailableError extends Error {}
 
 export async function authorizeLearningFolder(
   chosen: string,
@@ -70,7 +74,11 @@ export async function authorizeLearningFolder(
 }
 
 async function verifyFolder(folder: LearningFolder) {
-  const info = await fs.lstat(folder.root);
+  const info = await fs.lstat(folder.root).catch(error => {
+    if (["ENOENT", "ENOTDIR", "ENODEV"].includes((error as NodeJS.ErrnoException).code ?? ""))
+      throw new LearningFolderUnavailableError("本机暂时无法访问授权文件夹。请核对文件夹或磁盘连接后刷新。");
+    throw error;
+  });
   if (!info.isDirectory() || info.isSymbolicLink() || rootStamp(info) !== folder.identity ||
       path.relative(folder.root, await fs.realpath(folder.root))) {
     throw new Error("资料文件夹已移动或替换。请撤回旧授权，再选择当前文件夹。");
@@ -113,14 +121,15 @@ export async function scanLearningFolder(folder: LearningFolder, signal: AbortSi
     for await (const entry of handle) {
       signal.throwIfAborted();
       if (++visited > learningFolderLimits.entries || Date.now() - started > learningFolderLimits.scanMs)
-        throw new Error("资料目录扫描达到上限，请选择范围更小的文件夹。");
+        throw new LearningScanLimitError("资料目录扫描达到上限，请选择范围更小的文件夹。");
       if (!safeName(entry.name) || entry.isSymbolicLink() || entry.name.startsWith("~$")) {
         skipped++;
         continue;
       }
       const absolute = path.join(directory, entry.name);
       if (entry.isDirectory()) {
-        if (depth >= learningFolderLimits.depth) throw new Error("资料目录层级过深，请选择范围更小的文件夹。");
+        if (depth >= learningFolderLimits.depth)
+          throw new LearningScanLimitError("资料目录层级过深，请选择范围更小的文件夹。");
         await visit(absolute, depth + 1);
         continue;
       }
@@ -129,15 +138,16 @@ export async function scanLearningFolder(folder: LearningFolder, signal: AbortSi
         skipped++;
         continue;
       }
-      if (files.length >= learningFolderLimits.files)
-        throw new Error(`每个学习来源最多包含 ${learningFolderLimits.files} 个资料文件，请选择范围更小的文件夹。`);
       const relativePath = path.relative(folder.root, absolute).split(path.sep).join("/");
-      if (relativePath.length > 512) throw new Error("有资料的相对路径超过 512 个字符，请缩短路径后刷新。");
+      if (relativePath.length > 512)
+        throw new LearningScanLimitError("有资料的相对路径超过 512 个字符，请缩短路径后刷新。");
       const info = await verifiedPath(folder, absolute);
       if (!info.isFile() || info.nlink !== 1) {
         skipped++;
         continue;
       }
+      if (files.length >= learningFolderLimits.files)
+        throw new LearningScanLimitError(`每个学习来源最多包含 ${learningFolderLimits.files} 个资料文件，请选择范围更小的文件夹。`);
       files.push({ id: idFor(relativePath), relativePath, kind, stamp: fileStamp(info), size: info.size });
     }
   };
@@ -158,10 +168,11 @@ export async function verifyLearningFiles(folder: LearningFolder, files: Learnin
   }
 }
 
-export async function resolveLearningSourceFile(folder: LearningFolder, relativePath: string) {
+export async function resolveLearningSourceFile(folder: LearningFolder, relativePath: string, expectedStamp?: string) {
   const absolute = resolveInRoot(folder.root, relativePath);
   const info = await verifiedPath(folder, absolute);
-  if (!info.isFile() || info.nlink !== 1) throw new Error("资料已移动或替换。");
+  if (!info.isFile() || info.nlink !== 1 || (expectedStamp && fileStamp(info) !== expectedStamp))
+    throw new Error("资料已移动或替换。");
   return absolute;
 }
 
@@ -174,9 +185,13 @@ export async function extractLearningFile(
   parse: Parse,
   ocr: Ocr,
   signal: AbortSignal,
+  originalFingerprint = true,
 ): Promise<LearningExcerpt> {
   const bytes = await readLearningBytes(folder, file, signal);
-  return extractLearningBytes(folder, file, bytes, parse, ocr, signal);
+  const extracted = await extractLearningBytes(folder, file, bytes, createHash("sha256").update(bytes).digest("hex"), parse, ocr, signal);
+  if (originalFingerprint) return extracted;
+  const { originalDigest: _originalDigest, ...legacy } = extracted;
+  return { ...legacy, revision: legacyLearningRevision(extracted) };
 }
 
 async function readLearningBytes(folder: LearningFolder, file: LearningFile, signal: AbortSignal) {
@@ -212,7 +227,7 @@ async function readLearningBytes(folder: LearningFolder, file: LearningFile, sig
 }
 
 async function extractLearningBytes(
-  folder: LearningFolder, file: LearningFile, bytes: Buffer, parse: Parse, ocr: Ocr, signal: AbortSignal,
+  folder: LearningFolder, file: LearningFile, bytes: Buffer, originalDigest: string, parse: Parse, ocr: Ocr, signal: AbortSignal,
 ): Promise<LearningExcerpt> {
   if (file.kind === "legacy") throw new Error("请将这份旧式 Office 资料另存为 DOCX、PPTX 或 XLSX。");
   let extracted;
@@ -249,13 +264,16 @@ async function extractLearningBytes(
   const excerpt = text.slice(0, learningFolderLimits.textChars).replace(/[\ud800-\udbff]$/, "");
   return {
     id: file.id, relativePath: file.relativePath,
-    revision: idFor(JSON.stringify([learningExtractionVersion, excerpt, Boolean(truncated)])),
+    revision: idFor(JSON.stringify([learningExtractionVersion, originalDigest, excerpt, Boolean(truncated)])),
+    originalDigest,
     text: excerpt, ...(truncated ? { truncated } : {}),
   };
 }
 
-/** A learning revision identifies extracted text. The enrolled file stamp also
- * binds the original package, including layout and images outside that text. */
+const legacyLearningRevision = (excerpt: LearningExcerpt) =>
+  idFor(JSON.stringify([6, excerpt.text, Boolean(excerpt.truncated)]));
+
+/** Reopen the enrolled original only while its file stamp and extract match. */
 export async function readLearningOriginal(
   folder: LearningFolder,
   checkpoint: { relativePath: string; revision: string; stamp: string },
@@ -273,11 +291,11 @@ export async function readLearningOriginal(
   const bytes = await readLearningBytes(folder, file, signal);
   const sha256 = createHash("sha256").update(bytes).digest("hex");
   const key = JSON.stringify([folder.root, relativePath, revision, sha256]);
-  const extracted = validatedExtracts?.get(key) ?? await extractLearningBytes(folder, file, bytes, parse, ocr, signal);
-  if (extracted.revision !== revision) throw new Error("学习资料的提取修订已变化。");
+  const extracted = validatedExtracts?.get(key) ?? await extractLearningBytes(folder, file, bytes, sha256, parse, ocr, signal);
+  if (extracted.revision !== revision && legacyLearningRevision(extracted) !== revision) throw new Error("学习资料的提取修订已变化。");
   if (validatedExtracts && !validatedExtracts.has(key)) {
     if (validatedExtracts.size >= 24) validatedExtracts.delete(validatedExtracts.keys().next().value!);
     validatedExtracts.set(key, extracted);
   }
-  return { ...extracted, bytes, sha256 };
+  return { ...extracted, revision, bytes, sha256 };
 }

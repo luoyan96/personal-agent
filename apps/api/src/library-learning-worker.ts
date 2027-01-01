@@ -8,11 +8,15 @@ import { transaction } from './database.js'
 import { ApiError } from './errors.js'
 import { callHarness, type ModelCall } from './execution-worker.js'
 import { learnedSkillCategoryKey, learnedSourceRoles, learningMethodVersion, learningSkillCandidates, type LearnedSkillContribution } from './library-learning.js'
+import { learnedSkillRoot, linkLearnedSkillMember, saveLearnedSkillRevision } from './learned-skill-versions.js'
 import { parseModelJson } from './model-json.js'
 import { directModelReasoning } from './model-route.js'
 import { personalModelKey, personalModelRuntime } from './personal-models.js'
 import { waitForWorkerDatabase } from './worker-database.js'
 import { platformRulesContext, ruleVersions } from './constitution-context.js'
+import type { LearningDocumentPurpose } from '@research-agent-platform/contracts'
+import { learningFilePurpose, refineLearningDocumentPurpose } from './library-learning-documents.js'
+import { maskExampleNumbers } from './library-learning-evidence.js'
 
 const timeoutMs = 40_000
 const groupingTimeoutMs = 18_000
@@ -61,7 +65,7 @@ function dominantWritingSystem(body: string) {
 
 const learningSystem = [
   'Learn reusable ways to plan, draft, present or review a deliverable. First classify what the excerpt is doing in its document: reference_only (subject facts or case details), worked_example (a completed demonstration), guidance (reusable structure, instruction or checks), or mixed (both authored guidance and a demonstration). Imperatives, section numbers, and technical steps inside a case do not make it authored guidance.',
-  'Before proposing a skill, ask whether a user could apply the same advice to a deliverable about a different subject. Subject claims, procedures performed within the case, measurements, findings and formulas are source facts. Keep them out of titles, descriptions, applicability and guidelines. Return no skills from reference_only excerpts or isolated facts, figures or OCR. Case detail can appear in a clearly scoped optional example only when needed to explain a presentation choice.',
+  'Before proposing a skill, ask whether a user could apply the same advice to a deliverable about a different subject. Subject claims, procedures performed within the case, measurements, findings and formulas are source facts. Keep them out of generated methods and use placeholders for all example measurements. The exact evidence quotation may contain original measurements for source verification. Return no skills from reference_only excerpts or isolated facts, figures or OCR.',
   'Use sourceRole template for explicit reusable section structure, instructions for an explicitly taught drafting or presentation procedure, checklist for review criteria, and worked_example for an observed organization or presentation choice in a completed artifact. In a worked example, a valid transferable choice describes how information is arranged, explained or presented. Phrase it as an example of a choice, not a binding requirement. For example, note that a completed artifact pairs each claim with visible supporting evidence; do not teach the technical steps it describes. Preserve audience, artifact type and scope. Historical material cannot establish current requirements.',
   'Title each method by its user purpose and transferable action. Combine overlapping proposals with the same purpose and procedure; keep separate work stages only where they offer genuinely different actions. Provide one specific method when one suffices. Headings in an explicit template may establish required sections even if they appear before the body.',
   'Write titles, descriptions, applicability, guidelines, labels and example explanations consistently in the dominant prose language of the document. Match the language of the source prose rather than the language of this prompt. When writingSystem is provided, use that writing system for all generated prose; determine the language within that system from the source wording. Keep proper names, exact required labels and verbatim evidence as supplied. Incidental captions, terminology, bibliographies and parallel headings do not determine the writing language.',
@@ -101,6 +105,7 @@ type ModelRuntime = ReturnType<typeof personalModelRuntime>
 type Job = QueueRow & { claimId: string; runtime: ModelRuntime; credential: { apiKey: string }; rules:ReturnType<typeof platformRulesContext> }
 type Candidate = ReturnType<typeof learningSkillCandidates>[number]
 type Contribution = LearnedSkillContribution & { candidate?: Candidate }
+const normalizedScope = (value:string) => value.normalize('NFKC').toLowerCase().replace(/\s+/gu,' ').trim()
 type FailurePhase = 'extraction' | 'grouping' | 'queue'
 type FailureReason = 'timeout' | 'output_limit' | 'usage_unavailable' | 'model_auth' | 'rate_limited' |
   'model_call' | 'invalid_output' | 'unmatched_evidence' | 'language_mismatch' | 'lease_expired'
@@ -225,9 +230,14 @@ function evaluateFragments(value: unknown, excerpt: string, offset: number, writ
       issue ??= 'language_mismatch'
       continue
     }
-    fragments.push({ ...fragment,guidelines:checkedGuidelines,
-      examples:examples.filter(item => allowsQuoteOrProse(item.input) && allowsQuoteOrProse(item.output)),
-      references:references.filter(item => allowsQuoteOrProse(item.title) && allowsQuoteOrProse(item.text)),
+    const example = fragment.sourceRole==='worked_example'
+    const safe = (text: string) => example ? maskExampleNumbers(text) : text
+    fragments.push({ ...fragment,title:safe(fragment.title),description:safe(fragment.description),appliesWhen:safe(fragment.appliesWhen),
+      guidelines:checkedGuidelines.map(safe),
+      examples:examples.filter(item => allowsQuoteOrProse(item.input) && allowsQuoteOrProse(item.output))
+        .map(item=>({input:maskExampleNumbers(item.input),output:maskExampleNumbers(item.output)})),
+      references:references.filter(item => allowsQuoteOrProse(item.title) && allowsQuoteOrProse(item.text))
+        .map(item=>({title:safe(item.title),text:safe(item.text)})),
       writingSystem,evidence:anchor.evidence,start:offset+anchor.start,end:offset+anchor.end })
   }
   if (!fragments.length && issue) throw new LearningFailure(issue)
@@ -321,14 +331,14 @@ export class LibraryLearningWorker {
     report('extraction',reason,job.attempts,exhausted?'failed':'retry')
   }
 
-  private publish(job: Job, fragments: Contribution[]) {
+  private publish(job: Job, fragments: Contribution[], purpose: LearningDocumentPurpose) {
     if (!this.isCurrent(job) || this.stopping?.aborted) return this.markStopped(job)
     const at = new Date(this.clock()).toISOString()
     const records = new Map<string, Contribution>()
     for (const fragment of fragments) {
       const existing = fragment.candidate
-        ? this.db.prepare('SELECT id,version FROM learned_skills WHERE owner_id=? AND source_id=? AND id=?')
-          .get(job.ownerId,job.sourceId,fragment.candidate.id)
+        ? this.db.prepare('SELECT id,version FROM learned_skills WHERE owner_id=? AND id=?')
+          .get(job.ownerId,fragment.candidate.id)
         : undefined
       if (fragment.candidate && existing?.version !== fragment.candidate.version) return this.markStopped(job)
     }
@@ -346,10 +356,16 @@ export class LibraryLearningWorker {
         ORDER BY CASE c.category_key WHEN ? THEN 0 WHEN ? THEN 1 ELSE 2 END LIMIT 1`)
         .get(job.ownerId,job.sourceId,...previousKeys,previousKeys[0]!,previousKeys[1]!)
       const candidate = old?.enabled === 0 && fragment.candidate?.enabled ? undefined : fragment.candidate
-      const id = alias ? String(alias.skill_id) : candidate?.id ?? randomUUID()
+      const local = candidate && this.db.prepare(`SELECT id FROM learned_skills s WHERE s.owner_id=? AND s.source_id=? AND
+        (s.id=? OR EXISTS (SELECT 1 FROM learned_skill_equivalences e WHERE e.owner_id=s.owner_id AND e.member_id=s.id AND e.skill_id=?))
+        ORDER BY id LIMIT 1`).get(job.ownerId,job.sourceId,candidate.id,candidate.id)
+      const id = alias ? String(alias.skill_id) : local ? String(local.id) : randomUUID()
       if (!alias) {
-        if (!candidate) this.db.prepare('INSERT INTO learned_skills VALUES (?,?,?,?,1,?)')
-          .run(job.ownerId,id,job.sourceId,old?.enabled??1,at)
+        if (!local) {
+          this.db.prepare('INSERT INTO learned_skills VALUES (?,?,?,?,1,?)')
+            .run(job.ownerId,id,job.sourceId,candidate ? Number(candidate.enabled) : old?.enabled??1,at)
+          if (candidate) linkLearnedSkillMember(this.db,job.ownerId,id,candidate.id)
+        }
         // Retain only the keyed category alias when an edited file loses its
         // old evidence, so the owner's disabled preference survives a rerun.
         this.db.prepare('INSERT INTO learned_skill_categories VALUES (?,?,?,?)')
@@ -369,6 +385,7 @@ export class LibraryLearningWorker {
       }
     }
     for (const [id,{ start,end,candidate: _candidate,...document }] of records) {
+      saveLearnedSkillRevision(this.db,job.ownerId,learnedSkillRoot(this.db,job.ownerId,id))
       const prior = this.db.prepare(`SELECT 1 FROM learned_skill_contributions WHERE owner_id=? AND source_id=? AND skill_id=? LIMIT 1`)
         .get(job.ownerId,job.sourceId,id)
       // A revived ID keeps its disabled preference. A new version fences
@@ -383,6 +400,11 @@ export class LibraryLearningWorker {
     // is no longer needed once this chunk is classified successfully.
     this.db.prepare(`UPDATE library_learning_chunks SET text='', status='completed', claim_id=NULL, updated_at=?
       WHERE ${keySql} AND claim_id=?`).run(at,...queueKey(job),job.claimId)
+    const more = this.db.prepare(`SELECT 1 FROM library_learning_chunks
+      WHERE owner_id=? AND source_id=? AND file_id=? AND status<>'completed' LIMIT 1`)
+      .get(job.ownerId,job.sourceId,job.fileId)
+    if (fragments.length || (!more && purpose==='facts'))
+      refineLearningDocumentPurpose(this.db,job.ownerId,job.sourceId,job.fileId,purpose)
     this.touch(job,at)
   }
 
@@ -395,6 +417,7 @@ export class LibraryLearningWorker {
     const signal = (duration: number) => this.stopping
       ? AbortSignal.any([this.stopping,AbortSignal.timeout(duration)]) : AbortSignal.timeout(duration)
     let fragments: Contribution[]
+    let sourceKind: ReturnType<typeof evaluateFragments>['sourceKind']
     try {
       const excerpt = sanitizeSource(job.text)
       const earlierMethods = !job.start ? [] : await waitForWorkerDatabase(() => this.db.prepare(`SELECT DISTINCT
@@ -418,6 +441,7 @@ export class LibraryLearningWorker {
       const output = await checkedModel(this.call,job,`${system}\n${job.rules.text}`,prompt,signal(timeoutMs),4_500,timeoutMs)
       const evaluated = evaluateFragments(output,excerpt,job.start,writingSystem)
       fragments = evaluated.fragments
+      sourceKind = evaluated.sourceKind
       if (evaluated.issue) report('extraction',evaluated.issue,job.attempts,'kept_verified')
       const focus = possibleEvidenceRole(job.fileName) ?? (evaluated.sourceKind === 'worked_example' ? 'worked_example' : undefined)
       if (focus && job.start < 8_000 && !fragments.some(fragment=>fragment.sourceRole===focus) &&
@@ -432,6 +456,8 @@ export class LibraryLearningWorker {
           report('extraction',reasonFor(error),job.attempts,'kept_verified')
         }
       }
+      if (learningFilePurpose(job.fileName,[])==='example')
+        fragments = fragments.filter(fragment=>fragment.sourceRole==='worked_example')
     } catch (error) {
       await done(() => this.markFailed(job,reasonFor(error)))
       return true
@@ -454,7 +480,12 @@ export class LibraryLearningWorker {
           }
           fragments = fragments.map((fragment,index) => {
             const match = matches[index]
-            return match == null ? fragment : { ...fragment,candidate:catalog[match] }
+            const candidate = match == null ? undefined : catalog[match]
+            if (!candidate) return fragment
+            const across = candidate.sourceId!==job.sourceId && !candidate.sourceIds?.includes(job.sourceId)
+            if (across && (candidate.sourceRole==='template' || candidate.sourceRole!==fragment.sourceRole ||
+                normalizedScope(candidate.appliesWhen)!==normalizedScope(fragment.appliesWhen))) return fragment
+            return {...fragment,candidate}
           })
         } catch (error) {
           if (!this.stopping?.aborted) report('grouping',reasonFor(error),job.attempts,'kept_verified')
@@ -462,7 +493,10 @@ export class LibraryLearningWorker {
         }
       }
     }
-    await done(() => this.publish(job,fragments))
+    const purpose = learningFilePurpose(job.fileName,fragments.flatMap(fragment=>fragment.sourceRole ?? []))
+    const inferred = purpose!=='unclassified' ? purpose :
+      sourceKind==='reference_only' ? 'facts' : sourceKind==='worked_example' ? 'example' : 'method'
+    await done(() => this.publish(job,fragments,inferred))
     return true
   }
 }

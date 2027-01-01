@@ -1339,12 +1339,15 @@ export class ChatWorker {
         learnedAgent.identity.kind === 'personal_agent' && learnedAgent.identity.ownerMemberId === s.c.actor.id && !learnedAgent.agentRuntime &&
         learnedConversationIsPrivate(this.db,group.id,s.c.actor.id)
       const learnedSelection = learnedEligible && !semanticRoute
-        ? learnedSelectionInput(this.db,s.c.actor.id,currentTurnText(s,turn.id),{maxTokens:Math.min(3600,Math.floor((remainingOutput-1024)/2)),timeoutMs:Math.floor(timeoutMs/5)}) : undefined
+        ? learnedSelectionInput(this.db,s.c.actor.id,currentTurnText(s,turn.id),{maxTokens:Math.min(3600,Math.floor((remainingOutput-1024)/2)),timeoutMs:Math.floor(timeoutMs/5),lab:s.c.labId}) : undefined
       const learnedRefs = learnedEligible ? semanticRoute?.learnedSkills : undefined
+      const askedAboutLearnedAccess = (ownerDialogue || ownMainDirect) &&
+        /(?:能否|能不能|可以|无法|不能|为什么|权限|授权|访问|读取).{0,24}(?:团队方法|团队模板|个人技能|个人资料|资料库方法|资料学习)|(?:团队方法|团队模板|个人技能|个人资料|资料库方法|资料学习).{0,24}(?:权限|授权|访问|读取|能否|能不能|为什么)|(?:can|could|why|access|permission).{0,48}(?:team method|team template|personal skill|learned (?:skill|method)|library method)/iu
+          .test(workbenchText || currentTurnText(s,turn.id))
       const researchSkills = !readEligible && !external && !consultation && !coordinateMode && !workbenchRequest && !treeContext && !todoOnly &&
         semanticRoute?.kind === 'chat' ? semanticRoute.researchSkills : undefined
       dispatched = true
-      return { kind: 'model' as const, id: turn.id, conversationId: group.id, ownerId: String(row.owner_id), fence, input,semanticRoute,readEligible,requiresTaskRead,assistantStickers,workbenchRequest,shownTeamAgentIds,todoOnly,treeContext,treeHandoff,groupContextFingerprint,groupSharing,groupSharedRefs,promptMode:todoOnly?'owner_legacy' as const:promptMode,ownerFallback:todoOnly?'todo':ownerFallback,externalEndpoint:external?.endpoint, modelInput, learnedSelection,learnedRefs,researchSkills, progressContinuation, credential: { apiKey } }
+      return { kind: 'model' as const, id: turn.id, conversationId: group.id, ownerId: String(row.owner_id), fence, input,semanticRoute,readEligible,requiresTaskRead,assistantStickers,workbenchRequest,shownTeamAgentIds,todoOnly,treeContext,treeHandoff,groupContextFingerprint,groupSharing,groupSharedRefs,promptMode:todoOnly?'owner_legacy' as const:promptMode,ownerFallback:todoOnly?'todo':ownerFallback,externalEndpoint:external?.endpoint, modelInput, learnedSelection,learnedRefs,researchSkills,learnedEligible,askedAboutLearnedAccess, progressContinuation, credential: { apiKey } }
       } finally {
         if (routePhase) {
           this.db.prepare("UPDATE chat_turns SET request_json=json_set(request_json,'$.budget',json(?)) WHERE id=?").run(JSON.stringify(originalBudget), turn.id)
@@ -1487,12 +1490,14 @@ export class ChatWorker {
     if (job.promptMode) console.log(`CHAT_PROMPT mode=${job.promptMode} conversation=${job.conversationId} turn=${job.id}${job.ownerFallback ? ` reason=${job.ownerFallback}` : ''}`)
     try {
       let selectedLearnedRefs = job.learnedRefs
+      let selectionUnavailable = false
       if (job.learnedSelection) {
         const choice = await chooseLearnedSkills(job.learnedSelection,job.modelInput,job.credential,this.call,controller.signal)
         if (choice.usage) selectionUsage = modelUsage(choice.usage)
         selectionTokens = choice.usage?.inputTokens != null && choice.usage.outputTokens != null
           ? choice.usage.inputTokens + choice.usage.outputTokens : job.learnedSelection.maxInput + job.learnedSelection.maxTokens
         selectedLearnedRefs = choice.refs
+        selectionUnavailable = !choice.available
       }
       const remaining = job.input.budget.maxTokens - selectionTokens
       if (selectedLearnedRefs?.length) {
@@ -1500,7 +1505,7 @@ export class ChatWorker {
         const guidance = await ownerReadTransaction(()=>{
           const {chat,group}=liveOwnerRead()
           if (!learnedConversationIsPrivate(this.db,group.id,chat.c.actor.id)) return undefined
-          const skills=readLearnedSkills(this.db,chat.c.actor.id,refs)
+          const skills=readLearnedSkills(this.db,chat.c.actor.id,refs,chat.c.labId)
           return skills?.length ? learnedGuidance(skills) : undefined
         })
         if (guidance?.length) {
@@ -1532,7 +1537,13 @@ export class ChatWorker {
           }
         }
       }
-      if (job.learnedSelection || skillRefs.length || job.researchSkills?.length)
+      if (job.askedAboutLearnedAccess && !job.externalEndpoint && !skillRefs.length) {
+        const status = !job.learnedEligible ? 'unavailable_in_this_context' : selectionUnavailable ? 'selection_unavailable'
+          : selectedLearnedRefs?.length ? 'selection_could_not_be_used' : 'no_authorized_method_selected'
+        const system = job.modelInput.system + `\nThe runtime's learned method access status is ${status}. If asked about team or personal methods, report only what this request could use. Never infer the existence or identity of inaccessible sources.`
+        if (chatInputTokenBound(system,job.modelInput.prompt)+1024<=remaining) job.modelInput.system = system
+      }
+      if (job.learnedSelection || skillRefs.length || job.researchSkills?.length || job.askedAboutLearnedAccess)
         job.modelInput.maxTokens = Math.min(job.modelInput.maxTokens, remaining-chatInputTokenBound(job.modelInput.system,job.modelInput.prompt))
       if (draftAllowed && !skillRefs.length) drafts=chatDraftPublisher(controller,text=>transaction(this.db,()=>
         saveChatDelta(service(this.db,job.ownerId,this.config,job.id),job.id,job.fence,text)))
@@ -1579,7 +1590,7 @@ export class ChatWorker {
       else if (job.groupContextFingerprint && hash(JSON.stringify(groupPublicContext(s,group,currentTurnText(s,turn.id)))) !== job.groupContextFingerprint) {
         turn.status='failed'; turn.failure='INPUT_CHANGED'; diagnostic('group_context_changed')
       }
-      else if (skillRefs.length && (!learnedConversationIsPrivate(this.db,group.id,s.c.actor.id)||!readLearnedSkills(this.db,s.c.actor.id,skillRefs))) {
+      else if (skillRefs.length && (!learnedConversationIsPrivate(this.db,group.id,s.c.actor.id)||!readLearnedSkills(this.db,s.c.actor.id,skillRefs,s.c.labId))) {
         turn.status='failed'; turn.failure='AUTHORITY_CHANGED'; diagnostic('learned_sources_changed')
       }
       else if (ownerReadLoop && result.ownerReadOutcome?.status==='incomplete') {

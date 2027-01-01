@@ -1,8 +1,9 @@
-import type { RequestFor } from '@research-agent-platform/contracts';
-import { Alert, Button, Modal, Select } from 'antd';
+import type { ArchivedOutcomeLinkInput, RequestFor } from '@research-agent-platform/contracts';
+import { Alert, Button, Checkbox, Modal, Select } from 'antd';
 import { useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { researchApi } from './api';
+import { OutcomeArchiveLinkPicker } from './OutcomeArchiveLinkPicker';
 import { deliveryDisplaySummary } from './task-delivery-command';
 import { usePersonalOperation } from './usePersonalOperation';
 import { useWorkspaceAvailability } from './useWorkspaceAvailability';
@@ -22,6 +23,8 @@ export function TaskOutcomeArchive({ taskId, kind, taskVersion, candidates }: {
   const [dialog, setDialog] = useState<string>();
   const [sourceId, setSourceId] = useState<string>();
   const [scope, setScope] = useState<Scope>();
+  const [links, setLinks] = useState<(ArchivedOutcomeLinkInput & { title: string })[]>([]);
+  const [allowLearning, setAllowLearning] = useState(false);
   const [receipt, setReceipt] = useState<{ id: string; scope: string }>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -33,6 +36,8 @@ export function TaskOutcomeArchive({ taskId, kind, taskVersion, candidates }: {
   const begin = () => {
     setSourceId(undefined);
     setScope(undefined);
+    setLinks([]);
+    setAllowLearning(false);
     setError('');
     setBusy(false);
     setDialog(operation.scope);
@@ -41,7 +46,9 @@ export function TaskOutcomeArchive({ taskId, kind, taskVersion, candidates }: {
   const save = async () => {
     if (!open || busy || !source || !scope) return;
     const { isCurrent } = operation.capture();
-    const body = { expectedTaskVersion: taskVersion, source: { id: source.id, version: source.version }, scope, confirm: true as const };
+    const body = { expectedTaskVersion: taskVersion, source: { id: source.id, version: source.version }, scope, confirm: true as const,
+      ...(links.length ? { links: links.map(({ title: _, ...link }) => link) } : {}),
+      ...(allowLearning ? { allowRevisionLearning: true } : {}) };
     const fingerprint = JSON.stringify([operation.scope, body]);
     const key = retry.current?.fingerprint === fingerprint ? retry.current.key : crypto.randomUUID();
     retry.current = { fingerprint, key };
@@ -79,6 +86,11 @@ export function TaskOutcomeArchive({ taskId, kind, taskVersion, candidates }: {
             ...(kind === 'research' ? [{ value: 'task_scoped', label: '有权查看本任务的成员' }] : []),
           ]} /></label>
         <p>档案指向选定版本，附件和原件按来源授权读取。</p>
+        {open && service.supports(87) && <>
+          <OutcomeArchiveLinkPicker links={links} onChange={setLinks} disabled={busy} />
+          <Checkbox checked={allowLearning} disabled={busy}
+            onChange={event => setAllowLearning(event.target.checked)}>允许记录人工修订并由我采纳为个人方法</Checkbox>
+        </>}
         {error && <Alert type="error" message={error} />}
       </div>
     </Modal>

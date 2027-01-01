@@ -77,6 +77,7 @@ import { prepareLiveTurnRevision, readLiveTurn, waitForLiveTurn } from './live-c
 import { chatTextProjection, legacyDisplayProgress } from './chat-text-compat.js'
 import { analyzeProject, assistReview, suggestLabWorkRule } from './project-insights.js'
 import { runOutcomeArchive } from './outcome-archive.js'
+import { previewOutcomeRevisionMethod } from './outcome-revision-preview.js'
 import { projectInsightStateCommands, runProjectInsightState } from './project-insight-settings.js'
 import { runTeamProjectCollaboration } from './team-project-collaboration.js'
 
@@ -357,6 +358,18 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
           return assistantWorkspaceChatSourceContent(new ChatService(new Collaboration(connection, actor, config.blobRoot), config), input.params.id, input.body)
         })
         return reply.type('application/octet-stream').header('Content-Disposition', 'attachment').send(bytes)
+      }
+      if (name === 'previewOutcomeRevisionMethod') {
+        const authorized = () => {
+          const actor = authenticate(connection, token)
+          requireCsrf(actor, request.headers['x-csrf-token'])
+          return new ChatService(new Collaboration(connection, actor, config.blobRoot), config)
+        }
+        const controller = new AbortController()
+        request.raw.once('aborted', () => controller.abort())
+        reply.raw.once('close', () => { if (!reply.raw.writableEnded) controller.abort() })
+        return route.response.parse(await previewOutcomeRevisionMethod(connection,
+          parsed.data as RequestFor<'previewOutcomeRevisionMethod'>, authorized, controller.signal, options.learnedGuidanceModel))
       }
       if (name === 'assistantWorkbenchLearnedGuidance' || name === 'standaloneWorkbenchLearnedGuidance') {
         const controller = new AbortController()

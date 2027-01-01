@@ -1,5 +1,25 @@
 /** Use only when simulating a historical schema from a fully migrated fixture. */
 export const rewindProgressPolicyMigrations = `
+  DROP TABLE outcome_model_versions;
+  DROP TABLE outcome_revision_evidence;
+  DROP TABLE archived_outcome_links;
+  ALTER TABLE archived_outcome_reuses DROP COLUMN applies_when;
+  ALTER TABLE archived_outcome_reuses DROP COLUMN share_for_team_skills;
+  ALTER TABLE archived_task_outcomes DROP COLUMN source_original_refs;
+  ALTER TABLE archived_task_outcomes DROP COLUMN allow_revision_learning;
+  DROP TRIGGER learned_skill_file_basis_removed;
+  DROP TRIGGER learned_skill_member_contribution_removed;
+  DROP TRIGGER learned_skill_member_contribution_added;
+  DROP VIEW learned_skill_current_contributions;
+  DROP VIEW learned_skill_live_contributions;
+  DROP TABLE learned_skill_restorations;
+  DROP TABLE learned_skill_revisions;
+  DROP TABLE learned_workbench_selections;
+  DROP TABLE learned_team_skill_uses;
+  DROP TABLE learned_skill_equivalences;
+  DROP TABLE library_learning_document_references;
+  DROP TABLE library_learning_documents;
+  DELETE FROM schema_migrations WHERE version BETWEEN 81 AND 83;
   DROP TABLE project_handoff_tasks;
   DROP TABLE project_handoffs;
   DROP TABLE team_task_research;
