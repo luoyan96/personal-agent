@@ -542,7 +542,8 @@ it('refuses empty findings when checks call for changes, and catches missing tem
     {part:2,section:'Results',heading:'Results',body:'Drafting note: add source before release.\nBoth policies were measured.',figures:[]},
     {part:3,section:'Supporting Figures',heading:'Illustrations',body:'Figures 1–2 show the workflow and study conditions.',figures:[diagrams[1]]}]
   const parse=(input:unknown,parts=draft)=>nativeRuntime.parseAssistantWordReview(JSON.stringify(input),parts,evidence,titles,[],context)
-  expect(parse(report).issues).toEqual(expect.arrayContaining([
+  const issues = parse(report).issues
+  expect(issues).toEqual(expect.arrayContaining([
     expect.objectContaining({area:'structure',evidence:'Conditions'}),
     expect.objectContaining({area:'scope',severity:'required',part:2,anchor:'Drafting note: add source before release.'}),
     expect.objectContaining({area:'figures',part:3,correction:expect.stringContaining('1 号图')}),
@@ -556,7 +557,8 @@ it('refuses empty findings when checks call for changes, and catches missing tem
     expect.objectContaining({area:'structure',part:3,evidenceRef:'E3'}),expect.objectContaining({area:'structure',part:4,evidenceRef:'E4'}),
   ])
   expect(()=>parse({...report,checks:{...checks,scope:'主体范围符合要求；摘要略超出比较范围，需在摘要中改为对照。'}}))
-    .toThrow(expect.objectContaining({failure:'report_shape',diagnostics:[{field:'checks.scope',problem:'unresolved_finding_missing_issue'}]}))
+    .toThrow(expect.objectContaining({failure:'report_shape',diagnostics:[{field:'checks.scope',problem:'unresolved_finding_missing_issue'}],
+      partialReport:expect.objectContaining({partial:true,issues})}))
 })
 
 it('loads the matching learned guide before the model writes a fileless private workbench job', async()=>{

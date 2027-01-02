@@ -1465,7 +1465,9 @@ export function parseAssistantWordReview(text: string, parts: ReviewedPart[], ev
   for (const area of shape.length || anchors.length ? [] : areas) {
     const note = receivedChecks?.[area];
     const submitted = clip(object(note)?.note ?? note, 1600);
-    if (!issues.some(issue => issue.area === area) && !refutedAssistantWordNumberedFinding(numberedFacts, submitted) &&
+    // A model check can cite a submitted issue or retain a prior finding through a rejected objection.
+    const hasReviewIssue = issues.some((issue, index) => issue.area === area && (index < modelIssues || index >= deterministicIssues));
+    if (!hasReviewIssue && !refutedAssistantWordNumberedFinding(numberedFacts, submitted) &&
       !refutedAssistantWordHeadingFinding(headingFacts, submitted) && checkSignalsUnresolvedFix(submitted))
       shape.push({ field: `checks.${area}`, problem: 'unresolved_finding_missing_issue' });
   }
