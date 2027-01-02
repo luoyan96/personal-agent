@@ -1,5 +1,11 @@
 # DeepChat 当前状态
 
+## 2027-01-02 · DeepChat 1.3.0 已发布
+
+[Windows x64 稳定版](https://github.com/luoyan96/personal-agent/releases/tag/v1.3.0) 与广州服务对应 [0337424a](https://github.com/luoyan96/personal-agent/commit/0337424a6e673906cc6639c91caebd61b11b97a1)。PR #457–#462 已合并。广州 API 0.88.0，SQLite 084。Windows 安装包未签名，下载后可与发布页的 SHA256SUMS.txt 核对。本次更新通过 GitHub Releases 提供，未切换独立官网，未发布移动端。
+
+[Windows 打包与启动检查](https://github.com/luoyan96/personal-agent/actions/runs/53218668549)及[合并前基础检查](https://github.com/luoyan96/personal-agent/actions/runs/53218668547)通过。实际用户配置的覆盖安装和真实模型任务未纳入本次验证。切换与备份结果见[项目日志](project-log.md)。
+
 ## 2027-01-02 · DeepChat 1.3.0 发布候选
 
 客户端 1.3.0 汇总 [第一批](https://github.com/luoyan96/personal-agent/pull/457) 至 [第六批](https://github.com/luoyan96/personal-agent/pull/462)。完整功能需要配套 API 0.88.0，数据库迁移至 084。个人助理的记忆和主动跟进、课题组分工、资料方法、工作台交付和投稿返修在本次范围内。移动端和云端无人值守执行暂缓。以下按完成时间保留分批开发与验证记录。
