@@ -268,6 +268,10 @@ export const endpointExamples = Object.fromEntries(Object.entries(routes).map(([
     (request as {body:unknown}).body = { action: 'pause', reason: '等待材料', expectedVersion: 1, expectedTaskVersion: task.version }
     ;(response as {data:unknown}).data = { id: task.id, version: 2 }
   }
+  if (name === 'pendingProjectHandoffs') {
+    Object.assign(response as object, { data: [{ id: 'handoff_synthetic', projectId: 'project_synthetic',
+      projectTitle: 'Synthetic project', createdBy: 'member_A', expiresAt: at }], nextCursor: null })
+  }
   if (name === 'projectHandoffs') {
     (response as {data:unknown}).data = { candidates: [], offers: [] }
   }

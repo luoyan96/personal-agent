@@ -14,7 +14,7 @@ import {
 } from "@ant-design/icons";
 import { Alert, Button, Dropdown, Input, type InputRef } from "antd";
 import { useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import type { PersonalPriority, ResearchWorkspaceRow, TaskClassificationMode, WorkbenchCard } from "@research-agent-platform/contracts";
+import type { PendingProjectHandoff, PersonalPriority, ResearchWorkspaceRow, TaskClassificationMode, WorkbenchCard } from "@research-agent-platform/contracts";
 import { researchApi } from "./api";
 import { workbenchNextAction } from "./task-inbox";
 import { personalTaskKey, taskHasEnded, taskHomeEntries, taskHomeSections, type PersonalTaskHome } from "./personal-task-home";
@@ -57,6 +57,8 @@ export function PersonalTaskList({
   cards,
   researchRows,
   changeDecisions,
+  pendingHandoffs = [],
+  onOpenHandoff,
   localApprovals,
   executionStatusAvailable,
   today,
@@ -95,6 +97,8 @@ export function PersonalTaskList({
   cards: WorkbenchCard[];
   researchRows?: ReadonlyMap<string, ResearchWorkspaceRow>;
   changeDecisions?: ReadonlySet<string>;
+  pendingHandoffs?: PendingProjectHandoff[];
+  onOpenHandoff?: (handoff: PendingProjectHandoff) => void;
   localApprovals?: ReadonlySet<string>;
   executionStatusAvailable: boolean;
   today: string;
@@ -149,10 +153,12 @@ export function PersonalTaskList({
   const entries = taskHomeEntries(cards, researchRows, changeDecisions, completed, operation.actorId,
     localApprovals, executionStatusAvailable);
   const matrixCards = entries.filter((entry) => entry.actionable).map(({ card }) => card);
-  const groups = completed ? [{ id: "archive", label: "已结束", items: entries }] : [
-    ...taskHomeSections(entries, today, planned, deadline),
-    ...(!matrix ? [{ id: "completed", label: "已完成", items: taskHomeEntries(cards, undefined, undefined, true)
-      .filter(({ card }) => card.status === "completed") }] : []),
+  const showHandoffs = !completed && !matrix && pendingHandoffs.length > 0;
+  const completedEntries = completed || matrix ? [] : taskHomeEntries(cards, undefined, undefined, true)
+    .filter(({ card }) => card.status === "completed");
+  const groups = completed ? [{ id: "archive", label: "已结束", items: entries }].filter(group => group.items.length) : [
+    ...taskHomeSections(entries, today, planned, deadline, showHandoffs),
+    ...(completedEntries.length ? [{ id: "completed", label: "已完成", items: completedEntries }] : []),
   ];
   const selectedEntry = entries.find(({ card }) => matches(card));
   const selectedCard = selectedEntry?.card;
@@ -375,7 +381,7 @@ export function PersonalTaskList({
                 deadline={deadline} matches={matches} renderOrigin={(card) => <TaskOrigin compact card={card} memberName={memberName(card)} />}
                 onSelect={selectTask} onToggle={toggle} onCreate={(quadrant, value, done) => createTodo(value, quadrant, done)}
                 onUpdate={updatePriority} />
-            </> : groups.filter((group) => group.items.length > 0).map((group) => (
+            </> : groups.map((group) => (
               <section className="personal-task-group" key={group.id} aria-label={group.label}>
                 {!completed && <h3><button type="button" className="personal-task-section-toggle" aria-expanded={!collapsed.has(group.id)}
                   aria-controls={`personal-task-section-${group.id}`} onClick={() => setCollapsed((current) => {
@@ -386,6 +392,17 @@ export function PersonalTaskList({
                   <DownOutlined aria-hidden />{group.label}
                 </button></h3>}
                 <ul id={`personal-task-section-${group.id}`} hidden={collapsed.has(group.id)}>
+                  {showHandoffs && group.id === "decisions" && pendingHandoffs.map(handoff => (
+                    <li className="personal-task-row" key={`handoff:${handoff.id}`}>
+                      <span className="personal-task-row-icon" aria-hidden><TeamOutlined /></span>
+                      <button type="button" className="personal-task-row-main" onClick={() => onOpenHandoff?.(handoff)}>
+                        <span className="personal-task-row-copy">
+                          <strong>{handoff.projectTitle}</strong>
+                          <small className="personal-task-next">确认研究交接</small>
+                        </span>
+                      </button>
+                    </li>
+                  ))}
                   {group.items.map(({ card, actionable, decisions, waiting }) => {
                     const selected = matches(card);
                     const due = deadline(card);
@@ -429,7 +446,7 @@ export function PersonalTaskList({
                 </ul>
               </section>
             ))}
-            {loaded && (matrix ? Boolean(search.trim()) && !matrixCards.length : !groups.some((group) => group.items.length > 0)) && (
+            {loaded && (matrix ? Boolean(search.trim()) && !matrixCards.length : !groups.length) && (
               <div className="personal-task-empty" role="status">
                 <FileTextOutlined aria-hidden />
                 <p>{search.trim() ? "没有找到匹配的任务" : completed ? "暂无已结束任务" : "暂无任务"}</p>

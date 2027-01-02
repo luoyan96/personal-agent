@@ -273,16 +273,26 @@ describe('reviewed handoff integration',{timeout:30000},()=>{
   }
   const issue = async () => s.ok(path, await preview())
   const decision = (offerId: string) => path + '/' + offerId + '/decision'
+  const inbox = 'labs/lab_synthetic/pending-project-handoffs'
   const firstOffer = await issue()
   expect(await s.ok(path, undefined, 1)).toMatchObject({ offers: [] })
-  expect((await s.ok(path, undefined, 2)).offers[0]).toMatchObject({ id: firstOffer.id, state: 'pending',
+  expect(await s.ok(inbox)).toEqual([])
+  expect(await s.ok(inbox, undefined, 1)).toEqual([])
+  expect(await s.ok(inbox, undefined, 2)).toEqual([{
+   id: firstOffer.id, projectId: project.id, projectTitle: project.title,
+   createdBy: 'member_A', expiresAt: expect.any(String),
+  }])
+  expect((await s.call(path + '?handoffId=' + firstOffer.id, undefined, 1)).statusCode).toBe(404)
+  expect((await s.ok(path + '?handoffId=' + firstOffer.id, undefined, 2)).offers[0]).toMatchObject({ id: firstOffer.id, state: 'pending',
    tasks: [{ canOpen: false, research: null }, { canOpen: false, research: null }] })
   expect((await s.call(decision(firstOffer.id), { expectedVersion: 1, action: 'accept' }, 1)).statusCode).toBe(404)
   expect((await s.task(first, 1)).leadId).toBe('member_B')
   await s.ok(decision(firstOffer.id), { expectedVersion: 1, action: 'decline' }, 2)
+  expect(await s.ok(inbox, undefined, 2)).toEqual([])
   expect((await s.task(first, 1)).leadId).toBe('member_B')
   const expired = await issue()
   s.db.prepare('UPDATE project_handoffs SET expires_at=? WHERE id=?').run('2000-01-01T00:00:00.000Z', expired.id)
+  expect(await s.ok(inbox, undefined, 2)).toEqual([])
   expect((await s.ok(path, undefined, 2)).offers.find((offer: any) => offer.id === expired.id)?.state).toBe('expired')
   expect((await s.call(decision(expired.id), { expectedVersion: 1, action: 'accept' }, 2)).statusCode).toBe(409)
   expect((await s.task(second, 1)).leadId).toBe('member_B')
@@ -291,9 +301,14 @@ describe('reviewed handoff integration',{timeout:30000},()=>{
   expect((await s.call(decision(outdated.id), { expectedVersion: 1, action: 'accept' }, 2)).statusCode).toBe(409)
   expect((await s.task(second, 1)).leadId).toBe('member_B')
   await s.ok(decision(outdated.id), { expectedVersion: 1, action: 'cancel' })
+  expect(await s.ok(inbox, undefined, 2)).toEqual([])
   const final = await issue()
   const key = randomUUID(), accept = { expectedVersion: 1, action: 'accept' }
   expect(await s.ok(decision(final.id), accept, 2, key)).toEqual({ id: final.id, version: 2 })
+  expect(await s.ok(inbox, undefined, 2)).toEqual([])
+  expect((await s.ok(path + '?handoffId=' + final.id, undefined, 2)).offers).toMatchObject([{
+   id: final.id, state: 'accepted', version: 2, canDecide: false,
+  }])
   expect(await s.ok(decision(final.id), accept, 2, key)).toEqual({ id: final.id, version: 2 })
   expect((await s.task(first, 2)).leadId).toBe('member_C')
   expect((await s.task(second, 2)).leadId).toBe('member_C')

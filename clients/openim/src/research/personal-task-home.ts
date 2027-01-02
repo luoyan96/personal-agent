@@ -147,6 +147,7 @@ export function taskHomeEntries(
 
 export function taskHomeSections(
   entries: TaskHomeEntry[], today: string, planned: ReadonlySet<string>, deadline: (card: WorkbenchCard) => string | undefined,
+  hasPendingHandoffs = false,
 ) {
   const groups: { id: Section; label: string; items: TaskHomeEntry[] }[] = [
     { id: "decisions", label: "待我决定", items: [] },
@@ -159,5 +160,5 @@ export function taskHomeSections(
       (deadline(entry.card) === today || planned.has(personalTaskKey(entry.card))) ? 1 : 2;
     groups[group].items.push(entry);
   }
-  return groups.filter((group) => group.items.length);
+  return groups.filter((group) => group.items.length || hasPendingHandoffs && group.id === "decisions");
 }

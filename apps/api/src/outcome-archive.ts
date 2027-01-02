@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { SQLOutputValue } from 'node:sqlite'
-import { ArchivedOutcome, ArchivedOutcomeReuse, OutcomeRevisionLearning, WorkResultSource, type ArchivedOutcomeLink,
+import { ArchivedOutcome, ArchivedOutcomeReuse, OutcomeRevisionLearning, WorkResultSource, outcomeFollowUpMaterials, type ArchivedOutcomeLink, type OutcomeFollowUpDetail,
   type ArchivedOutcomeLinkInput, type RequestFor, type outcomeArchiveRoutes } from '@research-agent-platform/contracts'
 import { canonical } from './ai.js'
 import { hash } from './auth.js'
@@ -285,7 +285,8 @@ export class OutcomeArchive {
 
   private availableExperiment(link: ExperimentRef) {
     try {
-      return requireVisible(() => this.resolveLink(link))
+      const { title } = requireVisible(() => this.resolveLink(link))
+      return { ...link, title }
     } catch (error) {
       if (error instanceof ApiError && error.code === 'NOT_FOUND') return undefined
       throw error
@@ -312,10 +313,10 @@ export class OutcomeArchive {
     return { taskId, title: task.title, kind: row.kind, createdAt: row.created_at }
   }
 
-  private followUpSource(taskId: string) {
+  followUpSource(taskId: string, forExecution = false): OutcomeFollowUpDetail | null {
     const related = this.db.prepare('SELECT * FROM outcome_follow_up_tasks WHERE task_id=? AND owner_id=?').get(taskId, this.actor)
     if (!related) return null
-    const kind = related.kind
+    const kind = related.kind as OutcomeFollowUpDetail['kind']
     try {
       return requireVisible(() => {
         const row = this.row(String(related.archive_id))
@@ -327,9 +328,18 @@ export class OutcomeArchive {
         const references = JSON.parse(String(related.experiments)) as ExperimentRef[]
         const experiments = references.flatMap(ref => this.availableExperiment(ref) ?? [])
         const submission = related.submission_id ? this.submissionRow(String(row.id), String(related.submission_id)) : undefined
-        return { kind, source: { archiveId: row.id, taskId: row.task_id, taskKind: row.task_kind, title: source.title,
+        const view: NonNullable<OutcomeFollowUpDetail['source']> = { archiveId: String(row.id), taskId: String(row.task_id), taskKind: row.task_kind as TaskKind, title: source.title,
           sourceVersion: source.source.version, manuscript, experiments, unavailableExperiments: references.length - experiments.length,
-          submission: submission ? { id: submission.id, venue: submission.venue, submittedOn: submission.submitted_on } : null } }
+          submission: submission ? { id: String(submission.id), venue: String(submission.venue), submittedOn: String(submission.submitted_on) } : null }
+        if (forExecution) {
+          const library = new ResearchLibraryService(this.db, this.c.actor)
+          view.fileLengths = outcomeFollowUpMaterials(view).flatMap(item => {
+            if (item.kind !== 'outcome_library' || !item.sha256) return []
+            const ref = { id: item.id, version: item.version, sha256: item.sha256 }
+            return [{ ...ref, byteLength: exactOutcomeFile(library, ref).metadata.byteLength }]
+          })
+        }
+        return { kind, source: view }
       })
     } catch (error) {
       if (error instanceof ApiError && error.code === 'NOT_FOUND') return { kind, source: null }
@@ -397,7 +407,10 @@ export class OutcomeArchive {
 
   run(command: Command, request: RequestFor<Command>) {
     if (command === 'archivedOutcomes') return this.list((request as RequestFor<'archivedOutcomes'>).query)
-    if (command === 'getOutcomeFollowUpSource') return { data: this.followUpSource((request as RequestFor<'getOutcomeFollowUpSource'>).params.id) }
+    if (command === 'getOutcomeFollowUpSource') {
+      const { params, query } = request as RequestFor<'getOutcomeFollowUpSource'>
+      return { data: this.followUpSource(params.id, query.execution === 'v1') }
+    }
     if (command === 'archiveTaskOutcome') {
       const { params: { kind, id }, body } = request as RequestFor<'archiveTaskOutcome'>
       const resource = `${kind}:${id}`

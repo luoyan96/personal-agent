@@ -187,7 +187,7 @@ async function fixture(t, library, kind = "research", {
     grant:value=>job={...value}, permission:value=>permission=value, ready:value=>{workbenchReady=value;}, workDirectory:()=>workDirectory,
     summaryOnly:value=>{summaryOnly=value;},
     execution:value=>{execution={...execution,...value};},
-    failedDraft:async (requestId, bytes, subsequent = []) => {
+    failedDraft:async (requestId, bytes, subsequent = [], issuesByVersion = []) => {
       const store = new runtime.exports.DshTaskWorkspace(path.join(root, 'task-workspaces', accountIdentity),
         async () => { throw Error('Draft display does not use DSH'); }, account.valid);
       const directory = path.join(store.root, 'assistant-jobs', target.taskId);
@@ -204,7 +204,8 @@ async function fixture(t, library, kind = "research", {
         const audit = async (version, count) => store.recordAssistantWordReview(target, sessionId, requestId, {
           draft: version.receipt.draft, draftVersion: version.receipt.version, renderedSha256: version.receipt.sha256, evidence: 'same-source', model: 'fixture',
           completedAt: new Date().toISOString(), partDigests: [version.receipt.draft], changedParts: [1], result: 'revise',
-          report: { issues: Array.from({ length: count }, (_, index) => ({ part: 1, area: 'evidence', correction: `颁写依据 ${index}。` })) },
+          report: { issues: issuesByVersion[version.receipt.version - 1] ??
+            Array.from({ length: count }, (_, index) => ({ part: 1, area: 'evidence', correction: `颁写依据 ${index}。` })) },
         }, async () => {});
         await audit(initial, 2);
         for (const [index, content] of subsequent.entries()) {
@@ -1182,6 +1183,28 @@ test('a failed Word job can export version two when version three regressed', as
   assert.deepEqual(await fs.readFile(path.join(f.root, 'saved.docx')), best);
   await assert.rejects(call('recover', 3), /EEXIST/);
   assert.deepEqual(await fs.readFile(path.join(f.root, 'saved.docx')), best);
+  assert.equal(f.submissions.length, 0);
+});
+
+test('draft recovery prefers unresolved structure and polish to a newer fabricated result', async t => {
+  const f = await fixture(t, undefined, 'personal', { instruction: '整理为 Word 草稿。', downloadOnly: true, draftChatReceipt: true });
+  const requestId = 'current-request';
+  f.set({ hash: '#/chat/synthetic' });
+  f.worker.grant({ ...assistantGrant, requestId, status: 'blocked', delegation: true, failure: 'missing_output' });
+  f.fileResults.set('failure-notice', { failed: true });
+  const reliable = fixtureDocx('Version one keeps the supported results.');
+  await f.worker.failedDraft(requestId, reliable, [fixtureDocx('Version two adds a fabricated result.')], [[
+    { part: 1, area: 'structure', severity: 'required', correction: '补齐模板要求的标题。' },
+    { part: 1, area: 'structure', severity: 'editorial', correction: '调整句间衔接。' },
+  ], [{ part: 1, area: 'evidence', correction: '删除没有来源的实验结果。' }]]);
+  const call = (action, version) => f.call('task-dsh-failed-word-draft', requestId, 'failure-notice', 'workbench_failure', action, version);
+  const result = await call('describe');
+  assert.equal(result.recommendedVersion, 1);
+  assert.deepEqual(Array.from(result.versions, item => ({ ...item.issueCounts })), [
+    { factual: 0, required: 1, editorial: 1 }, { factual: 1, required: 0, editorial: 0 },
+  ]);
+  assert.equal((await call('recover', result.recommendedVersion)).filename, '合成草稿.docx');
+  assert.deepEqual(await fs.readFile(path.join(f.root, 'saved.docx')), reliable);
   assert.equal(f.submissions.length, 0);
 });
 

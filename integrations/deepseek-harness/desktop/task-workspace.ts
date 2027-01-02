@@ -51,7 +51,7 @@ export type TaskExecutionPreview = {
   directory: string;
   inputs: { title: string; version: string | number }[];
   fingerprint: string;
-  materials?: Array<ExecutionScope["materials"][number] & { title: string }>;
+  materials?: Array<ExecutionScope["materials"][number] & { title: string; required?: true }>;
   tools?: string[];
   original?: { requestId: string; materials: ExecutionScope["materials"]; expiresAt?: string; config?: TaskExecutionConfig };
   config?: TaskExecutionConfig;
@@ -73,7 +73,7 @@ export type TaskChatContext = { messages: (TaskDiscussionRef & { turnId?: string
 export type TaskPaperOrigin = { repository: string; revision: string; path: string };
 export type TaskPaperReceipt = { filename: string; existing: boolean };
 export type TaskSource = {
-  kind: "artifact" | "library" | "chat";
+  kind: Exclude<ExecutionScope["materials"][number]["kind"], "local"> | "chat";
   id: string;
   version: number;
   sha256: string;
@@ -1762,7 +1762,7 @@ export class DshTaskWorkspace {
           version: context.version,
           ...(replaces ? { replaces } : {}),
           personalSources: archived.filter(file => names.includes(file.name)).map(file => ({ kind: "note", locator: `research-library:${file.id}:v${file.version}:${file.sha256}`, label: path.basename(file.name).slice(0, 200) })),
-          sources: [...b.sources.filter(s => s.kind !== 'chat').map((s) => ({
+          sources: [...b.sources.filter(s => s.kind === 'artifact' || s.kind === 'library').map((s) => ({
             kind: s.kind === "artifact" ? "artifact" : "note",
             locator:
               s.kind === "artifact"

@@ -21,7 +21,7 @@ async function setup(){
  const root=process.env.WORKSPACE_EVIDENCE_ROOT??tmpdir();mkdirSync(root,{recursive:true});const dir=mkdtempSync(join(root,'workspace-'));clean.push(()=>rmSync(dir,{recursive:true,force:true}))
  const key=join(dir,'key');writeFileSync(key,randomBytes(32).toString('hex'),{mode:0o600});const config=readConfig({NODE_ENV:'test',DATABASE_PATH:join(dir,'db.sqlite'),BLOB_ROOT:join(dir,'blobs'),APP_ORIGIN:'http://127.0.0.1:4493',B3_AI_ENABLED:'1',LAB_CREDENTIAL_KEY_FILE:key});mkdirSync(config.blobRoot);const db=openDatabase(config.databasePath,true);clean.push(()=>db.close());migrate(db)
  let app=createServer(config),url=await app.listen({host:'127.0.0.1',port:0});clean.push(()=>app.close());const people:{id:string;cookie:string;csrf:string;username:string}[]=[]
- const call=async(name:RouteName,body:unknown=null,params:Record<string,string>={},actor=0,query='',key=randomUUID(),modern=true)=>{const route=routes[name],res=await fetch(url+route.path.replace(/\{(\w+)\}/g,(_,k:string)=>params[k]!)+query,{method:route.method,headers:{origin:config.origin,'content-type':'application/json','idempotency-key':key,...(modern?{'x-acceptcat-task-files':'files-v1','x-acceptcat-personal-todo':'todo-v1','x-acceptcat-personal-todo-editing':'todo-v2'}:{}),...(people[actor]?{cookie:people[actor].cookie,'x-csrf-token':people[actor].csrf}:{})},...(route.method==='GET'?{}:{body:JSON.stringify(body)})}),text=await res.text();return {status:res.status,text,value:name==='researchFileContent'?text:JSON.parse(text),cookie:res.headers.get('set-cookie')?.split(';')[0]??''}}
+ const call=async(name:RouteName,body:unknown=null,params:Record<string,string>={},actor=0,query='',key=randomUUID(),modern=true,capabilities:Record<string,string>={})=>{const route=routes[name],res=await fetch(url+route.path.replace(/\{(\w+)\}/g,(_,k:string)=>params[k]!)+query,{method:route.method,headers:{origin:config.origin,'content-type':'application/json','idempotency-key':key,...(modern?{'x-acceptcat-task-files':'files-v1','x-acceptcat-personal-todo':'todo-v1','x-acceptcat-personal-todo-editing':'todo-v2'}:{}),...capabilities,...(people[actor]?{cookie:people[actor].cookie,'x-csrf-token':people[actor].csrf}:{})},...(route.method==='GET'?{}:{body:JSON.stringify(body)})}),text=await res.text();return {status:res.status,text,value:name==='researchFileContent'?text:JSON.parse(text),cookie:res.headers.get('set-cookie')?.split(';')[0]??''}}
  const ok=async(name:RouteName,body:unknown=null,params:Record<string,string>={},actor=0,query='',key=randomUUID())=>{const res=await call(name,body,params,actor,query,key);expect(res.status,res.text).toBeLessThan(300);return res.value.data}
  for(const actor of [0,1,2]){const username=`workspace_${actor}_${randomUUID().slice(0,8)}`,password='12345678';await ok('register',{username,password,displayName:`真实HTTP测试者${actor}`},{},actor);const login=await call('login',{username,password},{},actor);people[actor]={id:login.value.data.id,cookie:login.cookie,csrf:'',username};people[actor]!.csrf=(await ok('session',null,{},actor)).csrfToken;await ok('createPersonalModel',{name:'合成模型',provider:'deepseek',model:'deepseek-flash',enabled:true,apiKey:`synthetic-person-${actor}`},{},actor)}
  const own=async(actor=0)=>ok('personalConversation',{}, {},actor)
@@ -288,6 +288,13 @@ describe('social workspace actual HTTP/SQLite; model and IM transport deliberate
   expect(await s.ok('personalWorkTask', null, params)).toEqual(approved)
   expect((await s.call('personalWorkTask', null, { id: followUp.taskId }, 1)).status).toBe(404)
   expect(await s.ok('getOutcomeFollowUpSource', null, { id: followUp.taskId }, 1)).toBeNull()
+  const executionHeaders = { 'x-acceptcat-task-home': 'v1', 'x-acceptcat-task-execution': 'v1', 'x-acceptcat-outcome-follow-up': 'execution-v1' }
+  const followUpParams = { id: followUp.taskId, kind: 'personal' }
+  const execute = (name: RouteName, body: unknown = null, actor = 0, capabilities = executionHeaders) =>
+    s.call(name, body, followUpParams, actor, '', randomUUID(), true, capabilities)
+  const taskView = await s.call('personalWorkTask', null, { id: followUp.taskId }, 0, '', randomUUID(), true, executionHeaders)
+  expect(taskView.value.data).toMatchObject({ outcomeFollowUp: true, personalWorkspace: true, allowedActions: expect.arrayContaining(['run']) })
+  expect((await s.ok('personalWorkTask', null, { id: followUp.taskId })).outcomeFollowUp).toBeUndefined()
   await s.restart()
   const newExperimentCollection = await s.ok('researchCollection', null, experimentParams)
   const experimentV2 = await s.ok('importResearchFile', { expectedCollectionVersion: newExperimentCollection.version,
@@ -295,8 +302,30 @@ describe('social workspace actual HTTP/SQLite; model and IM transport deliberate
     contentBase64: Buffer.from('Synthetic observations v2').toString('base64') }, experimentParams)
   expect(await s.ok('getOutcomeFollowUpSource', null, { id: followUp.taskId })).toMatchObject({ kind: 'peer_revision',
     source: { archiveId: archive.id, taskId: task.id, manuscript, experiments: [experiment], submission: { id: submission.id }, unavailableExperiments: 0 } })
+  expect((await s.ok('getOutcomeFollowUpSource', null, { id: followUp.taskId }, 0, '?execution=v1')).source.fileLengths).toEqual([
+    { id: manuscript.id, version: manuscript.version, sha256: manuscript.sha256, byteLength: bytes.length },
+    { id: experiment.id, version: experiment.version, sha256: experiment.sha256, byteLength: Buffer.byteLength('Synthetic observations v1') },
+  ])
   expect((await s.call('researchFileContent', null, { id: experiment.id }, 0, '?version=1')).text).toBe('Synthetic observations v1')
+  const claim = { deviceId: 'synthetic_device', requestId: randomUUID(), expectedVersion: taskView.value.data.version }
+  const materials = [manuscript, experiment].map(({ id, version }) => ({ kind: 'outcome_library', id, version }))
+  const scope = { goal: input.instructions, taskVersion: claim.expectedVersion, materials,
+    fingerprint: 'a'.repeat(64), writes: 'task_workspace', tools: [] }
+  expect((await execute('claimWorkExecution', claim)).status).toBe(403)
+  expect((await execute('claimWorkExecution', { ...claim, scope: { ...scope, materials: [materials[0]] } })).status).toBe(403)
+  expect((await execute('claimWorkExecution', { ...claim, scope: { ...scope,
+    materials: [materials[0], { ...materials[1], version: experimentV2.version }] } })).status).toBe(403)
+  expect((await execute('claimWorkExecution', { ...claim, scope }, 1)).status).toBe(404)
+  const accepted = await execute('claimWorkExecution', { ...claim, scope })
+  expect(accepted.status, accepted.text).toBe(200)
+  expect(accepted.value.data.scope.materials).toEqual(materials)
+  expect((await execute('workExecution', null, 0, { ...executionHeaders, 'x-acceptcat-outcome-follow-up': '' })).value.data.execution.scope).toBeUndefined()
+  const report = { executionId: accepted.value.data.id, turnId: claim.requestId,
+    deviceId: claim.deviceId, requestId: claim.requestId, phase: 'running' }
+  expect((await execute('reportWorkExecution', report)).status).toBe(200)
   await s.ok('withdrawResearchFile', { expectedVersion: experimentV2.version }, { id: experiment.id })
+  expect((await execute('reportWorkExecution', report)).status).toBe(403)
+  expect((await execute('claimWorkExecution', { ...claim, scope })).status).toBe(403)
   expect(await s.ok('getOutcomeFollowUpSource', null, { id: derivative.taskId })).toMatchObject({
     kind: 'derivative', source: { manuscript, experiments: [], unavailableExperiments: 1 } })
   expect((await s.call('researchFileContent', null, { id: experiment.id }, 0, '?version=1')).status).toBe(404)

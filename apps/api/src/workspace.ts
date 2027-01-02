@@ -120,6 +120,8 @@ function checkResultSources(s:ChatService,id:string,sources:ResultSources,format
 }
 export function personalWork(s:ChatService,id:string):PersonalWorkTask{
  const row=workRow(s,id),viewer=viewerStatus(s,row),doc=decode(row.document) as StoredWork,full=['owner','accepted'].includes(viewer)
+ const outcomeFollowUp=doc.personalTodo&&viewer==='owner'&&Boolean(s.db.prepare('SELECT 1 FROM outcome_follow_up_tasks WHERE task_id=? AND owner_id=?').get(id,s.c.actor.id))
+ const personalWorkspace=doc.personalWorkspace||outcomeFollowUp?true as const:undefined
  const members=s.db.prepare('SELECT contact_id,status FROM personal_work_participants WHERE task_id=? ORDER BY contact_id').all(id).flatMap(p=>{
   try{let status=p.status as 'invited'|'accepted'|'declined'|'revoked';if(!socialContactAllowed(s,String(row.owner_id),String(p.contact_id)))status='revoked'
    const c=s.contact(String(p.contact_id));if(c.identity.kind!=='human'&&row.conversation_id){const m=s.db.prepare('SELECT status FROM chat_members WHERE conversation_id=? AND contact_id=?').get(row.conversation_id!,p.contact_id!);status=m?.status==='joined'?'accepted':m?.status==='declined'?'declined':status}
@@ -174,7 +176,7 @@ export function personalWork(s:ChatService,id:string):PersonalWorkTask{
  if(row.status==='proposed'&&viewer==='owner')actions.push('activate','cancel')
  if(doc.personalTodo && viewer==='owner' && !doc.expandedTeamTaskId){
   if(row.status==='active')actions.push('complete','cancel','edit')
-  if(row.status==='active'&&doc.personalWorkspace)actions.push('run')
+  if(row.status==='active'&&personalWorkspace)actions.push('run')
   if(row.status==='completed')actions.push('reopen')
  }
  else if(row.status==='active' && !doc.expandedTeamTaskId){
@@ -192,7 +194,7 @@ export function personalWork(s:ChatService,id:string):PersonalWorkTask{
  }
  return PersonalWorkTask.parse({id,title:doc.title,goal:full?doc.goal:null,owner:person(s,s.human(String(row.owner_id)).id),participants:members,status,summaryOnly:!full,...(doc.personalTodo&&viewer==='owner'?{
   personalTodo:true,todoSource:doc.sourceMessageId?'assistant':'manual',dueDate:doc.dueDate??null,notes:doc.notes??'',
-  personalWorkspace:doc.personalWorkspace,expandedTeamTaskId:doc.expandedTeamTaskId,
+  personalWorkspace,expandedTeamTaskId:doc.expandedTeamTaskId,...(outcomeFollowUp?{outcomeFollowUp:true}:{}),
   ...(s.c.taskExecutionV1&&doc.timeWindow?{timeWindow:doc.timeWindow}:{}),
   ...(s.c.taskExecutionV1&&!doc.expandedTeamTaskId&&doc.firstExecution?{firstExecution:doc.firstExecution}:{}),
  }:{}),fileDeliverySupported:!doc.personalTodo,...(workbenchJob?{workbenchJob}:{}),conversationId:visibleConversationId,sourceConversationId:viewer==='owner'?doc.sourceConversationId:null,sourceMessageId:viewer==='owner'?doc.sourceMessageId:null,agentContactId:full?doc.agentContactId:null,turnId:visibleConversationId||viewer==='owner'?turn?.id??null:null,result,version:row.version,createdAt:row.created_at,updatedAt:[String(row.updated_at),turn?.updatedAt??'',project?String(project.updated_at):''].sort().at(-1)!,allowedActions:actions})

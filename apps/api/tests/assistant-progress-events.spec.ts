@@ -1,5 +1,5 @@
-import { expect, it, vi } from 'vitest'
-import { loadAssistantProgressContext, type AssistantProgressContext } from '../src/assistant-progress-context.js'
+import { afterEach, expect, it, vi } from 'vitest'
+import { assistantProgressEvidenceRef, loadAssistantProgressContext, type AssistantProgressContext } from '../src/assistant-progress-context.js'
 import { cancelProgressContinuations, progressContinuationReplySubject, progressEvents, saveProgressDeferred, saveProgressWait,
   settleProgressEvents } from '../src/assistant-progress-events.js'
 import { AssistantProgressWorker } from '../src/assistant-progress-worker.js'
@@ -10,6 +10,8 @@ import { projectModelResult, setupAssistantProject } from './helpers/assistant-p
 
 const minute = 60_000
 const iso = (at: number) => new Date(at).toISOString()
+
+afterEach(() => vi.useRealTimers())
 
 async function setup() {
   const f = await setupAssistantProject()
@@ -72,6 +74,73 @@ it('wakes a scoped review from an upstream delivery, dependency release, and cha
   settleProgressEvents(f.s, f.conversation, events, at)
   expect(progressEvents(f.s, changed, f.conversation, at).changes).toEqual([])
 })
+
+it.each(['before resume', 'after resume', 'after resume with access revoked'])(
+  'evaluates an upstream-only acceptance %s using current permission and its actual time', async scenario => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    let now = Date.now()
+    const advance = () => { now += minute; vi.setSystemTime(now) }
+    const f = await setup()
+    const call = async (...args: Parameters<typeof f.call>) => {
+      const response = await f.call(...args)
+      expect(response.status, JSON.stringify(response.value)).toBeLessThan(300)
+      return response.value.data
+    }
+    const labId = 'synthetic_followup_lab'
+    f.db.prepare('INSERT INTO labs VALUES (?,?)').run(labId, 'Follow-up test lab')
+    f.db.prepare("INSERT INTO lab_memberships(lab_id,member_id,status,joined_at) VALUES (?,?,'active',?)")
+      .run(labId, f.member, iso(now))
+    f.db.prepare(`INSERT INTO member_lab_contexts(member_id,lab_id) VALUES (?,?)
+      ON CONFLICT(member_id) DO UPDATE SET lab_id=excluded.lab_id`).run(f.member, labId)
+    const schedule = { suggested: null, hardDeadline: null, committed: null, estimatedHumanHours: null, checkpoint: null }
+    const create = async (title: string) => {
+      const plan = await call('createPlan', { labId, goal: title, proposedItems: [{ id: 'one', title,
+        goal: title, deliverable: 'Synthetic comparison', acceptanceCriteria: 'Include all rows',
+        allocation: { kind: 'self' }, dependencies: [], schedule, inputArtifactIds: [], budget: null }], unresolvedQuestions: [] })
+      return (await call('confirmPlan', { expectedVersion: plan.version }, { id: plan.id })).taskIds[0] as string
+    }
+    const upstream = await create('Synthetic baseline'), downstream = await create('Synthetic comparison')
+    const project = await call('createTeamTaskNode', { kind: 'project', title: 'Synthetic project', parentId: null }, { id: labId })
+    await call('placeTeamTask', { taskId: downstream, parentId: project.id }, { id: labId })
+    const { task } = await call('task', null, { id: downstream })
+    await call('proposeChange', { expectedVersion: task.version, scope: 'Compare the baseline', goal: task.goal,
+      acceptanceCriteria: task.acceptanceCriteria, schedule, proposedLeadId: task.leadId, reason: 'Compare accepted baseline',
+      dependencies: [{ taskId: upstream, kind: 'accepted_deliverable', phase: 'before_start', requiredRevision: null }] }, { id: downstream })
+    const started = await call('start', { expectedVersion: 1 }, { id: upstream })
+    const submitted = await call('submit', { expectedVersion: started.version, summary: 'Synthetic baseline completed',
+      artifactRefs: [], sources: [] }, { id: upstream })
+    const accept = () => call('review', { expectedVersion: submitted.version, expectedTaskVersion: started.version + 1,
+      revision: submitted.revision, decision: 'accepted', comment: '' }, { id: submitted.id })
+    const target = assistantProgressEvidenceRef(f.member, 'team_task', downstream)
+    const model = vi.fn<ModelCall>(async () => projectModelResult('{"kind":"silence"}'))
+    const worker = new AssistantProgressWorker(f.db, f.config, () => now, model)
+    advance()
+    expect(await worker.tick()).toBe(true)
+    expect(JSON.parse(model.mock.calls[0]![0].prompt).evidence)
+      .toContainEqual(expect.objectContaining({ ref: target, dependencyBlocked: true }))
+    const setReduced = (reduced: boolean, expectedVersion: number) =>
+      call('saveAssistantProgressScope', { reduced, expectedVersion }, { kind: 'project', id: project.id })
+    await setReduced(true, 0)
+    advance()
+    if (scenario === 'before resume') await accept()
+    advance()
+    await setReduced(false, 1)
+    const resumedAt = now
+    advance()
+    if (scenario !== 'before resume') await accept()
+    if (scenario === 'after resume with access revoked')
+      f.db.prepare("UPDATE task_access SET access='revoked' WHERE task_id=? AND member_id=?").run(upstream, f.member)
+    expect(Date.parse(f.read(now).evidence.find(item => item.ref === target)!.updatedAt)).toBeLessThan(resumedAt)
+    expect(await worker.tick()).toBe(true)
+    if (scenario === 'after resume') {
+      expect(model).toHaveBeenCalledTimes(2)
+      const { review } = JSON.parse(model.mock.calls[1]![0].prompt)
+      expect(review.availableRefs).toContain(target)
+      expect(review.changes).toContainEqual({ kind: 'dependency_clear', evidenceRef: target, occurredAt: iso(now) })
+    } else expect(model).toHaveBeenCalledTimes(1)
+    expect(f.db.prepare('SELECT COUNT(*) AS n FROM assistant_progress_deliveries').get()?.n).toBe(0)
+  },
+)
 
 it('persists a wait for the owner to confirm a prerequisite across worker restarts and ignores attached material', async () => {
   const f = await setup()

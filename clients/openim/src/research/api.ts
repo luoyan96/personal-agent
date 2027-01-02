@@ -1,5 +1,7 @@
 import {
   ErrorResponse,
+  outcomeFollowUpCapabilityHeader,
+  outcomeFollowUpCapabilityVersion,
   personalModelCapabilityHeader,
   personalModelCapabilityVersion,
   routes,
@@ -118,6 +120,7 @@ async function requestResearchApi<K extends RouteName>(
   headers['X-AcceptCat-Task-Workflow'] = 'handoff-v1';
   headers['X-AcceptCat-Task-Home'] = 'v1';
   headers['X-AcceptCat-Task-Execution'] = 'v1';
+  headers[outcomeFollowUpCapabilityHeader] = outcomeFollowUpCapabilityVersion;
   headers['X-AcceptCat-Chat-Text'] = 'long-v1';
   if(name==='chatMessageDetails'||name==='chatTranscriptSync'||name==='withdrawChatMessage')headers['X-AcceptCat-Group-Source']='live-v1';
   headers['X-AcceptCat-Work-Rules'] = 'layers-v1';

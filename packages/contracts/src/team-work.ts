@@ -10,8 +10,9 @@ export type WorkExecutionPhase = z.infer<typeof WorkExecutionPhase>
 // The combined projection on TeamWorkItem remains an open string on the wire
 // for compatibility with servers that add states. These are today's known values.
 export type TeamWorkProjectedStatus = TaskStatus | WorkExecutionPhase | 'unavailable'
+export const FrozenOutcomeMaterialKind = z.enum(['outcome_artifact','outcome_library','outcome_summary'])
 export const ExecutionMaterial = z.strictObject({
-  kind:z.enum(['artifact','library','local']), id:Id,
+  kind:z.enum(['artifact','library','local',...FrozenOutcomeMaterialKind.options]), id:Id,
   version:z.union([Version,z.string().regex(/^[a-f0-9]{64}$/)]),
 })
 export const TaskExecutionConfig = z.strictObject({

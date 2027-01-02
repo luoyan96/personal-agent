@@ -50,7 +50,8 @@ export type AssistantProgressEvidence = {
 
 export type AssistantProgressContext = { now: string; evidence: AssistantProgressEvidence[]; fingerprint: string;
   rules?:{text:string;versions:string[]}; sources?: Record<string, ProgressSource> }
-type ProgressSource = { taskId?: string; topicId?: string; messageId?: string; projectId?: string; recordId?: string; subject?: string; resumedAt?: number | null }
+type ProgressSource = { taskId?: string; topicId?: string; messageId?: string; projectId?: string; recordId?: string; subject?: string;
+  resumedAt?: number | null; dependencyAcceptedAt?: string }
 type ProgressHint = Pick<ProgressSource, 'taskId' | 'topicId' | 'messageId' | 'projectId' | 'recordId'>
 type ProgressHints = Record<keyof ProgressHint, string[]>
 type Row = Record<string, SQLOutputValue>
@@ -249,7 +250,7 @@ function teamEvidence(chat: ChatService, c: Collaboration, labId: string, at: nu
     const scope = progressScope(chat.db, c.actor.id, 'task', id)
     if (scope.refused || scope.reduced && recentlyFollowed(chat, common.ref, at)) continue
     const projectId = project ? String(project.id) : undefined
-    const source = { taskId: id, projectId, subject: `task:${id}`,
+    const source: ProgressSource = { taskId: id, projectId, subject: `task:${id}`,
       resumedAt: Math.max(scope.resumedAt ?? 0, (projectId && resumed.get(projectId)) || 0) || null }
     if (row.access !== 'full') {
       const summary = readable(() => c.summary(id))
@@ -284,6 +285,18 @@ function teamEvidence(chat: ChatService, c: Collaboration, labId: string, at: nu
       }) : []
     const projectFacts = project && facts && [facts.task.detail, ...facts.edges.slice(0, 3).map(edge => edge.detail), ...downstream.map(edge => edge.detail)]
       .flatMap(fact => excerpt(fact, 180) ?? [])
+    const blocked = facts?.edges.some(edge => !edge.available && edge.phase !== 'reference')
+    if (facts?.complete && facts.edges.length && !blocked) {
+      // Upstream acceptance can release a dependency without writing the downstream task.
+      const acceptance = chat.db.prepare(`SELECT json_extract(r.document,'$.at') AS accepted_at
+        FROM deliverables d JOIN reviews r ON r.deliverable_id=d.id
+        WHERE d.task_id=? AND d.revision=? AND json_extract(r.document,'$.decision')='accepted'`)
+      source.dependencyAcceptedAt = facts.edges.flatMap(edge => {
+        if (edge.phase === 'reference' || edge.acceptedRevision === null) return []
+        const at = acceptance.get(edge.taskId, edge.acceptedRevision)?.accepted_at
+        return typeof at === 'string' ? [at] : []
+      }).sort().at(-1)
+    }
     const latest = c.teamCoordination.latestDelivery(id)
     const delivery = latest && readable(() => c.deliverable(String(latest.id)))
     taskItems.push({
@@ -291,7 +304,7 @@ function teamEvidence(chat: ChatService, c: Collaboration, labId: string, at: nu
         ...common, title, status: task.status, text: excerpt(task.blocker?.reason ?? task.goal, 160),
         ...(scope.reduced ? { reducedFollowup: true } : {}),
         ...(projectFacts?.length ? { projectFacts } : {}),
-        ...(facts?.edges.some(edge => !edge.available && edge.phase !== 'reference') ? { dependencyBlocked: true } :
+        ...(blocked ? { dependencyBlocked: true } :
           facts?.complete || !task.dependencies.length ? { dependencyBlocked: false } : {}),
         ...(delivery ? { taskDelivery: { revision: delivery.revision, status: delivery.review?.decision ?? 'submitted',
           updatedAt: delivery.review?.at ?? delivery.submittedAt, summary: excerpt(delivery.summary, 150) } } : {}),

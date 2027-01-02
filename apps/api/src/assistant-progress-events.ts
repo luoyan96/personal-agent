@@ -72,7 +72,7 @@ function currentCondition(row: WaitRow, item: AssistantProgressEvidence) {
 
 /** A source wake is a scheduling hint. Compare authorized current facts, so old
  * deliveries, nonsemantic edits and writes replayed by a client are harmless. */
-export function progressEvents(chat: ChatService, context: AssistantProgressContext, conversationId: string, at: number) {
+export function progressEvents(chat: ChatService, context: AssistantProgressContext, conversationId: string, at: number, resumedAt = 0) {
   const { db, c: { actor } } = chat
   const items = new Map(context.evidence.map(item => [item.ref, item]))
   const previous = new Map(db.prepare(`SELECT evidence_ref,delivery_key,dependency_blocked,issue_key FROM assistant_progress_event_observations
@@ -85,8 +85,13 @@ export function progressEvents(chat: ChatService, context: AssistantProgressCont
     const item = items.get(next.ref)!
     if (next.delivery && next.delivery !== before?.delivery_key) changes.push({ kind: 'delivery', evidenceRef: next.ref,
       key: next.delivery, occurredAt: item.taskDelivery!.updatedAt })
-    if (next.blocked === 0 && before?.dependency_blocked === 1) changes.push({ kind: 'dependency_clear', evidenceRef: next.ref,
-      key: digest(['dependency_clear', next.ref, next.issue, item.projectFacts]), occurredAt: item.updatedAt })
+    if (next.blocked === 0 && before?.dependency_blocked === 1) {
+      const source = context.sources?.[next.ref]
+      const occurredAt = source?.dependencyAcceptedAt ?? item.updatedAt
+      const resumed = Math.max(resumedAt, source?.resumedAt ?? 0)
+      if (!resumed || Date.parse(occurredAt) > resumed) changes.push({ kind: 'dependency_clear', evidenceRef: next.ref,
+        key: digest(['dependency_clear', next.ref, next.issue, item.projectFacts]), occurredAt })
+    }
     if (canTrack(item) && item.kind !== 'private_chat' && (before ? before.issue_key !== next.issue : item.status === 'open_thread'))
       changes.push({ kind: 'issue_change', evidenceRef: next.ref, key: digest(['issue_change', next.ref, next.issue]), occurredAt: item.updatedAt })
   }

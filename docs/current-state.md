@@ -1,5 +1,19 @@
 # DeepChat 当前状态
 
+## 2027-01-02 · DeepChat 1.3.1 发布候选
+
+Windows x64 客户端候选基于发布提交 `0337424a` 和交接记录 `5ba0a331`，分支 `feat/post130-research-continuity`。配套 API 0.89.0，SQLite 迁移版本 084。1.3.1 Windows 安装包和广州服务切换待发布。当前已发布版本为 1.3.0，广州 API 为 0.88.0。
+
+- 从归档创建后续工作后，个人详情显示选定稿件和实验版本。「交给 AI」将这些依据列为必需输入，按授权取得文件或关联成果摘要。缺少原件、版本不符或撤权时停止使用。
+- Word 完整审稿按事实与数据、必需内容与模板、文字与标点逐层比较。保留已有稿件，未完成的审稿不参与推荐。两种个人待办详情共用折叠区，研究交接列入当前课题组的「待我决定」。
+- 主动跟进核对上游验收时间，恢复后发生的依赖解除可以进入模型判断。真实模型的提醒质量与写作质量仍待实测。检查范围见[项目日志](project-log.md)。
+
+## 2027-01-02 · DeepChat 1.3.0 已发布
+
+[Windows x64 稳定版](https://github.com/luoyan96/personal-agent/releases/tag/v1.3.0) 与广州服务对应 [0337424a](https://github.com/luoyan96/personal-agent/commit/0337424a6e673906cc6639c91caebd61b11b97a1)。PR #457–#462 已合并。广州 API 0.88.0，SQLite 084。Windows 安装包未签名，下载后可与发布页的 SHA256SUMS.txt 核对。本次更新通过 GitHub Releases 提供，未切换独立官网，未发布移动端。
+
+[Windows 打包与启动检查](https://github.com/luoyan96/personal-agent/actions/runs/53218668549)及[合并前基础检查](https://github.com/luoyan96/personal-agent/actions/runs/53218668547)通过。实际用户配置的覆盖安装和真实模型任务未纳入本次验证。切换与备份结果见[项目日志](project-log.md)。
+
 ## 2027-01-02 · DeepChat 1.3.0 发布候选
 
 客户端 1.3.0 汇总 [第一批](https://github.com/luoyan96/personal-agent/pull/457) 至 [第六批](https://github.com/luoyan96/personal-agent/pull/462)。完整功能需要配套 API 0.88.0，数据库迁移至 084。个人助理的记忆和主动跟进、课题组分工、资料方法、工作台交付和投稿返修在本次范围内。移动端和云端无人值守执行暂缓。以下按完成时间保留分批开发与验证记录。

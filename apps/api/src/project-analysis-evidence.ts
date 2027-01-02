@@ -42,7 +42,8 @@ export function projectTaskEvidence(c: Collaboration, task: TaskModel, at: strin
     const block = available ? '已有符合条件的成果' : '所需成果未满足'
     return { title: upstream.title, version: upstream.version,
       detail: cut(`「${upstream.title}」→「${task.title}」 · ${label}${current}，${block}，${latestAccepted}${upstreamLead ? `，上游负责人 ${upstreamLead}` : ''}${upstreamReviewer && upstream.status === 'in_review' ? `，等待 ${upstreamReviewer} 审阅` : ''}`, 600),
-      taskId: upstream.id, phase, available }
+      taskId: upstream.id, phase, available,
+      acceptedRevision: available ? version.currentRevision ?? version.latestAcceptedRevision : null }
   })
   const waiting = edges.filter(edge => !edge.available && edge.phase !== 'reference')
   const startable = !terminal(task.status) && ['ready','in_progress','changes_requested'].includes(task.status) &&

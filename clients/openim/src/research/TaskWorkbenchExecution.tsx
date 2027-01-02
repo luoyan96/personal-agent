@@ -62,7 +62,8 @@ export function TaskWorkbenchExecution({
         setAuthorization({ ...preview, requestId: pending?.requestId ?? crypto.randomUUID() });
         setDraft(pending?.userText ?? (goal || title));
         setAttempted(Boolean(pending));
-        setMaterials(preview.original?.materials??[]);
+        setMaterials(preview.original?.materials??preview.materials?.filter(item=>item.required)
+          .map(({kind,id,version})=>({kind,id,version}))??[]);
         const expiry=preview.original?.expiresAt?new Date(preview.original.expiresAt):undefined;
         setExpiry(expiry?new Date(expiry.getTime()-expiry.getTimezoneOffset()*60000).toISOString().slice(0,16):"");
       }
@@ -124,6 +125,8 @@ export function TaskWorkbenchExecution({
       const preview=await previewExecution(target,config);
       if(isCurrent()){
         if(preview.version!==authorization.version)throw Error("任务版本已变化，请重新预览授权。");
+        const required=preview.materials?.filter(item=>item.required).map(({kind,id,version})=>({kind,id,version}))??[];
+        setMaterials(current=>[...current,...required.filter(item=>!current.some(value=>materialKey(item)===materialKey(value)))]);
         setAuthorization({...preview,requestId:authorization.requestId});
       }
     }catch(failure){
@@ -156,12 +159,12 @@ export function TaskWorkbenchExecution({
         {authorization.materials && <>
           {authorization.materials.length>0 && <fieldset disabled={busy || attempted}>
             <legend>选择本轮读取的材料</legend>
-            {authorization.materials.map(({kind,id,version,title})=>{
+            {authorization.materials.map(({kind,id,version,title,required})=>{
               const material={kind,id,version},key=materialKey(material);
-              return <div key={key}><label><input type="checkbox"
+              return <div key={key}><label><input type="checkbox" disabled={required}
                 checked={materials.some(item=>materialKey(item)===key)}
                 onChange={event=>setMaterials(event.target.checked?[...materials,material]:materials.filter(item=>materialKey(item)!==key))}
-              /> {title} · {typeof version==="string"?version.slice(0,12):version}</label></div>;
+              /> {title} · {typeof version==="string"?version.slice(0,12):`v${version}`}{required ? " · 冻结依据" : ""}</label></div>;
             })}
           </fieldset>}
           <label>授权截止时间（可选） <Input type="datetime-local" aria-label="授权截止时间" value={expiry}

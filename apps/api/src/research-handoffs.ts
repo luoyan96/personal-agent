@@ -11,7 +11,7 @@ import { revokeTaskWorkExecutions } from './work-execution-revocation.js'
 
 export const researchHandoffCommands = [
   'teamTaskResearch', 'saveTeamTaskResearch', 'setTeamTaskResearchPause',
-  'projectHandoffs', 'createProjectHandoff', 'decideProjectHandoff',
+  'pendingProjectHandoffs', 'projectHandoffs', 'createProjectHandoff', 'decideProjectHandoff',
 ] as const
 export type ResearchHandoffCommand = typeof researchHandoffCommands[number]
 type Row = Record<string, SQLOutputValue>
@@ -198,6 +198,7 @@ export class ResearchHandoffs {
   }
 
   authorize(name: ResearchHandoffCommand, request: RequestFor<ResearchHandoffCommand>) {
+    if (name === 'pendingProjectHandoffs') return this.c.teamTaskTree.authorizeLab(request.params.id)
     if ('projectId' in request.params) {
       const project = this.project(request.params.id, request.params.projectId)
       if (name === 'decideProjectHandoff') {
@@ -243,13 +244,32 @@ export class ResearchHandoffs {
         sourceKind: 'task_event', sourceId: eventId, sourceVersion: task.version, detail })
       return receipt
     },
+    pendingProjectHandoffs: ({ params, query }: RequestFor<'pendingProjectHandoffs'>) => {
+      const limit = query.limit ?? 30
+      const base = { kind: 'pending-project-handoffs', labId: params.id, limit }
+      const cursor = this.c.cursor(base, query.cursor)
+      const rows = this.db.prepare(`SELECT h.id,h.project_id,p.title,h.created_by,h.expires_at,h.created_at
+        FROM project_handoffs h JOIN team_task_nodes p ON p.id=h.project_id AND p.kind='project' AND p.lab_id=?
+        WHERE h.receiver_id=? AND h.state='pending' AND h.expires_at>? AND (h.created_at,h.id)<(?,?)
+        ORDER BY h.created_at DESC,h.id DESC LIMIT ?`)
+        .all(params.id, this.actorId, new Date().toISOString(), cursor?.created ?? '9999', cursor?.last ?? '', limit + 1)
+      const last = rows[limit - 1]
+      return {
+        data: rows.slice(0, limit).map(row => ({
+          id: String(row.id), projectId: String(row.project_id), projectTitle: String(row.title),
+          createdBy: String(row.created_by), expiresAt: String(row.expires_at),
+        })),
+        nextCursor: last && rows.length > limit ? this.c.nextCursor(base, String(last.id), String(last.created_at)) : null,
+      }
+    },
     projectHandoffs: ({ params, query }: RequestFor<'projectHandoffs'>) => {
       const project = this.project(params.id, params.projectId)
       const recipient = query.receiverId
       const canPreview = recipient && recipient !== this.actorId && hasLabMembership(this.db, recipient, project.labId)
+      const offers = query.handoffId ? [this.offer(project, query.handoffId)] : this.recentHandoffs(project)
       return { data: {
         candidates: canPreview ? this.candidates(project, this.member(recipient, project.labId)) : [],
-        offers: this.recentHandoffs(project).map(row => this.projectOffer(project, row)),
+        offers: offers.map(row => this.projectOffer(project, row)),
       } }
     },
     createProjectHandoff: ({ params, body }: RequestFor<'createProjectHandoff'>) => {

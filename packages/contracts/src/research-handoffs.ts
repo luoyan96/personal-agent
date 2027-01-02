@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { ErrorResponse, Id, Instant, Title, Version, data, errorStatus } from './models.js'
+import { ErrorResponse, Id, Instant, Title, Version, data, errorStatus, page } from './models.js'
 
 const empty = z.strictObject({})
 const keyed = z.strictObject({ 'Idempotency-Key': z.string().regex(/^[A-Za-z0-9_-]{16,128}$/) })
@@ -47,11 +47,15 @@ const handoff = z.strictObject({
   canCancel: z.boolean(),
 })
 const receipt = z.strictObject({ id: Id, version: Version })
+const pendingProjectHandoff = z.strictObject({
+  id: Id, projectId: Id, projectTitle: Title, createdBy: Id, expiresAt: Instant,
+})
 
 export type TeamResearchNotes = z.infer<typeof TeamResearchNotes>
 export type TeamResearchRecord = z.infer<typeof researchRecord>
 export type ProjectHandoffTask = z.infer<typeof handoffTask>
 export type ProjectHandoffModel = z.infer<typeof handoff>
+export type PendingProjectHandoff = z.infer<typeof pendingProjectHandoff>
 
 function route<P extends z.ZodType, Q extends z.ZodType, B extends z.ZodType, R extends z.ZodType,
   H extends typeof empty | typeof keyed = typeof empty>(
@@ -72,8 +76,12 @@ export const researchHandoffRoutes = {
     action: z.enum(['pause', 'resume']), reason: note, expectedVersion: expected, expectedTaskVersion: Version,
   }).refine(value => value.action === 'resume' || Boolean(value.reason), { path: ['reason'] }),
   data(receipt), 'Task initiator or current lead pauses or resumes research and records the decision at both expected versions.', keyed),
+  pendingProjectHandoffs: route('GET', '/labs/{id}/pending-project-handoffs', task, z.strictObject({
+    cursor: z.string().min(1).max(2048).optional(), limit: z.number().int().min(1).max(100).default(30),
+  }), z.null(), page(pendingProjectHandoff),
+  'Current lab member and recipient only. Lists unexpired offers by creation time and ID. Details use the existing project handoff route.'),
   projectHandoffs: route('GET', '/labs/{id}/projects/{projectId}/handoffs', project, z.strictObject({
-    receiverId: Id.optional(),
+    receiverId: Id.optional(), handoffId: Id.optional(),
   }), z.null(), data(z.strictObject({ candidates: z.array(handoffTask).max(100), offers: z.array(handoff).max(30) })),
   'Current project lab member. Offers are visible to recipients and issuers. Candidate research requires both parties to have source access.'),
   createProjectHandoff: route('POST', '/labs/{id}/projects/{projectId}/handoffs', project, empty, z.strictObject({

@@ -18,7 +18,7 @@ import SafeMessageMarkdown from "./SafeMessageMarkdown";
 import { taskEventRows } from "./task-dsh-events";
 import { TaskResultReview } from "./TaskResultReview";
 import { AssistantProgressScope } from "./AssistantProgressSettings";
-import { TaskExploration } from "./TaskExploration";
+import { PersonalTodoDetails } from "./PersonalTodoDetails";
 import { TeamTaskResearch } from "./TeamTaskResearch";
 import { deliveryFilename, deliveryDisplaySummary, stagedDeliveryNames } from "./task-delivery-command";
 import { useWorkspaceConversation } from "./workspace-api";
@@ -658,17 +658,11 @@ export function TaskWorkPage({
                     {`${due.slice(0, 4)} 年 ${Number(due.slice(5, 7))} 月 ${Number(due.slice(8))} 日`}
                   </time> : "未设置"}</dd></div>
               </dl>
-              <section className="personal-todo-note" aria-label="备注">
-                <h3>备注</h3>
-                {notes ? <SafeMessageMarkdown text={notes} /> : <p>暂无备注</p>}
-              </section>
             </>
           )}
-          <TaskExploration key={taskId} taskId={taskId} />
-          {!todoTask.summaryOnly && <OutcomeFollowUpSource key={`outcome:${taskId}`} taskId={taskId} />}
-          <DeliveryDetails label="助理通知设置"><AssistantProgressScope kind="personal_task" id={taskId} /></DeliveryDetails>
-          {executionRecords}
-          {todoSourceConversation && todoSourceMessage && (
+          {todoTask.result && !todoTask.summaryOnly && <PersonalTaskDelivery taskId={taskId} result={todoTask.result} title="交付成果" />}
+          {!todoTask.summaryOnly && <OutcomeFollowUpSource key={`outcome:${taskId}`} taskId={taskId} known={todoTask.outcomeFollowUp} />}
+          {!todoTask.summaryOnly && todoSourceConversation && todoSourceMessage && (
             <section className="personal-todo-source" aria-label="来源">
               <h3>来源</h3>
               <div>
@@ -682,6 +676,12 @@ export function TaskWorkPage({
               </div>
             </section>
           )}
+          <PersonalTodoDetails taskId={taskId} showSettings={!todoTask.summaryOnly} executionRecords={executionRecords}>
+            {!todoEdit && notes && <section className="personal-todo-note" aria-label="备注">
+              <h3>备注</h3>
+              <SafeMessageMarkdown text={notes} />
+            </section>}
+          </PersonalTodoDetails>
         </div>
         {!todoEdit && (canComplete || canReopen || canCancel) && (
           <footer className="personal-todo-detail-footer">
@@ -1122,7 +1122,7 @@ export function TaskWorkPage({
           }}>准备 v{(latestDelivery?.revision || 0) + 1} 交付</Button>
         )}
       </header>
-      {teamTask && <AssistantProgressScope kind="task" id={taskId} />}
+      {teamTask && <DeliveryDetails label="助理通知设置"><AssistantProgressScope kind="task" id={taskId} /></DeliveryDetails>}
       {kind === "personal" && <>
         {commandError}
         {connectionNotice}

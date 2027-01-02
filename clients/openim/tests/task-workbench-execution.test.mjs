@@ -27,7 +27,7 @@ test("the workbench retains the originating task's filters and delivery uses the
   assert.equal(route.taskWorkbenchReturn("https://example.test" + path, target), undefined);
 });
 
-async function host({ failFirstPrompt = false } = {}) {
+async function host({ failFirstPrompt = false, materials } = {}) {
   const calls = [], state = [];
   const current = { version: 7, allowed: true };
   let cursor = 0, prompts = 0;
@@ -39,13 +39,14 @@ async function host({ failFirstPrompt = false } = {}) {
       useState(initial) {
         const i = cursor++;
         if (!(i in state)) state[i] = initial;
-        return [state[i], (value) => { state[i] = value; }];
+        return [state[i], (value) => { state[i] = typeof value === "function" ? value(state[i]) : value; }];
       },
       useRef() { return state[cursor++] ??= {}; },
       useEffect() {},
     },
     antd: { Alert: "Alert", Button: "Button", Input: { TextArea: "TextArea" }, Modal: "Modal" },
     "./task-status-read": status,
+    "./TaskExecutionConfiguration": { TaskExecutionConfiguration: "Configuration" },
     "./usePersonalOperation": { usePersonalOperation: () => ({
       scope: "synthetic", capture: () => ({ isCurrent: () => true }),
     }) },
@@ -54,10 +55,12 @@ async function host({ failFirstPrompt = false } = {}) {
     taskExecutionPreview: async () => {
       calls.push("preview");
       return { version: current.version, goal: "Check the evidence", device: "Synthetic desktop",
-        directory: "Task folder", inputs: [{ title: "Pinned artifact", version: 3 }], fingerprint: "approved_inputs" };
+        directory: "Task folder", inputs: [{ title: "Pinned artifact", version: 3 }], fingerprint: "approved_inputs",
+        ...(materials ? { materials, config: {}, configurationOptions: {} } : {}) };
     },
     taskExecute: async (_target, text, requestId, approval) => {
       if (!current.allowed || current.version !== approval.version) throw Error("Approval expired");
+      if (materials) current.approval = approval;
       calls.push(["prompt", text, requestId, approval.version, approval.fingerprint]);
       if (++prompts === 1 && failFirstPrompt) throw Error("Synthetic missing acknowledgement");
       return { requestId, phase: "running" };
@@ -116,6 +119,22 @@ test("stale versions, revoked permissions, and a different route block dispatch"
     await page.confirm();
     assert.deepEqual(page.calls.filter(Array.isArray), []);
   }
+});
+
+test("frozen outcome files start selected and remain required when execution settings refresh", async () => {
+  const materials = [{ kind: "outcome_library", id: "data", version: 7, title: "Frozen data.csv", required: true }];
+  const page = await host({ materials });
+  await page.preview();
+  const nodes = value => Array.isArray(value) ? value.flatMap(nodes) : value?.props ? [value, ...nodes(value.props.children)] : [];
+  let tree = nodes(page.render());
+  assert.equal(tree.find(node => node.type === "input").props.checked, true);
+  assert.equal(tree.find(node => node.type === "input").props.disabled, true);
+  tree.find(node => node.type === "Configuration").props.onChange({ mode: "assisted" });
+  await new Promise(resolve => setImmediate(resolve));
+  tree = nodes(page.render());
+  assert.equal(tree.find(node => node.type === "input").props.checked, true);
+  await page.confirm();
+  assert.equal(JSON.stringify(page.current.approval.materials), JSON.stringify([{ kind: "outcome_library", id: "data", version: 7 }]));
 });
 
 test("previews only bounded UTF-8 text and matching raster file signatures", () => {

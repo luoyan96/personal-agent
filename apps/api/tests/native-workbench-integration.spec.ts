@@ -17,7 +17,7 @@ import { migrate, openDatabase, seed } from '../src/database.js'
 import { provisionTestAccounts } from '../src/auth.js'
 import { createServer } from '../src/server.js'
 import { LibraryLearningWorker } from '../src/library-learning-worker.js'
-import { ScopedMemorySnapshot, TaskExecutionConfig, WorkContext, WorkbenchSetupGrant, WorkspaceSetupChatOriginal, agentWordMediaType, taskWorkingFileLimit, workbenchHtmlEditMaxBytes } from '@research-agent-platform/contracts'
+import { ArchivedOutcome, FrozenOutcomeMaterialKind, OutcomeFollowUpDetail, ScopedMemorySnapshot, TaskExecutionConfig, WorkContext, WorkbenchSetupGrant, WorkspaceSetupChatOriginal, agentWordMediaType, outcomeFollowUpCapabilityHeader, outcomeFollowUpCapabilityVersion, outcomeFollowUpMaterials, taskWorkingFileLimit, workbenchHtmlEditMaxBytes } from '@research-agent-platform/contracts'
 
 const cleanup: Array<() => unknown | Promise<unknown>> = []
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn() })
@@ -27,7 +27,8 @@ const loadDesktop = (name: string) => import(pathToFileURL(path.join(repo, 'inte
 // The installed CJS runtime is built with browser-polyfill definitions. Load its
 // server-test dependencies here without requiring an isolated desktop install.
 const nativeRuntime: any = { WorkContext, ScopedMemorySnapshot, TaskExecutionConfig, WorkbenchSetupGrant, WorkspaceSetupChatOriginal,
-  taskWorkingFileLimit, workbenchHtmlEditMaxBytes,
+  taskWorkingFileLimit, workbenchHtmlEditMaxBytes, ArchivedOutcome, FrozenOutcomeMaterialKind, OutcomeFollowUpDetail,
+  outcomeFollowUpCapabilityHeader, outcomeFollowUpCapabilityVersion, outcomeFollowUpMaterials,
   ...await loadDesktop('task-workspace.ts'), ...await loadDesktop('work-memory.ts'), ...await loadDesktop('assistant-day-workspace.ts'),
   ...await loadDesktop('team-execution.ts'), ...await loadDesktop('native-task-context.ts'), ...await loadDesktop('local-material-files.ts'),
   ...await loadDesktop('task-file-preview.ts'),
@@ -322,6 +323,7 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
   })
   const bridge = nativeModule('taskDshManage.ts', {
     electron, './localDshRuntime': nativeRuntime,
+    './frozenOutcomeInputs': nativeModule('frozenOutcomeInputs.ts', { './localDshRuntime': nativeRuntime }),
     '@research-agent-platform/research-skills/import': requireApi('@research-agent-platform/research-skills/import'),
     '../../../../integrations/deepseek-harness/desktop/assistant-word-layout': nativeRuntime,
     './taskExecutionConfiguration': nativeModule('taskExecutionConfiguration.ts', {}),
@@ -540,9 +542,10 @@ it('refuses empty findings when checks call for changes, and catches missing tem
     {part:2,section:'Results',heading:'Results',body:'Drafting note: add source before release.\nBoth policies were measured.',figures:[]},
     {part:3,section:'Supporting Figures',heading:'Illustrations',body:'Figures 1–2 show the workflow and study conditions.',figures:[diagrams[1]]}]
   const parse=(input:unknown,parts=draft)=>nativeRuntime.parseAssistantWordReview(JSON.stringify(input),parts,evidence,titles,[],context)
-  expect(parse(report).issues).toEqual(expect.arrayContaining([
+  const issues = parse(report).issues
+  expect(issues).toEqual(expect.arrayContaining([
     expect.objectContaining({area:'structure',evidence:'Conditions'}),
-    expect.objectContaining({area:'evidence',part:2,anchor:'Drafting note: add source before release.'}),
+    expect.objectContaining({area:'scope',severity:'required',part:2,anchor:'Drafting note: add source before release.'}),
     expect.objectContaining({area:'figures',part:3,correction:expect.stringContaining('1 号图')}),
   ]))
   const repaired=[draft[0]!,{...draft[1]!,section:'Conditions',heading:'Conditions',body:'Both policies were measured under the same conditions.'},
@@ -554,7 +557,8 @@ it('refuses empty findings when checks call for changes, and catches missing tem
     expect.objectContaining({area:'structure',part:3,evidenceRef:'E3'}),expect.objectContaining({area:'structure',part:4,evidenceRef:'E4'}),
   ])
   expect(()=>parse({...report,checks:{...checks,scope:'主体范围符合要求；摘要略超出比较范围，需在摘要中改为对照。'}}))
-    .toThrow(expect.objectContaining({failure:'report_shape',diagnostics:[{field:'checks.scope',problem:'unresolved_finding_missing_issue'}]}))
+    .toThrow(expect.objectContaining({failure:'report_shape',diagnostics:[{field:'checks.scope',problem:'unresolved_finding_missing_issue'}],
+      partialReport:expect.objectContaining({partial:true,issues})}))
 })
 
 it('loads the matching learned guide before the model writes a fileless private workbench job', async()=>{

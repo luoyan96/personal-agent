@@ -523,3 +523,27 @@ test("an assigned team task can open and update its private priority inspector f
   assert.equal(refreshed, 1);
   assert.equal(saved, true);
 });
+
+test("a pending research handoff is selectable in the task decision section and disappears when refreshed", () => {
+  const home = priorityComponentFixture("personal-task-home").exports;
+  const ui = priorityComponentFixture("PersonalTaskList", {
+    "./personal-task-home": home,
+    "./usePersonalOperation": { usePersonalOperation: () => ({ scope: "member" }) },
+  });
+  const offer = { id: "handoff", projectId: "project", projectTitle: "合成研究", createdBy: "sender", expiresAt: "2026-12-30T00:00:00Z" };
+  let selected;
+  const props = {
+    layout: "list", priorities: {}, cards: [], pendingHandoffs: [offer],
+    today: "2026-12-29", planned: new Set(), loaded: true, completed: false, search: "", sort: "recent",
+    onOpenHandoff: value => { selected = value; },
+  };
+  const view = walkPriority(ui.render(props));
+  const decisions = view.find(node => node.props["aria-label"] === "待我决定");
+  const row = walkPriority(decisions).find(node => node.props.className === "personal-task-row-main");
+  assert.equal(priorityText(row), "合成研究确认研究交接");
+  assert.ok(!view.some(node => node.props.className === "personal-task-empty"));
+  row.props.onClick();
+  assert.equal(selected, offer);
+  const refreshed = walkPriority(ui.render({ ...props, pendingHandoffs: [] }));
+  assert.ok(!refreshed.some(node => node.props["aria-label"] === "待我决定"));
+});

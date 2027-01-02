@@ -263,11 +263,12 @@ export function ChatProjectDelivery({
           <details className="chat-project-draft-versions">
             <summary>查看草稿版本和审稿意见</summary>
             <ol>
-              {draft.versions.map(({ version, filename, changedParts, issueDifference, review, issues }) => (
+              {draft.versions.map(({ version, filename, changedParts, issueDifference, issueCounts, review, issues }) => (
                 <li key={version}>
                   <strong>第 {version} 版</strong> {filename}
                   <p>{review === "complete" ? `完整审稿记录，${issues.length} 项未解决意见。`
                     : review === "partial" ? `审稿未完成，已核实 ${issues.length} 项意见。` : "尚无可核实的审稿意见。"}</p>
+                  {issueCounts && issues.length > 0 && <p>事实与数据 {issueCounts.factual} 项，委托与模板要求 {issueCounts.required} 项，文字与标点 {issueCounts.editorial} 项。</p>}
                   {changedParts && <p>{changedParts.length ? `较上一版修改了第 ${changedParts.join("、")} 段。` : "各段与上一版相同。"}</p>}
                   {issueDifference && <p>本版新增 {issueDifference.added} 项意见，上一版的 {issueDifference.cleared} 项意见未再报告。</p>}
                   {issues.length > 0 && <ul>{issues.map(({ part, correction }, index) => (

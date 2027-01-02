@@ -1,4 +1,5 @@
-import type { AssistantWordReviewIssue, AssistantWordReviewRecord } from './assistant-word-review';
+import { assistantWordIssueSeverity, assistantWordReviewSeverities,
+  type AssistantWordIssueSeverity, type AssistantWordReviewIssue, type AssistantWordReviewRecord } from './assistant-word-review';
 
 export const assistantWordRevisionTimeMs = 8 * 60_000;
 export const assistantWordReviewCostUnits = 960_000;
@@ -22,6 +23,7 @@ export type AssistantWordDraftRecovery = {
     filename: string;
     changedParts?: number[];
     issueDifference?: { added: number; cleared: number };
+    issueCounts?: Record<AssistantWordIssueSeverity, number>;
     review: 'complete' | 'partial' | 'unavailable';
     issues: Pick<AssistantWordReviewIssue, 'part' | 'correction'>[];
   }[];
@@ -56,13 +58,25 @@ export function assistantWordIssueDifference(prior: readonly AssistantWordReview
   };
 }
 
+export function assistantWordIssueCounts(issues: readonly AssistantWordReviewIssue[]) {
+  const unique = new Map<string, number>();
+  for (const issue of issues) {
+    const key = issueKey(issue);
+    const priority = assistantWordReviewSeverities.indexOf(assistantWordIssueSeverity(issue));
+    unique.set(key, Math.min(priority, unique.get(key) ?? priority));
+  }
+  const counts: Record<AssistantWordIssueSeverity, number> = { factual: 0, required: 0, editorial: 0 };
+  for (const priority of unique.values()) counts[assistantWordReviewSeverities[priority]!]++;
+  return counts;
+}
+
 export function assistantWordChangedParts(previous: readonly string[], current: readonly string[]) {
   return Array.from({ length: Math.max(previous.length, current.length) }, (_, index) => index + 1)
     .filter(part => previous[part - 1] !== current[part - 1]);
 }
 
 export function completeAssistantWordReview(entry: AssistantWordReviewRecord) {
-  return entry.result !== 'unavailable' && !!entry.report && !entry.report.partial;
+  return entry.result !== 'unavailable' && !!entry.report && !entry.report.partial && Array.isArray(entry.report.issues);
 }
 
 export function comparableAssistantWordReviews(a: AssistantWordReviewRecord, b: AssistantWordReviewRecord) {
@@ -73,7 +87,7 @@ export function assistantWordRevisionProgress(entries: readonly AssistantWordRev
   const complete = entries.filter(completeAssistantWordReview);
   const latest = complete.at(-1);
   let best: AssistantWordReviewRecord | undefined;
-  let bestCount = Infinity;
+  let bestCounts: ReturnType<typeof assistantWordIssueCounts> | undefined;
   let withoutImprovement = 0;
   if (!latest) return { best, withoutImprovement };
 
@@ -81,14 +95,16 @@ export function assistantWordRevisionProgress(entries: readonly AssistantWordRev
   // complete findings made with the same inputs and rules as the latest review.
   const versions: AssistantWordReviewRecord[] = [];
   for (const entry of complete.filter(entry => comparableAssistantWordReviews(entry, latest))) {
-    if (versions.at(-1)?.draft === entry.draft) versions[versions.length - 1] = entry;
+    const previous = versions.at(-1);
+    if (previous?.draft === entry.draft && previous.draftVersion === entry.draftVersion) versions[versions.length - 1] = entry;
     else versions.push(entry);
   }
   for (const entry of versions) {
-    const open = new Set(entry.report!.issues.map(issueKey)).size;
-    if (open < bestCount) {
+    const counts = assistantWordIssueCounts(entry.report!.issues);
+    const firstChange = assistantWordReviewSeverities.find(severity => counts[severity] !== bestCounts?.[severity]);
+    if (!bestCounts || firstChange && counts[firstChange] < bestCounts[firstChange]) {
       best = entry;
-      bestCount = open;
+      bestCounts = counts;
       withoutImprovement = 0;
     } else {
       withoutImprovement++;

@@ -73,6 +73,8 @@ async function loadTaskWorkDependencies(ts, vm, dependencies) {
   dependencies["./SafeMessageMarkdown"] = { default: "Markdown" };
   dependencies["./useWorkspaceAvailability"] = { useWorkspaceAvailability: () => ({supports: () => true}) };
   dependencies["./TaskDeliveryDownload"] = { TaskDeliveryDownload: "TaskDeliveryDownload" };
+  dependencies["./AssistantProgressSettings"] = { AssistantProgressScope: "AssistantProgressScope" };
+  dependencies["./TaskExploration"] = { TaskExploration: "TaskExploration" };
   dependencies["@ant-design/icons"] = new Proxy({}, { get: (_, key) => String(key) });
   dependencies["./workbench-links"] = {
     nativeWorkbenchTaskPath: (id, kind) => `/dsh?task=${id}&taskKind=${kind}`,
@@ -86,6 +88,7 @@ async function loadTaskWorkDependencies(ts, vm, dependencies) {
     ["./task-status-read", "task-status-read.ts"],
     ["./workbench-job-status", "workbench-job-status.ts"],
     ["./DeliverySummary", "DeliverySummary.tsx"],
+    ["./PersonalTodoDetails", "PersonalTodoDetails.tsx"],
     ["./delivery-references", "delivery-references.ts"],
     ["./DeliveryReferences", "DeliveryReferences.tsx"],
     ["./PersonalTaskDelivery", "PersonalTaskDelivery.tsx"],
@@ -101,11 +104,11 @@ async function loadTaskWorkDependencies(ts, vm, dependencies) {
 
 // Execute the actual work page against returned service snapshots. Transport and
 // the React host are controlled; no account data or desktop IPC is touched.
-async function workPageHost({ kind = "research", status = "completed", completionMode, deliveries = [], result, localState, allowedActions = [], bridge, materialsOpen = false, cancellation, conversationId, sourceConversationId, onOpenConversation, todo = false, todoSourceDetails, dueDate, notes, progressEntries, canRecordProgress, workbenchJob, onNavigate } = {}) {
+async function workPageHost({ kind = "research", status = "completed", completionMode, deliveries = [], result, localState, allowedActions = [], bridge, materialsOpen = false, cancellation, conversationId, sourceConversationId, onOpenConversation, todo = false, todoSourceDetails, dueDate, notes, progressEntries, canRecordProgress, workbenchJob, onNavigate, search = "", summaryOnly = false } = {}) {
   const ts = (await import("typescript")).default;
   const vm = await import("node:vm");
   const source = await read("../src/research/TaskWorkPage.tsx");
-  const task = { id: "synthetic_task", title: "Synthetic report", goal: "Compare the evidence", acceptanceCriteria: "Show source limitations", version: 3, status, allowedActions, ...(kind === "research" ? {schedule: {}, leadId: "lead", reviewerId: "reviewer", completionMode } : {}), ...(kind === "personal" ? {
+  const task = { id: "synthetic_task", title: "Synthetic report", goal: "Compare the evidence", acceptanceCriteria: "Show source limitations", version: 3, status, allowedActions, ...(summaryOnly ? { summaryOnly } : {}), ...(kind === "research" ? {schedule: {}, leadId: "lead", reviewerId: "reviewer", completionMode } : {}), ...(kind === "personal" ? {
     owner: { contactId: "synthetic_owner", displayName: "Synthetic owner", kind: "human", status: "accepted" },
     result, conversationId, sourceConversationId, workbenchJob,
   } : {}), ...(todo ? { personalTodo: true, fileDeliverySupported: false, sourceMessageId: "synthetic_source", conversationId: null, dueDate, notes } : {}) };
@@ -119,7 +122,7 @@ async function workPageHost({ kind = "research", status = "completed", completio
       return [state[index], (next) => { state[index] = typeof next === "function" ? next(state[index]) : next; }];
     }, useRef: value => ({ current: value }), useEffect() {} },
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "fragment" },
-    "react-router-dom": { useNavigate: () => onNavigate ?? (() => {}), useLocation: () => ({ key: "work-page" }), Link: "Link" },
+    "react-router-dom": { useNavigate: () => onNavigate ?? (() => {}), useLocation: () => ({ key: "work-page" }), useSearchParams: () => [new URLSearchParams(search)], Link: "Link" },
     "./workspace-api": { useWorkspaceConversation: () => async (id, isCurrent, kind) => { if (isCurrent()) onOpenConversation?.(id, kind); } },
     antd: { Alert: "Alert", App: { useApp: () => ({ modal: { confirm: cancellation?.confirm } }) }, Button: "Button", Checkbox: "Checkbox", Input: { TextArea: "TextArea" }, Select: "Select" },
     "./task-delivery-command": { stagedDeliveryNames: () => undefined, deliveryFilename: name => name.split(/[\\/]/).at(-1), deliveryDisplaySummary: summary => summary.replace(/delivery-[a-f0-9]{64}[\\/]/g, "") },
@@ -182,6 +185,29 @@ test("a personal to-do uses the task page completion action and bypasses deliver
   assert.equal(complete(legacy), undefined);
 });
 
+test("a personal to-do puts secondary controls in one closed disclosure and keeps delivery, source and completion visible", async () => {
+  const task = { kind: "personal", status: "ready", todo: true, allowedActions: ["complete"],
+    sourceConversationId: "synthetic_personal_chat", notes: "Supplementary notes",
+    result: { messageId: "synthetic_delivery", summary: "Existing result" } };
+  const details = tree => nodes(tree).find(node => node.type === "details" &&
+    nodes(node).some(child => child.type === "summary" && child.props.children === "待办详情"));
+  const tree = await renderWorkPage(task);
+  const supplementary = details(tree);
+  assert.equal(supplementary.props.open, false);
+  const extra = nodes(supplementary);
+  for (const kind of ["TaskExecutionRecords", "AssistantProgressScope", "TaskExploration"]) {
+    assert.equal(extra.filter(node => node.type === kind).length, 1);
+    assert.equal(nodes(tree).filter(node => node.type === kind).length, 1);
+  }
+  assert.match(renderText(supplementary), /Supplementary notes/);
+  assert.doesNotMatch(renderText(supplementary), /Existing result|返回个人助理|标为完成|待开始/);
+  assert.match(renderText(tree), /Existing result.*返回个人助理.*标为完成/);
+  const deepLink = await renderWorkPage({ ...task, search: "?task=synthetic_task&chain=1" });
+  assert.equal(details(deepLink).props.open, true);
+  const summary = await renderWorkPage({ ...task, summaryOnly: true, allowedActions: [] });
+  assert.doesNotMatch(renderText(summary), /Existing result|返回个人助理|助理通知设置/);
+});
+
 test("actual team and personal work task pages expose one task-scoped execution record section", async () => {
   for (const [kind, scope] of [["research", "lab"], ["personal", "personal"]]) {
     const tree = await renderWorkPage({ kind, status: "ready" });
@@ -206,6 +232,9 @@ test("team detail orders its action, responsibility, dependency, work document, 
     index(node => node.type === "TaskExecutionRecords"),
   ];
   assert.ok(sections.every((position, at) => position > (sections[at - 1] ?? -1)));
+  const notifications = tree.find(node => node.type === "details" && nodes(node).some(child => child.type === "AssistantProgressScope"));
+  assert.equal(notifications.props.open, undefined);
+  assert.equal(nodes(notifications).find(node => node.type === "AssistantProgressScope").props.kind, "task");
   assert.ok(tree.find(node => node.type === "TeamTaskAdjustments"));
   assert.equal(tree.some(node => node.type === "TaskResultReview"), false);
 });
