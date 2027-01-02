@@ -88,6 +88,28 @@ export class TeamExecution {
     const {execution}=await this.business(this.url(target));
     if(active(execution))throw Error('已有设备执行或结果待核对，请在原设备核对本轮结果后继续。');
   }
+  async reconcileAssistantRetry(context: TaskContext, previousRequestId: string) {
+    const key = taskKey(context);
+    return this.store.exclusive({ ...context, taskId: context.taskId + '-lease' }, async () => {
+      const receipt = this.receipts.get(key);
+      const binding = await this.store.load(context);
+      if (!receipt && binding?.pending?.requestId !== previousRequestId) return true;
+      if (this.busy || !binding?.assistantManaged || receipt && receipt.execution.requestId !== previousRequestId) return false;
+      this.dispatching.add(key);
+      try {
+        const { execution }: { execution: WorkExecution | null } = await this.business(this.url(context));
+        if (!execution || execution.scope || execution.requestId !== previousRequestId ||
+            execution.deviceId !== binding.deviceId || (receipt && receipt.execution.id !== execution.id) ||
+            !['failed', 'stopped', 'finished'].includes(execution.phase)) return false;
+        const state = await this.store.status(context, { requestId: previousRequestId, baseline: receipt?.baseline ?? -1 });
+        if (!state || state.phase === 'running' || state.requestEvidence?.queued) return false;
+        await this.valid();
+        await this.store.abandonPending(context, previousRequestId);
+        if (receipt) await this.remove(receipt);
+        return true;
+      } finally { this.dispatching.delete(key); }
+    });
+  }
   async restoreAssistantReceipt(target: TaskTarget, binding: TaskBinding, execution: WorkExecution) {
     const key = taskKey(target);
     if (target.kind !== 'personal' || taskKey(binding) !== key || !binding.assistantManaged || execution.scope ||

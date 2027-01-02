@@ -23,7 +23,7 @@ export type AssistantRelationshipMemory = z.infer<typeof AssistantRelationshipMe
 
 export const AssistantRelationshipMemoryUpdate = z.discriminatedUnion('operation', [
   z.strictObject({ operation: z.literal('edit'), expectedVersion: Version, subject, text }),
-  z.strictObject({ operation: z.enum(['resolve', 'forget']), expectedVersion: Version }),
+  z.strictObject({ operation: z.enum(['pause', 'resume', 'resolve', 'forget']), expectedVersion: Version }),
 ])
 
 export const AssistantRelationshipMemoryReceipt = z.strictObject({
@@ -45,7 +45,7 @@ export const assistantRelationshipMemoryRoutes = {
   },
   updateAssistantRelationshipMemory: {
     ...common, method: 'POST', path: '/api/v1/me/assistant-relationship-memories/{id}', idempotent: true,
-    rule: 'Current owner and exact version. Edit or resolve the memory, or erase its text from assistant memory and prevent source relearning.',
+    rule: 'Current owner and exact version. Pause or resume proactive follow-up, resolve, edit, or forget the memory and prevent source relearning.',
     request: z.strictObject({ params: z.strictObject({ id: Id }), query: empty,
       headers: z.strictObject({ 'Idempotency-Key': z.string().regex(/^[A-Za-z0-9_-]{16,128}$/) }), body: AssistantRelationshipMemoryUpdate }),
     response: data(AssistantRelationshipMemoryReceipt),

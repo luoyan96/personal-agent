@@ -171,11 +171,10 @@ function ownerScope(s: ChatService, turn: AgentTurn, input: TurnInput) {
 function messageCurrent(s: ChatService, messageId: string) {
   if (isMessageRetracted(s, messageId) || relationshipSourceSuppressed(s, messageId)) return false
   // Do not traverse model answers from other multi-step turns as original sources.
-  const row = s.db.prepare(`SELECT m.document, t.request_json FROM chat_messages m LEFT JOIN chat_turns t
-    ON t.id=json_extract(m.document,'$.turnId') WHERE m.id=?`).get(messageId)
+  const row = s.db.prepare('SELECT document FROM chat_messages WHERE id=?').get(messageId)
   if (!row) return false
   const message = JSON.parse(String(row.document))
-  if (legacyOwnerReadFallback(message) || (message.origin === 'model' && row.request_json && JSON.parse(String(row.request_json)).ownerReadReceipts?.length)) return false
+  if (legacyOwnerReadFallback(message) || (message.origin === 'model' && !readableDialogueMessage(s, messageId))) return false
   return visible(() => s.projectedMessage(messageId)) !== undefined
 }
 
@@ -333,7 +332,9 @@ function topicCurrent(s: ChatService, assistantId: string, id: string) {
 
 function topics(s: ChatService, assistantId: string, query: string): ReadData {
   const rows = s.db.prepare(`SELECT id FROM assistant_topics WHERE owner_id=? AND assistant_id=?
-    AND (?='' OR EXISTS(SELECT 1 FROM json_each(?) term WHERE instr(lower(title||' '||summary),term.value)>0))
+    AND (?='' OR EXISTS(SELECT 1 FROM json_each(?) term WHERE instr(lower(title||' '||summary),term.value)>0
+      OR EXISTS(SELECT 1 FROM assistant_topic_entries entry WHERE entry.topic_id=assistant_topics.id AND entry.status<>'revoked'
+        AND instr(lower(entry.text||' '||COALESCE(entry.resolution_reason,'')),term.value)>0)))
     ORDER BY last_active_at DESC,id DESC LIMIT ?`).all(s.c.actor.id, assistantId, query, queryTerms(query), scanLimit + 1)
   const recent = query ? s.db.prepare(`SELECT id FROM assistant_topics WHERE owner_id=? AND assistant_id=? ORDER BY last_active_at DESC,id DESC LIMIT ?`).all(s.c.actor.id, assistantId, scanLimit + 1) : []
   const ids = new Set([...rows.slice(0, scanLimit), ...recent.slice(0, scanLimit)].map(row => String(row.id)))
@@ -347,8 +348,10 @@ function topics(s: ChatService, assistantId: string, query: string): ReadData {
 function topic(s: ChatService, assistantId: string, id: string): ReadData {
   const index = topicCurrent(s, assistantId, id)
   if (!index) return unavailable()
-  const { data } = handleAssistantTopic(s, 'assistantTopic', { params: { id }, query: { view: 'entries' }, headers: {}, body: null }) as { data: z.infer<typeof AssistantTopicWithEntries> }
-  const entries = fitRecords(data.entries, 4000, 12)
+  const { data } = handleAssistantTopic(s, 'assistantTopic', { params: { id }, query: { view: 'decisions' }, headers: {}, body: null }) as { data: z.infer<typeof AssistantTopicWithEntries> }
+  const historical = data.entries.filter(entry => entry.section === 'decision' && entry.status === 'resolved').slice(-5).reverse()
+  const selected = [...data.entries.filter(entry => entry.status === 'active').slice(0, 7), ...historical]
+  const entries = fitRecords([...new Set([...selected, ...data.entries])], 4000, 12)
   return one({ ...index, context: data.context, entries, limited: entries.length < data.entries.length }, source('topic', index))
 }
 

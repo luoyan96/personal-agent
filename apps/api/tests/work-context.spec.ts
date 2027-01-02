@@ -12,24 +12,26 @@ import { createServer } from '../src/server.js'
 import { WorkContext, WorkRule } from '@research-agent-platform/contracts'
 import { z } from 'zod'
 import { ChatWorker } from '../src/chat-worker.js'
+import type { ModelCall } from '../src/execution-worker.js'
+import { effectiveRulesContext } from '../src/constitution-context.js'
 
 const cleanup:(()=>unknown|Promise<unknown>)[]=[]
 afterEach(async()=>{for(const f of cleanup.splice(0).reverse())await f()})
-async function setup(){
+async function setup(projectInsightModel?:ModelCall){
  const root=mkdtempSync(join(tmpdir(),'work-context-'));cleanup.push(()=>rmSync(root,{recursive:true,force:true}))
  const keyfile=join(root,'synthetic.key');writeFileSync(keyfile,randomBytes(32).toString('hex'),{mode:0o600})
  const config=readConfig({NODE_ENV:'test',B3_AI_ENABLED:'1',DATABASE_PATH:join(root,'db'),BLOB_ROOT:join(root,'blobs'),LAB_CREDENTIAL_KEY_FILE:keyfile,APP_ORIGIN:'http://127.0.0.1:4498'})
  mkdirSync(config.blobRoot);const db=openDatabase(config.databasePath,true);cleanup.push(()=>db.close());migrate(db);seed(db,'test')
  const password=randomBytes(24).toString('hex');await provisionTestAccounts(db,'test',['A','B','C'].map(x=>({memberId:`member_${x}`,username:`context_${x}`,password})))
  db.prepare('INSERT INTO lab_managers VALUES(?,?,?,NULL)').run('lab_synthetic','member_A',new Date().toISOString())
- const app=createServer(config);cleanup.push(()=>app.close());const people:{cookie:string;csrf:string}[]=[]
+ const app=createServer(config,{projectInsightModel});cleanup.push(()=>app.close());const people:{cookie:string;csrf:string}[]=[]
  for(const x of ['A','B','C']){
   const login=await app.inject({method:'POST',url:'/api/v1/auth/login',headers:{origin:config.origin},payload:{username:`context_${x}`,password}})
   expect(login.statusCode,login.body).toBe(200)
   const cookie=String(login.headers['set-cookie']).split(';')[0]!,session=(await app.inject({url:'/api/v1/auth/session',headers:{cookie}})).json().data
   people.push({cookie,csrf:session.csrfToken})
  }
- const call=(path:string,body?:unknown,actor=0,key=randomUUID(),modern=false)=>app.inject({method:body===undefined?'GET':'POST',url:'/api/v1/'+path,headers:{origin:config.origin,cookie:people[actor]!.cookie,'x-csrf-token':people[actor]!.csrf,'idempotency-key':key,...(modern?{'x-acceptcat-work-rules':'layers-v1'}:{})},...(body===undefined?{}:{payload:body as any})})
+ const call=(path:string,body?:unknown,actor=0,key=randomUUID(),modern=false,suggestions=false)=>app.inject({method:body===undefined?'GET':'POST',url:'/api/v1/'+path,headers:{origin:config.origin,cookie:people[actor]!.cookie,'x-csrf-token':people[actor]!.csrf,'idempotency-key':key,...(modern?{'x-acceptcat-work-rules':'layers-v1'}:{}),...(suggestions?{'x-acceptcat-work-rule-suggestions':'suggestions-v1'}:{})},...(body===undefined?{}:{payload:body as any})})
  const schedule={suggested:null,hardDeadline:null,committed:null,estimatedHumanHours:null,checkpoint:null}
  const plan=await call('plans',{labId:'lab_synthetic',goal:'Synthetic project',proposedItems:['one','two'].map(id=>({id,title:id,goal:'Compare synthetic methods',deliverable:'Table',acceptanceCriteria:'Cite evidence',allocation:{kind:'self'},dependencies:[],schedule,inputArtifactIds:[],budget:null})),unresolvedQuestions:[]})
  expect(plan.statusCode,plan.body).toBe(201)
@@ -38,7 +40,8 @@ async function setup(){
  const ids=db.prepare('SELECT id FROM tasks ORDER BY id').all().map(r=>String(r.id))
  for(const id of ids)db.prepare("INSERT INTO task_access(task_id,member_id,access) VALUES(?,?,'full') ON CONFLICT(task_id,member_id) DO UPDATE SET access='full'").run(id,'member_B')
  const url=`work-context/research/${ids[0]}`
- return {db,app,call,url,ids,config,modern:(path:string,body?:unknown,actor=0,key=randomUUID())=>call(path,body,actor,key,true)}
+ return {db,app,call,url,ids,config,modern:(path:string,body?:unknown,actor=0,key=randomUUID())=>call(path,body,actor,key,true,true),
+  older:(path:string,body?:unknown,actor=0,key=randomUUID())=>call(path,body,actor,key,true)}
 }
 const input={scope:'project',kind:'rule',title:'Evidence rule',content:'Cite original page numbers.',recordId:null,expectedVersion:0,action:'save'}
 it('publishes owner rules, stages member suggestions, checks versions and preserves immutable history',async()=>{
@@ -56,6 +59,68 @@ it('publishes owner rules, stages member suggestions, checks versions and preser
  const history=await s.call(s.url+'/records/'+candidate.id)
  expect(history.json().data.map((r:any)=>r.status)).toEqual(['revoked','active','candidate'])
  expect((await s.call(s.url,undefined,2)).statusCode).toBe(404)
+})
+
+it.each(['lab','project'] as const)('keeps an AI %s rule pending through edits and publishes only after a human approves its sources',async scope=>{
+ let calls=0
+ const s=await setup(async input=>{
+  calls++
+  expect(input.system).toContain('平台规则 v3')
+  expect(input.system).not.toContain('PRIVATE_SYNTHETIC_FEEDBACK')
+  const evidence=JSON.parse(input.prompt)
+  expect(evidence.map((source:any)=>source.detail)).toEqual(expect.arrayContaining([
+    'PRIVATE_SYNTHETIC_FEEDBACK_甲：本版没有记录标定方法。','PRIVATE_SYNTHETIC_FEEDBACK_乙：重新验收时仍缺少标定记录。',
+  ]))
+  return {text:JSON.stringify({proposal:{title:'测量留档',content:'每次测量保存仪器校准的依据。',refs:['f1','f2']}}),
+    failure:null,inputTokens:100,outputTokens:30,elapsedMs:2}
+ })
+ expect((await s.call('me/model-configurations',{name:'合成规范模型',provider:'deepseek',model:'deepseek-flash',enabled:true,apiKey:'synthetic-rule-suggestion'})).statusCode).toBe(201)
+ for(const [index,taskId] of s.ids.entries()){
+  const start=await s.call(`tasks/${taskId}/start`,{expectedVersion:1})
+  expect(start.statusCode,start.body).toBe(200)
+  const submitted=await s.call(`tasks/${taskId}/deliverables`,{expectedVersion:start.json().data.version,summary:'合成实验稿件',artifactRefs:[],sources:[]})
+  expect(submitted.statusCode,submitted.body).toBe(201)
+  const delivery=submitted.json().data
+  const task=(await s.call(`tasks/${taskId}`)).json().data.task
+  const review=await s.call(`deliverables/${delivery.id}/review`,{expectedVersion:delivery.version,expectedTaskVersion:task.version,
+    revision:delivery.revision,decision:'changes_requested',comment:index?'PRIVATE_SYNTHETIC_FEEDBACK_乙：重新验收时仍缺少标定记录。':'PRIVATE_SYNTHETIC_FEEDBACK_甲：本版没有记录标定方法。'})
+  expect(review.statusCode,review.body).toBe(200)
+ }
+ const projectId=(await s.call(`tasks/${s.ids[0]}`)).json().data.task.planId
+ const body=scope==='project'?{projectTaskId:s.ids[0]}:{}
+ const suggest='lab/work-rules/suggest',key=randomUUID()
+ expect((await s.older(suggest,body)).statusCode).toBe(501)
+ const created=await s.modern(suggest,body,0,key)
+ expect(created.statusCode,created.body).toBe(200)
+ const candidate=created.json().data.record
+ expect(candidate).toMatchObject({scope,status:'candidate',version:1,suggestion:{feedback:expect.arrayContaining([{taskId:s.ids[0],deliveryId:expect.any(String),revision:1,version:2}])}})
+ expect(created.body).not.toContain('PRIVATE_SYNTHETIC_FEEDBACK')
+ expect((await s.modern(suggest,body,0,key)).json()).toEqual(created.json());expect(calls).toBe(1)
+ expect((await s.modern('lab/work-rules',undefined,1)).body).not.toContain(candidate.id)
+ expect((await s.older('lab/work-rules')).body).not.toContain(candidate.id)
+ expect((await s.modern(s.url,undefined,1)).body).not.toContain(candidate.id)
+ expect((await s.modern(s.url+'/records/'+candidate.id,undefined,1)).statusCode).toBe(404)
+ const effective=()=>effectiveRulesContext(s.db,{labId:'lab_synthetic',projectIds:[projectId]})
+ expect(effective().ruleIds).not.toContain(candidate.id)
+ const path=scope==='lab'?'lab/work-rules':s.url+'/records'
+ const change={scope,kind:'rule',title:candidate.title,content:candidate.content,recordId:candidate.id}
+ const edit={...change,expectedVersion:1,action:'save'},editKey=randomUUID()
+ const edited=await s.modern(path,edit,0,editKey)
+ expect(edited.statusCode,edited.body).toBe(200);expect(edited.json().data.status).toBe('candidate')
+ expect(effective().ruleIds).not.toContain(candidate.id)
+ const confirmed=await s.modern(path,{...change,expectedVersion:2,action:'confirm'})
+ expect(confirmed.statusCode,confirmed.body).toBe(200);expect(confirmed.json().data.status).toBe('active')
+ expect(effective().rules).toContainEqual(expect.objectContaining({id:candidate.id,version:3,scope}))
+ const legacy=(await s.older(s.url)).json().data
+ expect(legacy.personalRules).toEqual([])
+ expect(legacy.records.find((record:any)=>record.id===candidate.id)).not.toHaveProperty('suggestion')
+ expect((await s.older('lab/work-rules')).body.includes(candidate.id)).toBe(scope==='lab')
+ if(scope==='project')expect(effectiveRulesContext(s.db,{labId:'lab_synthetic'}).ruleIds).not.toContain(candidate.id)
+ s.db.prepare("UPDATE task_access SET access='revoked' WHERE task_id=? AND member_id='member_A'").run(s.ids[1]!)
+ expect((await s.modern(path,edit,0,editKey)).statusCode).toBe(404)
+ s.db.prepare("UPDATE task_access SET access='full' WHERE task_id=? AND member_id='member_A'").run(s.ids[1]!)
+ const revoked=await s.modern(path,{...change,expectedVersion:3,action:'revoke'})
+ expect(revoked.statusCode,revoked.body).toBe(200);expect(effective().ruleIds).not.toContain(candidate.id)
 })
 it('filters project memories and history by original task ACL, including after a source is revoked',async()=>{
  const s=await setup(),created=await s.call(s.url+'/records',{...input,kind:'memory',content:'SYNTHETIC_PRIVATE_SOURCE'})

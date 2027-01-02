@@ -31,6 +31,7 @@ export function ChatProjectDelivery({
   source,
   learnedSources,
   libraryRead,
+  onRevise,
   onLocateSource,
 }: {
   taskId: string;
@@ -41,6 +42,7 @@ export function ChatProjectDelivery({
   source?: NonNullable<ChatMessageDetails["replyTo"]>;
   learnedSources?: LearnedSourceFile[];
   libraryRead?: ResearchReadReceipt;
+  onRevise?: () => void;
   onLocateSource: (source: { messageId: string; sequence: number }) => void;
 }) {
   const navigate = useNavigate();
@@ -66,9 +68,9 @@ export function ChatProjectDelivery({
   const draftRequest = draftKind && !task?.summaryOnly && job?.format === "docx" && job.delegation &&
     job.status === "blocked" && job.failure !== "authority_changed" ? job.requestId : undefined;
   const draftBridge = window.electronAPI?.localDsh?.taskFailedWordDraft;
-  const readDraft = (action: "describe" | "reveal") =>
+  const readDraft = (action: "describe" | "reveal" | "recover", version?: number) =>
     draftRequest && draftKind && draftBridge
-      ? draftBridge({ taskId, kind: "personal" }, draftRequest, messageId, draftKind, action)
+      ? draftBridge({ taskId, kind: "personal" }, draftRequest, messageId, draftKind, action, ...(version === undefined ? [] : [version]))
       : Promise.resolve(undefined);
   const draftRead = useResearchRead(
     () => readDraft("describe"),
@@ -142,6 +144,10 @@ export function ChatProjectDelivery({
       recordedSummary === `「${label.slice(0, 125)}」已交回，可以下载查看。`,
   );
   const unavailableFiles = receipt?.filesUnavailable === true;
+  const canRevise =
+    onRevise && isWorkbenchResult && files.length === 1 && !unavailableFiles &&
+    /\.(?:docx|pptx|xlsx|pdf|tex|html?)$/iu.test(files[0]!.label) &&
+    task?.status !== "cancelled";
   const summary =
     fileDelivery && !unavailableFiles && !filenameOnlySummary
       ? recordedSummary
@@ -192,6 +198,7 @@ export function ChatProjectDelivery({
           去工作台查看
         </Button>
       )}
+      {canRevise && <Button onClick={onRevise}>继续修改</Button>}
       {draft && (
         <Button
           onClick={async () => {
@@ -213,7 +220,7 @@ export function ChatProjectDelivery({
           {canReview
             ? "查看并验收"
             : job?.authorizationRequired && kind === "receipt"
-            ? "确认授权"
+            ? "预览并决定"
             : "查看任务"}
         </Button>
       )}
@@ -234,7 +241,9 @@ export function ChatProjectDelivery({
             <>
               {summary && <p>{summary}</p>}
               {status && <p>{status}</p>}
-              {draft && <p role="status">本机已保存 Word 草稿「{draft.filename}」。本次委托未完成。</p>}
+              {draft && (draft.recommendedVersion
+                ? <p role="status">本次委托未完成。建议取回本机第 {draft.recommendedVersion} 版 Word 草稿。</p>
+                : <p role="status">本机已保存 Word 草稿「{draft.filename}」。本次委托未完成。</p>)}
               {showJobStatus && (
                 <p role="status">
                   {job.status === "running" && !job.authorizationRequired
@@ -249,9 +258,41 @@ export function ChatProjectDelivery({
         }
       >
         {!fileDelivery && !draft && text.trim() && <SafeMessageMarkdown text={text} />}
+        {draft?.stopMessage && <p>{draft.stopMessage}</p>}
+        {draft?.versions && (
+          <details className="chat-project-draft-versions">
+            <summary>查看草稿版本和审稿意见</summary>
+            <ol>
+              {draft.versions.map(({ version, filename, changedParts, issueDifference, review, issues }) => (
+                <li key={version}>
+                  <strong>第 {version} 版</strong> {filename}
+                  <p>{review === "complete" ? `完整审稿记录，${issues.length} 项未解决意见。`
+                    : review === "partial" ? `审稿未完成，已核实 ${issues.length} 项意见。` : "尚无可核实的审稿意见。"}</p>
+                  {changedParts && <p>{changedParts.length ? `较上一版修改了第 ${changedParts.join("、")} 段。` : "各段与上一版相同。"}</p>}
+                  {issueDifference && <p>本版新增 {issueDifference.added} 项意见，上一版的 {issueDifference.cleared} 项意见未再报告。</p>}
+                  {issues.length > 0 && <ul>{issues.map(({ part, correction }, index) => (
+                    <li key={index}>第 {part} 段 · {correction}</li>
+                  ))}</ul>}
+                  <Button onClick={async () => {
+                    const saved = await readDraft("recover", version).catch(() => undefined);
+                    if (!saved) {
+                      void message.error("无法取回这版草稿，请检查原文件和保存位置。");
+                      void draftRead.refresh();
+                    } else if (!saved.canceled) void message.success("草稿副本已保存。");
+                  }} aria-label={`取回第 ${version} 版草稿`}>取回副本</Button>
+                </li>
+              ))}
+            </ol>
+          </details>
+        )}
         {showDeliveryDetails && (
           <DeliveryDetails label="交付说明">
             <SafeMessageMarkdown text={text} />
+          </DeliveryDetails>
+        )}
+        {result?.reviewComment && (
+          <DeliveryDetails label="验收意见">
+            <SafeMessageMarkdown text={result.reviewComment} />
           </DeliveryDetails>
         )}
         {libraryRead ? (

@@ -1,15 +1,18 @@
 import type { ChatMessage } from "@research-agent-platform/contracts";
 import { Button } from "antd";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import { researchApi } from "./api";
 import SafeMessageMarkdown from "./SafeMessageMarkdown";
-import { legacyTaskInvitation, taskStatusLabel } from "./task-notice";
+import { invitationTitle, legacyTaskInvitation, taskStatusLabel } from "./task-notice";
 import { usePersonalOperation } from "./usePersonalOperation";
 import { workbenchTaskPath } from "./workbench-links";
 import { NativeWorkbenchTaskButton } from "./NativeWorkbenchTaskButton";
 import { useProjectInsights } from "./AssistantProgressSettings";
+import { useResearchStore } from "./store";
+import { decideTaskInvitation, readOwnInvitation } from "./task-invitation-decision";
+import { useResearchRead } from "./useResearchRead";
 import type { WorkbenchMessageSource } from "./native-workbench-handoff";
 
 type ChatResource = ChatMessage["resources"][number];
@@ -17,118 +20,100 @@ type ChatResource = ChatMessage["resources"][number];
 // A task reference on a message is only an id and a version. The reader may be
 // the invitee who has no task access yet, so the card never claims a title it
 // could not read. The exact task id is retained when opening an unreadable card.
+type OfferRef = ChatResource["ref"];
 type TaskFacts =
-  | { kind: "research" | "personal"; title: string; status: string }
+  | { kind: "research"; title: string; status: string; invitation?: ReturnType<typeof readOwnInvitation>; decision?: "accepted" | "declined" }
+  | { kind: "personal"; title: string; status: string }
   | { kind: "unknown" };
 
-async function readTaskFacts(id: string, signal: AbortSignal): Promise<TaskFacts> {
-  return (async (): Promise<TaskFacts> => {
+async function readTaskFacts(
+  resource: ChatResource, signal: AbortSignal, memberId: string,
+  notice?: { title: string; offer?: OfferRef },
+): Promise<TaskFacts> {
+  const { id, version } = resource.ref;
+  try {
+    const { data } = await researchApi("task", { params: { id }, signal });
+    const task = "task" in data ? data.task : data;
+    const ownOffer = notice && "task" in data && data.assignments.find(assignment =>
+      assignment.memberId === memberId && assignment.id === notice.offer?.id);
+    const decision = ownOffer && (ownOffer.status === "accepted" || ownOffer.status === "declined")
+      ? ownOffer.status : undefined;
+    return { kind: "research", title: task.title, status: "status" in task ? task.status : task.visibleStatus || "",
+      invitation: notice && readOwnInvitation(data, memberId, { taskVersion: version, offer: notice.offer }), decision };
+  } catch (error) {
+    if ((error as { status?: number }).status !== 404) throw error;
+  }
+  if (!notice) {
     try {
-      const response = await researchApi("task", { params: { id }, signal });
-      const data = response.data as {
-        task?: { title?: string; status?: string; visibleStatus?: string };
-        title?: string;
-        status?: string;
-        visibleStatus?: string;
-      };
-      const task = data.task || data;
-      const facts: TaskFacts = {
-        kind: "research",
-        title: task.title || "科研任务",
-        status: task.visibleStatus || task.status || "",
-      };
-      return facts;
+      const { data } = await researchApi("personalWorkTask", { params: { id }, signal });
+      return { kind: "personal", title: data.summaryOnly ? "协作任务" : data.title, status: data.summaryOnly ? "" : data.status };
     } catch (error) {
       if ((error as { status?: number }).status !== 404) throw error;
     }
-    try {
-      const response = await researchApi("personalWorkTask", {
-        params: { id },
-        signal,
-      });
-      const task = response.data as {
-        title?: string;
-        status?: string;
-        summaryOnly?: boolean;
-      };
-      const facts: TaskFacts = {
-        kind: "personal",
-        title: task.summaryOnly ? "协作任务" : task.title || "协作任务",
-        status: task.summaryOnly ? "" : task.status || "",
-      };
-      return facts;
-    } catch (error) {
-      if ((error as { status?: number }).status !== 404) throw error;
-    }
-    return { kind: "unknown" };
-  })();
+  }
+  return { kind: "unknown" };
 }
 
-function useTaskFacts(resource: ChatResource): {
-  facts?: TaskFacts;
-  failed?: boolean;
-  reload: () => void;
-} {
-  const id = resource.ref.id;
-  const operation = usePersonalOperation(
-    true,
-    `task-card:${id}:${resource.ref.version}`,
-  );
-  const [attempt, setAttempt] = useState(0);
-  const [result, setResult] = useState<{
-    scope: string;
-    facts?: TaskFacts;
-    failed?: boolean;
-  }>();
-  useEffect(() => {
-    const controller = new AbortController(),
-      { isCurrent } = operation.capture();
-    void readTaskFacts(id, controller.signal).then(
-      (facts) => {
-        if (isCurrent()) setResult({ scope: operation.scope, facts });
-      },
-      () => {
-        if (isCurrent()) setResult({ scope: operation.scope, failed: true });
-      },
-    );
-    return () => controller.abort();
-  }, [operation.scope, attempt]);
-  return {
-    ...(result?.scope === operation.scope ? result : {}),
-    reload: () => {
-      setResult(undefined);
-      setAttempt((value) => value + 1);
-    },
-  };
-}
-
-function TaskCardBody({ resource, source }: { resource: ChatResource; source?: WorkbenchMessageSource }) {
+function TaskCardBody({ resource, source, notice }: {
+  resource: ChatResource; source?: WorkbenchMessageSource; notice?: { title: string; offer?: OfferRef };
+}) {
   const navigate = useNavigate();
   const projectInsights = useProjectInsights();
-  const { facts, failed, reload } = useTaskFacts(resource);
+  const memberId = useResearchStore(state => state.actor?.member.id);
+  const identity = `task-card:${resource.ref.id}:${resource.ref.version}:${notice?.offer?.id}:${notice?.offer?.version}`;
+  const operation = usePersonalOperation(true, identity);
+  const { data: facts, error, refresh, invalidate } = useResearchRead(
+    signal => readTaskFacts(resource, signal, memberId!, notice), identity, !!memberId,
+    { poll: notice ? value => !value || value.kind === "research" && !!value.invitation : false },
+  );
+  const currentWrite = useRef<string>();
+  const [submission, setSubmission] = useState<{ scope: string; busy?: boolean; decision?: "accepted" | "declined"; error?: string }>();
+  const result = submission?.scope === operation.scope ? submission : undefined;
+  const research = facts?.kind === "research" ? facts : undefined;
+  const decision = result?.decision || research?.decision;
+  const invitation = decision ? undefined : research?.invitation;
+  const decide = async (value: "accepted" | "declined") => {
+    const { isCurrent } = operation.capture();
+    const { scope } = operation;
+    if (!invitation || !isCurrent() || currentWrite.current === scope) return;
+    currentWrite.current = scope;
+    setSubmission({ scope, busy: true });
+    try {
+      await decideTaskInvitation(invitation, value);
+      if (isCurrent()) setSubmission({ scope, decision: value });
+    } catch (failure) {
+      if (isCurrent()) setSubmission({ scope, error: failure instanceof Error ? failure.message : "暂时无法回应邀请" });
+    } finally {
+      if (isCurrent()) {
+        // The previous read can still hold the pending version after a write.
+        invalidate(true);
+        await refresh();
+      }
+      if (currentWrite.current === scope) currentWrite.current = undefined;
+    }
+  };
   const known = facts && facts.kind !== "unknown" ? facts : undefined;
-  const unreadable = facts?.kind === "unknown";
-  const title =
-    known?.title ||
-    (unreadable
-      ? "这项任务已结束或当前账号没有访问权限"
-      : failed
-      ? "任务暂时无法读取"
-      : "正在读取任务…");
-  const status = known ? taskStatusLabel(known.status) : "";
-  const open = () =>
-    known ? navigate(workbenchTaskPath(resource.ref.id, known.kind)) : reload();
+  const title = known?.title || notice?.title || (facts?.kind === "unknown"
+    ? "这项任务已结束或当前账号没有访问权限" : error ? "任务暂时无法读取" : "正在读取任务…");
+  const status = decision === "accepted" ? "已接受邀请" : decision === "declined" ? "已拒绝邀请" :
+    notice ? invitation ? "待你回应" : facts ? "邀请已处理或失效" : error || "正在读取邀请…" :
+    known ? taskStatusLabel(known.status) : "";
   return (
-    <div className="flex min-w-0 items-center justify-between gap-3">
+    <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
       <div className="min-w-0">
         <p className="truncate text-sm font-medium text-slate-800">{title}</p>
         {status && <p className="text-xs text-slate-500">{status}</p>}
+        {invitation?.scope && <p className="whitespace-pre-wrap text-xs">{invitation.scope}</p>}
+        {result?.error && <p role="alert" className="text-xs text-amber-700">{result.error}</p>}
       </div>
       <div className="flex flex-wrap gap-2">
-        <Button size="small" onClick={open}>
-          {known ? "打开任务" : "重新读取"}
-        </Button>
-        {known && (!projectInsights || source) &&
+        {invitation && <>
+          <Button size="small" type="primary" loading={result?.busy} onClick={() => void decide("accepted")}>接受任务</Button>
+          <Button size="small" disabled={result?.busy} onClick={() => void decide("declined")}>拒绝邀请</Button>
+        </>}
+        {known && <Button size="small" onClick={() => navigate(workbenchTaskPath(resource.ref.id, known.kind))}>打开任务</Button>}
+        {!known && (error || !notice) && <Button size="small" onClick={refresh}>重新读取</Button>}
+        {!notice && known && (!projectInsights || source) &&
           <NativeWorkbenchTaskButton target={{ taskId: resource.ref.id, kind: known.kind }} source={source} />}
       </div>
     </div>
@@ -144,24 +129,30 @@ export function ResearchTaskCard({
   resource,
   text,
   source,
+  invitationOffer,
 }: {
-  resource: ChatResource;
+  resource?: ChatResource;
   text?: string;
   source?: WorkbenchMessageSource;
+  invitationOffer?: OfferRef;
 }) {
+  const title = invitationTitle(text);
+  const notice = title ? { title, offer: invitationOffer } : undefined;
   if (text)
     return (
       <div className="mt-2 space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3">
-        <p className="text-xs font-medium text-slate-500">{legacyTaskInvitation(text) ? `${text.split("邀请你承接任务")[0]}发来的任务` : "任务邀请"}</p>
-        {!legacyTaskInvitation(text) && <SafeMessageMarkdown text={text} />}
+        <p className="text-xs font-medium text-slate-500">{notice ? `${text.split("邀请你")[0]}发来的任务` : "任务消息"}</p>
+        {!notice && <SafeMessageMarkdown text={text} />}
         <div className="border-t border-slate-200 pt-2">
-          <TaskCardBody resource={resource} source={source} />
+          {resource ? <TaskCardBody resource={resource} source={source} notice={notice} /> : (
+            <><p>{title}</p><p className="text-xs text-slate-500">邀请已处理或失效</p></>
+          )}
         </div>
       </div>
     );
   return (
     <div className="mt-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
-      <TaskCardBody resource={resource} source={source} />
+      {resource && <TaskCardBody resource={resource} source={source} />}
     </div>
   );
 }

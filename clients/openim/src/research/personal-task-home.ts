@@ -2,7 +2,7 @@ import type { ResearchWorkspaceRow, WorkbenchCard } from "@research-agent-platfo
 
 type Storage = Pick<globalThis.Storage, "getItem" | "setItem">;
 export type PersonalTaskHome = "list" | "matrix";
-type Section = "decisions" | "today" | "progress" | "other";
+type Section = "decisions" | "today" | "next" | "progress";
 export type TaskHomeEntry = { card: WorkbenchCard; decisions: string[]; waiting?: string; actionable: boolean };
 
 const key = (actorId: string, setting: string) => `deepchat:task-home:v1:${encodeURIComponent(actorId)}:${setting}`;
@@ -69,13 +69,12 @@ export function taskHomeEntries(
   for (const card of cards) {
     let waiting: string | undefined;
     const grants = card.allowedActions;
+    const canAct = grants.some((action) => action === "complete" || action === "start" || action === "submit");
     const ended = taskHasEnded(card);
     const decisions = ended ? [] : [...new Set(grants.flatMap((action) =>
       action === "invite" && card.source !== "research_task" ? [] : decisionsByAction.get(action) ?? []))];
     if (!ended) {
       if (card.source === "research_task" && card.taskId && changeDecisions?.has(card.taskId)) decisions.push("处理变更申请");
-      if (grants.includes("cancel_invitation") && !decisions.length && card.status === "awaiting_acceptance")
-        waiting = "等待承接";
       if (card.homeBlockedByDependency) waiting ??= "等待前置成果验收";
       const task = card.source === "research_task" && card.taskId ? researchRows?.get(card.taskId)?.task : undefined;
       if (task && !("projection" in task)) {
@@ -129,9 +128,10 @@ export function taskHomeEntries(
       if (!waiting && card.status === "unassigned") waiting = "等待分派";
       if (!waiting && card.status === "changes_requested" && !grants.includes("submit")) waiting = "等待承接人修改";
       if (!waiting && card.source === "followup") waiting = card.status === "paused" ? "定时安排已暂停" : "等待定时执行";
+      if (!waiting && !decisions.length && !canAct)
+        waiting = card.source === "research_task" ? "等待负责人推进" : "等待协作成员推进";
     }
-    const actionable = !ended && !waiting && !card.summaryOnly && !decisions.length &&
-      grants.some((action) => action === "complete" || action === "start" || action === "submit");
+    const actionable = !ended && canAct && !waiting && !card.summaryOnly && !decisions.length;
     const identity = personalTaskKey(card);
     const previous = byTask.get(identity);
     if (!previous || card.version > previous.card.version) byTask.set(identity, { card, decisions, waiting, actionable });
@@ -149,14 +149,14 @@ export function taskHomeSections(
   entries: TaskHomeEntry[], today: string, planned: ReadonlySet<string>, deadline: (card: WorkbenchCard) => string | undefined,
 ) {
   const groups: { id: Section; label: string; items: TaskHomeEntry[] }[] = [
-    { id: "decisions", label: "等我处理", items: [] },
-    { id: "today", label: "今天要做", items: [] },
-    { id: "progress", label: "正在推进", items: [] },
-    { id: "other", label: "其他待办", items: [] },
+    { id: "decisions", label: "待我决定", items: [] },
+    { id: "today", label: "今天", items: [] },
+    { id: "next", label: "接下来", items: [] },
+    { id: "progress", label: "正在进行", items: [] },
   ];
   for (const entry of entries) {
-    const group = entry.decisions.length ? 0 : !entry.actionable ? 2 :
-      (deadline(entry.card) === today || planned.has(personalTaskKey(entry.card))) ? 1 : 3;
+    const group = entry.decisions.length ? 0 : !entry.actionable ? 3 :
+      (deadline(entry.card) === today || planned.has(personalTaskKey(entry.card))) ? 1 : 2;
     groups[group].items.push(entry);
   }
   return groups.filter((group) => group.items.length);

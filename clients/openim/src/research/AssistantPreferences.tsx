@@ -1,7 +1,7 @@
 import { Alert, Button, Input, Popconfirm, Space } from "antd";
 import { useLayoutEffect, useRef, useState } from "react";
 import type { PersonalMemory } from "@research-agent-platform/contracts";
-import { researchApi } from "./api";
+import { ResearchApiError, researchApi } from "./api";
 import { usePersonalOperation } from "./usePersonalOperation";
 import { useResearchRead } from "./useResearchRead";
 import {
@@ -18,11 +18,15 @@ export function AssistantPreferences({
   showPrivate?: boolean;
 }) {
   const personal = useResearchRead(
-    (signal) =>
-      researchApi("personalMemories", {
-        query: { status: "confirmed", limit: 100 },
-        signal,
-      }),
+    async (signal) => {
+      const query = { status: "confirmed", limit: 100 } as const;
+      try {
+        return await researchApi("personalMemories", { query: { ...query, view: "provenance" }, signal });
+      } catch (error) {
+        if (!(error instanceof ResearchApiError) || error.code !== "VALIDATION_ERROR") throw error;
+        return researchApi("personalMemories", { query, signal });
+      }
+    },
     contactId,
     true,
     { poll: false }
@@ -110,7 +114,7 @@ export function AssistantPreferences({
     <section className="assistant-preferences" aria-label="助理使用的习惯">
       <header>
         <h3>我的通用习惯</h3>
-        <p>用于你自己的本站助理私聊，与这位助理的专属记忆分别保存。</p>
+        <p>明确偏好优先于助理推断。聊天中的临时偏好只在当轮使用。</p>
       </header>
       <Input
         aria-label="搜索助理使用的习惯"
@@ -155,7 +159,8 @@ export function AssistantPreferences({
             <>
               <MemoryText text={m.content} />
               <p className="habit-row-meta">
-                {memoryOrigins[m.origin]} ·{" "}
+                {m.preferenceKind === "explicit" ? "明确偏好" : m.preferenceKind === "inferred" ? "推断偏好" : memoryOrigins[m.origin]} ·{" "}
+                {m.preferenceKind && (m.sourceMessageId ? "来源为聊天" : "来源为设置或任务反馈")} {m.preferenceKind && "· "}
                 {new Date(m.updatedAt).toLocaleDateString("zh-CN")}
               </p>
               {m.allowedActions.includes("edit") && (

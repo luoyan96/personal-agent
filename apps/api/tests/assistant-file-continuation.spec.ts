@@ -7,6 +7,7 @@ import { provisionTestAccounts } from '../src/auth.js'
 import { readConfig } from '../src/config.js'
 import { migrate, openDatabase, seed } from '../src/database.js'
 import { createServer } from '../src/server.js'
+import { assistantWorkbenchImpact } from '../src/assistant-workbench-authority.js'
 
 const cleanup: Array<() => unknown | Promise<unknown>> = []
 afterEach(async () => { for (const dispose of cleanup.splice(0).reverse()) await dispose() })
@@ -40,24 +41,24 @@ async function fixture() {
     const session = (await app.inject({ url: '/api/v1/auth/session', headers: { cookie } })).json().data
     accounts.push({ cookie, 'x-csrf-token': session.csrfToken })
   }
-  const send = (route: string, payload?: Record<string, unknown>, actor = 0, key: string = randomUUID()) => app.inject({
+  const send = (route: string, payload?: Record<string, unknown>, actor = 0, key: string = randomUUID(), headers?: Record<string, string>) => app.inject({
     method: payload ? 'POST' : 'GET', url: '/api/v1/' + route, ...(payload ? { payload } : {}),
-    headers: { origin: config.origin, 'idempotency-key': key, ...accounts[actor], ...taskHeaders },
+    headers: { origin: config.origin, 'idempotency-key': key, ...accounts[actor], ...taskHeaders, ...headers },
   })
-  const ok = async (route: string, payload?: Record<string, unknown>, status = 200, actor = 0, key?: string) => {
-    const result = await send(route, payload, actor, key)
+  const ok = async (route: string, payload?: Record<string, unknown>, status = 200, actor = 0, key?: string, headers?: Record<string, string>) => {
+    const result = await send(route, payload, actor, key, headers)
     expect(result.statusCode, result.body).toBe(status)
     return result.json().data
   }
   const conversations = await Promise.all([0, 1].map(async actor => (await ok('chat/personal-conversation', {}, 200, actor)).conversation.id as string))
-  const chat = (text: string, replyToMessageId?: string, actor = 0, key?: string) => ok(`chat/conversations/${conversations[actor]}/agent-messages`,
-    { text, ...(replyToMessageId ? { replyToMessageId } : {}) }, 201, actor, key)
+  const chat = (text: string, replyToMessageId?: string, actor = 0, key?: string, headers?: Record<string, string>) => ok(`chat/conversations/${conversations[actor]}/agent-messages`,
+    { text, ...(replyToMessageId ? { replyToMessageId } : {}) }, 201, actor, key, headers)
   const task = (id: string) => ok('work/tasks/' + id)
   const taskCount = () => Number(db.prepare('SELECT count(*) count FROM personal_work_tasks').get()!.count)
-  const first = async () => {
+  const first = async (text = '把这份网页的标题改成紫色，发回修订稿。') => {
     const { turn, message } = await ok(`chat/conversations/${conversations[0]}/agent-files`, {
       filename: '青桐样张.html', mediaType: 'text/html', contentBase64: Buffer.from(markup('black', '原始样张')).toString('base64'),
-      text: '把这份网页的标题改成紫色，发回修订稿。',
+      text,
     }, 201)
     return { id: turn.assistantReceipt.taskId as string, messageId: message.id as string, replyId: turn.outputMessageId as string }
   }
@@ -88,6 +89,91 @@ async function fixture() {
   }
   return { db, send, ok, chat, task, taskCount, first, claim, finish, yesterday, conversations }
 }
+
+it.each([
+  ['帮我把上传文件里的术语替换成中文，另存一份发给我。', false, false],
+  ['把投稿要求整理为 Word，摘要要覆盖三项要求。', false, false],
+  ['把标题改成“覆盖原稿”，不要覆盖原件，也不要转发给任何人。', false, false],
+  ['修订文档，做好后发课题组群。', false, true],
+  ['另存副本并发给我们的导师。', false, true],
+  ['改好后直接覆盖原文件。', true, false],
+  ['制作新的私人副本，再发给“陈老师”。', false, true],
+])('classifies the operative scope in %s', (instructions, overwrite, external) => {
+  expect(assistantWorkbenchImpact(instructions)).toEqual({ overwrite, external })
+})
+
+it('blocks and preserves an overwrite request until the owner declines, including on legacy clients', async () => {
+  const f = await fixture()
+  const instruction = '把这份网页的标题改成紫色，改好后直接覆盖原件。'
+  const original = await f.first(instruction)
+  const route = `work/tasks/${original.id}`
+  const modern = { 'x-acceptcat-task-execution': 'v1' }
+  const task = await f.ok(route, undefined, 200, 0, undefined, modern)
+  expect(task.goal).toBe(instruction)
+  expect(task.workbenchJob).toMatchObject({ authorizationRequired: true, status: 'pending_device',
+    chatSource: { filename: '青桐样张.html' } })
+  const { requestId } = task.workbenchJob
+  const setup = `${route}/workbench-setup?originals=chat-v2&edit=files-v1`
+  const claim = { action: 'claim', requestId, deviceId: randomUUID() }
+  expect((await f.send(setup, claim)).statusCode).toBe(403)
+  expect(await f.ok('me/workbench-jobs?edit=files-v1')).toEqual([])
+  expect((await f.ok(`${route}/cancel`, { expectedVersion: task.version })).status).toBe('cancelled')
+  expect((await f.send(setup, claim, 0, randomUUID(), modern)).statusCode).not.toBe(200)
+  expect(await f.ok('me/workbench-jobs?edit=files-v1')).toEqual([])
+  expect(f.db.prepare('SELECT COUNT(*) count FROM work_executions').get()!.count).toBe(0)
+  expect(f.taskCount()).toBe(1)
+}, 30_000)
+
+it('revises the latest and the quoted earlier version from the original conversation', async () => {
+  const f = await fixture(), initial = await f.first()
+  const old = await f.finish(initial.id, await f.claim(initial.id), '青桐样张-初稿.html', markup('purple', '长稿第一段。下一段。'))
+  const modern = { 'x-acceptcat-task-execution': 'v1', 'x-acceptcat-owner-file-routing': 'semantic-v1' }
+  const shorten = '再短点', key = randomUUID()
+  const revision = await f.chat(shorten, undefined, 0, key, modern)
+  const revisionId = revision.turn.assistantReceipt.taskId
+  const { workbenchJob } = await f.ok(`work/tasks/${revisionId}`, undefined, 200, 0, undefined, modern)
+  expect(workbenchJob).toMatchObject({ status: 'pending_device', instructions: shorten,
+    sourceFiles: [{ id: old.file.id, version: old.file.version, sha256: old.file.sha256 }] })
+  expect(workbenchJob).not.toHaveProperty('authorizationRequired')
+  expect((await f.chat(shorten, undefined, 0, key, modern)).turn.assistantReceipt.taskId).toBe(revisionId)
+  expect((await f.chat(shorten, old.receiptId, 0, undefined, modern)).turn.assistantReceipt.taskId).toBe(revisionId)
+  const latest = await f.finish(revisionId, await f.claim(revisionId), '青桐样张-短稿.html', markup('purple', '缩短的成果。'))
+  const later = await f.chat('再详细些。', old.receiptId, 0, undefined, modern)
+  const laterTask = await f.task(later.turn.assistantReceipt.taskId)
+  expect(laterTask.workbenchJob?.sourceFiles).toEqual([{ id: old.file.id, version: old.file.version, sha256: old.file.sha256 }])
+  expect((await f.send(`research-library/files/${old.file.id}/content?version=1`)).body).toBe(markup('purple', '长稿第一段。下一段。'))
+  expect((await f.send(`research-library/files/${latest.file.id}/content?version=1`)).body).toBe(markup('purple', '缩短的成果。'))
+  expect(f.taskCount()).toBe(3)
+}, 30_000)
+
+it('retries a failed file run in the same task and fences the earlier request', async () => {
+  const f = await fixture(), original = await f.first()
+  const before = await f.task(original.id), firstRun = await f.claim(original.id)
+  await f.ok(`work-execution/personal/${original.id}/report`, { ...firstRun, phase: 'failed' })
+  const failed = await f.task(original.id)
+  expect(failed.workbenchJob).toMatchObject({ status: 'blocked', failure: 'execution_failed' })
+  const savedTask = () => JSON.parse(String(f.db.prepare('SELECT document FROM personal_work_tasks WHERE id=?').get(original.id)!.document))
+  const failureReceipt = savedTask().workspaceSetup.automaticEdit.failureMessageId
+  const key = randomUUID()
+  const retry = await f.chat('重试。', failureReceipt, 0, key)
+  expect(retry.turn.assistantReceipt.taskId).toBe(original.id)
+  expect((await f.chat('重试。', failureReceipt, 0, key)).message.id).toBe(retry.message.id)
+  expect((await f.chat('重试。', failureReceipt)).turn.assistantReceipt.taskId).toBe(original.id)
+  const retried = await f.task(original.id)
+  expect(retried.workbenchJob).toMatchObject({ status: 'pending_device', instructions: before.workbenchJob.instructions,
+    chatSource: before.workbenchJob.chatSource })
+  expect(retried.workbenchJob.requestId).not.toBe(firstRun.requestId)
+  expect(savedTask().workspaceSetup.automaticEdit.authorityMessageIds).toEqual([original.messageId, retry.message.id])
+  const rejected = await f.send(`work/tasks/${original.id}/workbench-setup?originals=chat-v2&edit=files-v1`, {
+    action: 'claim', deviceId: firstRun.deviceId, requestId: firstRun.requestId,
+  })
+  expect(rejected.statusCode).toBe(409)
+  const secondRun = await f.claim(original.id)
+  expect(secondRun.requestId).toBe(retried.workbenchJob.requestId)
+  expect(secondRun.executionId).not.toBe(firstRun.executionId)
+  await f.finish(original.id, secondRun, '重试完成.html', markup('purple', '重试后的交付。'))
+  expect(f.taskCount()).toBe(1)
+}, 30_000)
 
 it('continues yesterday’s exact completed file, keeps its receipt and pins the next delivery for the third version', async () => {
   const f = await fixture(), first = await f.first(), native = await f.claim(first.id)

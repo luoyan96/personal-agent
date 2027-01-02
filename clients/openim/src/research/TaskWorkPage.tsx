@@ -19,6 +19,7 @@ import { taskEventRows } from "./task-dsh-events";
 import { TaskResultReview } from "./TaskResultReview";
 import { AssistantProgressScope } from "./AssistantProgressSettings";
 import { TaskExploration } from "./TaskExploration";
+import { TeamTaskResearch } from "./TeamTaskResearch";
 import { deliveryFilename, deliveryDisplaySummary, stagedDeliveryNames } from "./task-delivery-command";
 import { useWorkspaceConversation } from "./workspace-api";
 import { TaskDeliveryPanel } from "./TaskDeliveryPanel";
@@ -27,6 +28,8 @@ import { taskWorkState } from "./task-work-state";
 import { Section, TaskBrief } from "./TaskWorkSections";
 import { TaskArchivePanel } from "./TaskArchivePanel";
 import { TaskOutcomeArchive } from "./TaskOutcomeArchive";
+import { OutcomeFollowUpSource } from "./OutcomeContinuation";
+import { TaskProjectReferences } from "./TeamProjectReferences";
 import { TaskExecutionStatus } from "./TaskExecutionStatus";
 import { TaskWorkingFilesSync } from "./TaskWorkingFilesSync";
 import { TaskKnowledgePanel } from "./TaskKnowledgePanel";
@@ -662,6 +665,7 @@ export function TaskWorkPage({
             </>
           )}
           <TaskExploration key={taskId} taskId={taskId} />
+          {!todoTask.summaryOnly && <OutcomeFollowUpSource key={`outcome:${taskId}`} taskId={taskId} />}
           <DeliveryDetails label="助理通知设置"><AssistantProgressScope kind="personal_task" id={taskId} /></DeliveryDetails>
           {executionRecords}
           {todoSourceConversation && todoSourceMessage && (
@@ -960,6 +964,7 @@ export function TaskWorkPage({
         )}
         {task?.version && archiveCandidates.length > 0 && <TaskOutcomeArchive
           taskId={taskId} kind="research" taskVersion={task.version} candidates={archiveCandidates} />}
+        {teamTask && <TaskProjectReferences key={taskId} taskId={taskId} onChanged={onChanged} />}
         {task?.version && personalSource && personalResult?.accepted && personalOwner?.kind === "human" &&
           personalOwner.memberId === operation.actorId && <TaskOutcomeArchive taskId={taskId} kind="personal"
             taskVersion={task.version} candidates={[{ id: personalSource, version: task.version, summary: personalResult.summary }]} />}
@@ -1091,7 +1096,7 @@ export function TaskWorkPage({
               </span>
             )}
             {teamTask?.completionMode === "direct" && <span className="workspace-status">直接办结</span>}
-            {cancelAction}
+            {!(workbenchJob?.authorizationRequired || legacyWorkbenchConfirm) && cancelAction}
           </div>
           {latestAccepted && (
             <p className="task-work-accepted-note">
@@ -1127,11 +1132,12 @@ export function TaskWorkPage({
       </>}
       {workbenchJob && (workbenchJob.authorizationRequired || legacyWorkbenchConfirm) && version !== undefined && <div className="task-work-handoff">
         <Button type="primary" disabled={busy} onClick={()=>modal.confirm({
-          title:"确认工作台委托",okText:"授权执行",cancelText:"返回任务",
+          title:"确认工作台委托",okText:"只生成个人副本",cancelText:"返回任务",
           content:<>
             <p>{workbenchJob.instructions}</p>
             <p>交付要求　{workbenchJob.acceptanceCriteria}</p>
             <p>执行设备　已连接的个人桌面工作台</p>
+            <p>执行范围　仅本人可见，在原私聊交回。外发、共享及覆盖原件需要单独操作。</p>
             {workbenchJob.chatSource && <p>聊天原件　{workbenchJob.chatSource.filename}</p>}
             {workbenchJob.sourceFiles?.map(source=><p key={source.id}>资料版本　{source.id} · v{source.version}</p>)}
           </>,
@@ -1142,6 +1148,7 @@ export function TaskWorkPage({
             await onChanged();
           },true),
         })}>预览并确认执行</Button>
+        {canCancel && <Button danger disabled={busy} onClick={cancelTask}>不执行</Button>}
       </div>}
       {canOpenWorkbench && !personalResult && (
         <div className="task-work-handoff">
@@ -1494,6 +1501,8 @@ export function TaskWorkPage({
       {kind === "research" && (
         <aside className="team-task-work-corner">
           {executionRecords}
+          {teamTask && <TeamTaskResearch taskId={taskId} taskVersion={teamTask.version}
+            artifacts={detail.data?.artifacts || []} onChanged={refreshTeamTask} />}
           {teamTask && (
             <section className="team-task-progress">
               {detail.data?.progressEntries ? <TaskProgressTimeline key={operation.scope}

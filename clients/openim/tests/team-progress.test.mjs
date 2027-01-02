@@ -68,7 +68,7 @@ test("team list rows and the weekly detail open the same full work page through 
     "./TaskWorkspace": { TaskWorkspace: "TaskWorkspace", TaskReadNotice: "TaskReadNotice", WorkspaceTaskDetail: "WorkspaceTaskDetail" },
     "./TaskWeekSchedule": { TaskWeekSchedule: "TaskWeekSchedule", taskDate: () => "2026-11-26", taskDeadline: () => undefined, taskSchedule: () => undefined },
     "./TeamTaskTree": { TeamTaskTree: "TeamTaskTree" },
-    "./service-version": { supportsTeamCoordination: () => true },
+    "./service-version": { supportsTeamCoordination: () => true, supportsResearchCollaboration: () => true },
     "./team-task-tree": tree,
   };
   const module = { exports: {} };
@@ -77,6 +77,7 @@ test("team list rows and the weekly detail open the same full work page through 
   });
   const requests = [];
   const props = { layout: "list", detailOpen: false, onPlan() {}, onSelectTask: (...args) => requests.push(args) };
+  props.onProjectSelection = id => { props.requestedProject = id; };
   const render = () => { cursor = 0; return module.exports.ResearchTeamWorkbench(props); };
   const find = node => Array.isArray(node) ? node.flatMap(find) : node && typeof node === "object" ? [node, ...find(node.props?.children)] : [];
   const initial = find(render());
@@ -399,6 +400,9 @@ async function quickCreationFixture(deferred = false, insights = false) {
     "react-router-dom": { Link: "Link" },
     "./AssistantProgressSettings": { useProjectInsights: () => insights, AssistantProgressScope: "AssistantProgressScope" },
     "./ProjectInsights": { ProjectAnalysisButton: "ProjectAnalysisButton" },
+    "./ProjectHandoffs": { ProjectHandoffs: "ProjectHandoffs" },
+    "./TeamProjectReferences": { ProjectGroupReferences: "ProjectGroupReferences", TeamProjectChanges: "TeamProjectChanges" },
+    "./service-version": { supportsResearchCollaboration: () => true },
     "./TeamTreePreviewCard": { teamTreeSavedLabel: () => "确认已保存" },
     "./api": { researchApi: async (...args) => {
       calls.push(args);
@@ -496,7 +500,7 @@ test("the panorama opens its inline assistant panel and refreshes only after a c
 });
 
 test("the canvas overlays signed preview nodes beside real siblings without changing the live tree", async () => {
-  const { props, calls, render } = await quickCreationFixture();
+  const { props, calls, render, flatten } = await quickCreationFixture();
   props.data = { truncated: false, nodes: [
     treeNode("direction", null, "direction", "现有方向"),
     treeNode("project", "direction", "project", "现有项目"),
@@ -517,7 +521,7 @@ test("the canvas overlays signed preview nodes beside real siblings without chan
   const before = render().find(node => node.type?.name === "TreeCanvas");
   const project = before.props.layout.nodes.find(({ node }) => node.id === "project");
   const projectCard = before.props.renderNode(project);
-  const collapse = projectCard.props.children[3].props.children.find(node => node?.props?.["aria-label"] === "收起 现有项目");
+  const collapse = flatten(projectCard).find(node => node.props?.["aria-label"] === "收起 现有项目");
   collapse.props.onClick();
   assert.equal(render().find(node => node.type?.name === "TreeCanvas").props.layout.nodes.some(({ node }) => node.id === "existing-task"), false);
   render().find(node => node.type === "Button" && node.props.children === "让助理整理").props.onClick();
@@ -529,7 +533,7 @@ test("the canvas overlays signed preview nodes beside real siblings without chan
   assert.equal(canvas.props.previewMarkers.get(positioned.node.id), "new");
   const article = canvas.props.renderNode(positioned);
   assert.equal(article.props["data-preview"], "new");
-  assert.equal(article.props.children[2].type, "strong");
+  assert.ok(flatten(article).some(node => node.type === "strong" && node.props.children === "新任务"));
   render().find(node => node.type === "TeamTreeAssistPanel").props.onClose();
   const restored = render().find(node => node.type?.name === "TreeCanvas");
   assert.equal(restored.props.previewMarkers, undefined);
@@ -550,7 +554,7 @@ test("the project opens the tree first and allows switching to allocation", asyn
   ] };
   const initial = render();
   const views = initial.filter(node => node.type === "Button" && ["归属树", "分工表", "依赖图"].includes(node.props.children));
-  assert.deepEqual(views.map(node => node.props.children), ["归属树", "分工表"]);
+  assert.deepEqual(views.map(node => node.props.children), ["归属树", "分工表", "依赖图"]);
   assert.equal(views[0].props["aria-pressed"], true);
   assert.ok(initial.some(node => node.type?.name === "TreeCanvas"));
   views[1].props.onClick();
@@ -597,7 +601,8 @@ test("the allocation time column keeps confirmed dates, estimates and draft date
       node.props.children.some(child => typeof child === "string" && child.trim() === label)));
   assert.deepEqual(times(draft), [["2026-12-01", "2026-12-01"]]);
   assert.match(JSON.stringify(draft), /拟定截止/);
-  assert.ok(!tree.some(node => node.type === "Button" && /甘特图|依赖图/.test(node.props.children)));
+  assert.ok(tree.some(node => node.type === "Button" && node.props.children === "依赖图"));
+  assert.ok(!tree.some(node => node.type === "Button" && node.props.children === "甘特图"));
 });
 
 test("the project retains authorized adjacent summaries without inferring absent or summary-only relationships", () => {
@@ -694,6 +699,47 @@ test("a filtered project keeps authorized dependency summaries while excluding o
   table.find(node => node.type === "Button" && node.props.children === "依赖图").props.onClick();
   const graph = render().find(node => node.type?.name === "ProjectDependencyGraph");
   assert.deepEqual(Array.from(graph.props.edges, edge => [edge.from.id, edge.to.id]), [["upstream", "anchor"]]);
+});
+
+test("project switching keeps one task identity across referenced trees, assignment and dependency views", async () => {
+  const { props, render, flatten } = await quickCreationFixture();
+  const shared = row("shared", "plan", "completed");
+  Object.assign(shared.task, { title: "共用实验", version: 4, initiatorId: "owner", allowedActions: [], schedule: {} });
+  props.rows = [shared];
+  props.matchingRows = new Map([["shared", shared]]);
+  props.renderBatchAssignment = tasks => ({ type: "Batch", props: { ids: Array.from(tasks, item => item.task.id) } });
+  props.data = { truncated: false, references: { truncated: false, references: [
+    { taskId: "shared", projectId: "first" }, { taskId: "shared", projectId: "second" },
+    { taskId: "hidden", projectId: "second" },
+  ] }, nodes: [
+    treeNode("direction", null, "direction", "研究方向"),
+    treeNode("first", "direction", "project", "主要项目"),
+    treeNode("second", "direction", "project", "引用项目"),
+    treeNode("third", null, "project", "独立项目"),
+    treeNode("primary-node", "first", "task", "共用实验", "shared"),
+  ] };
+  const treeView = render();
+  const treeCanvas = treeView.find(node => node.type?.name === "TreeCanvas");
+  assert.deepEqual(Array.from(tree.defaultClosedProjects(props.data.nodes, false)), ["first","second","third"]);
+  assert.ok(treeCanvas.props.layout.nodes.every(node => node.node.kind !== "task"));
+  assert.ok(!treeView.some(node => node.type === "Batch"));
+  assert.ok(treeView.find(node => node.props.className === "team-project-completed").props.children.includes(1));
+
+  props.parentId = "second";
+  const focusedCanvas = render().find(node => node.type?.name === "TreeCanvas");
+  assert.deepEqual(Array.from(focusedCanvas.props.layout.nodes, node => node.node.kind), ["direction","project","task"]);
+  assert.equal(focusedCanvas.props.layout.nodes[2].node.taskId, "shared");
+  assert.equal(focusedCanvas.props.layout.nodes[2].node.canEdit, false);
+  props.view = "allocation";
+  const allocation = render();
+  assert.deepEqual(allocation.find(node => node.type === "Batch").props.ids, ["shared"]);
+  assert.equal(allocation.filter(node => node.type === "tr" && node.props["data-kind"] === "task").length, 1);
+  props.view = "dependencies";
+  const dependency = render();
+  assert.ok(!dependency.some(node => node.type === "Batch"));
+  assert.ok(dependency.some(node => node.props.children === "当前选择没有可查看的依赖关系。"));
+  const graph = dependency.find(node => node.type?.name === "ProjectDependencyGraph");
+  assert.ok(flatten(graph.type(graph.props)).some(node => node.props.title === "共用实验"));
 });
 
 test("quick creation unlocks after a task-route change and isolates old receipts from the new submission", async () => {

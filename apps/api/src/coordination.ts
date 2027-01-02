@@ -127,6 +127,7 @@ export class Coordination {
     })
   }
   dependenciesReady(task: TaskModel, bind = false, stage: 'overview'|'start'|'submit' = 'overview') {
+    if (stage !== 'overview' && this.c.researchHandoffs.paused(task.id)) return false
     const bindings: [string, string, number][] = []
     let ready = true
     for (const d of task.dependencies) {
@@ -364,6 +365,13 @@ export class Coordination {
     reuse.range(refs.map(row=>reuse.conclusion(String(row.conclusion_id),Number(row.revision))),[memberId])
     const schedule={...t.schedule,committed:null}
     const priorSummary=String(this.db.prepare('SELECT summary_document FROM tasks WHERE id=?').get(t.id)!.summary_document)
+    // The approved lead offer supersedes any unanswered collaborator offer to
+    // the same member. A collaborator who already accepted can still contribute.
+    const pending=this.db.prepare("SELECT document FROM assignments WHERE task_id=? AND member_id=? AND role='collaborator' AND status='pending'").get(t.id,memberId)
+    if(pending){
+      const assignment=Assignment.parse(JSON.parse(String(pending.document)))
+      assignment.status='cancelled';assignment.version++;this.c.saveAssignment(assignment)
+    }
     const offer=this.c.createAssignment(t,'invitation',memberId,p.scope,schedule)
     this.db.prepare("INSERT INTO task_handoffs VALUES(?,?,?,?,?,?,?,'pending')").run(offer.id,t.id,previous,t.leadId,t.status,encode(t.schedule),priorSummary)
     p.status='accepted';this.saveProposal(p);this.touch(t,'change_decided')

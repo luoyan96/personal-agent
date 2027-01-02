@@ -1,4 +1,4 @@
-import { expect, it, vi } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { AssistantProgressWorker, authorizeAssistantProgressDelivery } from '../src/assistant-progress-worker.js'
 import { checkDatabase, migrate } from '../src/database.js'
 import type { ModelCall, ModelInput } from '../src/execution-worker.js'
@@ -15,7 +15,9 @@ const proposal = (input: ModelInput) => projectModelResult(JSON.stringify({
   kind: 'message', text, evidenceRef: evidence(input).ref, anchor: title, nextCheckAt: null,
 }))
 
-async function fixture() {
+afterEach(() => vi.useRealTimers())
+
+async function fixture(local = false) {
   const fixture = await setupAssistantProject()
   const call = async (...args: Parameters<typeof fixture.call>) => {
     const result = await fixture.call(...args)
@@ -26,7 +28,8 @@ async function fixture() {
   await call('updatePersonalMemorySettings', { expectedVersion: settings.version, candidateLearning: settings.candidateLearning, timeZone: 'UTC', quietHours: null })
   const todo = await call('createPersonalTodo', { title })
   return {
-    ...fixture, call, todo,
+    ...fixture, call, todo, config: local ? fixture.config : { ...fixture.config,
+      openIm: { ...fixture.config.openIm, apiURL: 'http://127.0.0.1:15002' } },
     schedule: () => fixture.db.prepare('SELECT * FROM assistant_progress_reviews WHERE member_id=?').get(fixture.s.c.actor.id)!,
     deliveries: () => fixture.db.prepare('SELECT * FROM assistant_progress_deliveries ORDER BY created_at').all(),
   }
@@ -109,23 +112,32 @@ it('fences parallel review, task changes during inference, and task closure afte
   } finally { release(); await first }
 })
 
-it('honors quiet hours, preserves silence, and suspends the lane when learning or outreach is disabled', async () => {
-  const f = await fixture()
+it('honors quiet hours and resumes for new work with greetings and chat learning off', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
   let now = start - 8 * hour
+  vi.setSystemTime(now)
+  const f = await fixture()
   const model = vi.fn<ModelCall>(async () => projectModelResult('{"kind":"silence"}'))
   const worker = new AssistantProgressWorker(f.db, f.config, () => now, model)
   expect(await worker.tick()).toBe(true)
   expect(f.schedule()).toMatchObject({ last_skip: 'quiet' })
   expect(model).not.toHaveBeenCalled()
   now = start
+  vi.setSystemTime(now)
   const settings = await f.call('assistantProactiveSettings')
-  const disabled = await f.call('updateAssistantProactiveSettings', { mode: 'contextual', learnFromChat: false, expectedVersion: settings.version })
+  await f.call('updateAssistantProactiveSettings', { mode: 'off', learnFromChat: false, expectedVersion: settings.version })
   expect(await worker.tick()).toBe(false)
-  const greeting = await f.call('updateAssistantProactiveSettings', { mode: 'greeting', learnFromChat: true, expectedVersion: disabled.version })
-  expect(await worker.tick()).toBe(false)
-  await f.call('updateAssistantProactiveSettings', { mode: 'contextual', learnFromChat: true, expectedVersion: greeting.version })
+  const progress = await f.call('assistantProgressPolicy')
+  await f.call('saveAssistantProgressPolicy', { enabled: true, intensity: 'quiet', focus: null, quietHours: null, timeZone: 'UTC',
+    expectedVersion: progress.version })
+  expect(await worker.tick()).toBe(true)
+  expect(model).not.toHaveBeenCalled()
+  now += hour
+  vi.setSystemTime(now)
+  await f.call('updatePersonalTodo', { expectedVersion: f.todo.version, title, dueDate: null, notes: 'New calibration results' }, { id: f.todo.id })
   expect(await worker.tick()).toBe(true)
   expect(f.schedule()).toMatchObject({ last_result: 'silence', next_check_at: null })
+  expect(JSON.parse(model.mock.calls[0]![0].prompt).timing.intensity).toBe('quiet')
   now += hour
   expect(await worker.tick()).toBe(true)
   expect(model).toHaveBeenCalledTimes(1)
@@ -133,6 +145,8 @@ it('honors quiet hours, preserves silence, and suspends the lane when learning o
 })
 
 it('rechecks saved follow-up policy during inference and again before sending a queued message', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(start)
   const f = await fixture()
   let now = start
   let entered!: () => void
@@ -153,9 +167,11 @@ it('rechecks saved follow-up policy during inference and again before sending a 
     release()
     expect(await first).toBe(true)
     expect(f.deliveries()).toEqual([])
-    expect(f.schedule().last_skip).toBe('authority_changed')
+    expect(f.schedule().lease_until).toBe(0)
     const enabled = await f.call('saveAssistantProgressPreferences', { enabled: true, quietHours: null, timeZone: 'UTC', expectedVersion: disabled.version })
     now += hour
+    vi.setSystemTime(now)
+    await f.call('updatePersonalTodo', { expectedVersion: f.todo.version, title, dueDate: null, notes: 'New evidence after enable' }, { id: f.todo.id })
     expect(await worker.tick()).toBe(true)
     const message = f.s.projectedMessage(String(f.deliveries()[0]?.message_id))
     expect(authorizeAssistantProgressDelivery(f.s, message, now)).toBe(true)
@@ -165,6 +181,7 @@ it('rechecks saved follow-up policy during inference and again before sending a 
     await f.call('saveAssistantProgressPreferences', { enabled: true, quietHours: { start: '22:00', end: '07:00' },
       timeZone: 'Asia/Shanghai', expectedVersion: enabled.version })
     now += hour
+    vi.setSystemTime(now)
     expect(await worker.tick()).toBe(true)
     expect(f.schedule().last_skip).toBe('quiet')
     expect(model).toHaveBeenCalledTimes(2)
@@ -209,8 +226,19 @@ it('retries a model failure and suppresses rephrasing of delivered unchanged tas
     evidenceRef:evidence(input).ref,anchor:title,nextCheckAt:null})))
   await worker.tick()
   expect(model).toHaveBeenCalledTimes(3)
-  expect(f.schedule()).toMatchObject({last_result:'duplicate'})
+  expect(f.schedule()).toMatchObject({last_result:'silence'})
+  const review = JSON.parse(model.mock.calls[2]![0].prompt).review
+  expect(review.contactableRefs).not.toContain(evidence(model.mock.calls[2]![0]).ref)
   expect(f.deliveries()).toHaveLength(1)
+})
+
+it('delivers in local chat when OpenIM is not configured', async () => {
+  const f = await fixture(true)
+  expect(await new AssistantProgressWorker(f.db, f.config, () => start, async input => proposal(input)).tick()).toBe(true)
+  const id = f.deliveries()[0]?.message_id
+  expect(f.schedule().last_result).toBe('delivered')
+  expect(f.db.prepare('SELECT status FROM assistant_progress_receipts WHERE message_id=?').get(id!)).toEqual({ status: 'delivered' })
+  expect(await f.call('chatMessages', null, { id: f.own.conversation.id })).toContainEqual(expect.objectContaining({ id, text }))
 })
 
 it('preserves the denied receipt and can reconsider the same proposed text after a fresh authorized review',async()=>{

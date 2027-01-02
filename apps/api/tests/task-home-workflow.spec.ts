@@ -241,7 +241,7 @@ it('expands one task in place, keeps original history private, and only lets the
     id, actor: 1, body: {expectedVersion: started.version, summary: '无正式版本', artifactRefs: [], sources: []},
   })).statusCode).toBe(409)
   const completionKey = randomUUID()
-  const completion = {expectedVersion: started.version, note: '已确认周五会面'}
+  const completion = {expectedVersion: started.version, note: '初步阴性结果：两组均未达到 5% 的改善阈值，依据本轮合成对照记录。'}
   const {data: completed} = await s.read('completeTeamTask', {id, actor: 1, body: completion, key: completionKey})
   expect(completed).toMatchObject({id, status: 'completed', completionNote: completion.note})
   expect((await s.read('completeTeamTask', {id, actor: 1, body: completion, key: completionKey})).data.version).toBe(completed.version)

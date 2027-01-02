@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { data, ErrorResponse, Id, Instant, Version, errorStatus } from './models.js'
+import { DateValue, data, ErrorResponse, Id, Instant, Version, errorStatus } from './models.js'
 
 export const GroupSharedKind = z.enum(['decision','constraint','open_question','next_step','task_draft'])
 export const GroupSharedReference = z.strictObject({ id: Id, version: Version })
@@ -12,10 +12,22 @@ export const GroupSharedEntry = publication.extend({
   id: Id, kind: GroupSharedKind, canManage: z.boolean(), canWithdraw: z.boolean(), selectedVersion: Version.nullable(),
   republished: z.boolean(), history: z.array(publication).max(20), corrections: z.array(correction).max(20),
 })
-export const GroupAssistantSharingOutput = z.strictObject({
-  answer: z.string().trim().min(1).max(8000),
-  entries: z.array(z.strictObject({ kind: GroupSharedKind, text: bodyText, sourceMessageIds: sourceIds })).max(8),
+export const GroupDraftAssignment = z.strictObject({
+  title: z.string().trim().min(1).max(200),
+  memberId: Id.nullable(),
+  scope: bodyText,
+  acceptanceCriteria: bodyText,
+  timingNote: z.string().trim().max(240).nullable(),
+  suggestedDate: DateValue.nullable(),
 })
+export type GroupDraftAssignment = z.infer<typeof GroupDraftAssignment>
+export const GroupAssistantSharingOutput = z.strictObject({
+  answer: z.string().trim().max(8000),
+  entries: z.array(z.strictObject({ kind: GroupSharedKind, text: bodyText, sourceMessageIds: sourceIds,
+    assignments: z.array(GroupDraftAssignment).min(1).max(20).optional(),
+  })).max(8),
+})
+const organizationSession = z.strictObject({ id: Id, startedAt: Instant, endsAt: Instant })
 const groupChange = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('publish'), kind: GroupSharedKind.exclude(['task_draft']), text: bodyText, sourceMessageIds: sourceIds }),
   z.strictObject({ action: z.literal('republish'), entry: GroupSharedReference }),
@@ -25,6 +37,11 @@ const groupChange = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('confirm_personal'), entry: GroupSharedReference }),
   z.strictObject({ action: z.literal('publish_back'), entry: GroupSharedReference, text: bodyText }),
   z.strictObject({ action: z.literal('open_task_draft'), entry: GroupSharedReference }),
+  z.strictObject({ action: z.literal('start_organization'), minutes: z.union([z.literal(30),z.literal(60),z.literal(120)]) }),
+  z.strictObject({ action: z.literal('stop_organization'), sessionId: Id }),
+  z.strictObject({ action: z.literal('dispatch_group_assignment_draft'), entry: GroupSharedReference,
+    assignments: z.array(GroupDraftAssignment.extend({ memberId: Id })).min(1).max(20),
+  }),
 ])
 const taskChange = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('link'), groupId: Id, expectedVersion: Version }),
@@ -52,8 +69,16 @@ export const groupSharingRoutes = {
   groupSharing: route('GET','/chat/conversations/{id}/shared-entries',id,z.null(),data(z.strictObject({
     entries: z.array(GroupSharedEntry).max(100), messageFloor: z.number().int().nonnegative(), canPublish: z.boolean(),
   })),'Joined human with live publication and source grants. A grant covers only publications in membership scope. Source messages maintain their own visibility.'),
+  groupOrganization: route('GET','/chat/conversations/{id}/organization',id,z.null(),data(z.strictObject({
+    session: organizationSession.nullable(), canManage: z.boolean(),
+  })),'Joined human. Show the current discussion authorization and its expiry.'),
+  groupAssignmentDraft: route('GET','/chat/conversations/{id}/assignment-drafts/{entryId}',id.extend({entryId:Id}),z.null(),data(z.strictObject({
+    entry: GroupSharedReference, assignments: z.array(GroupDraftAssignment).max(20),
+    members: z.array(z.strictObject({ id: Id, displayName: z.string().min(1).max(200) })).max(2000),
+    sentCount: z.number().int().min(0).max(20),
+  })),'Current group access and original draft manager only. Preview suggested assignments and eligible recipients before dispatch.'),
   changeGroupSharing: route('POST','/chat/conversations/{id}/shared-entries',id,groupChange,data(z.strictObject({ id: Id, conversationId: Id.optional() })),
-    'Explicit version-checked publication, withdrawal, correction review, personal confirmation, export or draft preparation. Live authority is rechecked on retries.'),
+    'Explicit version-checked group sharing, scoped organization authorization or one atomic invitation batch. Live authority is rechecked on retries.'),
   personalGroupReferences: route('GET','/me/group-references',empty,z.null(),data(z.array(personalReference).max(100)),
     'Self only. A pinned version is available while the live publication and its sources remain authorized.'),
   taskCommunication: route('GET','/tasks/{id}/communication',id,z.null(),data(z.strictObject({ groups: z.array(taskGroup).max(200), notes: z.array(taskNote).max(100) })),

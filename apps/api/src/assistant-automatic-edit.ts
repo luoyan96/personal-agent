@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type { WorkbenchJob } from '@research-agent-platform/contracts'
 import { workbenchHtmlEditMaxBytes } from '@research-agent-platform/contracts'
 import type { ChatService } from './chat.js'
@@ -6,9 +7,11 @@ import { automaticEditTask, recordAssistantWorkspaceResult } from './assistant-w
 import { readAssistantChatOriginal } from './assistant-chat-originals.js'
 import { ApiError, fail } from './errors.js'
 import { ResearchLibraryService } from './research-library.js'
-import {assistantExecutionAwaitingApproval} from './assistant-workbench-authority.js'
+import { assistantExecutionAwaitingApproval } from './assistant-workbench-authority.js'
 import { publishedLearnedProvenance, recordedLearnedSkillUses, workbenchLearnedSkillsCurrent } from './learned-skill-context.js'
 import { delegationPdfPages } from './assistant-workbench-intent.js'
+import { isMessageRetracted } from './chat-message-actions.js'
+import { recordPersonalTaskChainPoint } from './task-chain.js'
 
 type Failure = NonNullable<WorkbenchJob['failure']>
 type BlockReason = Extract<Failure, 'unsupported_input' | 'missing_output' | 'invalid_output'>
@@ -98,6 +101,31 @@ export function authorizeAutomaticEditExecution(s: ChatService, taskId: string, 
   return job
 }
 
+export function retryAutomaticEdit(s: ChatService, taskId: string, messageId: string) {
+  const job = automaticEditJob(s, taskId)
+  if (job?.status !== 'blocked' || !['execution_failed', 'execution_stopped', 'missing_output', 'invalid_output'].includes(job.failure ?? '') ||
+      assistantExecutionAwaitingApproval(s, taskId)) return false
+  const { row, doc, setup, edit, group } = automaticEditTask(s, taskId)
+  if (doc.resultMessageId || setup.requestId !== job.requestId) return false
+  const message = s.projectedMessage(messageId)
+  if (message.origin !== 'human' || message.senderContactId !== s.human().id || message.conversationId !== group.id || isMessageRetracted(s, messageId)) return false
+  if (edit.failureMessageId) edit.priorFailureMessageIds = [...(edit.priorFailureMessageIds ?? []), edit.failureMessageId]
+  edit.authorityMessageIds = [...new Set([...edit.authorityMessageIds, messageId])]
+  delete edit.failureMessageId
+  delete edit.failure
+  setup.requestId = randomUUID()
+  delete setup.lease
+  delete setup.workspaceReady
+  delete setup.sourceImported
+  const version = Number(row.version) + 1
+  s.db.prepare('UPDATE personal_work_tasks SET document=?,version=?,updated_at=? WHERE id=?')
+    .run(JSON.stringify(doc), version, new Date(s.clock()).toISOString(), taskId)
+  recordPersonalTaskChainPoint(s.db, { ownerId: s.c.actor.id, actorId: s.c.actor.id, taskId, action: 'run_requested',
+    fromStatus: 'blocked', toStatus: 'ready', sourceKind: 'personal_task', sourceId: taskId, sourceVersion: version,
+    unitSourceVersion: version, detail: '重试原文件委托', messageRef: { id: messageId, label: '重试请求' } })
+  return true
+}
+
 export function recordAutomaticEditOutcome(s: ChatService, taskId: string, requestId: string, reason: BlockReason) {
   const { row, doc, setup, edit, chat, library } = automaticEditTask(s, taskId)
   if (doc.resultMessageId || edit.failure || setup.requestId !== requestId) fail('INVALID_STATE')
@@ -112,7 +140,7 @@ export function recordAutomaticEditOutcome(s: ChatService, taskId: string, reque
   edit.failureMessageId = recordAssistantWorkspaceResult(s, row, reason === 'unsupported_input'
     ? edit.delegation ? '工作台未能读取委托范围内的原件。请核对指定页码，或用范围更小、可提取文字的文件重新委托。'
       : '网页文件超过了自动修改的大小限制。可以打开任务继续处理。'
-    : edit.delegation ? '这次没有生成可交付的文件。可以打开任务查看原因。' : '这次没能生成可交付的修订稿。可以打开任务查看原因。')
+    : '这次没有生成可交付的文件。回复「重试」可以在原任务再试。')
   s.db.prepare('UPDATE personal_work_tasks SET document=? WHERE id=?').run(JSON.stringify(doc), row.id!)
   return automaticEditJob(s, taskId)!
 }
@@ -122,8 +150,8 @@ export function notifyAutomaticEditFailure(s: ChatService, taskId: string, reque
   try {
     const { row, doc, setup, edit } = automaticEditTask(s, taskId)
     if (setup.requestId !== requestId || doc.resultMessageId || edit.failureMessageId) return
-    edit.failureMessageId = recordAssistantWorkspaceResult(s, row, edit.delegation
-      ? '这次处理没有完成，还没有交付文件。可以打开任务查看原因。' : '这次修改中断了，还没有交付文件。可以打开任务查看原因。')
+    edit.failureMessageId = recordAssistantWorkspaceResult(s, row,
+      '这次处理没有完成，还没有交付文件。回复「重试」可以在原任务再试。')
     s.db.prepare('UPDATE personal_work_tasks SET document=?,updated_at=? WHERE id=?')
       .run(JSON.stringify(doc), new Date(s.clock()).toISOString(), row.id!)
   } catch (error) {

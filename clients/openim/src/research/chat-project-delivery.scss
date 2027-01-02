@@ -56,6 +56,27 @@
     font-size: 12px;
   }
 
+  .chat-project-draft-versions {
+    summary {
+      color: var(--delivery-accent);
+      cursor: pointer;
+    }
+
+    > ol {
+      list-style: none;
+      padding: 0;
+
+      > li {
+        padding-block: 8px;
+        border-top: 1px solid var(--delivery-border);
+      }
+    }
+
+    p {
+      margin: 2px 0;
+    }
+  }
+
   .chat-project-delivery-source {
     display: flex;
     align-items: center;

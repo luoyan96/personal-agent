@@ -9,6 +9,7 @@ import { DeliveryDetails } from "./DeliverySummary";
 import { taskRunFailureNotice, taskStatusFailure, taskStatusRouteMatches } from "./task-status-read";
 import { taskDeliveryRoute, taskWorkbenchReturn } from "./task-workbench-route";
 import {
+  nativeWorkbenchTaskPath,
   workbenchTaskPath,
   workbenchTaskTarget,
 } from "./workbench-links";
@@ -161,6 +162,10 @@ export function LocalDshPage() {
   const materialRevision = params.get("teamRevision"),
     nonce = params.get("handoff");
   const deliveryMessage = params.get("deliveryMessage");
+  const requestedFiles = params.get("mode") === "files";
+  const fileTransferFocus = location.state?.fileTransferFocus;
+  const focusFile = fileTransferFocus && fileTransferFocus.taskId === target?.taskId &&
+    fileTransferFocus.kind === target?.kind && typeof fileTransferFocus.name === "string" ? fileTransferFocus.name : undefined;
   const instructionKey =
     memberId && labId && serviceOrigin && target
       ? workbenchInstructionKey({ memberId, labId, serviceOrigin, generation }, target)
@@ -289,6 +294,16 @@ export function LocalDshPage() {
         }
         const details = await readTaskBrief(target, controller.signal);
         if (!(await verifyService())) return;
+        if (requestedFiles && bridge.taskReadDocument) {
+          const existing = await bridge.taskStatus(target);
+          if (!(await verifyService())) return;
+          if (!existing) throw Error("这台电脑还没有这项任务的工作文件。");
+          setBrief({ ...details, scope: routeScope });
+          setCanStage(details.canSubmit);
+          setWorkspace(existing);
+          setConnectedScope(routeScope);
+          return;
+        }
         automaticEdit = Boolean(details.automaticEdit);
         if (automaticEdit) {
           const existing = await bridge.taskOpen(target, false);
@@ -424,7 +439,7 @@ export function LocalDshPage() {
   const viewScope = `${accountScope}:${serviceOrigin}:${target?.kind}:${target?.taskId}`;
   const selectedView = view?.scope === viewScope ? view.mode : undefined;
   const fileView = !!bridge?.taskReadDocument && !!fileWorkspace && !!target &&
-    (selectedView === "files" || !!connected && (!brief?.canWork || selectedView !== "assistant" &&
+    (requestedFiles || selectedView === "files" || !!connected && (!brief?.canWork || selectedView !== "assistant" &&
       params.get("mode") !== "assistant" && assistantDocumentScope !== routeScope &&
       !instruction && !brief.revision && connected.phase !== "running" && connected.files.length > 0));
   useEffect(() => {
@@ -619,6 +634,7 @@ export function LocalDshPage() {
       {fileView && bridge && target && fileWorkspace && brief && taskReturn ? (
         <TaskRevisionWorkbench key={viewScope} bridge={bridge} target={target} title={brief.title}
           revision={revision} workspace={fileWorkspace} status={brief.status}
+          focusFile={focusFile}
           canWork={brief.canWork} canSubmit={brief.canSubmit} filesSupported={brief.filesSupported}
           verified={verifyWorkspace} refresh={refreshWorkspace}
           onTasks={() => setTasksOpen(true)}
@@ -633,14 +649,19 @@ export function LocalDshPage() {
           }}
           onAssistant={brief.canWork ? () => {
             setView({ scope: viewScope, mode: "assistant" });
-            if (!connected) setAttempt((value) => value + 1);
+            if (requestedFiles) navigate(nativeWorkbenchTaskPath(target.taskId, target.kind, "assistant"), {
+              replace: true, state: { taskReturn },
+            });
+            else if (!connected) setAttempt((value) => value + 1);
           } : undefined} />
       ) : <>
       <header className="local-dsh-header">
         <h1 className="deepchat-brand"><img src={deepchatAvatar} alt="" />DeepChat</h1>
         <nav aria-label="科研工作入口">
           {!target&&bridge?.taskPickFreeFiles&&bridge.taskTransferFreeFiles&&<FreeWorkspaceTransfer key={accountScope}
-            bridge={bridge} onOpenTask={value=>navigate(workbenchTaskPath(value.taskId,value.kind))} />}
+            bridge={bridge} onOpenTask={({ target, copies }) => navigate(nativeWorkbenchTaskPath(target.taskId, target.kind, "files"), {
+              state: { fileTransferFocus: { ...target, name: copies[0]?.name } },
+            })} />}
           {taskReturn && (
             <Link to={taskReturn}>返回当前任务</Link>
           )}

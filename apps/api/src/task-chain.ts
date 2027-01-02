@@ -21,6 +21,8 @@ export type TaskChainPointAction =
   | 'change_decided'
   | 'dependency_version_selected'
   | 'parent_changed'
+  | 'research_paused'
+  | 'research_resumed'
 
 export type TeamTaskChainPointInput = {
   planId: string

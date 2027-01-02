@@ -21,7 +21,7 @@ async function setup(){
  const root=process.env.WORKSPACE_EVIDENCE_ROOT??tmpdir();mkdirSync(root,{recursive:true});const dir=mkdtempSync(join(root,'workspace-'));clean.push(()=>rmSync(dir,{recursive:true,force:true}))
  const key=join(dir,'key');writeFileSync(key,randomBytes(32).toString('hex'),{mode:0o600});const config=readConfig({NODE_ENV:'test',DATABASE_PATH:join(dir,'db.sqlite'),BLOB_ROOT:join(dir,'blobs'),APP_ORIGIN:'http://127.0.0.1:4493',B3_AI_ENABLED:'1',LAB_CREDENTIAL_KEY_FILE:key});mkdirSync(config.blobRoot);const db=openDatabase(config.databasePath,true);clean.push(()=>db.close());migrate(db)
  let app=createServer(config),url=await app.listen({host:'127.0.0.1',port:0});clean.push(()=>app.close());const people:{id:string;cookie:string;csrf:string;username:string}[]=[]
- const call=async(name:RouteName,body:unknown=null,params:Record<string,string>={},actor=0,query='',key=randomUUID(),modern=true)=>{const route=routes[name],res=await fetch(url+route.path.replace(/\{(\w+)\}/g,(_,k:string)=>params[k]!)+query,{method:route.method,headers:{origin:config.origin,'content-type':'application/json','idempotency-key':key,...(modern?{'x-acceptcat-task-files':'files-v1'}:{}),...(people[actor]?{cookie:people[actor].cookie,'x-csrf-token':people[actor].csrf}:{})},...(route.method==='GET'?{}:{body:JSON.stringify(body)})}),text=await res.text();return {status:res.status,text,value:name==='researchFileContent'?text:JSON.parse(text),cookie:res.headers.get('set-cookie')?.split(';')[0]??''}}
+ const call=async(name:RouteName,body:unknown=null,params:Record<string,string>={},actor=0,query='',key=randomUUID(),modern=true)=>{const route=routes[name],res=await fetch(url+route.path.replace(/\{(\w+)\}/g,(_,k:string)=>params[k]!)+query,{method:route.method,headers:{origin:config.origin,'content-type':'application/json','idempotency-key':key,...(modern?{'x-acceptcat-task-files':'files-v1','x-acceptcat-personal-todo':'todo-v1','x-acceptcat-personal-todo-editing':'todo-v2'}:{}),...(people[actor]?{cookie:people[actor].cookie,'x-csrf-token':people[actor].csrf}:{})},...(route.method==='GET'?{}:{body:JSON.stringify(body)})}),text=await res.text();return {status:res.status,text,value:name==='researchFileContent'?text:JSON.parse(text),cookie:res.headers.get('set-cookie')?.split(';')[0]??''}}
  const ok=async(name:RouteName,body:unknown=null,params:Record<string,string>={},actor=0,query='',key=randomUUID())=>{const res=await call(name,body,params,actor,query,key);expect(res.status,res.text).toBeLessThan(300);return res.value.data}
  for(const actor of [0,1,2]){const username=`workspace_${actor}_${randomUUID().slice(0,8)}`,password='12345678';await ok('register',{username,password,displayName:`真实HTTP测试者${actor}`},{},actor);const login=await call('login',{username,password},{},actor);people[actor]={id:login.value.data.id,cookie:login.cookie,csrf:'',username};people[actor]!.csrf=(await ok('session',null,{},actor)).csrfToken;await ok('createPersonalModel',{name:'合成模型',provider:'deepseek',model:'deepseek-flash',enabled:true,apiKey:`synthetic-person-${actor}`},{},actor)}
  const own=async(actor=0)=>ok('personalConversation',{}, {},actor)
@@ -244,7 +244,13 @@ describe('social workspace actual HTTP/SQLite; model and IM transport deliberate
     deliverableId: submitted.result.deliverableId, decision: 'accept' }, params)
   expect(approved.conversationId).toBeNull()
   expect(await s.ok('archivedOutcomes')).toEqual([])
-  const cmd = { expectedTaskVersion: approved.version, source: { id: approved.result.deliverableId, version: approved.version }, scope: 'owner_private', confirm: true }
+  const experimentCollection = await s.ok('createResearchCollection', { name: '合成实验记录', scope: 'owner_private', taskIds: [] })
+  const experimentParams = { id: experimentCollection.id }
+  const experimentFile = await s.ok('importResearchFile', { expectedCollectionVersion: experimentCollection.version,
+    filename: 'synthetic experiment data.txt', mediaType: 'text/plain', contentBase64: Buffer.from('Synthetic observations v1').toString('base64') }, experimentParams)
+  const experiment = { kind: 'data', id: experimentFile.id, version: experimentFile.version, sha256: experimentFile.sha256 }
+  const cmd = { expectedTaskVersion: approved.version, source: { id: approved.result.deliverableId, version: approved.version },
+    scope: 'owner_private', confirm: true, links: [experiment] }
   const archiveParams = { ...params, kind: 'personal' }
   expect((await s.call('archiveTaskOutcome', { ...cmd, confirm: false }, archiveParams)).status).toBe(400)
   expect((await s.call('archiveTaskOutcome', { ...cmd, source: { ...cmd.source, id: rejectedVersion } }, archiveParams)).status).toBe(409)
@@ -255,6 +261,45 @@ describe('social workspace actual HTTP/SQLite; model and IM transport deliberate
   expect(archive).toMatchObject({ taskKind: 'personal', taskId: task.id, source: { id: approved.result.deliverableId }, originals: [source], reuses: [] })
   const destination = { id: archive.id }
   expect((await s.call('archivedOutcome', null, destination, 1)).status).toBe(404)
+  const manuscript = { kind: 'original', id: file.id, version: file.version, sha256: file.sha256 }
+  const input = { sourceVersion: approved.version, manuscript, experiments: [experiment], kind: 'peer_revision',
+    title: '合成投稿返修', instructions: '审稿人要求解释合成样本的纳入条件。', confirm: true }
+  expect(await s.ok('getOutcomeContinuation', null, destination)).toMatchObject({ manuscripts: [manuscript], submissions: [], followUps: [] })
+  expect((await s.call('createOutcomeFollowUp', input, destination)).status).toBe(400)
+  expect((await s.call('getOutcomeContinuation', null, destination, 1)).status).toBe(404)
+  const submissionInput = { sourceVersion: approved.version, manuscript, venue: 'Synthetic Journal', submittedOn: '2026-09-22', confirm: true }
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-09-21T17:30:00Z'))
+  let submission
+  try {
+    expect((await s.call('recordOutcomeSubmission', { ...submissionInput, submittedOn: '2026-09-23' }, destination)).status).toBe(400)
+    submission = await s.ok('recordOutcomeSubmission', submissionInput, destination)
+    expect(await s.ok('recordOutcomeSubmission', submissionInput, destination)).toEqual(submission)
+  } finally {
+    clock.mockRestore()
+  }
+  const peerReview = { ...input, submissionId: submission.id }
+  expect((await s.call('createOutcomeFollowUp', { ...peerReview, experiments: [{ ...experiment, sha256: 'f'.repeat(64) }] }, destination)).status).toBe(404)
+  const followUp = await s.ok('createOutcomeFollowUp', peerReview, destination)
+  expect(await s.ok('createOutcomeFollowUp', peerReview, destination)).toEqual(followUp)
+  const resubmission = await s.ok('createOutcomeFollowUp', { ...peerReview, kind: 'resubmission', title: '改投合成会议' }, destination)
+  const derivative = await s.ok('createOutcomeFollowUp', { ...input, kind: 'derivative', title: '改写为专利', instructions: '引用这批合成实验。' }, destination)
+  expect(new Set([task.id, followUp.taskId, resubmission.taskId, derivative.taskId]).size).toBe(4)
+  expect((await s.ok('personalWorkTask', null, { id: followUp.taskId }))).toMatchObject({ notes: input.instructions, personalTodo: true, status: 'ready' })
+  expect(await s.ok('personalWorkTask', null, params)).toEqual(approved)
+  expect((await s.call('personalWorkTask', null, { id: followUp.taskId }, 1)).status).toBe(404)
+  expect(await s.ok('getOutcomeFollowUpSource', null, { id: followUp.taskId }, 1)).toBeNull()
+  await s.restart()
+  const newExperimentCollection = await s.ok('researchCollection', null, experimentParams)
+  const experimentV2 = await s.ok('importResearchFile', { expectedCollectionVersion: newExperimentCollection.version,
+    fileId: experimentFile.id, expectedVersion: experimentFile.version, filename: experimentFile.filename, mediaType: 'text/plain',
+    contentBase64: Buffer.from('Synthetic observations v2').toString('base64') }, experimentParams)
+  expect(await s.ok('getOutcomeFollowUpSource', null, { id: followUp.taskId })).toMatchObject({ kind: 'peer_revision',
+    source: { archiveId: archive.id, taskId: task.id, manuscript, experiments: [experiment], submission: { id: submission.id }, unavailableExperiments: 0 } })
+  expect((await s.call('researchFileContent', null, { id: experiment.id }, 0, '?version=1')).text).toBe('Synthetic observations v1')
+  await s.ok('withdrawResearchFile', { expectedVersion: experimentV2.version }, { id: experiment.id })
+  expect(await s.ok('getOutcomeFollowUpSource', null, { id: derivative.taskId })).toMatchObject({
+    kind: 'derivative', source: { manuscript, experiments: [], unavailableExperiments: 1 } })
+  expect((await s.call('researchFileContent', null, { id: experiment.id }, 0, '?version=1')).status).toBe(404)
   const reuse = await s.ok('createArchivedOutcomeReuse', { kind: 'method', title: '合成流程', content: '先核对原件，再记录结果。', confirm: true }, destination)
   expect((await s.ok('archivedOutcome', null, destination)).reuses).toMatchObject([{ id: reuse.id }])
   await s.ok('withdrawArchivedOutcomeReuse', {}, { ...destination, reuseId: reuse.id })
@@ -265,6 +310,9 @@ describe('social workspace actual HTTP/SQLite; model and IM transport deliberate
   expect((await s.call('researchFileContent', null, { id: file.id }, 0, '?version=1')).status).toBe(404)
   expect((await s.call('archiveTaskOutcome', cmd, archiveParams, 0, '', key)).status).toBe(404)
   expect((await s.call('archivedOutcome', null, destination)).status).toBe(404)
+  expect(await s.ok('getOutcomeFollowUpSource', null, { id: followUp.taskId })).toEqual({ kind: 'peer_revision', source: null })
+  const taskAfterWithdrawal = await s.ok('personalWorkTask', null, { id: followUp.taskId })
+  await s.ok('completePersonalTodo', { expectedVersion: taskAfterWithdrawal.version }, { id: followUp.taskId })
   expect(await s.ok('archivedOutcomes')).toEqual([])
   const freshCollection = await s.ok('researchCollection', null, collectionParams)
   await s.ok('withdrawResearchCollection', { expectedVersion: freshCollection.version }, collectionParams)
@@ -424,6 +472,6 @@ describe('social workspace actual HTTP/SQLite; model and IM transport deliberate
  it('020 adds only new tables/indexes and preserves all019 rows/checksums on repeated migration',async()=>{
   const s=await setup();await s.own();s.db.exec(rewindCompanionMigrations+'DROP TABLE IF EXISTS agent_consultations; DELETE FROM schema_migrations WHERE version=43; DROP TABLE IF EXISTS assistant_greetings; DELETE FROM schema_migrations WHERE version=42; DROP TABLE IF EXISTS assistant_topic_curator_jobs; DROP TABLE IF EXISTS assistant_topic_revisions; DROP TABLE IF EXISTS assistant_topics; DELETE FROM schema_migrations WHERE version=41; DROP TABLE IF EXISTS assistant_project_events; DROP TABLE IF EXISTS assistant_project_commitments; DROP TABLE IF EXISTS assistant_projects; DELETE FROM schema_migrations WHERE version=40; DROP VIEW IF EXISTS assistant_memory_index; DROP TABLE IF EXISTS assistant_memory_compression_jobs; DROP TABLE IF EXISTS assistant_memory_revisions; DROP TABLE IF EXISTS assistant_memories; DELETE FROM schema_migrations WHERE version>=37; DROP TABLE IF EXISTS assistant_feedback; DROP TABLE IF EXISTS group_dialogue_preferences; DELETE FROM schema_migrations WHERE version=36; DROP TABLE IF EXISTS group_notices; DROP TABLE IF EXISTS group_governance_events; DROP TABLE IF EXISTS group_retired_agents; DELETE FROM schema_migrations WHERE version=35; DROP TABLE IF EXISTS personal_work_rule_revisions; DROP TABLE IF EXISTS personal_work_rules; DELETE FROM schema_migrations WHERE version=34; DROP TABLE IF EXISTS team_library_repositories; DELETE FROM schema_migrations WHERE version=33; DROP TABLE IF EXISTS library_index_entries; DELETE FROM schema_migrations WHERE version=32; DROP TABLE task_handoffs; DELETE FROM schema_migrations WHERE version=31; DROP TABLE team_work; DROP TABLE work_executions; DROP TABLE work_devices; DELETE FROM schema_migrations WHERE version=30; DROP TABLE work_context_revisions; DROP TABLE work_context_records; DELETE FROM schema_migrations WHERE version=29; DROP TABLE chat_message_retractions; DROP TABLE chat_message_relations; DELETE FROM schema_migrations WHERE version=28; DROP TABLE deleted_personal_agents; DROP TABLE peer_library_signals; DROP TABLE peer_library_requests; DROP TABLE peer_library_devices; DROP TABLE chat_turn_lab_contexts; DROP TABLE research_collection_labs; DROP TABLE lab_member_invitations; DROP TABLE member_lab_contexts; DROP VIEW effective_lab_memberships; DROP TABLE lab_memberships; DROP TABLE feishu_library_sources; DROP TABLE feishu_previews; DROP TABLE feishu_connections; DROP TABLE feishu_oauth_states; DROP TABLE research_agent_bindings; DROP TABLE research_file_pages; DROP TABLE research_file_versions; DROP TABLE research_files; DROP TABLE research_collections; DROP TABLE installed_skill_uses; DROP TABLE installed_skill_versions; DROP TABLE installed_skills; DROP TABLE social_groups; DROP TABLE personal_work_participants; DROP TABLE personal_work_tasks; DROP TABLE capability_publications; DELETE FROM schema_migrations WHERE version>=20')
   const tables=s.db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(r=>String(r.name)),hashes=()=>Object.fromEntries(tables.map(t=>[t,createHash('sha256').update(JSON.stringify(s.db.prepare(`SELECT * FROM ${t} ${t==='schema_migrations'?'WHERE version<=19':''} ORDER BY rowid`).all())).digest('hex')]))
-  const before=hashes();migrate(s.db);migrate(s.db);expect(hashes()).toEqual(before);expect(s.db.prepare('SELECT max(version) v FROM schema_migrations').get()!.v).toBe(72);expect(s.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+  const before=hashes();migrate(s.db);migrate(s.db);expect(hashes()).toEqual(before);expect(s.db.prepare('SELECT max(version) v FROM schema_migrations').get()!.v).toBe(84);expect(s.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
  })
 })

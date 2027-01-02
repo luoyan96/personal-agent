@@ -184,7 +184,7 @@ describe('explicit Agent creation over actual HTTP/SQLite with synthetic model o
     const reply=text('合成讨论回复：',260),proofs:{cap:number;messages:number;omitted:boolean}[]=[]
     for(const current of ['你擅长什么？两句话回答','请再说一遍完整观点，直接一点。','继续讨论，当前请求文字须完整保留。']){
       const sent=await s.send(direct.id,current);s.legacyBudget(sent.turn.id);let calls=0
-      expect(await s.tick(async input=>{
+      const dispatched=await s.tick(async input=>{
         calls++;const p=JSON.parse(input.prompt),column=p.messageColumns.indexOf('text'),rows=p.messages as unknown[][]
         expect(rows.at(-1)![column]).toBe(current);expect(rows.length).toBeLessThanOrEqual(20)
         for(const field of ['introduction','capabilityDescription','personality'] as const)expect(p.requestedAgent.profile[field]).toBe(large[field])
@@ -192,7 +192,9 @@ describe('explicit Agent creation over actual HTTP/SQLite with synthetic model o
         if(proofs.length)expect(p.earlierMessagesOmitted).toBe(true)
         expect(input.maxTokens).toBeGreaterThanOrEqual(64);proofs.push({cap:input.maxTokens,messages:rows.length,omitted:!!p.earlierMessagesOmitted})
         return modelResult(reply,{outputTokens:Math.min(256,input.maxTokens)})
-      })).toBe(true)
+      })
+      const diagnostic=JSON.parse(String(s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(sent.turn.id)!.request_json))
+      expect(dispatched,JSON.stringify(diagnostic.modelInputDiagnostic)).toBe(true)
       expect(calls).toBe(1);expect(await s.turn(sent.turn.id)).toMatchObject({status:'succeeded',budget:{maxTokens:4000,maxSeconds:90}})
     }
     expect((await s.call('chatContact',null,{id:agent.id})).value.data.profile).toMatchObject({introduction:large.introduction,capabilityDescription:large.capabilityDescription,personality:large.personality})

@@ -75,9 +75,11 @@ import { teamTreeReceiptProjection } from './team-tree-compat.js'
 import { turnProgress } from './continuous-chat.js'
 import { prepareLiveTurnRevision, readLiveTurn, waitForLiveTurn } from './live-chat-turn.js'
 import { chatTextProjection, legacyDisplayProgress } from './chat-text-compat.js'
-import { analyzeProject, assistReview } from './project-insights.js'
+import { analyzeProject, assistReview, suggestLabWorkRule } from './project-insights.js'
 import { runOutcomeArchive } from './outcome-archive.js'
+import { previewOutcomeRevisionMethod } from './outcome-revision-preview.js'
 import { projectInsightStateCommands, runProjectInsightState } from './project-insight-settings.js'
+import { runTeamProjectCollaboration } from './team-project-collaboration.js'
 
 export function createServer(config: Config, options:{imClient?:OpenImClient;externalCall?:ExternalAgentCall;feishuTransport?:FeishuTransport;dshTransport?:DshTransport;literatureSearch?:ArxivSearch;literatureModel?:ModelCall;priorityModel?:ModelCall;teamTreeModel?:ModelCall;personalModelProbeTransport?:PersonalModelProbeTransport;projectInsightModel?:ModelCall;learnedGuidanceModel?:ModelCall}={}) {
   if(options.learnedGuidanceModel&&config.mode!=='test')throw new Error('Injected learned guidance provider is test-only')
@@ -331,7 +333,8 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         reply.raw.once('close', () => { if (!reply.raw.writableEnded) controller.abort() })
         return previewTeamTree(connection, config, input, authorized, controller.signal, options.teamTreeModel)
       }
-      if (name === 'analyzeTeamProject' || name === 'assistTeamReview') {
+      if (name === 'analyzeTeamProject' || name === 'assistTeamReview' || name==='suggestLabWorkRule') {
+        if(name==='suggestLabWorkRule'&&request.headers['x-acceptcat-work-rule-suggestions']!=='suggestions-v1')fail('NOT_IMPLEMENTED')
         const authorized = () => {
           const actor = authenticate(connection, token)
           requireCsrf(actor, request.headers['x-csrf-token'])
@@ -342,7 +345,9 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         reply.raw.once('close', () => { if (!reply.raw.writableEnded) controller.abort() })
         const result = name === 'analyzeTeamProject'
           ? await analyzeProject(connection, config, parsed.data as RequestFor<'analyzeTeamProject'>, authorized, controller.signal, options.projectInsightModel)
-          : await assistReview(connection, config, parsed.data as RequestFor<'assistTeamReview'>, authorized, controller.signal, options.projectInsightModel)
+          : name==='assistTeamReview'
+          ? await assistReview(connection, config, parsed.data as RequestFor<'assistTeamReview'>, authorized, controller.signal, options.projectInsightModel)
+          : await suggestLabWorkRule(connection,config,parsed.data as RequestFor<'suggestLabWorkRule'>,authorized,controller.signal,options.projectInsightModel)
         return route.response.parse(result)
       }
       if (name === 'assistantWorkbenchChatSourceContent') {
@@ -353,6 +358,18 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
           return assistantWorkspaceChatSourceContent(new ChatService(new Collaboration(connection, actor, config.blobRoot), config), input.params.id, input.body)
         })
         return reply.type('application/octet-stream').header('Content-Disposition', 'attachment').send(bytes)
+      }
+      if (name === 'previewOutcomeRevisionMethod') {
+        const authorized = () => {
+          const actor = authenticate(connection, token)
+          requireCsrf(actor, request.headers['x-csrf-token'])
+          return new ChatService(new Collaboration(connection, actor, config.blobRoot), config)
+        }
+        const controller = new AbortController()
+        request.raw.once('aborted', () => controller.abort())
+        reply.raw.once('close', () => { if (!reply.raw.writableEnded) controller.abort() })
+        return route.response.parse(await previewOutcomeRevisionMethod(connection,
+          parsed.data as RequestFor<'previewOutcomeRevisionMethod'>, authorized, controller.signal, options.learnedGuidanceModel))
       }
       if (name === 'assistantWorkbenchLearnedGuidance' || name === 'standaloneWorkbenchLearnedGuidance') {
         const controller = new AbortController()
@@ -473,6 +490,11 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
             parsed.data as Parameters<typeof runProjectInsightState>[2])
           return route.response.parse(result)
         }
+        if (route.stage === 'PROJECT2') {
+          const chat = new ChatService(new Collaboration(connection, actor, config.blobRoot), config)
+          return route.response.parse(runTeamProjectCollaboration(chat, name as Parameters<typeof runTeamProjectCollaboration>[1],
+            parsed.data as Parameters<typeof runTeamProjectCollaboration>[2]))
+        }
         if (name === 'confirmTeamTaskTree') return confirmTeamTree(new ChatService(new Collaboration(connection, actor, config.blobRoot), config), parsed.data as RequestFor<'confirmTeamTaskTree'>)
         if (name === 'prepareTeamTaskHandoff') {
           const includeDependencySuggestions = request.headers[teamHandoffCapabilityHeader.toLowerCase()] === teamHandoffCapabilityVersion
@@ -554,10 +576,11 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         if(route.stage==='GROUP2')return route.response.parse(runGroupSharing(new ChatService(collaboration,config),name as GroupSharingCommand,parsed.data as RequestFor<GroupSharingCommand>))
         if(route.stage==='CONTEXT1'){
           const modern=request.headers['x-acceptcat-work-rules']==='layers-v1'
+          const suggestions=modern&&request.headers['x-acceptcat-work-rule-suggestions']==='suggestions-v1'
           const body=parsed.data.body as {kind?:string;scope?:string}|null
           if(!modern&&(body?.kind==='link'||name==='savePersonalWorkRule'||name==='personalWorkRules'))fail('NOT_IMPLEMENTED')
-          const result=route.response.parse(runWorkContext(new ChatService(collaboration,config),name as keyof typeof import('@research-agent-platform/contracts').workContextRoutes,parsed.data as RequestFor<keyof typeof import('@research-agent-platform/contracts').workContextRoutes>))
-          return workContextProjection(result,modern)
+          const result=route.response.parse(runWorkContext(new ChatService(collaboration,config),name as Parameters<typeof runWorkContext>[1],parsed.data as Parameters<typeof runWorkContext>[2]))
+          return workContextProjection(result,modern,suggestions,name==='labWorkRules')
         }
         if(route.stage==='SKILL1'){const result=runSkills(new ChatService(collaboration,config),name as SkillCommand,parsed.data as RequestFor<SkillCommand>);reconcileChat(connection,config);return result}
         if(route.stage==='CHAT1'||route.stage==='IM1'){

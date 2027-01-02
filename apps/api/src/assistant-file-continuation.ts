@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
-import {assistantExecutionAwaitingApproval} from './assistant-workbench-authority.js'
+import { assistantExecutionAwaitingApproval, assistantRiskApprovalReply, assistantWorkbenchImpact } from './assistant-workbench-authority.js'
 import type { SQLOutputValue } from 'node:sqlite'
 import { workbenchHtmlEditMaxBytes, type AgentTurn, type ChatMessage, type WorkbenchJob } from '@research-agent-platform/contracts'
-import { automaticEditJob } from './assistant-automatic-edit.js'
+import { automaticEditJob, retryAutomaticEdit } from './assistant-automatic-edit.js'
 import { assistantEditNamesFile } from './assistant-chat-originals.js'
 import { assistantPrivateHtmlEditRequest, delegationFormatName, delegationOutputFilename, delegationPdfPages, permitsFileDelegationProposal,
   personalFileDelegationRequest, unquotedOwnerText, workbenchRequestedMaterials } from './assistant-workbench-intent.js'
@@ -27,6 +27,7 @@ export type AssistantFileWorkCandidate = {
   deliveryAt?: string
   status: WorkbenchJob['status'] | 'ready'
   failure?: WorkbenchJob['failure']
+  authorizationRequired?: true
 }
 
 type Row = Record<string, SQLOutputValue>
@@ -74,12 +75,14 @@ function fileCandidate(s: ChatService, message: ChatMessage, agentId: string, ro
   if (explicitDelivery && (!original || original.resultTaskId !== taskId)) return undefined
   const failureId = setup.automaticEdit?.failureMessageId
   const failure = failureId && earlierMessage(s, message, failureId)
-  const status = job?.status ?? (row.status === 'completed' || row.status === 'cancelled' ? row.status
+  const status = explicitDelivery && row.status === 'active' ? 'awaiting_review'
+    : job?.status ?? (row.status === 'completed' || row.status === 'cancelled' ? row.status
     : expected ? 'awaiting_review' : setup.workspaceReady ? 'ready' : 'pending_device')
   return { taskId, title: doc.title, sourceMessageId: source.id, createdAt: source.createdAt,
     updatedAt: String(row.updated_at), status, ...(job?.failure ? { failure: job.failure } : {}),
     ...(expected ? { deliveryMessageId: expected.id, deliveryAt: expected.createdAt } : {}),
     ...(original?.resultTaskId === taskId ? { filename: original.filename } : {}),
+    ...(assistantExecutionAwaitingApproval(s, taskId) ? { authorizationRequired: true as const } : {}),
     ...(setup.original?.resultTaskId ? { previousTaskId: setup.original.resultTaskId } : {}),
     ...(failure ? { failureMessageId: failure.id } : {}),
   } satisfies AssistantFileWorkCandidate
@@ -111,14 +114,16 @@ export function assistantFileWorkCandidate(s: ChatService, message: ChatMessage,
   const scoped = [s.c.actor.id, message.conversationId, agentId] as const
   const row = taskId ? s.db.prepare(`SELECT id,status,updated_at,document ${scopedFileWork} AND id=?`).get(...scoped, taskId)
     : ref ? s.db.prepare(`SELECT id,status,updated_at,document ${scopedFileWork} AND (
-        json_extract(document,'$.sourceMessageId')=? OR json_extract(document,'$.workspaceSetup.automaticEdit.failureMessageId')=?
-      ) ORDER BY updated_at DESC,id LIMIT 1`).get(...scoped, ref.id, ref.id) : undefined
+        json_extract(document,'$.sourceMessageId')=? OR json_extract(document,'$.workspaceSetup.automaticEdit.failureMessageId')=? OR EXISTS(
+          SELECT 1 FROM json_each(document,'$.workspaceSetup.automaticEdit.priorFailureMessageIds') WHERE value=?)
+      ) ORDER BY updated_at DESC,id LIMIT 1`).get(...scoped, ref.id, ref.id, ref.id) : undefined
   return row ? fileCandidate(s, message, agentId, row, delivered?.messageId) : undefined
 }
 
 const unavailable = '这项文件工作或交付版本现在无法读取。请引用仍可打开的交付，或重新发来要用的原件。'
 
 function fileStatus(candidate: AssistantFileWorkCandidate) {
+  if (candidate.status === 'pending_device' && candidate.authorizationRequired) return assistantRiskApprovalReply
   switch (candidate.status) {
     case 'pending_device': return '这项文件工作还在等桌面工作台接手。'
     case 'running': return '桌面工作台已领取这份文件，可以打开任务查看进度。'
@@ -138,7 +143,20 @@ function fileStatus(candidate: AssistantFileWorkCandidate) {
   }
 }
 
+export function relativeFileRevision(text: string) {
+  const request = unquotedOwnerText(text).replace(/[。！!.]+$/u, '').trim()
+  return /^(?:(?:请|麻烦(?:你)?|帮我|把它)\s*)*(?:再\s*(?:稍微\s*)?|更\s*)(?:简短|简洁|精炼|凝练|详细|清楚|正式|自然|具体|通俗|短|长)(?:一些|一点|点|些)?(?:吧)?$/u.test(request) ||
+    /^(?:please\s+)?(?:make\s+(?:(?:it|this|that)\s+)?(?:a\s+(?:little|bit)\s+)?(?:shorter|longer|more concise|more detailed|clearer)|shorten\s+(?:it|this|that)(?:\s+(?:a bit|slightly))?)$/iu.test(request)
+}
+
+export function assistantFileRetryRequest(text: string) {
+  const request = unquotedOwnerText(text).replace(/[。！!.]+$/u, '').trim()
+  return /^(?:(?:请|麻烦(?:你)?|帮我)\s*)*(?:重试(?:这(?:一)?次|(?:一|再一)次|一下|原(?:委托|任务|请求))?|再试(?:一次|一下)?|重新(?:运行|执行)(?:这(?:一)?次|原(?:委托|任务|请求))?)$/u.test(request) ||
+    /^(?:please\s+)?(?:retry(?:\s+(?:it|this|the (?:job|request|task)))?|try\s+again)$/iu.test(request)
+}
+
 function describesFileChange(text: string) {
+  if (relativeFileRevision(text)) return true
   const quotedChange = /(?:补(?:充|一[句段行页项])|添加|删(?:掉|去|除)|改(?:成|为)|替换(?:成|为)|换(?:成|为))\s*(?:“[^”]+”|「[^」]+」|"[^"\n]+")/u
   if (quotedChange.test(text.replace(/^\s*>[^\n]*$/gmu, ''))) return true
   const genericEdit = /^(?:(?:请|帮我|麻烦(?:你)?|再|接着|继续)\s*)*(?:[把将]\s*)?(?:这|那|该|上(?:一版|次的)|昨天(?:的|那)|之前的)?(?:一)?(?:[版份个]|文件|附件|文档|网页|稿件|它)*(?:继续|接着|再)?(?:改(?:一下|一版)?|修改|修订|编辑)(?:一下|吧)?[！!。]*$/u
@@ -154,13 +172,16 @@ export function resumeAssistantFileWork(s: ChatService, message: ChatMessage, ag
   const say = (response: string, taskId?: string) => ({ turn: startTurn(), taskId, response })
   const candidate = assistantFileWorkCandidate(s, message, agentId, target)
   if (!candidate) return say(unavailable)
+  if (candidate.status === 'blocked' && assistantFileRetryRequest(message.text ?? '') &&
+      retryAutomaticEdit(s, candidate.taskId, message.id))
+    return say('已在原任务重新排队，文件版本和修改要求沿用原委托。', candidate.taskId)
   if (candidate.status !== 'completed' && candidate.status !== 'awaiting_review' || instructions === undefined)
     return say(fileStatus(candidate), candidate.taskId)
   if (!candidate.deliveryMessageId) return say(unavailable)
   const source = instructionMessage.id === message.id ? s.projectedMessage(message.id) : earlierMessage(s, message, instructionMessage.id)
   const syntax = instructions === source?.text ? personalFileDelegationRequest(instructions) : undefined
   if (!source || source.origin !== 'human' || source.senderContactId !== message.senderContactId || source.text !== instructions ||
-      !(syntax?.edit || permitsFileDelegationProposal(instructions, instructions.replace(/^\s*>[^\n]*$/gmu, '').trim(), true)) ||
+      !(syntax?.edit || relativeFileRevision(instructions) || permitsFileDelegationProposal(instructions, instructions.replace(/^\s*>[^\n]*$/gmu, '').trim(), true)) ||
       !describesFileChange(instructions))
     return { ...say('你想在这版文件上改哪些地方？', candidate.taskId), needsInstructions: true }
   const reference = referenceMessage.id === source.id ? source : referenceMessage.id === message.id ? message : earlierMessage(s, message, referenceMessage.id)
@@ -178,8 +199,8 @@ export function resumeAssistantFileWork(s: ChatService, message: ChatMessage, ag
   if (!format || !sourceFormat || format === 'html' && sourceFormat !== 'html') return say('目前无法用这版原件生成所需格式。')
   const chatPageNumbers = sourceFormat === 'pdf' ? delegationPdfPages(instructions) : undefined
   if (chatPageNumbers === null) return say('请把要读取的 PDF 页码写清楚，例如第 2 至 4 页。请连同修改要求一起发来。')
-  if (syntax?.overwriteOriginal || syntax?.preserveOriginal && format !== 'html' || /原地|在原件上改|不要另存|覆盖原件|\boverwrite\b/iu.test(unquotedOwnerText(instructions)))
-    return say('工作台可以按可读内容另存修订稿。请确认你需要另存的新文件。')
+  if (!assistantWorkbenchImpact(instructions).overwrite && syntax?.preserveOriginal && !syntax.overwriteOriginal && format !== 'html')
+    return say('工作台可以按可读内容另存修订稿。完整保留原版式、公式和宏目前办不到。')
   if (format === 'html' && original.byteLength > workbenchHtmlEditMaxBytes)
     return say('这版网页超过了自动修改的大小限制。请发来较小的 HTML 文件。')
   const outputFilename = delegationOutputFilename(instructions, format)
@@ -216,7 +237,7 @@ export function resumeAssistantFileWork(s: ChatService, message: ChatMessage, ag
   const title = (outputFilename ?? `修订 ${original.filename}`).slice(0, 72)
   const task = createActiveAssistantWork(s, { title, goal, contactIds: [agentId], agentContactId: agentId },
     { turnId: turn.id, conversationId: message.conversationId, messageId: message.id }, setup)
-  const response = assistantExecutionAwaitingApproval(s,task.id) ? '已保存这次修改要求和原件版本。请在对应任务确认执行。' : planningModelRuntime(s.db, s.c.actor, s.config).enabled
+  const response = assistantExecutionAwaitingApproval(s,task.id) ? assistantRiskApprovalReply : planningModelRuntime(s.db, s.c.actor, s.config).enabled
     ? `我会用已交回的「${original.filename.slice(0, 125)}」继续改，做好后把新一版发在这里。`
     : `已记下对「${original.filename.slice(0, 125)}」的修改要求。请先在「我的 → 模型设置」启用默认模型。`
   return { turn, taskId: task.id, response }

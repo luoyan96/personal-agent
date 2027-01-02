@@ -41,29 +41,30 @@ const {
   parseAssistantWordReviewInput,
   parseAssistantWordReview,
   applyAssistantWordReviewRepair,
-  assistantWordReviewMayRevise,
+  assistantWordRevisionProgress, assistantWordReviewRunStop, assistantWordReviewCostUnits, assistantWordRevisionTimeMs,
   validateAssistantWordReviewObjections,
 } = module.exports;
 
-test("extra Word revisions require actual changes and previously unseen findings within the ceiling", () => {
-  const issue = (anchorRef, evidenceRef, correction) => ({
-    area:'evidence',part:1,anchor:'本文定位 '+anchorRef,anchorRef,evidence:'授权依据 '+evidenceRef,evidenceRef,correction,
-  });
-  const first=issue('P1.2','E1','移除未核对的批次。');
-  const second=issue('P1.3','E2','写清已测条件。');
-  const third=issue('P1.4','E3','删除原件未支持的示例。');
-  const fourth=issue('P1.5','E4','补足原件提供的引用。');
-  const rounds = [first,second,third,fourth].map(finding=>({report:{issues:[finding]}}));
-  assert.equal(assistantWordReviewMayRevise([], [first], []),true);
-  assert.equal(assistantWordReviewMayRevise(rounds.slice(0,1), [first], [1]),true);
-  assert.equal(assistantWordReviewMayRevise(rounds.slice(0,2), [third], [1]),true);
-  assert.equal(assistantWordReviewMayRevise(rounds.slice(0,2), [third], []),false);
-  assert.equal(assistantWordReviewMayRevise(rounds.slice(0,2),
-    [first,third], [1]),true);
-  assert.equal(assistantWordReviewMayRevise(rounds.slice(0,2), [first,second], [1]),false);
-  assert.equal(assistantWordReviewMayRevise(rounds.slice(0,2), [first,{...first,correction:'补足这一批次的授权记录。'}], [1]),true);
-  assert.equal(assistantWordReviewMayRevise(rounds.slice(0,3), [fourth], [1]),true);
-  assert.equal(assistantWordReviewMayRevise(rounds, [issue('P1.6','E5','又一处不同问题。')], [1]),false);
+test('bounded Word rework keeps the best complete version and stops after two drafts without improvement', () => {
+  const review = (draft, count, more = {}) => ({ draft, evidence: 'source', model: 'fixture', result: 'revise',
+    report: { issues: Array.from({ length: count }, (_, part) => ({ part: part + 1, area: 'evidence', correction: `Fix ${part}` })) }, ...more });
+  const first = review('first', 2);
+  const second = review('second', 1);
+  const third = review('third', 3);
+  const fourth = review('fourth', 2);
+  const unavailable = review('timeout', 0, { result: 'unavailable', report: undefined });
+  const partial = review('partial', 0, { report: { issues: [], partial: true } });
+  assert.equal(assistantWordRevisionProgress([first, second, third]).best.draft, 'second');
+  const progress = assistantWordRevisionProgress([first, second, third, unavailable, partial, fourth]);
+  assert.equal(progress.best.draft, 'second');
+  assert.equal(progress.withoutImprovement, 2);
+  assert.equal(assistantWordRevisionProgress([first, second, third, first]).withoutImprovement, 2);
+  assert.equal(assistantWordRevisionProgress([first, second, third, { ...fourth, evidence: 'different' }]).withoutImprovement, 0);
+  const startedAt = 1000;
+  const run = { startedAt, costUnits: assistantWordReviewCostUnits - 100 };
+  assert.equal(assistantWordReviewRunStop(run, startedAt, 100), undefined);
+  assert.equal(assistantWordReviewRunStop(run, startedAt, 101), 'cost_limit');
+  assert.equal(assistantWordReviewRunStop(run, startedAt + assistantWordRevisionTimeMs), 'time_limit');
 });
 
 test("the Word review prompt shows supported evidence and a strictly valid report with one numeric part per issue", () => {

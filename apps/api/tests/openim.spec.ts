@@ -275,10 +275,13 @@ describe('OpenIM bridge with explicit synthetic management adapter, not live ser
     const worker = new OpenImWorker(s.db, s.config, s.client)
     // Clear the first-run welcome from the normal transport queue.
     expect(await worker.tick()).toBe(true)
-    vi.setSystemTime(new Date('2026-11-11T13:00:00Z'))
+    vi.setSystemTime(new Date('2026-11-11T08:10:00Z'))
     let text = 'For the Synthetic instrument notes, I suggest noting the calibration date.'
+    const outreachTimes: unknown[] = []
     const model: ModelCall = async input => {
-      const item = JSON.parse(input.prompt).evidence.find((evidence: {title?:string}) => evidence.title === title)
+      const { evidence, timing } = JSON.parse(input.prompt)
+      outreachTimes.push(timing.recentGreetingAt)
+      const item = evidence.find((evidence: {title?:string}) => evidence.title === title)
       expect(item).toMatchObject({ kind: 'team_task', assignment: 'unassigned', status: 'draft', projectTitle })
       return greetingResult(JSON.stringify({ kind: 'message', evidenceRef: item.ref, anchor: title, text, nextCheckAt: null }))
     }
@@ -288,6 +291,7 @@ describe('OpenIM bridge with explicit synthetic management adapter, not live ser
     // Token expiry is processed before messages. The next pass publishes the note.
     for (let attempt = 0; attempt < 3 && outbox(first) === 'pending'; attempt++) expect(await worker.tick()).toBe(true)
     expect(outbox(first)).toBe('sent')
+    expect(outreachTimes[0]).toBe('2026-11-11T08:00:00.000Z')
     expect(s.sent).toContainEqual(expect.objectContaining({
       groupID: '', recvID: s.identity(s.human('member_A').id), sendID: s.identity(s.agent('member_A').id),
       content: expect.stringContaining(first),
@@ -305,13 +309,98 @@ describe('OpenIM bridge with explicit synthetic management adapter, not live ser
     expect(outbox(stale)).toBe('pending')
     s.db.prepare("INSERT INTO lab_memberships(lab_id,member_id,status,joined_at) VALUES (?,?,'removed',?)")
       .run(labId, 'member_A', new Date().toISOString())
-    expect(await worker.tick()).toBe(true)
+    for (let attempt = 0; attempt < 3 && outbox(stale) === 'pending'; attempt++) expect(await worker.tick()).toBe(true)
     expect(outbox(stale)).toBe('denied')
+    expect(s.db.prepare('SELECT status FROM assistant_progress_receipts WHERE message_id=?').get(stale)).toEqual({ status: 'abandoned' })
     expect(s.sent.some(value => String(value.content).includes(stale))).toBe(false)
     expect(s.db.prepare('SELECT count(*) n FROM tasks').get()?.n).toBe(0)
     expect(s.db.prepare('SELECT count(*) n FROM assignments').get()?.n).toBe(0)
     expect(s.db.prepare("SELECT task_id,json_extract(draft,'$.memberId') assigned FROM team_task_nodes WHERE id=?").get(draft.id))
       .toEqual({ task_id: null, assigned: null })
+  })
+  it('retries a pre-send outage and only exposes a follow-up after its uncertain receipt is confirmed', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    cleanup.push(() => vi.useRealTimers())
+    const start = Date.parse('2026-11-11T13:00:00Z')
+    vi.setSystemTime(start)
+    const s = await setup()
+    const session = await s.request('imSession', { platformID: 5 }, {}, 0, undefined, { 'x-acceptcat-time-zone': 'UTC' })
+    expect(session.status).toBe(200)
+    const id = session.value.data.coordinator.researchConversationId
+    expect((await s.request('createPersonalModel', syntheticModel)).status).toBe(201)
+    const title = 'Synthetic calibration checks'
+    expect((await s.request('createPersonalTodo', { title })).status).toBe(201)
+    const worker = new OpenImWorker(s.db, s.config, s.client)
+    expect(await worker.tick()).toBe(true)
+    const review = new AssistantProgressWorker(s.db, s.config, Date.now, async input => {
+      const { evidence } = JSON.parse(input.prompt)
+      const item = evidence.find((item: { title?: string }) => item.title === title)
+      return greetingResult(JSON.stringify({ kind: 'message', text: `The ${title} could use one cross-check.`,
+        evidenceRef: item.ref, anchor: title, nextCheckAt: null }))
+    })
+    expect(await review.tick()).toBe(true)
+    const [event] = s.db.prepare('SELECT message_id,event_key,status FROM assistant_progress_receipts').all()
+    const messageId = String(event?.message_id)
+    expect(event).toMatchObject({ status: 'queued' })
+    const status = () => s.db.prepare('SELECT status FROM assistant_progress_receipts WHERE message_id=?').get(messageId)?.status
+    const history = async () => (await s.request('chatMessages', null, { id })).value.data
+
+    vi.spyOn(worker.bridge, 'syncConversation').mockRejectedValueOnce(new ImUnavailable('backend_unreachable'))
+    expect(await worker.tick()).toBe(true)
+    expect(status()).toBe('temporary_failure')
+    expect(await history()).not.toContainEqual(expect.objectContaining({ id: messageId }))
+    expect(await worker.tick()).toBe(false)
+
+    vi.setSystemTime(start + 61_000)
+    s.setFailSend(true)
+    expect(await worker.tick()).toBe(true)
+    expect(status()).toBe('unknown')
+    const sent = s.sent.at(-1)!
+    expect(sent.content).toContain(messageId)
+    expect(await new OpenImWorker(s.db, s.config, s.client).tick()).toBe(false)
+    expect(s.sent.filter(item => item.content.includes(messageId))).toHaveLength(1)
+    expect(await history()).not.toContainEqual(expect.objectContaining({ id: messageId }))
+
+    await s.callback('callbackAfterSendSingleMsgCommand', sent)
+    expect(status()).toBe('delivered')
+    expect(await history()).toContainEqual(expect.objectContaining({ id: messageId }))
+  })
+  it('records a trusted before-send revocation as abandoned even after the request was fenced', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    cleanup.push(() => vi.useRealTimers())
+    vi.setSystemTime(new Date('2026-11-11T13:00:00Z'))
+    const s = await setup()
+    const session = await s.request('imSession', { platformID: 5 }, {}, 0, undefined, { 'x-acceptcat-time-zone': 'UTC' })
+    expect(session.status).toBe(200)
+    const id = session.value.data.coordinator.researchConversationId
+    expect((await s.request('createPersonalModel', syntheticModel)).status).toBe(201)
+    const title = 'Synthetic calibration schedule'
+    expect((await s.request('createPersonalTodo', { title })).status).toBe(201)
+    const worker = new OpenImWorker(s.db, s.config, s.client)
+    expect(await worker.tick()).toBe(true)
+    expect(await new AssistantProgressWorker(s.db, s.config, Date.now, async input => {
+      const item = JSON.parse(input.prompt).evidence.find((evidence: { title?: string }) => evidence.title === title)
+      return greetingResult(JSON.stringify({ kind: 'message', text: `Check the ${title} against the worksheet.`,
+        evidenceRef: item.ref, anchor: title, nextCheckAt: null }))
+    }).tick()).toBe(true)
+    const read = () => s.db.prepare('SELECT message_id,status FROM assistant_progress_receipts').get()
+    const messageId = read()?.message_id
+    expect(read()).toMatchObject({ status: 'queued' })
+    const request = s.client.request.bind(s.client)
+    vi.spyOn(s.client, 'request').mockImplementation(async (path, body, operationID) => {
+      if (path === '/msg/send_msg') {
+        const progress = await s.request('assistantProgressPolicy')
+        expect(progress.status).toBe(200)
+        const changed = await s.request('saveAssistantProgressPolicy', { enabled: false, intensity: 'balanced', focus: null,
+          quietHours: null, timeZone: 'UTC', expectedVersion: progress.value.data.version })
+        expect(changed.status, changed.raw).toBe(200)
+      }
+      return request(path, body, operationID)
+    })
+    expect(await worker.tick()).toBe(true)
+    expect(read()).toMatchObject({ status: 'abandoned' })
+    expect((await s.request('chatMessages', null, { id })).value.data).not.toContainEqual(expect.objectContaining({ id: messageId }))
+    expect(await worker.tick()).toBe(false)
   })
   it('provisions a visitor-only consultation mapping and sends canonical pointers without importing a friend', async () => {
     const s = await setup(), target = s.agent('member_A')
@@ -1122,6 +1211,53 @@ describe('OpenIM bridge with explicit synthetic management adapter, not live ser
     expect((await s.callback('callbackBeforeSendGroupMsgCommand',msg)).value.nextCode).toBe(1)
     await s.callback('callbackAfterDisMissGroupCommand',{groupID:mapped.groupID});expect(s.db.prepare('SELECT status FROM im_conversations WHERE conversation_id=?').get(group.id)!.status).toBe('pending')
   })
+  it('organizes opted-in native group messages without including delayed pre-authorization chat',async()=>{
+    const s=await setup()
+    expect((await s.request('imSession',{platformID:5},{},1)).value.data.status).toBe('available')
+    const create=await s.request('imCreateGroup',{title:'整理范围群',contactIds:[s.human('member_B').id],labId:'lab_synthetic',sharedContext:context,plan:null})
+    const group=create.value.data as Conversation
+    expect(create.status,create.raw).toBe(200)
+    const mapped=(await s.request('imSyncConversation',{}, {id:group.id})).value.data
+    expect(mapped.transportStatus).toBe('ready')
+    expect((await s.request('updateLabAiSettings',{expectedVersion:0,enabled:true,model:'deepseek-flash',apiKey:'sk-synthetic-only'}, {id:'lab_synthetic'})).status).toBe(200)
+    const joinedAt=Number(s.db.prepare('SELECT max(joined_at_ms) boundary FROM group_join_boundaries WHERE conversation_id=?').get(group.id)?.boundary)
+    const authorizedAt=Math.max(Date.now(),joinedAt)+10000
+    vi.useFakeTimers({toFake:['Date']})
+    cleanup.push(()=>vi.useRealTimers())
+    vi.setSystemTime(authorizedAt)
+    expect((await s.request('changeGroupSharing',{action:'start_organization',minutes:30},{id:group.id})).status).toBe(200)
+    const state=(await s.request('groupOrganization',null,{id:group.id})).value.data
+    const start=Date.parse(state.session.startedAt)
+    expect(start).toBe(authorizedAt)
+    vi.setSystemTime(start+2000)
+    const msg={groupID:mapped.groupID,sendID:s.identity(s.human('member_B').id),senderPlatformID:5,msgFrom:100,contentType:101}
+    const delayed={...msg,sendTime:start-5000,clientMsgID:'native-delayed',content:JSON.stringify({content:'DELAYED_CANARY'})}
+    expect((await s.callback('callbackAfterSendGroupMsgCommand',delayed)).status).toBe(200)
+    const untimed={...msg,clientMsgID:'native-untimed',content:JSON.stringify({content:'UNTIMED_CANARY'})}
+    const invalid={...msg,sendTime:'invalid',clientMsgID:'native-invalid-time',content:JSON.stringify({content:'INVALID_TIME_CANARY'})}
+    for (const message of [untimed,invalid]) expect((await s.callback('callbackAfterSendGroupMsgCommand',message)).status).toBe(200)
+    expect(s.db.prepare('SELECT count(*) n FROM chat_turns WHERE conversation_id=?').get(group.id)?.n).toBe(0)
+    const current={...msg,sendTime:Date.now(),clientMsgID:'native-current',content:JSON.stringify({content:'需要确认仪器预约时间'})}
+    expect((await s.callback('callbackBeforeSendGroupMsgCommand',current)).value.nextCode).toBe(0)
+    expect((await s.callback('callbackAfterSendGroupMsgCommand',current)).status).toBe(200)
+    expect((await s.callback('callbackAfterSendGroupMsgCommand',current)).status).toBe(200)
+    expect(s.db.prepare('SELECT count(*) n FROM chat_turns WHERE conversation_id=?').get(group.id)?.n).toBe(1)
+    const local=await s.request('sendChatMessage',{intent:'chat',text:'需要本地确认材料清单'},{id:group.id})
+    expect(local.status,local.raw).toBe(201)
+    const call=vi.fn<ModelCall>(async input=>{
+      expect(input.prompt).not.toMatch(/DELAYED_CANARY|UNTIMED_CANARY|INVALID_TIME_CANARY/)
+      const {organizationEvidence}=JSON.parse(input.prompt)
+      expect(organizationEvidence).toMatchObject([{text:'需要确认仪器预约时间'},{text:'需要本地确认材料清单'}])
+      return {text:JSON.stringify({answer:'',entries:[{kind:'open_question',text:'确认仪器预约时间',sourceMessageIds:[organizationEvidence[0].id]}]}),
+        failure:null,inputTokens:80,outputTokens:20,elapsedMs:1}
+    })
+    const worker=new ChatWorker(s.db,s.config,call)
+    expect(await worker.tick()).toBe(true)
+    expect(await worker.tick()).toBe(false)
+    expect(call).toHaveBeenCalledTimes(1)
+    expect((await s.request('groupSharing',null,{id:group.id},1)).value.data.entries).toMatchObject([{kind:'open_question',text:'确认仪器预约时间'}])
+    expect((await s.request('chatMessages',null,{id:group.id})).value.data.some((message:{origin:string})=>message.origin==='model')).toBe(false)
+  })
   it('mirrors controlled research messages as authorized pointers, never copies AI private answer, and handles unknown send outcomes',async()=>{
     const s=await setup()
     const settings=await s.request('updateLabAiSettings',{expectedVersion:0,enabled:true,model:'deepseek-flash',apiKey:'sk-synthetic-only'}, {id:'lab_synthetic'})
@@ -1399,7 +1535,7 @@ describe('OpenIM bridge with explicit synthetic management adapter, not live ser
     const names=['001-foundation.sql','002-collaboration.sql','003-invitation-decisions.sql','004-discovery.sql','005-coordination.sql','006-execution.sql','007-authorized-reuse.sql','008-pilot-operations.sql','009-invite-registration.sql','010-lab-invite-management.sql','011-lab-ai-settings.sql','012-research-chat.sql','013-chat-viewer-state.sql','014-agent-contacts.sql']
     for(const [index,name] of names.entries()){const sql=readFileSync(new URL(`../migrations/${name}`,import.meta.url),'utf8');db.exec(sql);db.prepare('INSERT INTO schema_migrations VALUES (?,?,?)').run(index+1,createHash('sha256').update(sql).digest('hex'),'2026-01-01T00:00:00Z')}
     seed(db,'test');db.prepare("INSERT INTO chat_conversations VALUES ('old','lab_synthetic','member_A','personal','old_scope','{}')").run();db.prepare("INSERT INTO chat_messages VALUES ('old_message','old',1,'{}')").run()
-    migrate(db);migrate(db);checkDatabase(db);expect(db.prepare('SELECT count(*) n FROM schema_migrations').get()!.n).toBe(72)
+    migrate(db);migrate(db);checkDatabase(db);expect(db.prepare('SELECT count(*) n FROM schema_migrations').get()!.n).toBe(84)
     expect(db.prepare('SELECT count(*) n FROM chat_messages').get()!.n).toBe(1);expect(db.prepare('SELECT count(*) n FROM im_message_outbox').get()!.n).toBe(0)
   }, 60_000)
 })

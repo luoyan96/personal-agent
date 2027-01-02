@@ -114,6 +114,55 @@ export const endpointExamples = Object.fromEntries(Object.entries(routes).map(([
   if (name.startsWith('save') && name.endsWith('ScopedMemory'))
     (request as { body: unknown }).body = memoryEntry
   const response = name === 'content' || name === 'researchFileContent' || name === 'assistantWorkbenchChatSourceContent' ? new Uint8Array([120]) : sample(z.toJSONSchema(route.response, { unrepresentable: 'any' }) as JsonShape)
+  if (name === 'getOutcomeContinuation' || name === 'recordOutcomeSubmission' || name === 'createOutcomeFollowUp' || name === 'getOutcomeFollowUpSource') {
+    const ref = { kind: 'original', id: 'manuscript_synthetic', version: 2, sha256: 'a'.repeat(64) } as const
+    const manuscript = { ...ref, filename: 'Synthetic submitted manuscript.pdf' }
+    const dataset = { kind: 'data', id: 'experiment_synthetic', version: 1, sha256: 'b'.repeat(64) } as const
+    const experiments = [{ ...dataset, title: 'Synthetic experiment observations.csv' }]
+    const submission = { id: 'submission_synthetic', venue: 'Synthetic Journal', submittedOn: '2026-09-21' }
+    const followUp = { taskId: 'revision_synthetic', kind: 'peer_revision', title: 'Respond to synthetic peer review', createdAt: at }
+    const result = response as { data: unknown }
+    if (name === 'recordOutcomeSubmission') {
+      (request as { body: unknown }).body = { manuscript: ref, sourceVersion: 4, venue: submission.venue, submittedOn: submission.submittedOn, confirm: true }
+      result.data = { ...submission, manuscript }
+    } else if (name === 'createOutcomeFollowUp') {
+      (request as { body: unknown }).body = { kind: followUp.kind, sourceVersion: 4, title: followUp.title,
+        instructions: 'Clarify the matched controls in the response.', manuscript: ref, experiments: [dataset], submissionId: submission.id, confirm: true }
+      result.data = followUp
+    } else if (name === 'getOutcomeContinuation') {
+      result.data = { manuscripts: [manuscript], experiments, submissions: [{ ...submission, manuscript }], followUps: [followUp] }
+    } else result.data = { kind: followUp.kind, source: { archiveId: 'archive_synthetic', taskId: 'paper_synthetic', taskKind: 'personal',
+      title: 'Synthetic paper', sourceVersion: 4, manuscript, submission, experiments, unavailableExperiments: 0 } }
+  }
+  if (name === 'recordOutcomeRevision' || name === 'adoptOutcomeRevisionMethod' || name === 'previewOutcomeRevisionMethod' ||
+      name === 'compareOutcomeRevisionVersions') {
+    const before = { id:'draft_synthetic', version:1, sha256:'a'.repeat(64), pageNumber:1, quote:'Kit compared against the baseline.' }
+    const after = { id:'draft_synthetic', version:2, sha256:'b'.repeat(64), pageNumber:1, quote:'Kit compared to the baseline using a matched incubation time.' }
+    const draft = { title:'State the comparison conditions', appliesWhen:'Comparative experiment reports',
+      method:'State which conditions were matched before describing the difference.' }
+    const rationale = 'The same interpretation risk arises in other reports of matched comparisons.'
+    const change = { id:'revision_synthetic', actorId:'member_B', before, after, origin:'human', createdAt:at }
+    const input = request as { body: unknown }
+    const result = response as { data: unknown }
+    if (name === 'recordOutcomeRevision') {
+      input.body = { before,after,origin:'human',personallyEdited:true,confirm:true }
+      result.data = { ...change, adoption:null }
+    } else if (name === 'adoptOutcomeRevisionMethod') {
+      input.body = { ...draft,rationale,confirm:true }
+      result.data = { ...change, adoption:{ ...draft,rationale,skillId:'skill_synthetic',adoptedBy:'member_A',adoptedAt:at } }
+    } else if (name === 'compareOutcomeRevisionVersions') {
+      const ref = ({ id,version,sha256 }: typeof before) => ({ id,version,sha256 })
+      input.body = { before:ref(before),after:ref(after) }
+      result.data = { before,after }
+    } else {
+      result.data = { draft }
+    }
+  }
+  if (name === 'teamProjectChanges') (response as { data: unknown }).data = {
+    since: null, checkedAt: at, snapshot: 'synthetic_snapshot',
+    projects: [{ id: 'project_synthetic', title: 'Synthetic project', progress: 'unknown' }],
+    changes: [], truncated: false,
+  }
   if (name === 'standaloneWorkbenchLearnedGuidance') {
     (request as {body:unknown}).body = {request:'Compare the replicate reports before drafting the results.'}
     ;(response as {data:unknown}).data = null
@@ -138,6 +187,19 @@ export const endpointExamples = Object.fromEntries(Object.entries(routes).map(([
     const input = request as { body: unknown; params: { id?: string } }
     if (name === 'learningSources') data.data = [source]
     if (name === 'learningSource') data.data = source
+    if (name === 'learningDocuments') {
+      input.params.id = sourceId
+      data.data = [{
+        id:'00000000-0000-4000-8000-000000000003',purpose:'method',truncated:false,liveSourceCount:1,related:[],
+        references:[{sourceId,sourceName:source.name,fileId:file.id,revision:file.revision,
+          relativePath:file.relativePath,uploadedAt:at,latest:true,designation:'unconfirmed'}],
+      }]
+    }
+    if (name === 'setLearningDocumentDesignation') {
+      input.params.id = sourceId
+      input.body = {expectedVersion:1,fileId:file.id,revision:file.revision,designation:'formal'}
+      data.data = {...source,version:2}
+    }
     if (name === 'syncLearningSource' || name === 'retryLearningSource') {
       if (name === 'syncLearningSource') input.body = { expectedVersion:0, name:source.name, upserts:[file], removeIds:[] }
       data.data = { ...source, learningStatus:'pending', pendingCount:1, processedCount:0, skillCount:0 }
@@ -147,7 +209,8 @@ export const endpointExamples = Object.fromEntries(Object.entries(routes).map(([
       fileCount:0, processedCount:0, skillCount:0,
     }
     if (name === 'learnedSkills') data.data = [skill]
-    if (name === 'learnedSkill' || name === 'setLearnedSkillEnabled') input.params.id = skillId
+    if (name === 'learnedSkill' || name === 'setLearnedSkillEnabled' || name === 'learnedSkillRevisions' ||
+        name === 'correctLearnedSkill' || name === 'restoreLearnedSkill') input.params.id = skillId
     if (name === 'learnedSkill') data.data = {
       ...skill, guidelines:[file.text], examples:[],
       references:[{ title:'Replicate check', text:'Look at the difference in means.', sourceIndexes:[0] }],
@@ -156,6 +219,15 @@ export const endpointExamples = Object.fromEntries(Object.entries(routes).map(([
     if (name === 'setLearnedSkillEnabled') {
       input.body = { expectedVersion:1, enabled:false }
       data.data = { ...skill, enabled:false, version:2 }
+    }
+    if (name === 'learnedSkillRevisions') data.data = [{version:1,updatedAt:at,corrected:false}]
+    if (name === 'correctLearnedSkill') {
+      input.body = {expectedVersion:1,correction:{title:skill.title,description:skill.description,appliesWhen:skill.appliesWhen,guidelines:[file.text]}}
+      data.data = {...skill,version:2}
+    }
+    if (name === 'restoreLearnedSkill') {
+      input.body = {expectedVersion:2,revision:1}
+      data.data = {...skill,version:3}
     }
   }
   if (name === 'createPersonalTodo' || name === 'updatePersonalTodo' || name === 'completePersonalTodo' || name === 'reopenPersonalTodo') {
@@ -178,6 +250,35 @@ export const endpointExamples = Object.fromEntries(Object.entries(routes).map(([
       finding: '重复测量未改善拟合', findingKind: 'negative' }
     if (name === 'saveTaskExploration') (request as {body:unknown}).body = { ...example, expectedVersion: 0 }
     ;(response as {data:unknown}).data = { ...example, version: 1 }
+  }
+  if (name === 'saveTeamTaskResearch' || name === 'teamTaskResearch') {
+    const research = {
+      question: '重复测量能否改善拟合？', conditions: '仅比较合成样本',
+      findingKind: 'negative', finding: '重复测量未改善拟合',
+      decisions: '保留现有记录', openQuestions: '离群点是否有效？', nextStep: '复核原始表格', materials: [],
+    }
+    if (name === 'saveTeamTaskResearch') {
+      (request as {body:unknown}).body = { ...research, expectedVersion: 0 }
+      ;(response as {data:unknown}).data = { id: task.id, version: 1 }
+    } else {
+      (response as {data:unknown}).data = { ...research, version: 1, paused: true, pauseReason: '等待材料', canEdit: false, canPause: false }
+    }
+  }
+  if (name === 'setTeamTaskResearchPause') {
+    (request as {body:unknown}).body = { action: 'pause', reason: '等待材料', expectedVersion: 1, expectedTaskVersion: task.version }
+    ;(response as {data:unknown}).data = { id: task.id, version: 2 }
+  }
+  if (name === 'projectHandoffs') {
+    (response as {data:unknown}).data = { candidates: [], offers: [] }
+  }
+  if (name === 'createProjectHandoff') {
+    (request as {body:unknown}).body = { receiverId: member.id, tasks: [{ taskId: task.id, taskVersion: task.version, researchVersion: 1 }],
+      note: '请复核合成研究记录', expiresInDays: 7 }
+    ;(response as {data:unknown}).data = { id: 'handoff_synthetic', version: 1 }
+  }
+  if (name === 'decideProjectHandoff') {
+    (request as {body:unknown}).body = { action: 'accept', expectedVersion: 1 }
+    ;(response as {data:unknown}).data = { id: 'handoff_synthetic', version: 2 }
   }
   if (name === 'probePersonalModel') {
     const probeRequest = request as { body: unknown }

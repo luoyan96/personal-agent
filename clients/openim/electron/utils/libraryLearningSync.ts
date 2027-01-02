@@ -16,6 +16,7 @@ export async function planLearningChanges(
   signal: AbortSignal,
   force = false,
   now = Date.now,
+  extractionVersion = learningExtractionVersion,
 ) {
   const started = now();
   const known = new Set(files.map(({ id }) => id));
@@ -31,7 +32,7 @@ export async function planLearningChanges(
   for (const file of files) {
     signal.throwIfAborted();
     const state = previous[file.id];
-    if (state?.stamp === file.stamp && state.extractionVersion === learningExtractionVersion &&
+    if (state?.stamp === file.stamp && state.extractionVersion === extractionVersion &&
         (state.revision || (state.status === "unreadable" && !force && (state.retryAt ?? 0) > started))) {
       if (state.status === "unreadable") skipped++;
       continue;
@@ -53,7 +54,7 @@ export async function planLearningChanges(
       }
       next[file.id] = {
         relativePath: file.relativePath, stamp: file.stamp, revision: excerpt.revision,
-        extractionVersion: learningExtractionVersion,
+        extractionVersion,
         status: excerpt.truncated ? "excerpt" : "synced",
       };
     } catch (error) {
@@ -62,7 +63,7 @@ export async function planLearningChanges(
       skipped++;
       next[file.id] = {
         relativePath: file.relativePath, stamp: file.stamp, status: "unreadable",
-        extractionVersion: learningExtractionVersion,
+        extractionVersion,
         reason: errorMessage(error), retryAt: now() + 10 * 60 * 1000,
       };
     }

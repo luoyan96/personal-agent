@@ -69,7 +69,7 @@ export function applyWorkbenchResearchSkills(ctx, config) {
     }));
     scope.effect(() => scope.tools.register({
       name: toolName, output,
-      description: '按需查找并读取本体科研方法。catalog 可按分组列出模块。load 按精确技能或模块 ID 读取正文，可一并带上参考。',
+      description: '按需查找并读取内置科研方法。catalog 可按分组列出模块。load 按精确技能或模块 ID 读取正文，可一并带上参考。',
       parameters: { type: 'object', required: ['operation'], additionalProperties: false, properties: {
         operation: { type: 'string', enum: ['catalog', 'load'] }, group: identifier, id: identifier,
         includeReferences: { type: 'boolean' },
@@ -98,15 +98,17 @@ export function applyWorkbenchResearchSkills(ctx, config) {
     scope.on('agent/disposed', ({ agent }) => requested.delete(agent));
     scope.on('system-prompt/assemble', async (_assembly, input, next) => {
       const assembled = await next();
-      if (!mayReadLearned(input.agent, scope, input.modelSelection)) return assembled;
+      if (!isIndependent(input.agent)) return assembled;
       return { ...assembled, sections: [...assembled.sections, {
         name: 'acceptcat:learned-methods', order: 73, interpolate: false, complete: true,
-        text: '需要参考本人资料库学到的工作方法时，可调用 ' + learnedTool + '。方法合适才采用。',
+        text: mayReadLearned(input.agent, scope, input.modelSelection)
+          ? '工作有明确的格式、模板、写作或复核要求时，可以调用 ' + learnedTool + ' 查找授权的团队和个人方法；用户无需知道方法名。若服务返回无法读取的状态，用户问及或所指定资料不可用时可按该状态说明。'
+          : '若用户询问能否参照团队或个人资料方法，请说明当前模型或工作台配置无法读取这些授权资料。内置科研方法仍可按需使用。',
       }] };
     });
     scope.effect(() => scope.tools.register({
       name: learnedTool, output, timeoutMs: 30000,
-      description: '查找当前本人独立工作台请求可用的资料库学习方法。读取范围由本体账号授权决定。',
+      description: '查找当前独立工作台请求可用的团队和个人资料方法。按当前账号、资料授权和任务适用条件选择。',
       parameters: { type: 'object', additionalProperties: false, properties: {} },
       async execute(_args, exec) {
         const agent = exec.agent;
@@ -125,7 +127,12 @@ export function applyWorkbenchResearchSkills(ctx, config) {
           return '当前无法读取资料库学习方法。';
         }
         if (requested.get(agent) !== state || !mayReadLearned(agent, scope, state.route)) throw Error('当前会话的资料学习授权已变化。');
-        if (!result || !/^acceptcat-learned:[a-f0-9]{64}$/.test(result.handle)) return '当前请求未选用资料库学习方法。';
+        if (!result || !/^acceptcat-learned:[a-f0-9]{64}$/.test(result.handle)) {
+          if (result?.availability === 'model_unavailable') return '当前个人模型不可用，无法查找资料学习方法。';
+          if (result?.availability === 'authorization_changed') return '资料学习授权已变化，当前无法使用所选方法。';
+          if (result?.availability === 'no_match') return '当前获准使用的团队和个人资料中，没有适用的方法。';
+          return '当前资料服务无法确认可用的学习方法。';
+        }
         return result.handle;
       },
     }));

@@ -181,6 +181,199 @@ it('treats explicit write prohibitions and questions about drafts as ordinary gr
   expect(groupAssistantSharingMode(address+'请把群聊决定整理一下',[],assistantId)).toBeUndefined()
 })
 
+it('organizes only inside the current authorized discussion, stays quiet, and cancels late model output on stop',async()=>{
+  const s=await setup(), group=await s.create('lab_synthetic')
+  await s.call('updateLabAiSettings',{expectedVersion:0,enabled:true,model:'deepseek-flash',apiKey:'sk-synthetic-only'},'lab_synthetic')
+  const send=(text:string,actor=0)=>s.call('sendChatMessage',{intent:'chat',text},group.id,actor)
+  expect((await send('PRE_AUTHORIZATION_CANARY')).status).toBe(201)
+  let release!:()=>void, started!:()=>void
+  const modelStarted=new Promise<void>(resolve=>{started=resolve})
+  const waitForStop=new Promise<void>(resolve=>{release=resolve})
+  let rounds=0
+  const worker=new ChatWorker(s.db,s.config,async input=>{
+    rounds++
+    expect(input.system).toContain('Record a decision only when the participants actually agree')
+    expect(input.prompt).not.toContain('PRE_AUTHORIZATION_CANARY')
+    const {organizationEvidence,newMessageIds}=JSON.parse(input.prompt)
+    const latest=organizationEvidence.at(-1)
+    expect(newMessageIds).toContain(latest.id)
+    if (latest.text==='运行中停止整理') { started(); await waitForStop }
+    const additional=latest.text.includes('追加分工'), next=latest.text.includes('下一批分工')
+    const entries = latest.text.includes('早上好') ? [] : [{kind:'task_draft',text:'拟分工与讨论时间',sourceMessageIds:[latest.id],assignments:[{
+      title:next?'整理样品':additional?'检查图表':'核对记录',memberId:additional?'member_C':'member_B',scope:'核对三条观察记录',acceptanceCriteria:'列出偏差',timingNote:'下周一讨论',suggestedDate:null,
+    }]}]
+    return {text:JSON.stringify({answer:'',entries}),failure:null,inputTokens:100,outputTokens:30,elapsedMs:1}
+  })
+  expect(await worker.tick()).toBe(false)
+  expect((await s.call('changeGroupSharing',{action:'start_organization',minutes:30},group.id,1)).status).toBe(403)
+  const auth=await s.call('changeGroupSharing',{action:'start_organization',minutes:30},group.id)
+  expect(auth.status,auth.raw).toBe(200)
+  const memberRead=await s.call('groupOrganization',null,group.id,1)
+  expect(memberRead.data).toMatchObject({session:{id:auth.data.id},canManage:false})
+  expect(Date.parse(memberRead.data.session.endsAt)-Date.parse(memberRead.data.session.startedAt)).toBe(30*60000)
+  const greeting=await send('早上好',1)
+  expect(greeting.data.turn).toBeNull()
+  expect(await worker.tick()).toBe(true)
+  expect((await s.call('groupSharing',null,group.id)).data.entries).toEqual([])
+  const a=await send('这版观察记录由小组成员核对，下周一讨论',1)
+  expect((await s.call('chatMessageAgentStatuses',null,group.id,1,{messageId:a.data.message.id})).data.requests).toEqual([])
+  expect(await worker.tick()).toBe(true)
+  const current=(await s.call('groupSharing',null,group.id)).data.entries
+  expect(current).toMatchObject([{kind:'task_draft',canManage:true,sourceMessageIds:[a.data.message.id]}])
+  expect((await s.call('groupSharing',null,group.id,1)).data.entries[0].canManage).toBe(false)
+  expect((await s.call('chatMessages',null,group.id)).data.some((m:{origin:string})=>m.origin==='model')).toBe(false)
+  await send('复述上一项分工',2)
+  expect(await worker.tick()).toBe(true)
+  expect((await s.call('groupSharing',null,group.id)).data.entries).toEqual(current)
+  const extra=await send('追加分工，另请一位成员检查图表',2)
+  expect(await worker.tick()).toBe(true)
+  const merged=(await s.call('groupSharing',null,group.id)).data.entries
+  expect(merged).toMatchObject([{id:current[0].id,version:2,sourceMessageIds:[a.data.message.id,extra.data.message.id]}])
+  const editable=(await s.call('groupAssignmentDraft',null,group.id,0,{entryId:current[0].id})).data
+  expect(editable.assignments.map((item:{title:string})=>item.title)).toEqual(['核对记录','检查图表'])
+  const dispatched=await s.call('changeGroupSharing',{action:'dispatch_group_assignment_draft',entry:editable.entry,assignments:editable.assignments},group.id)
+  expect(dispatched.status,dispatched.raw).toBe(200)
+  await send('重复确认已发出的记录分工',1)
+  expect(await worker.tick()).toBe(true)
+  expect((await s.call('groupSharing',null,group.id)).data.entries).toEqual(merged)
+  await send('下一批分工，整理新样品',1)
+  expect(await worker.tick()).toBe(true)
+  const withNext=(await s.call('groupSharing',null,group.id)).data.entries
+  expect(withNext).toHaveLength(2)
+  expect((await s.call('groupAssignmentDraft',null,group.id,0,{entryId:withNext[0].id})).data).toMatchObject({sentCount:0,
+    assignments:[{title:'整理样品'}]})
+  await send('运行中停止整理',2)
+  const running=worker.tick()
+  await modelStarted
+  const stop=await s.call('changeGroupSharing',{action:'stop_organization',sessionId:auth.data.id},group.id)
+  release()
+  expect(stop.status,stop.raw).toBe(200)
+  await running
+  expect((await s.call('groupOrganization',null,group.id,1)).data.session).toBeNull()
+  expect((await s.call('groupSharing',null,group.id)).data.entries).toEqual(withNext)
+  expect((await send('停止后继续聊天',1)).status).toBe(201)
+  expect(await worker.tick()).toBe(false)
+  expect(rounds).toBe(7)
+  const next=await s.call('changeGroupSharing',{action:'start_organization',minutes:30},group.id)
+  expect(next.status,next.raw).toBe(200)
+  s.db.prepare('UPDATE group_organization_sessions SET started_at_ms=1,ends_at_ms=2 WHERE conversation_id=?').run(group.id)
+  expect((await send('授权时间结束后聊天',1)).status).toBe(201)
+  expect((await s.call('groupOrganization',null,group.id,1)).data.session).toBeNull()
+  expect(await worker.tick()).toBe(false)
+})
+
+it('confirms an edited group draft once, fences new members and preserves soft timing and separate acceptance',async()=>{
+  const s=await setup(), group=await s.create('lab_synthetic'), agent=`group_assistant_${group.id}`
+  await s.call('updateLabAiSettings',{expectedVersion:0,enabled:true,model:'deepseek-flash',apiKey:'sk-synthetic-only'},'lab_synthetic')
+  const source=await s.call('sendChatMessage',{intent:'chat',text:'拟由两人核对两份材料，下周一讨论'},group.id)
+  await s.call('sendChatMessage',{intent:'ask_agent',agentContactId:agent,text:'@群助理 请起草分工草案',
+    mentions:[{contactId:agent,start:0,end:4}],budget:{maxTokens:16000,maxSeconds:30}},group.id)
+  const suggested=[{title:'核对甲材料',memberId:'member_B',scope:'核对甲材料',acceptanceCriteria:'附上查到的偏差',
+    timingNote:'下周一讨论',suggestedDate:null},{title:'核对乙材料',memberId:'member_C',scope:'核对乙材料',acceptanceCriteria:'附上原始记录',
+    timingNote:null,suggestedDate:{kind:'date',date:'2027-01-08',timezone:'Asia/Shanghai'}}]
+  await new ChatWorker(s.db,s.config,async()=>({text:JSON.stringify({answer:'分工草案已整理。',entries:[{
+    kind:'task_draft',text:'两份独立的核对工作',sourceMessageIds:[source.data.message.id],assignments:suggested,
+  }]}),inputTokens:100,outputTokens:30,elapsedMs:1,failure:null})).tick()
+  const {id,version}=(await s.call('groupSharing',null,group.id)).data.entries[0]
+  const entry={id,version}
+  const read=(actor=0)=>s.call('groupAssignmentDraft',null,group.id,actor,{entryId:id})
+  expect((await read()).data).toMatchObject({entry,assignments:suggested,sentCount:0})
+  expect((await read(1)).status).toBe(403)
+  const legacy=await s.call('changeGroupSharing',{action:'open_task_draft',entry},group.id)
+  expect(legacy.status,legacy.raw).toBe(200)
+  const live=async()=>(await s.call('chatConversation',null,group.id)).data as Conversation
+  expect((await s.call('leaveChatGroup',{expectedVersion:(await live()).version},group.id,2)).status).toBe(200)
+  expect((await s.call('imInviteContact',{expectedConversationVersion:(await live()).version,contactId:s.human('C').id},group.id)).status).toBe(200)
+  expect((await read()).data.members.map((member:{id:string})=>member.id)).toEqual(['member_B'])
+  const write=(target=entry,assignments=suggested)=>s.call('changeGroupSharing',{action:'dispatch_group_assignment_draft',entry:target,assignments},group.id)
+  expect((await write()).status).toBe(403)
+  expect(s.db.prepare('SELECT count(*) n FROM tasks').get()!.n).toBe(0)
+  expect((await s.call('changeGroupSharing',{action:'republish',entry},group.id)).status).toBe(200)
+  const updated={id,version:version+1}, edited=[{...suggested[0]!,title:'复核甲材料'},suggested[1]!]
+  const [first,duplicate]=await Promise.all([write(updated,edited),write(updated,edited)])
+  expect(first.status,first.raw).toBe(200)
+  expect(duplicate.data).toEqual(first.data)
+  expect((await write(updated,[suggested[0]!])).status).toBe(409)
+  expect((await read()).data.sentCount).toBe(2)
+  expect((await s.call('changeGroupSharing',{action:'open_task_draft',entry:updated},group.id)).status).toBe(409)
+  expect(s.db.prepare("SELECT json_extract(document,'$.status') status FROM plans WHERE id=?").get(legacy.data.id)?.status).toBe('superseded')
+  expect((await s.call('confirmPlan',{expectedVersion:1},legacy.data.id)).status).toBe(404)
+  const tasks=s.db.prepare('SELECT document FROM tasks WHERE plan_id=? ORDER BY item_id').all(first.data.id).map(row=>JSON.parse(String(row.document)))
+  expect(tasks).toHaveLength(2)
+  expect(tasks[0]).toMatchObject({title:'复核甲材料',goal:expect.stringContaining('下周一讨论'),leadId:null,status:'awaiting_acceptance',
+    schedule:{suggested:null,hardDeadline:null,committed:null},access:{visibility:'participants'}})
+  expect(tasks[1]).toMatchObject({schedule:{suggested:{value:suggested[1]!.suggestedDate,confirmed:false,source:'suggestion'},hardDeadline:null}})
+  const invite=(await s.call('task',null,tasks[0].id,1)).data.pendingInvitation
+  expect(invite).toMatchObject({scope:expect.stringContaining('下周一讨论')})
+  expect((await s.call('task',null,tasks[0].id,2)).status).toBe(404)
+  const accepted=await s.call('invitationDecision',{decision:'accepted',expectedVersion:invite.version,expectedTaskVersion:tasks[0].version,comment:null},invite.id,1)
+  expect(accepted.status,accepted.raw).toBe(200)
+  expect(s.db.prepare('SELECT member_id,status FROM assignments ORDER BY member_id').all()).toEqual([
+    {member_id:'member_B',status:'accepted'},{member_id:'member_C',status:'pending'},
+  ])
+})
+
+it('keeps a shared task and a larger group outside the small group grant across join, leave and withdrawal',async()=>{
+  const s=await setup(), large=await s.create('lab_synthetic')
+  const smallResult=await s.call('imCreateGroup',{title:'SMALL_GROUP_TITLE_CANARY',contactIds:[s.human('B').id],labId:'lab_synthetic',
+    plan:null,sharedContext:{selectedText:null,artifactRefs:[]}})
+  expect(smallResult.status,smallResult.raw).toBe(200)
+  const small=smallResult.data as Conversation
+  await s.call('updateLabAiSettings',{expectedVersion:0,enabled:true,model:'deepseek-flash',apiKey:'sk-synthetic-only'},'lab_synthetic')
+  const smallSource=(await s.call('sendChatMessage',{intent:'chat',text:'SMALL_RAW_CANARY'},small.id)).data.message
+  const publish=await s.call('changeGroupSharing',{action:'publish',kind:'decision',text:'SMALL_DERIVED_CANARY',sourceMessageIds:[smallSource.id]},small.id)
+  expect(publish.status,publish.raw).toBe(200)
+  const entry={id:publish.data.id,version:1}
+  const quote=await s.call('changeGroupSharing',{action:'confirm_personal',entry},small.id,1)
+  expect(quote.status,quote.raw).toBe(200)
+  const quoteMessage=(await s.call('chatMessages',null,quote.data.conversationId,1)).data.find((m:{text:string})=>m.text.includes('SMALL_DERIVED_CANARY'))
+  const ai=await s.call('agentChatMessage',{text:'请解释这条摘录。',replyToMessageId:quoteMessage.id},quote.data.conversationId,1)
+  expect(ai.status,ai.raw).toBe(201)
+  await new ChatWorker(s.db,s.config,async()=>({text:'SMALL_PRIVATE_INFERENCE_CANARY',failure:null,inputTokens:70,outputTokens:20,elapsedMs:1})).tick()
+  const inference=(await s.call('chatMessages',null,quote.data.conversationId,1)).data.find((m:{text:string})=>m.text==='SMALL_PRIVATE_INFERENCE_CANARY')
+  expect(inference).toBeTruthy()
+  const schedule={suggested:null,hardDeadline:null,committed:null,estimatedHumanHours:null,checkpoint:null}
+  const plan=await s.call('createPlan',{labId:'lab_synthetic',goal:'公共任务',unresolvedQuestions:[],proposedItems:[{
+    id:'common',title:'公共任务',goal:'准备共享结果',deliverable:'交付记录',acceptanceCriteria:'核对来源',allocation:{kind:'self'},dependencies:[],schedule,inputArtifactIds:[],budget:null,
+  }]})
+  const taskId=(await s.call('confirmPlan',{expectedVersion:plan.data.version},plan.data.id)).data.taskIds[0]
+  for (const group of [small,large]) {
+    const live=await s.call('chatConversation',null,group.id)
+    expect((await s.call('changeTaskCommunication',{action:'link',groupId:group.id,expectedVersion:live.data.version},taskId)).status).toBe(200)
+  }
+  s.chat().c.grant(taskId,'member_B','full')
+  s.chat().c.grant(taskId,'member_C','full')
+  expect((await s.call('changeTaskCommunication',{action:'cite',entry},taskId)).status).toBe(200)
+  expect((await s.call('taskCommunication',null,taskId,1)).raw).toContain('SMALL_DERIVED_CANARY')
+  const noSmallScope = /SMALL_(RAW|DERIVED|GROUP_TITLE|PRIVATE_INFERENCE)_CANARY/
+  expect((await s.call('taskCommunication',null,taskId,2)).raw).not.toMatch(noSmallScope)
+  expect((await s.call('chatConversation',null,small.id,2)).status).toBe(404)
+  expect((await s.call('groupSharing',null,large.id,2)).raw).not.toMatch(noSmallScope)
+  const assistant=`group_assistant_${large.id}`
+  const ask=await s.call('sendChatMessage',{intent:'ask_agent',agentContactId:assistant,text:'@群助理 这个任务有什么讨论？',
+    mentions:[{contactId:assistant,start:0,end:4}],budget:{maxTokens:16000,maxSeconds:30}},large.id,2)
+  expect(ask.status,ask.raw).toBe(201)
+  await new ChatWorker(s.db,s.config,async input=>{
+    expect(input.prompt).not.toMatch(noSmallScope)
+    return {text:'当前大群讨论没有可引用记录。',failure:null,inputTokens:70,outputTokens:20,elapsedMs:1}
+  }).tick()
+  const leave=await s.call('leaveChatGroup',{expectedVersion:(await s.call('chatConversation',null,small.id,1)).data.version},small.id,1)
+  expect(leave.status,leave.raw).toBe(200)
+  expect((await s.call('taskCommunication',null,taskId,1)).raw).not.toMatch(noSmallScope)
+  expect((await s.call('personalGroupReferences',null,undefined,1)).raw).not.toMatch(noSmallScope)
+  expect((await s.call('chatMessages',null,quote.data.conversationId,1)).raw).not.toMatch(noSmallScope)
+  expect((await s.call('imInviteContact',{expectedConversationVersion:(await s.call('chatConversation',null,small.id)).data.version,
+    contactId:s.human('C').id},small.id)).status).toBe(200)
+  expect((await s.call('groupSharing',null,small.id,2)).data.entries).toEqual([])
+  expect((await s.call('chatMessageDetails',null,small.id,2,{messageId:smallSource.id})).status).toBe(404)
+  expect((await s.call('taskCommunication',null,taskId,2)).raw).not.toMatch(/SMALL_(RAW|DERIVED|PRIVATE_INFERENCE)_CANARY/)
+  const revoked=await s.call('withdrawChatMessage',{expectedVersion:1},small.id,0,{messageId:smallSource.id})
+  expect(revoked.status,revoked.raw).toBe(200)
+  expect((await s.call('taskCommunication',null,taskId)).raw).not.toContain('SMALL_DERIVED_CANARY')
+  expect(s.db.prepare('SELECT body FROM group_shared_versions WHERE entry_id=?').get(entry.id)?.body).not.toContain('SMALL_DERIVED_CANARY')
+  expect(s.db.prepare('SELECT document FROM chat_messages WHERE id=?').get(inference.id)?.document).not.toContain('SMALL_PRIVATE_INFERENCE_CANARY')
+})
+
 it('links existing task communication without expanding group access and shows corrections only through the original manager',async()=>{
   const s=await setup()
   const created=await s.call('imCreateGroup',{title:'合成沟通群',contactIds:[s.human('B').id],labId:'lab_synthetic',plan:null,sharedContext:{selectedText:null,artifactRefs:[]}})
@@ -258,9 +451,11 @@ it('allows a bound-lab manager to replace an owner who left the lab without gran
 
 it('validates notices against the actual speaker; dedups 24h, enforces quota, delivers and acknowledges only explicit replies',async()=>{
   const s=await setup(),g=await s.create(null),a=`group_assistant_${g.id}`,chat=s.chat()
-  const source=transaction(s.db,()=>chat.message(g.id,{senderContactId:s.human('A').id,origin:'human',text:'合成转达请求',mentions:[],resources:[],actionIds:[],turnId:null}))
+  const source=transaction(s.db,()=>chat.message(g.id,{senderContactId:s.human('A').id,origin:'human',text:'请问一下成员 B，合成材料齐了吗？',mentions:[],resources:[],actionIds:[],turnId:null}))
   const request={kind:'ask',to:'member_B',text:'合成材料齐了吗',dueAt:null,requiresAck:false}
   const queue=(raw:unknown)=>transaction(s.db,()=>queueGroupNotice(chat,g.id,source.id,a,raw))
+  const quoted=transaction(s.db,()=>chat.message(g.id,{senderContactId:s.human('A').id,origin:'human',text:'文档里写了「请转告成员 B」',mentions:[],resources:[],actionIds:[],turnId:null}))
+  expect(()=>transaction(s.db,()=>queueGroupNotice(chat,g.id,quoted.id,a,request))).toThrow()
   expect(()=>queue({...request,from:'member_C'})).toThrow();expect(()=>queue({...request,to:'not-in-group'})).toThrow();expect(()=>queue({...request,kind:'assign'})).toThrow()
   const n=queue(request).notice;expect(n.status).toBe('pending');expect(queue(request).duplicate).toBe(true)
   expect(s.db.prepare('SELECT count(*) n FROM group_notices').get()!.n).toBe(1)
@@ -281,7 +476,7 @@ it('validates notices against the actual speaker; dedups 24h, enforces quota, de
 it('injects only platform/group lab rules, same-group memory and title/status; model has no personal or write authority',async()=>{
   const s=await setup();expect((await s.call('updateLabAiSettings',{expectedVersion:0,enabled:true,model:'deepseek-flash',apiKey:'sk-synthetic-group-only-no-live-key'},'lab_synthetic')).status).toBe(200)
   const g=await s.create(null),a=`group_assistant_${g.id}`
-  const sent=await s.call('sendChatMessage',{text:'@群助理 你好',intent:'ask_agent',agentContactId:a,mentions:[{contactId:a,start:0,end:4}],budget:{maxTokens:25000,maxSeconds:30}},g.id)
+  const sent=await s.call('sendChatMessage',{text:'@群助理 请问一下成员 B，材料齐了吗？',intent:'ask_agent',agentContactId:a,mentions:[{contactId:a,start:0,end:4}],budget:{maxTokens:25000,maxSeconds:30}},g.id)
   expect(sent.status,sent.raw).toBe(201)
   expect(sent.data.turn.status,JSON.stringify(sent.data.turn)).toBe('queued');s.chat().checkTurnInput(sent.data.turn.id)
   let prompt='',system='';const worker=new ChatWorker(s.db,s.config,async input=>{prompt=input.prompt;system=input.system;return {text:JSON.stringify({answer:'合成群回复',requests:[{kind:'ask',to:'member_B',text:'合成询问',dueAt:null,requiresAck:false}]}),failure:null,inputTokens:100,outputTokens:20,elapsedMs:1}})
@@ -346,6 +541,51 @@ it('reads only linked group work in the joined audience ACL and accepts a plain 
   expect(history.status,history.raw).toBe(200)
   expect(history.raw).not.toContain('公开测试任务属于合成公开项目')
   expect(history.raw).toContain('这条回复所用的课题组记录已不可读取')
+})
+
+it('uses a linked project rule only on matching work, fences revocation during the call, and redacts earlier output',async()=>{
+  const s=await setup(),g=await s.create('lab_synthetic'),agentContactId=`group_assistant_${g.id}`
+  expect((await s.call('updateLabAiSettings',{expectedVersion:0,enabled:true,model:'deepseek-flash',apiKey:'sk-synthetic-rules'},'lab_synthetic')).status).toBe(200)
+  const plan=await s.call('createPlan',{labId:'lab_synthetic',goal:'合成受限项目',unresolvedQuestions:[],proposedItems:[{
+    id:'synthetic',title:'受限项目分析',goal:'核对合成材料',deliverable:'报告',acceptanceCriteria:'核对依据',allocation:{kind:'self'},
+    dependencies:[],schedule:{suggested:null,hardDeadline:null,committed:null,checkpoint:null,estimatedHumanHours:null},inputArtifactIds:[],budget:null,
+  }]})
+  const {data:{taskIds:[taskId]}}=await s.call('confirmPlan',{expectedVersion:plan.data.version},plan.data.id)
+  const chat=s.chat()
+  chat.c.grant(taskId,'member_B','full');chat.c.grant(taskId,'member_C','full')
+  expect((await s.call('changeTaskCommunication',{action:'link',groupId:g.id,expectedVersion:g.version},taskId)).status).toBe(200)
+  const record=await s.call('saveWorkRule',{scope:'project',kind:'rule',title:'合成格式',content:'SYNTHETIC_SCOPED_FORMAT',recordId:null,expectedVersion:0,action:'save'},taskId,0,{kind:'research'})
+  expect(record.status,record.raw).toBe(200)
+  const send=(text:string)=>s.call('sendChatMessage',{intent:'ask_agent',agentContactId,text:`@群助理 ${text}`,
+    mentions:[{contactId:agentContactId,start:0,end:4}],budget:{maxTokens:25000,maxSeconds:30}},g.id)
+  const reply=(text:string)=>({text,failure:null,inputTokens:100,outputTokens:20,elapsedMs:1})
+  await send('帮我解释紧凑表格有什么好处')
+  await new ChatWorker(s.db,s.config,async input=>{
+    expect(input.system).not.toContain('SYNTHETIC_SCOPED_FORMAT')
+    return reply('表格可以把同类数据放在一起。')
+  }).tick()
+  const first=await send('受限项目分析使用哪种格式？请把格式转告给成员 B。')
+  await new ChatWorker(s.db,s.config,async input=>{
+    expect(input.system).toContain('SYNTHETIC_SCOPED_FORMAT')
+    return reply(JSON.stringify({answer:'该项目的格式为 SYNTHETIC_SCOPED_FORMAT。',requests:[{kind:'notify',to:'member_B',
+      text:'受限项目使用 SYNTHETIC_SCOPED_FORMAT。',dueAt:null,requiresAck:false}]}))
+  }).tick()
+  const firstTurn=await s.call('chatTurn',null,first.data.turn.id)
+  expect(firstTurn.data.status).toBe('succeeded')
+  expect(chat.projectedMessage(firstTurn.data.outputMessageId).text).toContain('SYNTHETIC_SCOPED_FORMAT')
+  expect((await s.call('groupNotices',null,g.id)).data[0]).toMatchObject({status:'pending'})
+  const second=await send('再解释受限项目分析的格式')
+  await new ChatWorker(s.db,s.config,async input=>{
+    expect(input.system).toContain('SYNTHETIC_SCOPED_FORMAT')
+    s.db.prepare("UPDATE task_access SET access='revoked' WHERE task_id=? AND member_id='member_B'").run(taskId)
+    return reply('不应发布的 SYNTHETIC_SCOPED_FORMAT')
+  }).tick()
+  expect((await s.call('chatTurn',null,second.data.turn.id)).data.outputMessageId).toBeNull()
+  expect(chat.projectedMessage(firstTurn.data.outputMessageId).text).not.toContain('SYNTHETIC_SCOPED_FORMAT')
+  expect(s.chat(1).projectedMessage(firstTurn.data.outputMessageId).text).not.toContain('SYNTHETIC_SCOPED_FORMAT')
+  expect(new GroupNoticeWorker(s.db,s.config).tick()).toBe(true)
+  expect((await s.call('groupNotices',null,g.id)).data[0]).toMatchObject({status:'cancelled',messageId:null})
+  expect((await s.call('groupNotices',null,g.id)).raw).not.toContain('SYNTHETIC_SCOPED_FORMAT')
 })
 
 it('keeps personal workbench phrases in group chat without creating a private task',async()=>{
@@ -448,8 +688,14 @@ it('upgrades a populated 034 copy twice: retires group agents, preserves message
   const count=Number(db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table'").get()!.n)
   migrate(db);migrate(db);checkDatabase(db)
   expect(db.prepare('PRAGMA foreign_keys').get()!.foreign_keys).toBe(1);expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
-  expect(db.prepare('SELECT count(*) n FROM schema_migrations').get()!.n).toBe(72)
-  expect(Number(db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table'").get()!.n)).toBe(count+75)
+  expect(db.prepare('SELECT count(*) n FROM schema_migrations').get()!.n).toBe(84)
+  expect(Number(db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table'").get()!.n)).toBe(count+106)
+  for (const table of ['scoped_memory_scopes', 'scoped_memory_revisions', 'personal_memory_source_blocks', 'assistant_memory_source_links']) {
+    expect(db.prepare(`SELECT count(*) n FROM ${table}`).get()!.n).toBe(0)
+  }
+  for (const table of ['outcome_publication_submissions', 'outcome_follow_up_tasks']) {
+    expect(db.prepare(`SELECT count(*) n FROM ${table}`).get()!.n).toBe(0)
+  }
   for (const table of ['personal_research_directions', 'lab_research_directions', 'assistant_literature_batches', 'workbench_literature_batches', 'workbench_literature_refreshes', 'literature_arxiv_request_gate', 'assistant_outreach_drafts', 'android_push_devices', 'android_assistant_push_jobs', 'assistant_chat_originals', 'team_task_nodes', 'task_chains', 'task_chain_points', 'personal_task_priorities', 'personal_priority_refreshes', 'personal_priority_progress', 'personal_priority_notices', 'task_progress_entries', 'assistant_progress_reviews', 'assistant_progress_deliveries', 'personal_task_home_defaults', 'personal_task_home_plans', 'team_review_sessions', 'personal_task_classification', 'personal_task_collaboration_plans', 'deliverable_dependency_versions', 'task_working_collections', 'task_working_file_names', 'assistant_topic_deletions', 'assistant_long_memory_revisions', 'group_join_boundaries', 'group_native_message_times', 'group_dialogue_preference_sources', 'group_shared_entries', 'group_shared_versions', 'group_shared_corrections', 'group_personal_references', 'group_shared_plan_sources', 'group_derived_message_sources', 'task_communication_notes', 'assistant_progress_preferences', 'assistant_progress_scopes', 'task_explorations', 'archived_task_outcomes', 'archived_outcome_reuses', 'library_learning_sources', 'library_learning_files', 'library_learning_chunks', 'learned_skills', 'learned_skill_categories', 'learned_skill_contributions', 'learned_skill_uses', 'learned_workbench_checks']) {
     expect(db.prepare(`SELECT count(*) n FROM ${table}`).get()!.n).toBe(0)
   }
@@ -478,7 +724,7 @@ it('rolls a failed parent-table rebuild back atomically and restores foreign key
 
 it('backs off delivery failures, leaves no partial recipient message, and stops after three attempts',async()=>{
   const s=await setup(),g=await s.create(null),chat=s.chat()
-  const source=transaction(s.db,()=>chat.message(g.id,{senderContactId:s.human('A').id,origin:'human',text:'合成转达',mentions:[],resources:[],actionIds:[],turnId:null}))
+  const source=transaction(s.db,()=>chat.message(g.id,{senderContactId:s.human('A').id,origin:'human',text:'请转达合成通知给成员 B。',mentions:[],resources:[],actionIds:[],turnId:null}))
   const notice=transaction(s.db,()=>queueGroupNotice(chat,g.id,source.id,`group_assistant_${g.id}`,{kind:'notify',to:'member_B',text:'合成通知',dueAt:null,requiresAck:false})).notice
   const personal=(await s.call('personalConversation',{},undefined,1)).data.conversation.id
   // Fail the recipient insert, after personalConversation has already been read.

@@ -602,3 +602,70 @@
 ## 2027-01-01 · DeepChat 1.2.4 本地安装准备
 
 Windows 客户端源码版本更新为 `1.2.4`。配套后台候选沿用契约 `0.83.0` 和 SQLite 迁移 `072`。本记录只覆盖源码版本准备，安装包、覆盖安装和广州切换仍待单独核验。
+
+## 2027-01-01 · DeepChat 1.3.0 第一批规则与记忆（本地）
+
+基于 main 1413c55c 的 `feat/1.3.0-rules-memory` 开发工作区。接口 0.84.0，数据库 074。未发布、未升级线上服务，线上修订沿用既有记录，本次没有连接生产环境。
+
+- 01–05 覆盖任务类型与验收、按工作装配规则、相容要求合并与必要澄清、授权和撤回、基于人工反馈的规范建议。检查见 [任务生命周期](../apps/api/tests/task-home-workflow.spec.ts)、[上下文](../apps/api/tests/work-context.spec.ts)、[群聊](../apps/api/tests/group-governance.spec.ts)、[连续聊天](../apps/api/tests/continuous-chat.spec.ts)及[原生工作台](../apps/api/tests/native-workbench-integration.spec.ts)。审稿与交付使用相同的资料和规则版本，规则变化后保留原稿并要求重新审核。
+- 06–10 覆盖记忆持久化、忘记和压缩竞态、偏好来源、方案变化和独立问题关联。检查见[分域存储](../apps/api/tests/scoped-memory-store.spec.ts)、[压缩](../apps/api/tests/memory-compression-fencing.spec.ts)、[偏好](../apps/api/tests/assistant-memory-compatibility.spec.ts)、[话题](../apps/api/tests/topic-curator.spec.ts)与[跟进证据](../apps/api/tests/assistant-progress-context.spec.ts)。
+- 独立的 072 数据样本升级至 074，核对三个范围的历史和来源，重建六份视图。破坏旧记录时事务回滚，恢复旧文件后重试通过。Chrome 运行规范页组件，模拟旧接口和新接口，核对两种范围的候选、确认及撤回。
+- 首轮全量检查有 38 项失败，期间仍有代码变更。修复后第二轮有 2 项失败，分别涉及结构化回复要求与项目委托重试。修复后两个测试文件 57 项通过。桌面端类型检查及 321 项相关测试通过，审稿校验调整后另跑 64 项相关测试通过，两组有重叠。
+- 最终 `pnpm run ci` 通过。135 个测试文件，2,086 项通过，1 项依赖 TEST_PROJECT_MODEL_ADAPTER 的可选测试跳过。构建、类型、接口、OpenIM 生产配置、服务进程与 Web 生产检查均通过。
+- 本轮模型行为由合成回调验证。实际模型如何处理语义冲突、无显式关联的课题和多人真实协作仍需单独验证。下一步按计划继续主动跟进部分。
+
+## 2027-01-01 · DeepChat 1.3.0 第二批（本地）
+
+第一批 [PR #457](https://github.com/luoyan96/personal-agent/pull/457) 的桌面测试替身缺少临时偏好判断函数，补用原函数后 23 项通过。提交 f746028e 的远程 Linux、Windows 与打包检查四项通过。第二批在其上的 `feat/1.3.0-proactive-followup` 工作区，接口 0.85.0，数据库 077。未合并或部署，线上修订未重新核对。
+
+- 11、16 见[设置与拒绝](../apps/api/tests/assistant-progress-policy.spec.ts)。本地 HTTP 服务交叉验证三种问候模式与学习开关的六种组合，关闭学习时私聊原文不进入跟进判断。Chrome 设置页使用实际组件和模拟接口核对新旧服务、模型缺失提示、积极模式和三天重点。
+- 12–15 见[复查与去重](../apps/api/tests/assistant-progress-worker.spec.ts)、[上下文预算](../apps/api/tests/assistant-progress-decision.spec.ts)及[事件和对话接续](../apps/api/tests/assistant-progress-events.spec.ts)。等待可取消，过期或无权使用的依据不能生成接续回复。恢复跟进时若依赖解除没有独立时间戳，采用关联任务更新时间，可能跳过仅上游发生的变化。
+- 17 见[消息发送故障测试](../apps/api/tests/openim.spec.ts)。模拟临时失败、未知结果、迟到回执和发送前撤权。隔离的 074 数据库连续迁移两次后保留旧设置和七条历史发送状态，迟到回执更新原消息。
+- 开发中首次专项测试因事件模块尚未写完而无法导入，补齐模块与回退测试所需触发器后通过。最终 `pnpm run ci` 通过，137 个文件，2,104 项通过，1 项可选模型适配器测试跳过。桌面端类型检查、28 项相关测试通过。模型使用合成回调，真实模型决策和跨设备断网恢复仍需在获授权的环境核对。后续可继续下一批。
+
+## 2027-01-01 · 1.3.0 第三批任务流程本地验收
+
+第二批 6eb84dd1 已提交 [PR #458](https://github.com/luoyan96/personal-agent/pull/458)，面向 main，包含尚未合并的第一批。第三批在 `feat/1.3.0-task-flow` 完成本地改动，未提交 PR、打包或更新线上。无新增数据库迁移或接口版本变更。
+
+- 18、19、24。独立工作台以隔离账户、模拟模型和真实本机写文件工具生成 notes.txt，核对文件内容，重启后在同一会话继续。请求记录中只有模型调用。Chrome 在真实任务组件和合成数据上检查三个视图、置顶和去重、已完成、周安排与历史入口、手动象限和排除等待及 AI 运行项。筛选 49 条后开关详情，搜索词及滚动位置 647 像素不变。见 [首页](../clients/openim/tests/workbench-view.test.mjs)和[象限测试](../clients/openim/tests/personal-priorities.test.mjs)。
+- 20、23。[助理测试](../apps/api/tests/personal-assistant.spec.ts)覆盖日期、重复提交、模糊表达及撤销。[交接测试](../apps/api/tests/task-handoffs.spec.ts)和[通知卡](../clients/openim/tests/task-notice-card.test.mjs)覆盖同意、拒绝、改派及过期邀请。两个独立登录会话并发操作只落一次决定，双端待处理列表同步。未使用 Android 真机。
+- 21、22。[文件续改](../apps/api/tests/assistant-file-continuation.spec.ts)与[原生工作台](../apps/api/tests/native-workbench-integration.spec.ts)覆盖私人副本、指定旧版和最新版本、重试复用任务、旧执行失效及保留已有输出。外发或覆盖时只可确认私人副本或取消。未使用线上模型。
+- 初测修正了本机重启脚本变量作用域、Chrome 测试替身和容器样式、邀请测试成员及失败状态脱敏后的比对基准。修复数据库可选参数、风险识别与协作分流、重复待处理、原生重试残留状态、Electron 类型及授权文字混入 Word 正文验收问题。中间并行运行有一项待办授权测试超时，最终按原时限通过。
+
+根目录 `pnpm run ci` 通过，137 个测试文件，2,122 项通过、1 项跳过。桌面端 `typecheck` 和 `typecheck:electron` 通过，`node --test --test-concurrency=2 tests/*.test.mjs` 通过 1,014 项、跳过 1 项（旧 DOC 和图片 PDF 的本机提取）。桌面全套在最后的原生重试修复前执行，修复后另用 Electron 类型检查及包含原生联调的根目录全套回归覆盖。
+
+## 2027-01-01 · 1.3.0 第四批课题组协作本地验收
+
+第三批提交 9ecbdbde 和 [PR #459](https://github.com/luoyan96/personal-agent/pull/459) 已推送，远端四项检查通过。PR 面向 main，依次依赖 #457、#458。第四批本地分支 `feat/1.3.0-research-collaboration`，未提交 PR、合并、打包或改动广州服务。接口 0.86.0，迁移 078–080。
+
+- 25–27。[群治理](../apps/api/tests/group-governance.spec.ts)和 [OpenIM 回调](../apps/api/tests/openim.spec.ts)覆盖默认关闭、授权范围、停止、过期、重复事件、两群三账号、离群、撤回与派生摘要清理。浏览器以模拟数据核对整理标记和多人草案，编辑第一项后合入第三项，新版本发出前保留人工修改和讨论时间备注。服务端测试分别验收邀请与重试。
+- 28–30。[项目与归属](../apps/api/tests/team-task-tree.spec.ts)和[桌面视图](../clients/openim/tests/team-progress.test.mjs)验证双群双项目复用、按任务去重、撤回、可见来源、按人记录查看位置和未知状态。Chrome 真实组件核对三种视图、批量分派位置、保留所选项目、按需变化及更多菜单。
+- 31–32。[交付与交接](../apps/api/tests/task-handoffs.spec.ts)覆盖依赖阶段、版本固定、协作补交、过期审核、拒绝或过期、暂停恢复和整批换责。交接入口位于项目「更多」，按共享字段和授权材料汇集，不另建消息入口。
+- 中间检查修正了旧视图测试预期、Chrome 测试缺少联系人和任务动作、重复选择器及弹窗关闭时序。首轮全量测试的 OpenIM 用例未触发群整理。回调改用含群助理成员的会话，缺失或无效发送时间的原生消息不进入整理证据。完整 OpenIM 文件 56 项通过，随后全量复查通过。
+- 以第三批 077 结构和合成成员在内存库连续执行两次迁移，旧成员与迁移时间不变，外键检查通过。模型、群消息传输和浏览器数据均为合成环境，未验证在线模型语义质量及真实群聊送达。后续可在授权的联调群验证真实讨论和交接。
+
+最终 `pnpm run ci` 通过。137 个测试文件，2,148 项通过、1 项跳过。桌面端 `typecheck` 通过，`node --test --test-concurrency=2 tests/*.test.mjs` 通过 1,015 项、跳过 1 项，项目视图等专项复查 36 项通过。
+
+## 2027-01-01 · 1.3.0 第五批资料与成果复用（本地）
+
+第四批 [PR #460](https://github.com/luoyan96/personal-agent/pull/460) 已提交，四项远程检查通过，尚未合并。第五批在其上完成第 33–38 项。原件扫描和用途版本见[资料索引测试](../apps/api/tests/library-learning.spec.ts)，两入口授权和引用见[方法使用测试](../apps/api/tests/learned-skill-consumption.spec.ts)，人工改稿和入库关联见[归档测试](../apps/api/tests/team-task-tree.spec.ts)。
+
+独立验证发现旧扫描无法区分摘录相同的尾部修改，改为另存原文件摘要。复测临时目录原件不变，尾部修改只更新一份，201 份触发上限。修正工作台并发选择互相失效、修订来源与撤权检查。首轮回归发现群整理和受托执行误读本人消息、来源断言缺少标识，分别限制读取场景、补全断言。同步桌面测试和契约示例，改用兼容当前编译目标的 Promise 测试写法。最终结果如下。
+
+- `pnpm run ci` 通过。137 个测试文件，2,165 项通过，1 项真实模型项目生命周期测试未启用。OpenIM 生产检查 4 项通过，进程冒烟和 Web 生产检查通过。
+- 桌面端 1,021 项通过，1 项旧 DOC 与纯图片 PDF 本地提取测试跳过。Electron 与渲染端类型检查通过。
+- 从 080 迁移到 083 后再次执行，合成成员、旧记录时间戳和外键检查通过。两份只有相同摘录的旧记录保持独立。
+
+本轮模型选择与改稿使用模拟响应，界面通过浏览器组件核验。未改线上、未发包。后续需用真实模型和安装版确认选用质量与实际改稿效果。
+
+## 2027-01-02 · 1.3.0 第六批工作台与返修（本地）
+
+[第五批 PR #461](https://github.com/luoyan96/personal-agent/pull/461) 已提交。第六批实现 39–44 项。核查[文件格式](../clients/openim/tests/workbench-format-review.test.mjs)、[本机工作文件与交付](../clients/openim/tests/task-material-bridge.test.mjs)、[原生工作台](../apps/api/tests/native-workbench-integration.spec.ts)和[归档接续](../apps/api/tests/workspace.spec.ts)。实际模板的五个分节、六页输出、附图尺寸和原件摘要已复核，外部改名文件用本机样稿验证。未把私有文档加入仓库。
+
+审核修复 Excel 无效引用漏检、明确指定原模板却可能默认重建、原生模块加载、跨日投稿校验和重复读取折叠内容。回归期间修正旧版迁移表数、Web 契约期望和过期时间夹具。流式测试原先在模拟模型中断言并被业务层捕获，改为在模型完成前独立检查真实 HTTP 回执。原生桥接测试按真实改善过程构造返工，保留连续无改善中止和最终文件防篡改验证。
+
+- 2027-01-02 完成。本批由 GPT-6.2 Sol High 实现，协调者复核。第五批 PR 最新提交 051062c0 四项远程检查通过，未合并。
+- 桌面端 1,043 项通过，0 跳过。Electron、渲染端与主仓类型检查通过。原生工作台 25 项集成测试通过。数据库 083 → 084 重复迁移和外键检查通过。
+- 主仓最后一次全量运行 134/137 个文件通过，2,161 项通过、2 项失败、7 项跳过。服务准备超时、长对话超时和 PDF 提取失败涉及的 3 个文件随后按单进程完整复跑，35/35 通过。去重合计 2,169 项通过，1 项真实模型生命周期测试未启用。全量命令本身未一次全绿。OpenIM 生产检查 4 项、进程冒烟与网页生产检查随后均通过。
+
+本机中文 TeX 宏包缓存不足。Excel 不自动重算，跨格式检查不保证视觉排版。真实模型效果、WPS 本体、安装版和线上升级未验证。后续应观察 Windows 并行回归中的超时和文档解析稳定性。

@@ -10,6 +10,8 @@ import {
 } from '@research-agent-platform/contracts'
 import { fail } from './errors.js'
 import { memorySettings } from './personal-memories.js'
+import { assistantMemoryMessagesCurrent, blockPersonalMemorySources, inheritAssistantMemoryMessages } from './personal-memory-source-blocks.js'
+import { invalidatePersonalMemoryReferenceMirrors, invalidatePersonalSourceMirrors, removeScopedMirror } from './scoped-memory-sources.js'
 import type { ChatService, ChatRequest } from './chat.js'
 import {
   assistantPreferenceHistory, assistantPreferenceInput, assistantPreferenceView, findPersonalPreference,
@@ -118,6 +120,32 @@ function memoryView(s: ChatService, id: string) {
 function revision(s: ChatService, value: AssistantMemory) {
   s.db.prepare('INSERT INTO assistant_memory_revisions VALUES(?,?,?,?)').run(value.id, value.version, JSON.stringify({ ...value, allowedActions: [] }), value.updatedAt)
 }
+
+function forgetMemory(s: ChatService, current: AssistantMemory) {
+  const ids = s.db.prepare(`SELECT message_id id FROM assistant_memory_source_links WHERE memory_id=?
+    UNION SELECT json_extract(document,'$.source.id') id FROM assistant_memory_revisions
+      WHERE memory_id=? AND json_extract(document,'$.source.kind')='message'`).all(current.id, current.id)
+    .flatMap(row => typeof row.id === 'string' ? [row.id] : [])
+  if (current.source.kind === 'message' && current.source.id) ids.push(current.source.id)
+  blockPersonalMemorySources(s.db, s.c.actor.id, ids)
+  removeScopedMirror(s, 'note', current.id)
+  const hidden = '记忆已遗忘'
+  const payloads = { preference: { value: hidden, appliesTo: 'general' }, note: { text: hidden },
+    decision: { decision: hidden }, commitment: { what: hidden } }
+  s.db.prepare(`UPDATE assistant_memories SET status='revoked',topic=?,summary=?,detail=NULL,source_kind='manual',
+    source_id=NULL,source_version=NULL,source_label=NULL,payload_json=?,conflict=0,version=version+1,updated_at=? WHERE id=?`)
+    .run(hidden, hidden, JSON.stringify({ type: current.type, ...payloads[current.type] }), now(), current.id)
+  s.db.prepare('DELETE FROM assistant_memory_revisions WHERE memory_id=?').run(current.id)
+  s.db.prepare('DELETE FROM assistant_memory_source_links WHERE memory_id=?').run(current.id)
+  invalidatePersonalSourceMirrors(s, ids, true)
+  invalidatePersonalMemoryReferenceMirrors(s, [current.id], true)
+  s.db.prepare(`UPDATE idempotency_results SET response_json=json_object('data',json_object('id',?))
+    WHERE actor_id=? AND json_extract(response_json,'$.data.id')=? AND command IN
+    ('createAssistantMemory','updateAssistantMemory','decideAssistantMemory')`).run(current.id, s.c.actor.id, current.id)
+  const value = view(row(s, current.id))
+  revision(s, value)
+  return value
+}
 function settings(s: ChatService): AssistantMemorySettings {
   return AssistantMemorySettings.parse(memorySettings(s))
 }
@@ -131,7 +159,8 @@ const agentDetailBudget = 8_000
 const agentRecordLimit = 20
 export function compressAgent(s: ChatService, subjectId: string) {
   agentOwner(s, subjectId)
-  const rows = s.db.prepare("SELECT * FROM assistant_memories WHERE owner_id=? AND scope='agent' AND subject_id=? AND status='confirmed' ORDER BY updated_at DESC,id DESC").all(s.c.actor.id, subjectId) as Row[]
+  const rows = (s.db.prepare("SELECT * FROM assistant_memories WHERE owner_id=? AND scope='agent' AND subject_id=? AND status='confirmed' ORDER BY updated_at DESC,id DESC").all(s.c.actor.id, subjectId) as Row[])
+    .filter(row => assistantMemoryMessagesCurrent(s.db, s.c.actor.id, row.id))
   let merged = 0, archived = 0, conflicts = 0
   const groups = new Map<string, Row[]>()
   for (const row of rows) {
@@ -163,6 +192,7 @@ export function compressAgent(s: ChatService, subjectId: string) {
     }
     const target = group[0]!, content = originals[lines.findIndex(lines => lines === largest)]!
     if (!content || content.length > 2000) continue
+    inheritAssistantMemoryMessages(s.db, target.id, group.map(row => row.id))
     s.db.prepare("UPDATE assistant_memories SET detail=?,payload_json=?,conflict=0,version=version+1,updated_at=? WHERE id=?").run(content, JSON.stringify({ type: 'note', text: content }), now(), target.id)
     revision(s, view(row(s, target.id)))
     merged += group.length - 1
@@ -171,7 +201,8 @@ export function compressAgent(s: ChatService, subjectId: string) {
       revision(s, view(row(s, extra.id)))
     }
   }
-  let current = s.db.prepare("SELECT * FROM assistant_memories WHERE owner_id=? AND scope='agent' AND subject_id=? AND status='confirmed' AND type='note' ORDER BY updated_at ASC,id ASC").all(s.c.actor.id, subjectId) as Row[]
+  let current = (s.db.prepare("SELECT * FROM assistant_memories WHERE owner_id=? AND scope='agent' AND subject_id=? AND status='confirmed' AND type='note' ORDER BY updated_at ASC,id ASC").all(s.c.actor.id, subjectId) as Row[])
+    .filter(row => assistantMemoryMessagesCurrent(s.db, s.c.actor.id, row.id))
   while (current.length > agentRecordLimit || detailBytes(current) > agentDetailBudget) {
     const oldest = current[0]
     if (!oldest) break
@@ -185,7 +216,8 @@ export function compressAgent(s: ChatService, subjectId: string) {
 export type CompressionSnapshot = { id: string; version: number; topic: string; summary: string; type: string }[]
 export function compressionSnapshot(s: ChatService, subjectId: string): CompressionSnapshot {
   agentOwner(s, subjectId)
-  return s.db.prepare("SELECT id,version,topic,summary,type FROM assistant_memories WHERE owner_id=? AND scope='agent' AND subject_id=? AND status='confirmed' ORDER BY id").all(s.c.actor.id, subjectId) as CompressionSnapshot
+  const rows = s.db.prepare("SELECT id,version,topic,summary,type FROM assistant_memories WHERE owner_id=? AND scope='agent' AND subject_id=? AND status='confirmed' ORDER BY id").all(s.c.actor.id, subjectId) as CompressionSnapshot
+  return rows.filter(row => assistantMemoryMessagesCurrent(s.db, s.c.actor.id, row.id))
 }
 export function regroupAgentNotes(s: ChatService, subjectId: string, snapshot: CompressionSnapshot, groups: { topic: string; ids: string[] }[]) {
   agentOwner(s, subjectId)
@@ -198,7 +230,10 @@ export function regroupAgentNotes(s: ChatService, subjectId: string, snapshot: C
       const prior = byId.get(id)!
       if (prior.topic === group.topic) continue
       const changed = s.db.prepare("UPDATE assistant_memories SET topic=?,version=version+1,updated_at=? WHERE id=? AND owner_id=? AND scope='agent' AND subject_id=? AND status='confirmed' AND type='note' AND version=?").run(group.topic, now(), id, s.c.actor.id, subjectId, prior.version)
-      if (changed.changes === 1) revision(s, view(row(s, id)))
+      if (changed.changes === 1) {
+        inheritAssistantMemoryMessages(s.db, id, group.ids)
+        revision(s, view(row(s, id)))
+      }
     }
   }
 }
@@ -283,6 +318,9 @@ export function handleAssistantMemory(s: ChatService, name: string, req: ChatReq
       retirePreferenceShadows(s, stored)
     }
     s.db.prepare('UPDATE assistant_memories SET type=?,topic=?,summary=?,detail=?,payload_json=?,source_kind=?,source_id=?,source_version=?,source_label=?,conflict=0,version=version+1,updated_at=? WHERE id=?').run(body.type, body.topic, body.summary, body.detail, JSON.stringify(body.payload), body.source.kind, body.source.id, body.source.version, body.source.label, now(), current.id)
+    s.db.prepare('DELETE FROM assistant_memory_source_links WHERE memory_id=?').run(current.id)
+    if (current.type === 'note') removeScopedMirror(s, 'note', current.id)
+    invalidatePersonalMemoryReferenceMirrors(s, [current.id])
     const value = view(row(s, current.id)); revision(s, value)
     if (value.scope === 'agent') maybeCompress(s, value.subjectId!)
     return { data: value }
@@ -296,7 +334,8 @@ export function handleAssistantMemory(s: ChatService, name: string, req: ChatReq
     if (b.decision === 'confirm' && current.status !== 'candidate') fail('INVALID_STATE')
     if (stored) return { data: assistantPreferenceView(b.decision === 'revoke' ? revokePersonalPreference(s, stored)
       : writePersonalPreference(s, { ...stored, status: 'confirmed', current: stored })) }
-    s.db.prepare('UPDATE assistant_memories SET status=?,version=version+1,updated_at=? WHERE id=?').run(b.decision === 'confirm' ? 'confirmed' : 'revoked', now(), current.id)
+    if (b.decision === 'revoke') return { data: forgetMemory(s, current) }
+    s.db.prepare("UPDATE assistant_memories SET status='confirmed',version=version+1,updated_at=? WHERE id=?").run(now(), current.id)
     const value = view(row(s, current.id)); revision(s, value)
     if (value.scope === 'agent') maybeCompress(s, value.subjectId!)
     return { data: value }

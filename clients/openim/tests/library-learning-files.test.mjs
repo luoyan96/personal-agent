@@ -24,8 +24,10 @@ for (const name of ["localFolder", "localLibrary", "localFolderParser", "library
   await fs.writeFile(path.join(compiled, name + ".js"), output);
 }
 
-const { authorizeLearningFolder, scanLearningFolder, extractLearningFile, readLearningOriginal } = require(path.join(compiled, "libraryLearningFiles.js"));
-const { enrichAssistantWritingGuidance, selectAssistantWritingDocx, writingRevisionKey } = require(path.join(compiled, "assistantWritingMaterials.js"));
+const { authorizeLearningFolder, scanLearningFolder, extractLearningFile, readLearningOriginal,
+  LearningFolderUnavailableError, LearningScanLimitError } = require(path.join(compiled, "libraryLearningFiles.js"));
+const { enrichAssistantWritingGuidance, redactWritingExampleValues,
+  selectAssistantWritingDocx, writingRevisionKey } = require(path.join(compiled, "assistantWritingMaterials.js"));
 const { parseLocalDocument } = require(path.join(compiled, "localFolderParser.js"));
 const { planLearningChanges } = require(path.join(compiled, "libraryLearningSync.js"));
 const { runLearningOcr } = require(path.join(compiled, "windowsOcr.js"));
@@ -232,6 +234,60 @@ test("updates only send changed extracts and immediately invalidate a changed un
   assert.deepEqual(deleted.removeIds, [first.upserts[0].id]);
   assert.equal(deleted.upserts.length, 0);
   assert.equal(deleted.unreadable, 1);
+});
+
+test("original bytes distinguish truncated tails and formatted Word copies without changing files", async () => {
+  const { root, folder } = await fixture();
+  const prefix = "A".repeat(24000);
+  const document = format => xmlArchive({
+    "word/document.xml": `<w:document><w:body><w:p><w:r><w:rPr>${format}</w:rPr><w:t>Same learning extract.</w:t></w:r></w:p></w:body></w:document>`,
+  });
+  const fixtures = new Map([
+    ["a.txt", Buffer.from(prefix+"first original tail")], ["b.txt", Buffer.from(prefix+"other original tail")],
+    ["copy.txt", Buffer.from(prefix+"first original tail")],
+    ["bold.docx", document("<w:b/>")], ["italic.docx", document("<w:i/>")],
+  ]);
+  for (const [name, bytes] of fixtures) await fs.writeFile(path.join(root,name),bytes);
+  const scanned = await scanLearningFolder(folder,signal);
+  const result = new Map(await Promise.all(scanned.files.map(async file =>
+    [file.relativePath,await extractLearningFile(folder,file,parseLocalDocument,noOcr,signal)])));
+  const a = result.get("a.txt"), b = result.get("b.txt"), copy = result.get("copy.txt");
+  assert.equal(a.text,b.text);
+  assert.equal(a.truncated,true);
+  assert.equal(b.truncated,true);
+  assert.notEqual(a.originalDigest,b.originalDigest);
+  assert.notEqual(a.revision,b.revision);
+  assert.equal(a.originalDigest,copy.originalDigest);
+  assert.equal(a.revision,copy.revision);
+  const bold = result.get("bold.docx"), italic = result.get("italic.docx");
+  assert.equal(bold.text,italic.text);
+  assert.notEqual(bold.originalDigest,italic.originalDigest);
+  assert.notEqual(bold.revision,italic.revision);
+  const legacy = await extractLearningFile(folder,scanned.files.find(file=>file.relativePath==="a.txt"),
+    parseLocalDocument,noOcr,signal,false);
+  assert.equal(legacy.originalDigest,undefined);
+  assert.notEqual(legacy.revision,a.revision);
+  assert.deepEqual((await fs.readdir(root)).sort(),[...fixtures.keys()].sort());
+  for (const [name, bytes] of fixtures) assert.deepEqual(await fs.readFile(path.join(root,name)),bytes);
+});
+
+test("a folder over the supported limit or offline is distinguishable from a completed scan", async () => {
+  const { root, folder } = await fixture();
+  await Promise.all(Array.from({length:201},(_,index)=>fs.writeFile(path.join(root,`${index}.txt`),"Synthetic.")));
+  await assert.rejects(scanLearningFolder(folder,signal),LearningScanLimitError);
+  await fs.rename(root,root+"-disconnected");
+  await assert.rejects(scanLearningFolder(folder,signal),LearningFolderUnavailableError);
+});
+
+test("writing guidance removes example measurements and preserves current checklist thresholds", () => {
+  const sample = {sourceRole:"worked_example",title:"72.42% sample",guidelines:["An example used 72.42%."],
+    references:[{title:"Example",summary:"Two measurements",sources:[{sourceRole:"worked_example",excerpt:"沉降时间为三点五秒；合格值 72.42%。"}]}]};
+  const checklist = {sourceRole:"checklist",guidelines:["Check thresholds at 12%."],
+    references:[{title:"Verification",sources:[{sourceRole:"checklist",excerpt:"Limit is 12%."}]}]};
+  const safe = JSON.stringify(redactWritingExampleValues([sample,checklist]));
+  assert.doesNotMatch(safe,/72\.42|三点五/u);
+  assert.match(safe,/Limit is 12%/);
+  assert.match(sample.references[0].sources[0].excerpt,/72\.42/u);
 });
 
 test("partial batches respect UTF-8 size, then continue without duplicate uploads", async () => {

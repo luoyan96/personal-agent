@@ -98,7 +98,7 @@ type Section = { title: string; body: string; group?: string };
 type Figure = { caption: string; nodes: string[]; sectionIndex: number };
 type Document = { title: string; body?: string; sections?: Section[]; rows?: string[][]; figures?: unknown };
 type WordOutputOptions = { templateSections?: readonly string[]; templateHeaders?: readonly string[]; validateFigureSections?: boolean;
-  templateDocx?: Buffer; templateDocxSections?: readonly string[] };
+  templateDocx?: Buffer; templateDocxSections?: readonly string[]; templatePptx?: Buffer };
 type OfficeExporters = {
   makeDocx: (doc: { title: string; sections: { heading: string; body: string }[] }) => Buffer;
   makePptx: (doc: { title: string; slides: (Section & { layout: string })[] }) => Buffer;
@@ -108,6 +108,16 @@ type OfficeExporters = {
 const officeExporter = {
   byteLength: 17709,
   sha256: 'b1188859fce3bf4fb85104207b8861061cce5a836715ff906978ade318267a99',
+};
+const officeImporter = {
+  byteLength: 17846,
+  sha256: 'b0ff110045ff8dc8b347c0775d498b3bbdd7593f0817fc682e2e69a4f44071c3',
+};
+type ImportedSlide = { title: string; body: string; layout: string; footer: string };
+type ImportedPresentation = { slides: ImportedSlide[]; map: { slides: { titleIndex: number | null; sourceBodyTexts: string[] }[] } };
+type OfficeImporter = {
+  parseImportedPptx: (bytes: Buffer) => ImportedPresentation;
+  patchImportedOffice: (kind: 'pptx', bytes: Buffer, map: unknown, original: { slides: ImportedSlide[] }, revised: { slides: ImportedSlide[] }) => Buffer | null;
 };
 const markup = (value: string) => value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '')
   .replace(/[<>&"']/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' })[c]!);
@@ -149,23 +159,44 @@ export function literalAssistantWordDocument(instructions: string, filename?: st
   return { title: fields.title, body: fields.body };
 }
 
-async function officeExporters(home: string) {
+async function loadVerifiedOfficeModule(home: string, name: string, fingerprint: typeof officeExporter) {
   const directory = path.join(home, 'profiles', 'web', 'node_modules', researchPlugin.name);
   const manifest = JSON.parse(await readFile(path.join(directory, 'package.json'), 'utf8'));
   if (manifest.name !== researchPlugin.name || manifest.version !== researchPlugin.version)
     throw Error('当前科研插件导出版本无法核验，请在工作台手动生成。');
-  const handle = await open(path.join(directory, 'lib', 'workbench', 'office.js'), 'r');
-  const integrityError = '科研插件导出模块未通过完整性校验，请重新安装内置版本。';
-  const bytes = Buffer.alloc(officeExporter.byteLength);
+  const handle = await open(path.join(directory, 'lib', 'workbench', name), 'r');
+  const integrityError = '科研插件文件模块未通过完整性校验，请重新安装内置版本。';
+  const bytes = Buffer.alloc(fingerprint.byteLength);
   try {
     const info = await handle.stat();
     if (!info.isFile() || info.size !== bytes.length) throw Error(integrityError);
     const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
-    if (bytesRead !== bytes.length || createHash('sha256').update(bytes).digest('hex') !== officeExporter.sha256)
+    if (bytesRead !== bytes.length || createHash('sha256').update(bytes).digest('hex') !== fingerprint.sha256)
       throw Error(integrityError);
   } finally { await handle.close(); }
   // The profile is writable. Execute the verified snapshot rather than reopening its path.
-  return await import(`data:text/javascript;base64,${bytes.toString('base64')}`) as OfficeExporters;
+  return import(`data:text/javascript;base64,${bytes.toString('base64')}`);
+}
+
+async function officeExporters(home: string) {
+  return await loadVerifiedOfficeModule(home, 'office.js', officeExporter) as OfficeExporters;
+}
+
+export async function inspectWorkbenchPresentationTemplate(home: string, bytes: Buffer) {
+  const office = await loadVerifiedOfficeModule(home, 'office-import.js', officeImporter) as OfficeImporter;
+  return office.parseImportedPptx(bytes).map.slides.map(({ titleIndex, sourceBodyTexts }) => ({
+    hasTitle: titleIndex !== null, paragraphsByBodyBox: sourceBodyTexts.map(text => text.split('\n').length),
+  }));
+}
+
+async function presentationFromTemplate(home: string, bytes: Buffer, sections: Section[]) {
+  const office = await loadVerifiedOfficeModule(home, 'office-import.js', officeImporter) as OfficeImporter;
+  const original = office.parseImportedPptx(bytes);
+  if (original.slides.length !== sections.length) throw Error('套用 PPT 原件时，每页需要一项内容，页数和页序须与模板一致。');
+  const slides = original.slides.map((slide, index) => ({ ...slide, title: sections[index].title, body: sections[index].body }));
+  const output = office.patchImportedOffice('pptx', bytes, original.map, original, { slides });
+  if (!output) throw Error('当前内容不能写入原有的 PPT 文本框。请按原模板的文本框和段落数量填写，复杂改动请在 PPT 工作台打开原件副本。');
+  return output;
 }
 
 function wordFigures(value: unknown, sectionCount: number): Figure[] {
@@ -826,7 +857,10 @@ function spreadsheet(rows: string[][], zip: OfficeExporters['zipEntries']) {
 function typeset(title: string, sections: Section[]) {
   const safe = (value: string) => value.replace(/[\\{}$&#_%~^]/g, c =>
     ({ '\\': '\\textbackslash{}', '~': '\\textasciitilde{}', '^': '\\textasciicircum{}' })[c] || `\\${c}`);
-  return Buffer.from(['\\documentclass[UTF8]{ctexart}', `\\title{${safe(title)}}`, '\\begin{document}', '\\maketitle',
+  const needsCjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+  const documentClass = needsCjk.test(title) || sections.some(section => needsCjk.test(section.title) || needsCjk.test(section.body))
+    ? '\\documentclass[UTF8]{ctexart}' : '\\documentclass{article}';
+  return Buffer.from([documentClass, `\\title{${safe(title)}}`, '\\begin{document}', '\\maketitle',
     ...sections.map(section => `\\section{${safe(section.title)}}\n${safe(section.body)}`), '\\end{document}', ''].join('\n\n'));
 }
 
@@ -864,8 +898,9 @@ export async function renderAssistantWorkbenchOutput(format: Exclude<AssistantWo
     ? new Set(wordFigures(document.figures, sections.length).map(({ sectionIndex }) => sectionIndex)) : undefined;
   const emptyDrawingSection = (section: Section, index: number) => drawnSections?.has(index + 1) &&
     typeof section.body === 'string' && /^[\r\n]*$/u.test(section.body);
+  const emptyTemplateSlide = (section: Section) => format === 'pptx' && options.templatePptx && section.body === '';
   if (!Array.isArray(sections) || !sections.length || sections.length > 30 ||
-    sections.some((section, index) => !section || !text(section.title, 200) || !emptyDrawingSection(section, index) &&
+    sections.some((section, index) => !section || !text(section.title, 200) || !emptyTemplateSlide(section) && !emptyDrawingSection(section, index) &&
       !text(section.body, format === 'pptx' ? 550 : format === 'docx' ? wordTextLimit : 8000)))
     throw Error('请提供每节有标题和正文的有效成果内容。');
   if (format === 'pdf') return printPdf(document.title, sections);
@@ -878,6 +913,7 @@ export async function renderAssistantWorkbenchOutput(format: Exclude<AssistantWo
     if (options.templateDocx !== undefined) return wordOriginalTemplate(document, options);
     return wordDocument(document, await officeExporters(home), options);
   }
+  if (options.templatePptx) return presentationFromTemplate(home, options.templatePptx, sections);
   const exporters = await officeExporters(home);
   return exporters.makePptx({ title: document.title,
     slides: sections.map((section, index) => ({ ...section, layout: index === 0 && section.body.length < 160 ? 'cover' : 'bullets' })) });

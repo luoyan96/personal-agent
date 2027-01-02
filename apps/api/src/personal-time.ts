@@ -30,13 +30,20 @@ export function personalTaskTime(text:string,timeZone:string,at:number):Personal
  const weekOffset = /^(?:本周|这周|this week)$/u.test(expression) ? 0 : /^(?:下周|next week)$/u.test(expression) ? 7 : expression==='下下周' ? 14 : null
  const monthOffset = /^(?:这个月|本月|this month)$/u.test(expression) ? 0 : /^(?:下个月|下月|next month)$/u.test(expression) ? 1 : null
  const period=/^(今天|明天|后天)(?:早上|上午|中午|下午|晚上)$/u.exec(expression)
+ const weekday=/^(下周|本周|这周|周|星期)([一二三四五六日天])$/u.exec(expression)
  if(weekOffset!==null){
   const first=1-(today.getUTCDay()||7)+weekOffset
   range={start:date(shift(first)),end:date(shift(first+6))}
  }else if(monthOffset!==null){
   range={start:date(new Date(Date.UTC(year,month-1+monthOffset,1))),end:date(new Date(Date.UTC(year,month+monthOffset,0)))}
- }else if(period){
-  const day=date(shift(['今天','明天','后天'].indexOf(period[1]!)))
+ }else if(weekday){
+  const dayOfWeek=Math.min('一二三四五六日天'.indexOf(weekday[2]!)+1,7)
+  const difference=dayOfWeek-(today.getUTCDay()||7)
+  const next=weekday[1]==='下周'||((weekday[1]==='周'||weekday[1]==='星期')&&difference<0)
+  const day=date(shift(difference+(next?7:0)))
+  range={start:day,end:day}
+ }else if(period||['今天','明天','后天'].includes(expression)){
+  const day=date(shift(['今天','明天','后天'].indexOf(period?.[1]??expression)))
   range={start:day,end:day}
  }else{
   const explicit=/^(\d{4}-\d{2}-\d{2})\s*(?:至|到|~|–|—|to)\s*(\d{4}-\d{2}-\d{2})$/u.exec(expression)

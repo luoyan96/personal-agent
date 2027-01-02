@@ -30,6 +30,7 @@ import { workbenchOutputs } from "./local-dsh-context";
 import { taskStatusFailure } from "./task-status-read";
 import SafeMessageMarkdown from "./SafeMessageMarkdown";
 import { TaskWorkingFilesSync } from "./TaskWorkingFilesSync";
+import { ExternalRevisionImport } from "./ExternalRevisionImport";
 import "./task-revision-workbench.scss";
 
 export type WorkbenchRevision = {
@@ -117,6 +118,7 @@ export function TaskRevisionWorkbench({
   revision,
   workspace,
   status,
+  focusFile,
   canWork,
   canSubmit,
   filesSupported,
@@ -133,6 +135,7 @@ export function TaskRevisionWorkbench({
   revision?: WorkbenchRevision;
   workspace: DshTaskState;
   status: string;
+  focusFile?: string;
   canWork: boolean;
   canSubmit: boolean;
   filesSupported: boolean;
@@ -152,7 +155,7 @@ export function TaskRevisionWorkbench({
   const label = (name: string) =>
     inputs.find((file) => file.localName === name)?.filename || deliveryFilename(name);
   const [tabs, setTabs] = useState<string[]>(() => {
-    const initial =
+    const initial = files.find(file => file.name === focusFile)?.name ||
       outputs.find((file) => isText.test(file.name) && !isStaged.test(file.name))
         ?.name ||
       outputs.find((file) => !isStaged.test(file.name))?.name ||
@@ -179,6 +182,9 @@ export function TaskRevisionWorkbench({
       : name;
   };
   const [active, setActive] = useState<string>(() => tabs[0] || "");
+  const transferSource = workspace.binding.freeWorkspaceCopies?.find(copy => copy.name === active);
+  const transferShared = workspace.binding.synchronizedFiles?.some(file => file.localName === active);
+  const externalSource = workspace.binding.externalRevisionCopies?.find(copy => copy.name === active);
   const [loaded, setLoaded] = useState<TaskDocument & { name: string }>();
   const [draft, setDraft] = useState("");
   const [editing, setEditing] = useState(false);
@@ -424,6 +430,16 @@ export function TaskRevisionWorkbench({
             onClick={() => void run(() => bridge.taskReveal(target))}
           />
         </div>
+        {canEdit && <div className="task-revision-import">
+          <ExternalRevisionImport bridge={bridge} target={target} disabled={busy}
+            beforePick={async () => {
+              if (!(await verified())) throw Error("任务工作区已切换，请重新打开。");
+              if ((await save())?.syncConflict) throw Error("请先核对当前编辑的冲突副本。");
+            }} onSaved={async name => {
+              await refresh();
+              if (alive.current && await verified()) activate(name);
+            }} />
+        </div>}
         <div className="task-revision-file-list">
           {files.map((file) => (
             <button
@@ -516,6 +532,14 @@ export function TaskRevisionWorkbench({
             </Button>
           ) : null}
         </header>
+        {transferSource && <p className="task-revision-provenance">
+          来源 · {transferSource.origin === "excerpt" ? "独立工作台的工作摘录" : `独立工作台 / ${transferSource.sourceName}`}
+          {` · 原版 ${transferSource.sha256.slice(0, 12)} · ${transferShared ? "有任务文件权限的成员可见" : "仅当前账号在此电脑可见"}`}
+        </p>}
+        {externalSource && <p className="task-revision-provenance">
+          来源 · 外部稿 / {externalSource.sourceName}
+          {externalSource.baseline ? ` · 基线 ${externalSource.baseline.sha256.slice(0, 12)}` : " · 作为新稿接回"}
+        </p>}
         {(message || sent || pending) && (
           <Alert
             showIcon

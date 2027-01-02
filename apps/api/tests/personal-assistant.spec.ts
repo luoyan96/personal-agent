@@ -67,6 +67,73 @@ export async function setup(models=true,{constitutionRules=false}={}){
 }
 
 describe('personal assistant actual HTTP/SQLite; model callbacks are synthetic',{timeout:30000},()=>{
+ it('records a one-line dated reminder once, skips ambiguous discussion, and cancels the named item without starting work', async () => {
+  const s=await setup(), {conversation:{id}}=await s.own()
+  const ambiguous='可能要做'
+  const discussion=await s.send(id,ambiguous)
+  await s.tick(async()=>modelResult(JSON.stringify({kind:'personal_todo',action:'add',
+   authority:{messageId:discussion.message.id,quote:ambiguous},content:{messageId:discussion.message.id,quote:ambiguous}})))
+  expect(s.count('personal_work_tasks')).toBe(0)
+
+  const noModel=vi.fn(async()=>{throw new Error('a short reminder or explicit cancellation should use the task service')})
+  const reminder='周五记得检查图例', key=randomUUID()
+  const created=await s.send(id,reminder,0,key)
+  await s.tick(noModel)
+  const receipt=(await s.turn(created.turn.id)).assistantReceipt
+  expect(receipt).toMatchObject({kind:'work_task',status:'ready'})
+  const taskId=receipt.taskId
+  const params={id:taskId}
+  const headers={'x-acceptcat-personal-todo':'todo-v1','x-acceptcat-personal-todo-editing':'todo-v2','x-acceptcat-task-execution':'v1'}
+  const task=(await s.call('personalWorkTask',null,params,0,'',randomUUID(),headers)).value.data
+  expect(task).toMatchObject({title:'检查图例',status:'ready',todoSource:'assistant',sourceMessageId:created.message.id,agentContactId:null,
+   timeWindow:{text:'周五',range:{start:expect.any(String),end:expect.any(String)}}})
+  expect(new Date(`${task.timeWindow.range.start}T00:00:00Z`).getUTCDay()).toBe(5)
+  expect(task.timeWindow.range.end).toBe(task.timeWindow.range.start)
+  expect((await s.send(id,reminder,0,key)).message.id).toBe(created.message.id)
+  const repeat=await s.send(id,reminder)
+  await s.tick(noModel)
+  expect((await s.turn(repeat.turn.id)).assistantReceipt.taskId).toBe(taskId)
+  expect(s.count('personal_work_tasks')).toBe(1)
+  const manualKey=randomUUID()
+  const manual=await s.call('createPersonalTodo',{title:'整理纸质记录'},{},0,'',manualKey,headers)
+  expect(manual.value.data).toMatchObject({title:'整理纸质记录',todoSource:'manual',status:'ready',dueDate:null,notes:''})
+  expect((await s.call('createPersonalTodo',{title:'整理纸质记录'},{},0,'',manualKey,headers)).value.data.id).toBe(manual.value.data.id)
+  expect(s.count('personal_work_tasks')).toBe(2)
+
+  const cancelled=await s.send(id,'取消刚才那条待办')
+  await s.tick(noModel)
+  const cancellation=await s.turn(cancelled.turn.id)
+  expect(cancellation.status).toBe('succeeded')
+  expect(cancellation.assistantReceipt).toBeUndefined()
+  expect((await s.call('personalWorkTask',null,params)).value.data).toMatchObject({status:'cancelled',version:2})
+  expect((await s.call('personalWorkTask',null,{id:manual.value.data.id})).value.data.status).toBe('ready')
+  expect((await s.call('taskChain',null,params,0,'?taskScope=personal&view=chain')).value.data.route.points)
+   .toMatchObject([{action:'created',toStatus:'ready'},{action:'cancelled',toStatus:'cancelled'}])
+  const namedCancellation=await s.send(id,'把整理纸质记录这条待办取消')
+  await s.tick(noModel)
+  expect((await s.turn(namedCancellation.turn.id)).status).toBe('succeeded')
+  expect((await s.call('personalWorkTask',null,{id:manual.value.data.id})).value.data.status).toBe('cancelled')
+  for(const table of ['work_executions','execution_jobs','assistant_projects','personal_followups'])expect(s.count(table),table).toBe(0)
+  expect(noModel).not.toHaveBeenCalled()
+ })
+
+ it('cancels a pending natural-language addition without treating the next title as approval', async () => {
+  const s=await setup(), {conversation:{id}}=await s.own()
+  const command='帮我记一条个人待办'
+  const request=await s.send(id,command)
+  await s.tick(async()=>modelResult(JSON.stringify({kind:'personal_todo',action:'clarify',intent:'add',
+   authority:{messageId:request.message.id,quote:command}})))
+  const cancelled=await s.send(id,'算了，不用添加')
+  const noModel=vi.fn(async()=>{throw new Error('cancelling the current clarification is a local operation')})
+  await s.tick(noModel)
+  expect((await s.turn(cancelled.turn.id)).status).toBe('succeeded')
+  expect(noModel).not.toHaveBeenCalled()
+  const title='检查其他图例'
+  const next=await s.send(id,title)
+  await s.tick(async()=>modelResult(JSON.stringify({kind:'personal_todo',action:'add',
+   authority:{messageId:next.message.id,quote:title},content:{messageId:next.message.id,quote:title}})))
+  expect(s.count('personal_work_tasks')).toBe(0)
+ })
  it('offers the older active to-do ahead of nine completed items and confirms a semantic alias before writing', async () => {
   const s = await setup(true, { constitutionRules: true }), { conversation: { id } } = await s.own()
   const active = (await s.call('createPersonalTodo', { title: '调整招标文档版式' })).value.data
@@ -1196,11 +1263,16 @@ describe('personal assistant actual HTTP/SQLite; model callbacks are synthetic',
   }).tick()).toBe(true)
   expect(calls).toBe(0)
   await setLearning(false)
-  await s.send(own.conversation.id, '我喜欢你说话自然一点。')
+  const stated = '我喜欢你说话自然一点。'
+  const explicitPreference = await s.send(own.conversation.id, stated)
+  expect(explicitPreference.turn.memoryReceipt).toMatchObject({ operation: 'saved', status: 'confirmed' })
   await s.tick(async () => modelResult('好。'))
   expect(s.count('assistant_feedback')).toBe(0)
-  expect((await s.call('personalMemories')).value.data).toMatchObject([{ id: habit.id, content: edited, version: habit.version + 1 }])
-  expect((await s.send(own.conversation.id, '以后回复请先给结论。')).turn.memoryReceipt).toMatchObject({operation:'saved'})
+  expect((await s.call('personalMemories')).value.data).toMatchObject([
+    { id: explicitPreference.turn.memoryReceipt.memoryId, content: stated, origin: 'explicit' },
+    { id: habit.id, content: edited, version: habit.version + 1 },
+  ])
+  expect((await s.send(own.conversation.id, '以后回复请先给结论。')).turn.memoryReceipt).toMatchObject({ operation: 'corrected' })
  })
  it('saves explicit colleague preferences only in this owned Agent, deduplicates replay and preserves corrections across restart without billing',async()=>{
   const s=await setup(false),agent=(await s.call('createPersonalAgent',profile)).value.data,direct=(await s.call('createDirectConversation',{contactId:agent.id})).value.data,key=randomUUID()
@@ -1484,11 +1556,19 @@ describe('personal assistant actual HTTP/SQLite; model callbacks are synthetic',
   expect(await workers[0]!.tick()).toBe(false);expect(s.count('chat_messages')).toBe(1);expect(s.count('chat_turns')).toBe(0)
  })
  it('keeps quiet-hour deliveries pending and stops cancelled reminders',async()=>{
-  const s=await setup(false),due=Date.parse('2027-01-01T15:00:00Z'),body={title:'夜间提醒',body:'只一次',dueAt:new Date(due).toISOString(),timeZone:'Asia/Shanghai',task:null,quietHours:{start:'22:00',end:'08:00'}}
-  const created=(await s.call('createPersonalFollowup',body)).value.data
-  expect(created.nextDeliveryAt).toBe('2027-01-02T00:00:00.000Z');expect(await new PersonalFollowupWorker(s.db,s.config,()=>due+1).tick()).toBe(false)
-  expect((await s.call('changePersonalFollowup',{expectedVersion:created.version,action:'cancel'},{id:created.id})).status).toBe(200)
-  expect(await new PersonalFollowupWorker(s.db,s.config,()=>Date.parse(created.nextDeliveryAt)+1).tick()).toBe(false);expect(s.count('chat_messages')).toBe(0)
+  vi.useFakeTimers({toFake:['Date']})
+  try {
+   vi.setSystemTime(new Date('2027-01-01T14:00:00Z'))
+   const s=await setup(false),due=Date.parse('2027-01-01T15:00:00Z'),body={title:'夜间提醒',body:'只一次',dueAt:new Date(due).toISOString(),timeZone:'Asia/Shanghai',task:null,quietHours:{start:'22:00',end:'08:00'}}
+   const response=await s.call('createPersonalFollowup',body)
+   expect(response.status,response.text).toBe(201)
+   const created=response.value.data
+   expect(created.nextDeliveryAt).toBe('2027-01-02T00:00:00.000Z');expect(await new PersonalFollowupWorker(s.db,s.config,()=>due+1).tick()).toBe(false)
+   expect((await s.call('changePersonalFollowup',{expectedVersion:created.version,action:'cancel'},{id:created.id})).status).toBe(200)
+   expect(await new PersonalFollowupWorker(s.db,s.config,()=>Date.parse(created.nextDeliveryAt)+1).tick()).toBe(false);expect(s.count('chat_messages')).toBe(0)
+  } finally {
+   vi.useRealTimers()
+  }
  })
  it.each([0,1,2,3].flatMap(variant=>[false,true].map(constitutionRules=>({variant,constitutionRules}))))('dispatches default4000 with five complete existing profiles and preferences, and updates the parent receipt after child retry $variant (rules=$constitutionRules)',async({variant,constitutionRules})=>{
   const s=await setup(true,{constitutionRules}),own=await s.own(),targets:{id:string}[]=[]
@@ -1536,7 +1616,7 @@ describe('personal assistant actual HTTP/SQLite; model callbacks are synthetic',
   expect(other.conversation.kind).toBe('personal')
  })
  it('stops a recorded but pending IM reminder after cancellation while retaining its canonical record',async()=>{
-  const s=await setup(false),due=Date.now()+1000,result=await s.call('createPersonalFollowup',{title:'取消提醒',body:'仅一次',dueAt:new Date(due).toISOString(),timeZone:'Asia/Shanghai',task:null,quietHours:null}),id=result.value.data.id
+  const s=await setup(false),due=Date.now()+60000,result=await s.call('createPersonalFollowup',{title:'取消提醒',body:'仅一次',dueAt:new Date(due).toISOString(),timeZone:'Asia/Shanghai',task:null,quietHours:null}),id=result.value.data.id
   await new PersonalFollowupWorker(s.db,s.config,()=>due+1).tick();const follow=(await s.call('personalFollowup',null,{id})).value.data
   await s.call('changePersonalFollowup',{expectedVersion:follow.version,action:'cancel'},{id})
   expect((await s.call('personalFollowup',null,{id})).value.data).toMatchObject({status:'cancelled',delivery:'im_denied',messageId:follow.messageId});expect(s.db.prepare('SELECT id FROM chat_messages WHERE id=?').get(follow.messageId)).toBeDefined();expect(await new PersonalFollowupWorker(s.db,s.config,()=>due+1).tick()).toBe(false)
@@ -1557,7 +1637,7 @@ describe('personal assistant actual HTTP/SQLite; model callbacks are synthetic',
   const s=await setup(false),labId=String(s.db.prepare('SELECT lab_id FROM members WHERE id=?').get(s.clients[0]!.id)!.lab_id),schedule={suggested:null,hardDeadline:null,committed:null,estimatedHumanHours:null,checkpoint:null}
   const plan=(await s.call('createPlan',{labId,goal:'合成跟进任务',proposedItems:[{id:'work',title:'整理',goal:'整理文字',deliverable:'清单',acceptanceCriteria:'能检查',allocation:{kind:'self'},dependencies:[],schedule,inputArtifactIds:[],budget:null}],unresolvedQuestions:[]})).value.data
   const confirmed=await s.call('confirmPlan',{expectedVersion:plan.version},{id:plan.id}),taskId=confirmed.value.data.taskIds[0],read=async()=>(await s.call('task',null,{id:taskId})).value.data.task
-  const task=await read(),due=Date.now()+1000,body={title:'任务跟进',body:'查看验收',dueAt:new Date(due).toISOString(),timeZone:'Asia/Shanghai',task:{id:taskId,version:task.version},quietHours:null}
+  const task=await read(),due=Date.now()+60000,body={title:'任务跟进',body:'查看验收',dueAt:new Date(due).toISOString(),timeZone:'Asia/Shanghai',task:{id:taskId,version:task.version},quietHours:null}
   expect((await s.call('createPersonalFollowup',body,{},1)).status).toBe(404)
   expect((await s.call('createPersonalFollowup',{...body,task:{id:taskId,version:task.version+1}})).status).toBe(409)
   const reminder=(await s.call('createPersonalFollowup',body)).value.data
@@ -1591,7 +1671,7 @@ it('migration017→020 changes no old table row and is repeatable',async()=>{
  s.db.exec(rewindCompanionMigrations+'DROP TABLE IF EXISTS agent_consultations; DELETE FROM schema_migrations WHERE version=43; DROP TABLE IF EXISTS assistant_greetings; DELETE FROM schema_migrations WHERE version=42; DROP TABLE IF EXISTS assistant_topic_curator_jobs; DROP TABLE IF EXISTS assistant_topic_revisions; DROP TABLE IF EXISTS assistant_topics; DELETE FROM schema_migrations WHERE version=41; DROP TABLE IF EXISTS assistant_project_events; DROP TABLE IF EXISTS assistant_project_commitments; DROP TABLE IF EXISTS assistant_projects; DROP VIEW IF EXISTS assistant_memory_index; DROP TABLE IF EXISTS assistant_memory_compression_jobs; DROP TABLE IF EXISTS assistant_memory_revisions; DROP TABLE IF EXISTS assistant_memories; DELETE FROM schema_migrations WHERE version>=37; DROP TABLE IF EXISTS assistant_feedback; DROP TABLE IF EXISTS group_dialogue_preferences; DELETE FROM schema_migrations WHERE version=36; DROP TABLE IF EXISTS group_notices; DROP TABLE IF EXISTS group_governance_events; DROP TABLE IF EXISTS group_retired_agents; DELETE FROM schema_migrations WHERE version=35; DROP TABLE IF EXISTS personal_work_rule_revisions; DROP TABLE IF EXISTS personal_work_rules; DELETE FROM schema_migrations WHERE version=34; DROP TABLE IF EXISTS team_library_repositories; DELETE FROM schema_migrations WHERE version=33; DROP TABLE IF EXISTS library_index_entries; DELETE FROM schema_migrations WHERE version=32; DROP TABLE task_handoffs; DELETE FROM schema_migrations WHERE version=31; DROP TABLE team_work; DROP TABLE work_executions; DROP TABLE work_devices; DELETE FROM schema_migrations WHERE version=30; DROP TABLE work_context_revisions; DROP TABLE work_context_records; DELETE FROM schema_migrations WHERE version=29; DROP TABLE chat_message_retractions; DROP TABLE chat_message_relations; DELETE FROM schema_migrations WHERE version=28; DROP TABLE deleted_personal_agents; DROP TABLE peer_library_signals; DROP TABLE peer_library_requests; DROP TABLE peer_library_devices; DROP TABLE chat_turn_lab_contexts; DROP TABLE research_collection_labs; DROP TABLE lab_member_invitations; DROP TABLE member_lab_contexts; DROP VIEW effective_lab_memberships; DROP TABLE lab_memberships; DROP TABLE feishu_library_sources; DROP TABLE feishu_previews; DROP TABLE feishu_connections; DROP TABLE feishu_oauth_states; DROP TABLE research_agent_bindings; DROP TABLE research_file_pages; DROP TABLE research_file_versions; DROP TABLE research_files; DROP TABLE research_collections; DROP TABLE installed_skill_uses; DROP TABLE installed_skill_versions; DROP TABLE installed_skills; DROP TABLE social_groups; DROP TABLE personal_work_participants; DROP TABLE personal_work_tasks; DROP TABLE capability_publications; DROP TABLE personal_followup_runs; DROP TABLE personal_followups; DROP TABLE personal_memory_revisions; DROP TABLE personal_memories; DROP TABLE personal_memory_settings; DELETE FROM schema_migrations WHERE version>=18')
  const tables=s.db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(r=>String(r.name))
  const digest=()=>Object.fromEntries(tables.filter(t=>t!=='schema_migrations').map(t=>[t,createHash('sha256').update(JSON.stringify(s.db.prepare(`SELECT * FROM ${t} ORDER BY rowid`).all())).digest('hex')]))
- const before=digest();migrate(s.db);migrate(s.db);expect(digest()).toEqual(before);expect(s.db.prepare('SELECT max(version) v FROM schema_migrations').get()!.v).toBe(72);expect(s.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+ const before=digest();migrate(s.db);migrate(s.db);expect(digest()).toEqual(before);expect(s.db.prepare('SELECT max(version) v FROM schema_migrations').get()!.v).toBe(84);expect(s.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
 })
 
 describe('recurring reminders and persistent local Agent jobs; synthetic model callbacks',{timeout:30000},()=>{
@@ -1893,12 +1973,18 @@ describe('model-driven project entry from the actual personal chat',{timeout:300
   expect(await s.tick(async()=>modelResult('不应重复'))).toBe(false)
  })
  it('preserves an explicit local date as a checkpoint without inventing the meeting time',async()=>{
-  const s=await setup(),own=await s.own(),text='2027年1月8日组会稿交给你持续跟进',sent=await s.send(own.conversation.id,text)
-  await s.tick(async()=>modelResult(JSON.stringify(project(text,sent.message.id,{dueDate:'2027-01-08'}))))
-  expect(await s.turn(sent.turn.id)).toMatchObject({status:'succeeded'})
-  const row=s.db.prepare('SELECT due_at,document FROM assistant_projects').get()!,doc=JSON.parse(String(row.document))
-  expect(doc).toMatchObject({dueAt:null,dueDate:'2027-01-08',timeZone:'Asia/Shanghai'})
-  expect(row.due_at).toBe('2027-01-08T15:59:00.000Z')
+  vi.useFakeTimers({toFake:['Date']})
+  try {
+   vi.setSystemTime(new Date('2027-01-01T06:00:00Z'))
+   const s=await setup(),own=await s.own(),text='2027年1月8日组会稿交给你持续跟进',sent=await s.send(own.conversation.id,text)
+   await s.tick(async()=>modelResult(JSON.stringify(project(text,sent.message.id,{dueDate:'2027-01-08'}))))
+   expect(await s.turn(sent.turn.id)).toMatchObject({status:'succeeded'})
+   const row=s.db.prepare('SELECT due_at,document FROM assistant_projects').get()!,doc=JSON.parse(String(row.document))
+   expect(doc).toMatchObject({dueAt:null,dueDate:'2027-01-08',timeZone:'Asia/Shanghai'})
+   expect(row.due_at).toBe('2027-01-08T15:59:00.000Z')
+  } finally {
+   vi.useRealTimers()
+  }
  })
  it('keeps ordinary discussion as conversation and rejects unprovided sources and evidence',async()=>{
   const s=await setup(),own=await s.own()
@@ -3001,19 +3087,56 @@ describe('personal file delegation from private chat', () => {
   expect((await s.call('personalWorkTask',null,{id:taskId},0,'',randomUUID(),{'x-acceptcat-workbench-jobs':'jobs-v1','x-acceptcat-workbench-edit':'html-v1'})).value.data).not.toHaveProperty('workbenchJob')
  })
 
- it('holds a supported private file commission until the owner confirms its exact workbench request',async()=>{
+ it('queues a private copy once across client protocols, without extra execution confirmation',async()=>{
   const s=await setup(),{conversation:{id}}=await s.own()
   const executionHeaders={...headers,'x-acceptcat-task-execution':'v1'}
   const sent=await s.call('agentChatMessage',{text:docRequest,continuous:true},{id},0,'',randomUUID(),executionHeaders)
+  const taskId=sent.value.data.turn.assistantReceipt.taskId
+  expect(await answer(s,id,sent.value.data.turn.outputMessageId)).toContain('已排队')
+  const {data:task}=(await s.call('personalWorkTask',null,{id:taskId},0,'',randomUUID(),executionHeaders)).value
+  expect(task.workbenchJob).toMatchObject({status:'pending_device',instructions:docRequest})
+  expect(task.workbenchJob).not.toHaveProperty('authorizationRequired')
+  expect((await send(s,id,docRequest)).value.data.turn.assistantReceipt.taskId).toBe(taskId)
+  expect((await s.call('assistantWorkbenchJobs',null,{},0,'?edit=files-v1')).value.data).toEqual([{taskId,requestId:task.workbenchJob.requestId}])
+  expect(s.count('personal_work_tasks')).toBe(1)
+ })
+
+ it('deduplicates a repeated file request against the same selected library version',async()=>{
+  const s=await setup(),own=await s.own(),id=own.conversation.id
+  const collection=(await s.call('createResearchCollection',{name:'私人底稿',scope:'owner_private'})).value.data
+  const filename='星图底稿.txt'
+  const imported=await s.call('importResearchFile',{filename,mediaType:'text/plain',expectedCollectionVersion:collection.version,
+   contentBase64:Buffer.from('这是一份私人底稿。').toString('base64')},{id:collection.id})
+  expect(imported.status,imported.text).toBe(201)
+  expect((await s.call('bindAgentResearchCollections',{collectionIds:[collection.id],expectedVersion:1},{id:own.agent.id})).status).toBe(200)
+  const instruction=`请把资料库里的 ${filename} 做成 Word 文件。`
+  const first=(await send(s,id,instruction)).value.data.turn
+  const second=(await send(s,id,instruction)).value.data.turn
+  expect(first.assistantReceipt.taskId).toBe(second.assistantReceipt.taskId)
+  expect(s.count('personal_work_tasks')).toBe(1)
+  const material=imported.value.data
+  expect((await getTask(s,first.assistantReceipt.taskId)).value.data.workbenchJob).toMatchObject({
+   sourceFiles:[{id:material.id,version:material.version,sha256:material.sha256}],
+  })
+ })
+
+ it('holds a file commission requesting external delivery regardless of client protocol',async()=>{
+  const s=await setup(),{conversation:{id}}=await s.own()
+  const executionHeaders={...headers,'x-acceptcat-task-execution':'v1'}
+  const instruction=docRequest+'做好后也转发给课题组群。'
+  const sent=await send(s,id,instruction)
   const {turn}=sent.value.data
   const taskId=turn.assistantReceipt.taskId,params={id:taskId}
-  expect(await answer(s,id,turn.outputMessageId)).toContain('确认执行')
+  expect(await answer(s,id,turn.outputMessageId)).toContain('只生成个人副本或取消')
   const {data:task}=(await s.call('personalWorkTask',null,params,0,'',randomUUID(),executionHeaders)).value
-  expect(task.workbenchJob).toMatchObject({authorizationRequired:true,instructions:docRequest})
+  expect(task.workbenchJob).toMatchObject({authorizationRequired:true,instructions:instruction})
   const {requestId}=task.workbenchJob
   const queued=async()=>(await s.call('assistantWorkbenchJobs',null,{},0,'?edit=files-v1')).value.data
   expect(await queued()).toEqual([])
   expect((await s.call('updateAssistantWorkbenchSetup',{action:'claim',deviceId:randomUUID(),requestId},params,0,'?edit=files-v1')).status).toBe(403)
+  expect((await s.call('claimWorkExecution',{deviceId:randomUUID(),requestId},{kind:'personal',id:taskId})).status).toBe(403)
+  expect((await s.call('confirmAssistantWorkbenchJob',{expectedVersion:task.version,requestId},params)).status).toBe(403)
+  expect((await s.call('agentChatMessage',{text:instruction,continuous:true},{id},0,'',randomUUID(),{...executionHeaders,'x-acceptcat-owner-file-routing':'semantic-v1'})).value.data.turn.assistantReceipt.taskId).toBe(taskId)
   const confirm=(version:number,key=randomUUID())=>s.call('confirmAssistantWorkbenchJob',{expectedVersion:version,requestId},params,0,'',key,executionHeaders)
   expect((await confirm(task.version+1)).status).toBe(409)
   const key=randomUUID()

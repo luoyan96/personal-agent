@@ -19,6 +19,7 @@ import { changeProgress, createProgress, currentTeamParticipant, readProgress, t
 import { TeamCoordination } from './team-coordination.js'
 import { revokeTaskWorkExecutions } from './work-execution-revocation.js'
 import { groupPlanSourceCurrent } from './group-sharing-sources.js'
+import { ResearchHandoffs, researchHandoffCommands, type ResearchHandoffCommand } from './research-handoffs.js'
 
 export const authorizedPlanSources=`NOT EXISTS(SELECT 1 FROM reuse_denials rd WHERE rd.target_kind='plan' AND rd.target_id=plans.id AND rd.member_id=plans.owner_id) AND NOT EXISTS (SELECT 1 FROM execution_jobs j,json_each(j.request_json,'$.inputs') ref
  LEFT JOIN artifacts f ON f.id=json_extract(ref.value,'$.id') LEFT JOIN tasks source ON source.id=f.task_id
@@ -41,10 +42,10 @@ function canonical(value: unknown): string {
   if (value && typeof value === 'object') return `{${Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([key, v]) => `${JSON.stringify(key)}:${canonical(v)}`).join(',')}}`
   return JSON.stringify(value)
 }
-export const collaborationCommands = [...coordinationCommands, ...teamTaskTreeCommands, ...teamProgressCommands, 'researchWorkspace', 'planTasks', 'overview', 'plans', 'actionItems', 'availability', 'me', 'members', 'createPlan', 'getPlan', 'editPlan', 'confirmPlan', 'tasks', 'task', 'invite', 'dispatchTeamAssignments', 'cancelInvitation', 'invitationDecision', 'claim', 'start', 'completeTeamTask', 'setTeamTaskParent', 'submit', 'beginTeamReview', 'review'] as const satisfies readonly RouteName[]
+export const collaborationCommands = [...coordinationCommands, ...teamTaskTreeCommands, ...teamProgressCommands, ...researchHandoffCommands, 'researchWorkspace', 'planTasks', 'overview', 'plans', 'actionItems', 'availability', 'me', 'members', 'createPlan', 'getPlan', 'editPlan', 'confirmPlan', 'tasks', 'task', 'invite', 'dispatchTeamAssignments', 'cancelInvitation', 'invitationDecision', 'claim', 'start', 'completeTeamTask', 'setTeamTaskParent', 'submit', 'beginTeamReview', 'review'] as const satisfies readonly RouteName[]
 export type CollaborationCommand = typeof collaborationCommands[number]
 type PlanExpansion = { taskId: string; taskVersion: number; createdAt: string; dependencies: TaskModel['dependencies']; reviewerId?: string }
-type Handlers = { [K in Exclude<CollaborationCommand,CoordinationCommand | TeamTaskTreeCommand>]: K extends 'confirmPlan'
+type Handlers = { [K in Exclude<CollaborationCommand,CoordinationCommand | TeamTaskTreeCommand | ResearchHandoffCommand>]: K extends 'confirmPlan'
   ? (request: RequestFor<K>, expansion?: PlanExpansion) => {data:{plan:PlanModel;taskIds:string[]}}
   : K extends 'createPlan'
     ? (request: RequestFor<K>) => {data:PlanModel}
@@ -56,6 +57,7 @@ export class Collaboration {
   readonly coordination = new Coordination(this)
   readonly teamTaskTree = new TeamTaskTree(this)
   readonly teamCoordination = new TeamCoordination(this)
+  readonly researchHandoffs = new ResearchHandoffs(this)
   constructor(readonly db: DatabaseSync, readonly actor: Actor, readonly blobRoot?: string, readonly execution?: {enabled:boolean;model:string}, readonly taskExecutionV1 = false) {}
   get labId(){const id=teamLabId(this.actor);if(this.actor.teamLabId!==undefined&&!hasLabMembership(this.db,this.actor.id,id))fail('NOT_FOUND');return id}
   sameLab(labId: string) { if (this.labId !== labId) fail('NOT_FOUND') }
@@ -172,7 +174,7 @@ export class Collaboration {
     return { ...task, allowedActions }
   }
   canUseWorkbench(task:TaskModel) {
-    return this.teamCoordination.isLead(task) && (['in_progress','changes_requested'].includes(task.status) ||
+    return this.teamCoordination.isLead(task) && !this.researchHandoffs.paused(task.id) && (['in_progress','changes_requested'].includes(task.status) ||
       task.completionMode==='direct' && task.status==='ready')
   }
   summary(taskId: string) {
@@ -326,11 +328,13 @@ export class Collaboration {
   }
   run<K extends CollaborationCommand>(name: K, request: RequestFor<K>): unknown {
     const route = routes[name]
-    const params = request.params as { id?: string; nodeId?: string }
-    const resource = params.nodeId ?? params.id ?? this.labId
+    const params = request.params as { id?: string; nodeId?: string; projectId?: string; handoffId?: string }
     const treeCommand = (teamTaskTreeCommands as readonly string[]).includes(name)
+    const researchCommand = (researchHandoffCommands as readonly string[]).includes(name)
+    const resource = (researchCommand ? params.handoffId ?? params.projectId : params.nodeId) ?? params.id ?? this.labId
     // Must run inside caller's transaction, after authenticating the current session.
     if (treeCommand) this.teamTaskTree.authorize(name as TeamTaskTreeCommand, request as RequestFor<TeamTaskTreeCommand>)
+    else if (researchCommand) this.researchHandoffs.authorize(name as ResearchHandoffCommand, request as RequestFor<ResearchHandoffCommand>)
     else this.authorize(name, resource, request.body)
     if(['invite','withdraw'].includes(name)){const b=request.body as {memberId?:string;transferToMemberId?:string};const member=b.memberId??b.transferToMemberId;if(member){const refs=this.db.prepare("SELECT conclusion_id,revision FROM reuse_closure WHERE target_kind='task' AND target_id=?").all(resource).map(r=>new ReuseService(this).conclusion(String(r.conclusion_id),Number(r.revision)));new ReuseService(this).range(refs,[member])}}
     const key = (request.headers as { 'Idempotency-Key'?: string })['Idempotency-Key']
@@ -346,15 +350,16 @@ export class Collaboration {
         return route.response.parse(value)
       }
     }
-    if (route.method === 'GET') this.readSnapshot = this.snapshot((request.query as { snapshot?: string; cursor?: string }).snapshot, (request.query as { cursor?: string }).cursor)
+    if (route.method === 'GET' && !researchCommand) this.readSnapshot = this.snapshot((request.query as { snapshot?: string; cursor?: string }).snapshot, (request.query as { cursor?: string }).cursor)
     const handler = treeCommand
       ? this.teamTaskTree.handlers[name as TeamTaskTreeCommand]
+      : researchCommand ? this.researchHandoffs.handlers[name as ResearchHandoffCommand]
       : (coordinationCommands as readonly string[]).includes(name)
         ? this.coordination.handlers[name as CoordinationCommand]
         : this.handlers[name as keyof typeof this.handlers]
     const response = (handler as (r: RequestFor<K>) => unknown)(request)
     // Validate before commit so an invalid response cannot leave committed effects.
-    const validated = route.response.parse(route.method === 'GET' && name !== 'content' ? { ...response as object, snapshot: this.readSnapshot } : response)
+    const validated = route.response.parse(route.method === 'GET' && name !== 'content' && !researchCommand ? { ...response as object, snapshot: this.readSnapshot } : response)
     if (route.idempotent) {
       const receipt=(teamProgressCommands as readonly string[]).includes(name)?{data:{id:resource}}:validated
       this.db.prepare('INSERT INTO idempotency_results VALUES (?,?,?,?,?,?,?,?)').run(this.actor.id, name, resource, key!, requestHash, encode(receipt), route.status, now())
@@ -644,6 +649,7 @@ export class Collaboration {
       const row = this.taskRow(assignment.taskId); this.checkVersion(Number(row.version), body.expectedTaskVersion)
       if (assignment.role === 'collaborator') {
         if (assignment.status !== 'pending' || ['completed','cancelled'].includes(String(row.status))) fail('INVALID_STATE')
+        if (this.db.prepare("SELECT 1 FROM assignments WHERE task_id=? AND member_id=? AND role='lead' AND status='pending'").get(assignment.taskId,this.actor.id)) fail('INVALID_STATE')
         const task = Task.parse(JSON.parse(String(this.db.prepare('SELECT document FROM tasks WHERE id=?').get(assignment.taskId)!.document)))
         this.db.prepare('INSERT INTO invitation_decisions VALUES (?,?,?,?,?,?,?)').run(assignment.id,this.actor.id,assignment.version,task.version,body.decision,body.comment,now())
         assignment.status = body.decision

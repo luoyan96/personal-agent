@@ -3,7 +3,7 @@ import type { researchApi } from "./api";
 
 export type WorkbenchTaskKind = "personal" | "research";
 
-export function nativeWorkbenchTaskPath(id: string, kind: WorkbenchTaskKind, mode?: "assistant") {
+export function nativeWorkbenchTaskPath(id: string, kind: WorkbenchTaskKind, mode?: "assistant" | "files") {
   if (!Id.safeParse(id).success || !['personal', 'research'].includes(kind)) throw new Error('任务链接无效。');
   return `/dsh?${new URLSearchParams({ task: id, taskKind: kind, ...(mode ? { mode } : {}) })}`;
 }

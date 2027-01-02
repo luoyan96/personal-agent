@@ -55,6 +55,7 @@ export function groupMessageStatuses(s: ChatService, conversationId: string, mes
   if (message.conversationId !== group.id) fail('NOT_FOUND')
   const rows = s.db.prepare(`SELECT * FROM chat_turns WHERE conversation_id=?
     AND (json_extract(document,'$.inputMessageId')=? OR json_extract(document,'$.outputMessageId')=?)
+    AND json_type(request_json,'$.groupOrganizationSessionId') IS NULL
     ORDER BY rowid DESC`).all(group.id, message.id, message.id)
   const roots = new Set<string>()
   const requests: GroupAgentStatus[] = []

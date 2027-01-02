@@ -36,33 +36,38 @@ export function groupMessageInScope(db: DatabaseSync, id: string, sequence: numb
 }
 
 export function groupVersionRow(db: DatabaseSync, ref: GroupSharedReference) {
-  return db.prepare(`SELECT e.*,v.ordinal,v.body,v.source_ids,v.shared_refs,v.created_at version_at,p.ordinal publication_ordinal
+  return db.prepare(`SELECT e.*,v.ordinal,v.body,v.source_ids,v.shared_refs,v.assignment_draft,v.created_at version_at,p.ordinal publication_ordinal
     FROM group_shared_entries e JOIN group_shared_versions v ON v.entry_id=e.id AND v.version=?
     JOIN group_shared_versions p ON p.entry_id=e.id AND p.version=e.publication_version WHERE e.id=?`).get(ref.version,ref.id)
 }
 
 /** The graph is append-only, with edges from new outputs to earlier evidence. A
  * withdrawn raw source or superseded dependency invalidates future reuse. */
-function sourceGraphCurrent(db: DatabaseSync, groupId: string, roots: { messages: string[]; refs: GroupSharedReference[] }) {
-  const stack = [{ id: groupId, ...roots }]
+function sourceGraphCurrent(db: DatabaseSync, groupId: string, roots: { messages: string[]; refs: GroupSharedReference[] },
+  boundary: MemberBoundary, republished = false) {
+  const stack = [{ ...roots, republished }]
   const visited = new Set<string>()
   while (stack.length) {
     const source = stack.pop()!
     for (const id of source.messages) {
-      const key = `message:${id}`
+      const key = `message:${id}:${source.republished}`
       if (visited.has(key)) continue
       visited.add(key)
-      if (!groupSourceMessagesCurrent(db,source.id,[id])) return false
       const row = db.prepare('SELECT * FROM group_derived_message_sources WHERE message_id=?').get(id)
-      if (row) stack.push({ id: String(row.conversation_id), ...unpack(row as Sources) })
+      const floor = source.republished && !row ? undefined : boundary
+      if (!groupSourceMessagesCurrent(db,groupId,[id],floor?.messageFloor,floor?.joinedAtMs)) return false
+      if (row) {
+        if (row.conversation_id!==groupId) return false
+        stack.push({ ...unpack(row as Sources), republished:false })
+      }
     }
     for (const ref of source.refs) {
       const key = `entry:${ref.id}:${ref.version}`
       if (visited.has(key)) continue
       visited.add(key)
       const row = groupVersionRow(db,ref)
-      if (!row || row.conversation_id!==source.id || row.withdrawn_at || Number(row.version)!==ref.version) return false
-      stack.push({ id: source.id, ...unpack(row as Sources) })
+      if (!row || !entryInScope(row,groupId,ref,boundary,true)) return false
+      stack.push({ ...unpack(row as Sources), republished:isRepublication(row,ref) })
     }
   }
   return true
@@ -74,9 +79,16 @@ function unpack(row: Sources) {
 
 export function groupVersionCurrent(db: DatabaseSync, groupId: string, ref: GroupSharedReference, boundary: MemberBoundary, exact = true) {
   const row = groupVersionRow(db,ref)
-  if (!row || row.withdrawn_at || row.conversation_id!==groupId || exact && Number(row.version)!==ref.version ||
-    boundary.publicationFloor>=Number(row.publication_ordinal) || boundary.publicationFloor>=Number(row.ordinal)) return false
-  return sourceGraphCurrent(db,groupId,unpack(row as Sources))
+  return !!row && entryInScope(row,groupId,ref,boundary,exact) && sourceGraphCurrent(db,groupId,unpack(row as Sources),boundary,isRepublication(row,ref))
+}
+
+function entryInScope(row: NonNullable<ReturnType<typeof groupVersionRow>>, groupId: string, ref: GroupSharedReference, boundary: MemberBoundary, exact: boolean) {
+  return !row.withdrawn_at && row.conversation_id===groupId && (!exact || Number(row.version)===ref.version) &&
+    boundary.publicationFloor<Number(row.publication_ordinal) && boundary.publicationFloor<Number(row.ordinal)
+}
+
+function isRepublication(row: NonNullable<ReturnType<typeof groupVersionRow>>, ref: GroupSharedReference) {
+  return Number(row.publication_version)>1 && ref.version>=Number(row.publication_version)
 }
 
 export function groupDerivedMessageCurrent(db: DatabaseSync, messageId: string, memberId: string, audience = false) {
@@ -84,8 +96,7 @@ export function groupDerivedMessageCurrent(db: DatabaseSync, messageId: string, 
   if (!row) return true
   const groupId = String(row.conversation_id), sources = unpack(row as Sources)
   const boundary = audience ? groupAudience(db,groupId) : groupBoundary(db,groupId,memberId)
-  return !!boundary && groupSourceMessagesCurrent(db,groupId,sources.messages,boundary.messageFloor,boundary.joinedAtMs) &&
-    sources.refs.every(ref => groupVersionCurrent(db,groupId,ref,boundary)) && sourceGraphCurrent(db,groupId,sources)
+  return !!boundary && sourceGraphCurrent(db,groupId,sources,boundary)
 }
 
 export function groupPlanSourceCurrent(db: DatabaseSync, planId: string, memberId: string) {
@@ -99,6 +110,51 @@ export function groupPlanSourceCurrent(db: DatabaseSync, planId: string, memberI
 export function storeGroupMessageSources(db: DatabaseSync, messageId: string, groupId: string, messages: string[], refs: GroupSharedReference[]) {
   if (messages.length || refs.length) db.prepare('INSERT INTO group_derived_message_sources VALUES (?,?,?,?)')
     .run(messageId,groupId,JSON.stringify([...new Set(messages)]),JSON.stringify(refs))
+}
+
+/** Withdrawal keeps reference identities and removes the derived text they once exposed. */
+export function clearWithdrawnGroupDerivations(db: DatabaseSync, groupId: string, root: { kind: 'message'|'entry'; id: string }, withdrawnAt: string) {
+  const affected = db.prepare(`WITH RECURSIVE
+    sources(kind,id,version,source_ids,shared_refs) AS MATERIALIZED (
+      SELECT 'message',message_id,0,source_ids,shared_refs FROM group_derived_message_sources WHERE conversation_id=?
+      UNION ALL
+      SELECT 'entry',v.entry_id,v.version,v.source_ids,v.shared_refs FROM group_shared_versions v
+      JOIN group_shared_entries e ON e.id=v.entry_id WHERE e.conversation_id=?
+    ),
+    affected(kind,id,version) AS (
+      SELECT 'message',?,0 WHERE ?='message'
+      UNION
+      SELECT kind,id,version FROM sources WHERE ?='entry' AND kind='entry' AND id=?
+      UNION
+      SELECT s.kind,s.id,s.version FROM affected a JOIN sources s JOIN json_each(s.source_ids) j
+        WHERE a.kind='message' AND j.value=a.id
+      UNION
+      SELECT s.kind,s.id,s.version FROM affected a JOIN sources s JOIN json_each(s.shared_refs) j
+        WHERE a.kind='entry' AND json_extract(j.value,'$.id')=a.id AND json_extract(j.value,'$.version')=a.version
+    ) SELECT * FROM affected`).all(groupId,groupId,root.id,root.kind,root.kind,root.id)
+  const clearMessage = db.prepare(`UPDATE chat_messages SET document=json_set(document,'$.text',?,'$.mentions',json('[]'),
+    '$.resources',json('[]'),'$.actionIds',json('[]'),'$.turnId',NULL) WHERE id=?`)
+  const clearVersion = db.prepare('UPDATE group_shared_versions SET body=?,assignment_draft=NULL WHERE entry_id=? AND version=?')
+  const clearEntry = db.prepare('UPDATE group_shared_entries SET withdrawn_at=coalesce(withdrawn_at,?) WHERE id=? AND version=?')
+  const clearCorrection = db.prepare("UPDATE group_shared_corrections SET body=?,status='stale' WHERE entry_id=? AND target_version=?")
+  const messageIds = []
+  for (const row of affected) {
+    if (row.kind==='message') {
+      messageIds.push(row.id)
+      if (root.kind!=='message'||row.id!==root.id) clearMessage.run('这条消息引用的群记录已不可读取。',row.id!)
+    } else {
+      clearVersion.run('群共享记录已撤回。',row.id!,row.version!)
+      clearEntry.run(withdrawnAt,row.id!,row.version!)
+      clearCorrection.run('群共享记录已撤回。',row.id!,row.version!)
+    }
+  }
+  const preferences = db.prepare(`SELECT DISTINCT p.member_id FROM group_dialogue_preference_sources p
+    JOIN json_each(p.source_ids) s JOIN json_each(?) affected ON affected.value=s.value WHERE p.conversation_id=?`)
+    .all(JSON.stringify(messageIds),groupId)
+  for (const {member_id} of preferences) {
+    db.prepare('DELETE FROM group_dialogue_preferences WHERE member_id=? AND conversation_id=?').run(member_id!,groupId)
+    db.prepare('DELETE FROM group_dialogue_preference_sources WHERE member_id=? AND conversation_id=?').run(member_id!,groupId)
+  }
 }
 
 export const personalGroupQuoteReceipt = '已引用一条群共享摘录。'

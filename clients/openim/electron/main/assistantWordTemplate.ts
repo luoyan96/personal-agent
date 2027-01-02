@@ -272,6 +272,45 @@ export function inspectAssistantWordDraft(bytes: Buffer) {
     figures, figureCount: figures.length, formulaCount: descendants(body, 'm:oMath').length };
 }
 
+/** Compare the completed package with the original independently of the writer. */
+export function inspectAssistantWordTemplateFidelity(original: Buffer, draft: Buffer, title: string) {
+  const template = readAssistantWordTemplate(original);
+  const result = readAssistantWordTemplate(draft);
+  const mismatch = (part: string) => Error(`Word 草稿未保留原始模板的${part}。`);
+  if (template.sections.length !== result.sections.length || template.sections.some((section, index) =>
+    section.properties !== result.sections[index].properties)) throw mismatch('分节与页面设置');
+
+  const styles = /^word\/(?:styles(?:WithEffects)?\.xml|numbering\.xml|fontTable\.xml|theme\/theme\d+\.xml)$/u;
+  const headerFooter = /^word\/(?:header|footer)\d+\.xml$/u;
+  const parts = [...template.xml].filter(([name]) => styles.test(name) || headerFooter.test(name));
+  const roots = ['word/_rels/document.xml.rels', ...parts.map(([name]) => {
+    const base = path.posix.basename(name);
+    return path.posix.join(path.posix.dirname(name), '_rels', base + '.rels');
+  })];
+  const exact = new Set(parts.map(([name]) => name));
+  for (const [name, xml] of parts) {
+    const expected = headerFooter.test(name) ? safeDisplay(xml, text => placeholder.test(text), title) : xml;
+    if (result.xml.get(name) !== expected) throw mismatch(headerFooter.test(name) ? '页眉页脚' : '样式资源');
+  }
+  for (const name of roots) {
+    const templateRels = template.xml.get(name);
+    if (!templateRels) continue;
+    const actualRels = result.xml.get(name);
+    const actual = new Map(actualRels ? xmlTree(actualRels).children.map(node => [node.attributes.Id, node.attributes]) : []);
+    const folder = path.posix.dirname(path.posix.dirname(name));
+    for (const { attributes } of xmlTree(templateRels).children) {
+      const { Id, Target, Type } = attributes;
+      const part = Target.startsWith('/') ? path.posix.normalize(Target.slice(1)) : path.posix.join(folder, Target);
+      const asset = template.assets.get(part);
+      if (!exact.has(part) && !(asset && name !== relationPart)) continue;
+      if (actual.get(Id)?.Target !== Target || actual.get(Id)?.Type !== Type || (asset && !result.assets.get(part)?.equals(asset)))
+        throw mismatch('资源引用');
+    }
+  }
+  return { sections: result.sections.length, styleParts: parts.filter(([name]) => styles.test(name)).length,
+    headerFooterParts: parts.filter(([name]) => headerFooter.test(name)).length };
+}
+
 export function assistantWordTemplateLayout(template: TemplateDocument, sections: DraftSection[], expected?: readonly string[]) {
   const originals = template.sections;
   const groups = sections.map(section => key(section.group ?? section.title));

@@ -32,7 +32,7 @@
   margin-block: 12px;
 }
 
-.project-insight-form label {
+.project-insight-form label:not(.ant-checkbox-wrapper) {
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -75,4 +75,20 @@
     margin: 4px 0 0;
     white-space: pre-wrap;
   }
+}
+.team-project-reference-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+
+  .ant-select {
+    flex: 1;
+    min-width: min(200px, 100%);
+  }
+}
+
+.team-project-allocation-actions {
+  display: flex;
+  justify-content: flex-end;
+  padding: 8px 0;
 }

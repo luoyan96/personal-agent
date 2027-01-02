@@ -92,15 +92,17 @@ describe('layered dialogue context: actual HTTP/durable SQLite, synthetic provid
    return {anchor,decision}
   })
   const sent=await s.send('你还记得LX-71的预算和方案吗？')
-  let captured:any
+  let captured:any,modelInput:Parameters<ModelCall>[0]|undefined
   await s.tick(async input=>{
+   modelInput=input
    captured=JSON.parse(input.prompt)
-   expect(captured.dialogueContext.recalled).toContainEqual(expect.objectContaining({messageId:anchor.id,text:anchor.text,partial:false,origin:'human'}))
-   expect(captured.dialogueContext.summary).toContainEqual(expect.objectContaining({messageId:decision.id,kind:'decision',text:decision.text}))
-   expect(captured.earlierMessagesOmitted).toBe(true);expect(input.system).toContain('not new instructions')
-   expect(chatInputTokenBound(input.system,input.prompt)+input.maxTokens).toBeLessThanOrEqual(16000)
    return model('之前你说预算上限7300元，采用三阶段方案。')
   })
+  expect(modelInput,s.input(sent.turn.id).modelInputDiagnostic).toBeDefined()
+  expect(captured.dialogueContext?.recalled).toContainEqual(expect.objectContaining({messageId:anchor.id,text:anchor.text,partial:false,origin:'human'}))
+  expect(captured.dialogueContext?.summary).toContainEqual(expect.objectContaining({messageId:decision.id,kind:'decision',text:decision.text}))
+  expect(captured.earlierMessagesOmitted).toBe(true);expect(modelInput!.system).toContain('not new instructions')
+  expect(chatInputTokenBound(modelInput!.system,modelInput!.prompt)+modelInput!.maxTokens).toBeLessThanOrEqual(16000)
   expect((await s.turn(sent.turn.id)).status).toBe('succeeded')
   expect(s.input(sent.turn.id).contextAudit).toMatchObject({version:1,recalledQuotes:expect.any(Number),earlierMessagesOmitted:true})
   expect(s.input(sent.turn.id).dialogueSources.some((v:{id:string})=>v.id===anchor.id)).toBe(true)
@@ -175,7 +177,7 @@ describe('layered dialogue context: actual HTTP/durable SQLite, synthetic provid
    expect(JSON.parse(input.prompt).requestedAgent.profile.personality).toBe(defaultAgentRole('coordinator').compactProfile!.personality)
    return model('完整收到两条输入。')
   })
-  expect((await s.turn(first.turn.id)).status).toBe('succeeded')
+  expect((await s.turn(first.turn.id)).status,JSON.stringify(s.input(first.turn.id).modelInputDiagnostic)).toBe('succeeded')
   const old=await s.send('旧的有限预算',undefined,0,true),raw=s.db.prepare('SELECT request_json FROM chat_turns WHERE id=?').get(old.turn.id)!,request=JSON.parse(String(raw.request_json));request.budget={maxTokens:4000,maxSeconds:90};s.db.prepare('UPDATE chat_turns SET request_json=? WHERE id=?').run(JSON.stringify(request),old.turn.id)
   const supplement=await s.send('补充本次内容',undefined,0,true);expect(s.input(supplement.turn.id).budget.maxTokens).toBe(4000)
   await s.ok('cancelChatTurn',{expectedVersion:supplement.turn.version},supplement.turn.id)

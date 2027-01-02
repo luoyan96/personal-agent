@@ -4,7 +4,7 @@ import { hash } from './auth.js'
 import type { ChatService, TurnInput } from './chat.js'
 import { isMessageRetracted } from './chat-message-actions.js'
 import { connectionRow } from './agent-connections.js'
-import { assistantFileWorkCandidate, assistantFileWorkCandidates, resumeAssistantFileWork } from './assistant-file-continuation.js'
+import { assistantFileRetryRequest, assistantFileWorkCandidate, assistantFileWorkCandidates, relativeFileRevision, resumeAssistantFileWork } from './assistant-file-continuation.js'
 import { personalFileDelegationRequest, unquotedOwnerText } from './assistant-workbench-intent.js'
 import { assertAssistantProjectSources, assistantProject, assistantProjectEntryState, resolveAssistantProjectDecision, stopAssistantProjectFollowup } from './assistant-projects.js'
 import { projectBlockerText, projectReportLabel, workbenchBlockerText } from './assistant-project-result.js'
@@ -101,6 +101,7 @@ function intentOf(text: string, hasReply: boolean): Intent | undefined {
   if (statusRequest.test(directive)) return 'status'
   if (discussionOnly.test(first)) return
   if (resumeVerb.test(directive)) return 'continue'
+  if (hasReply && relativeFileRevision(owner)) return 'continue'
   if ((hasReply || past.test(directive) || demonstrative.test(directive)) && revision.test(directive)) return 'continue'
 }
 
@@ -125,7 +126,7 @@ function detailText(text: string, item: Reference, isChoice: boolean) {
   }
   const directed = /(?:继续|接着|往下)\s*((?:按照|按|使用|用|根据|选用|采用)[^\n。！？!?]{2,})/u.exec(text)?.[1]
   if (directed && unquotedOwnerText(text, true).includes(directed)) return directed
-  if (!isChoice && revision.test(unquotedOwnerText(text))) return text
+  if (!isChoice && (revision.test(unquotedOwnerText(text)) || item.kind === 'file' && relativeFileRevision(text))) return text
 }
 
 function quotedName(text: string) {
@@ -155,7 +156,7 @@ function inputAnswer(text: string, tiedReply: boolean) {
 
 function fileInputAnswer(text: string, tiedReply: boolean) {
   const answer = unquotedOwnerText(text, true)
-  return revision.test(answer) && (tiedReply ||
+  return relativeFileRevision(answer) || revision.test(answer) && (tiedReply ||
     /标题|正文|段落|第.{1,6}(?:段|页|行|节|句)|文稿|文件|页眉|页脚|字体|颜色|版面|排版|措辞|格式|图表|内容/u.test(answer))
 }
 
@@ -306,9 +307,11 @@ function optionNumber(text: string) {
 
 function promptFor(options: Reference[], suffix = '回复编号或名称即可。') {
   const seen = new Set<string>()
-  return `你指的是哪一项？\n${options.map((option, index) => {
-    const label = `${topicKinds[option.kind]}「${clip(option.title)}」`
-    const duplicate = seen.has(label) || options.some(other => other !== option && other.kind === option.kind && clip(other.title) === clip(option.title))
+  const onlyVersions = options.every(option => option.kind === 'file' && option.deliveryMessageId)
+  const labelFor = (item: Reference) => onlyVersions ? clip(item.aliases?.[0] ?? item.title) : clip(item.title)
+  return `${onlyVersions ? '你想改哪一版文件？' : '你指的是哪一项？'}\n${options.map((option, index) => {
+    const label = `${onlyVersions ? '' : topicKinds[option.kind]}「${labelFor(option)}」`
+    const duplicate = seen.has(label) || options.some(other => other !== option && other.kind === option.kind && labelFor(other) === labelFor(option))
     seen.add(label)
     return `${index + 1}. ${label}${duplicate ? `（${(option.commitmentId ?? option.id).slice(0, 8)}）` : ''}`
   }).join('\n')}\n${suffix}`
@@ -391,7 +394,8 @@ export function semanticAssistantContinuation(s: ChatService, group: Conversatio
     .filter(({item}, index, all) => all.findIndex(value=>continuationKey(value.item)===continuationKey(item))===index).slice(0, 8).map(({item}) => reference(item))
   if (!options.length) return
   input.assistantContinuation = { requestMessageId: message.id, intent: route.kind, options, semantic: true }
-  const confirmation = route.kind === 'stop' ? '回复编号或名称确认暂停该项目的跟进提醒。' : '回复编号或名称确认要接续的记录。'
+  const confirmation = route.kind === 'stop' ? '回复编号或名称确认暂停该项目的跟进提醒。'
+    : options.every(option => option.kind === 'file' && option.deliveryMessageId) ? '回复编号、文件名，或引用那一版。' : '回复编号或名称确认要接续的记录。'
   return { text: promptFor(options, confirmation) }
 }
 
@@ -573,10 +577,24 @@ export function assistantContinuation(s: ChatService, group: Conversation, messa
   if (group.kind !== 'personal' || group.ownerMemberId !== s.c.actor.id || message.conversationId !== group.id) return
   const text = message.text ?? ''
   const { replyTo, replyUnavailable } = request
+  if (replyUnavailable && request.fileClient && relativeFileRevision(text))
+    return { turn: start({ assistantContinuation: { requestMessageId: message.id, intent: 'continue', options: [] } }),
+      response: '你想改哪一版文件？请引用仍可打开的交付。' }
   if (request.semanticRouting && replyUnavailable) return { turn: start(), response: unavailable }
   if (!text.trim() || text.length > 1600) return
-  const picked = pendingSelection(s, message, agentId, replyTo)
-  const intent = intentOf(text, !!replyTo || !!replyUnavailable)
+  const quotedVersionChoice = request.fileClient && replyTo &&
+    /^(?:(?:请|就)\s*)?(?:用|选|是)?\s*(?:这|那)(?:一)?版[。！!]*$/u.test(text.trim())
+      ? assistantFileWorkCandidate(s, message, agentId, { referenceMessageId: replyTo }) : undefined
+  const picked = pendingSelection(s, message, agentId, replyTo) ??
+    (quotedVersionChoice?.deliveryMessageId ? pendingSelection(s, message, agentId) : undefined)
+  const conciseEdit = !!request.fileClient && relativeFileRevision(text)
+  const adjacent = request.fileClient && (conciseEdit || assistantFileRetryRequest(text)) && !replyTo && !replyUnavailable
+    ? s.db.prepare('SELECT id FROM chat_messages WHERE conversation_id=? AND sequence=?').get(message.conversationId, message.sequence - 1)
+    : undefined
+  const exactReference = replyTo ?? (typeof adjacent?.id === 'string' ? adjacent.id : undefined)
+  const intent = intentOf(text, !!exactReference || !!replyUnavailable)
+  const exactFile = intent === 'continue' && request.fileClient && exactReference
+    ? assistantFileWorkCandidate(s, message, agentId, { referenceMessageId: exactReference }) : undefined
   let candidate: Candidate | undefined, action: Intent
   let auth: Authorization = { original: message }
   const cancelled = /^(?:先)?(?:算了|不做了|不用了|取消|不继续了|先放一放)[。！!]*$/u.test(text.trim())
@@ -589,7 +607,9 @@ export function assistantContinuation(s: ChatService, group: Conversation, messa
   const selection = picked && validChoice && (picked.pending.inputRequired ?
     ((!intent || intent === 'continue') && (picked.pending.options[0]?.kind === 'file'
       ? fileInputAnswer(text, !!replyTo) : inputAnswer(text, !!replyTo))) ? picked.pending.options[0] : undefined :
-    selectPending(text, picked.pending.options, picked.pending.semantic))
+    (quotedVersionChoice?.deliveryMessageId && picked.pending.intent === 'continue' && picked.pending.options.every(option => option.kind === 'file')
+      ? reference(fileCandidate(quotedVersionChoice))
+      : selectPending(text, picked.pending.options, picked.pending.semantic)))
   if (picked && selection) {
     if (!picked.original) return { turn: start(), response: unavailable }
     action = picked.pending.intent
@@ -600,6 +620,10 @@ export function assistantContinuation(s: ChatService, group: Conversation, messa
     settleChoice(picked.id)
     if (!candidate) return { turn: start(), response: unavailable }
     if (picked.pending.semantic) s.db.prepare(`UPDATE chat_turns SET request_json=json_set(request_json,'$.assistantContinuation.selected',json(?)) WHERE id=?`).run(JSON.stringify(selection), picked.id)
+  } else if (exactFile) {
+    action = 'continue'
+    candidate = fileCandidate(exactFile)
+    auth.instructions = detailText(text, candidate, false)
   } else {
     // Keep explicit choices and unavailable-target checks synchronous. A reply
     // to a visible message without a pending selection is a semantic request.
@@ -675,7 +699,7 @@ export function assistantContinuation(s: ChatService, group: Conversation, messa
     case 'project': return continueProject(s, candidate, message, auth, start, action)
     case 'file': {
       const allowRevision = action === 'continue' && request.fileClient &&
-        (!!auth.instructions || revision.test(unquotedOwnerText(auth.original.text ?? '')))
+        (!!auth.instructions || revision.test(unquotedOwnerText(auth.original.text ?? '')) || relativeFileRevision(auth.original.text ?? ''))
       const source = auth.instructions && message.text?.includes(auth.instructions) ? message : auth.original
       const file = resumeAssistantFileWork(s, message, agentId, { taskId: candidate.id, deliveryMessageId: candidate.deliveryMessageId },
         () => start(), allowRevision ? source.text ?? undefined : undefined, source, auth.original)

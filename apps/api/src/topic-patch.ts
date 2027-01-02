@@ -18,12 +18,15 @@ export const TopicVerbPatch = z.strictObject({
     section: TopicSection,
     text: entryText,
     sourceMessageId: z.string().trim().min(1).max(128).optional(),
-  })).max(3).optional(),
+    decisionOption: z.enum(['considering', 'rejected']).optional(),
+  }).refine(item => !item.decisionOption || item.section === 'decision' && !!item.sourceMessageId)).max(3).optional(),
   replace: z.array(z.strictObject({ id: entryId, text: entryText })).max(3).optional(),
   retire: z.array(z.strictObject({
     id: entryId,
     resolution: z.enum(['superseded', 'done', 'obsolete']),
-  })).max(3).optional(),
+    reason: entryText.optional(),
+    sourceMessageId: z.string().trim().min(1).max(128).optional(),
+  }).refine(item => !!item.reason === !!item.sourceMessageId)).max(3).optional(),
 }).refine(value => (value.replace?.length ?? 0) + (value.retire?.length ?? 0) <= 3, {
   message: 'replace 与 retire 合计不超过 3 条',
 })
@@ -75,9 +78,15 @@ export function planTopicPatch(entries: readonly StoredEntry[], patch: TopicVerb
   }
   for (const retire of patch.retire ?? []) {
     const entry = resolve(retire.id)
-    if (!(allowedResolution[entry.section] as readonly string[]).includes(retire.resolution)) fail('VALIDATION_ERROR')
+    if (!(allowedResolution[entry.section] as readonly string[]).includes(retire.resolution) &&
+      !(entry.decision_option === 'considering' && retire.resolution === 'obsolete')) fail('VALIDATION_ERROR')
     entry.status = 'resolved'
     entry.resolution = retire.resolution
+    if (retire.resolution === 'obsolete' && entry.decision_option === 'considering') entry.decision_option = 'rejected'
+    if (retire.reason) {
+      entry.resolution_reason = retire.reason
+      entry.resolution_message_id = retire.sourceMessageId
+    }
   }
   for (const replace of patch.replace ?? []) {
     const entry = resolve(replace.id)
@@ -87,8 +96,9 @@ export function planTopicPatch(entries: readonly StoredEntry[], patch: TopicVerb
     entry.text = replace.text
   }
   for (const add of patch.add ?? []) {
-    const duplicate = planned.some(row => row.section === add.section &&
-      row.status === 'active' && normalizeEntryText(row.text) === normalizeEntryText(add.text))
+    const duplicate = planned.some(row => row.section === add.section && (row.decision_option ?? null) === (add.decisionOption ?? null) &&
+      (add.decisionOption === 'rejected' ? row.status === 'resolved' : row.status === 'active') &&
+      normalizeEntryText(row.text) === normalizeEntryText(add.text))
     // A repeated add is a no-op rather than a failure: the other verbs may still be valid.
     if (duplicate) continue
     const position = planned.reduce((last, row) => row.section === add.section ? Math.max(last, row.position) : last, -1) + 1
@@ -96,11 +106,12 @@ export function planTopicPatch(entries: readonly StoredEntry[], patch: TopicVerb
       id: '',
       section: add.section,
       text: add.text,
-      status: 'active',
-      resolution: null,
+      status: add.decisionOption === 'rejected' ? 'resolved' : 'active',
+      resolution: add.decisionOption === 'rejected' ? 'obsolete' : null,
       position,
       source_kind: add.sourceMessageId ? 'message' : null,
       source_id: add.sourceMessageId ?? null,
+      ...(add.decisionOption ? { decision_option: add.decisionOption } : {}),
     })
   }
   assertTopicSectionLimits(planned)

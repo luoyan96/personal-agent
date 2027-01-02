@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync, renameSync, statSync, createReadStream } f
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
-import { ResearchCollection, ResearchFile, ResearchFileVersion, ResearchCollectionSettings, ResearchFileImport, ResearchOriginalUpload, ResearchContextSnapshot, AgentResearchContext, researchLibraryRoutes } from '@research-agent-platform/contracts'
+import { ResearchCollection, ResearchFile, ResearchFileVersion, ResearchCollectionSettings, ResearchFileImport, ResearchOriginalUpload, ResearchContextSnapshot, AgentResearchContext, agentWordMediaType, researchLibraryRoutes } from '@research-agent-platform/contracts'
 import type { Actor } from './auth.js'
 import { fail, ApiError } from './errors.js'
 import {sharedCollectionAccess,teamLabId,hasLabMembership} from './lab-access.js'
@@ -71,9 +71,9 @@ export async function parseResearchImport(raw:z.input<typeof ResearchFileImport>
   const bytes=Buffer.from(input.contentBase64,'base64')
   if(!bytes.length || bytes.toString('base64')!==input.contentBase64)fail('VALIDATION_ERROR')
   if(bytes.length>10485760)fail('FILE_TOO_LARGE')
-  if(!['application/pdf','text/plain','text/markdown','text/csv'].includes(input.mediaType))return {pages:[],extraction:'original_only',reason:'This format is stored as an original only; no text extraction or OCR is available.'}
+  if(!['application/pdf','text/plain','text/markdown','text/csv',agentWordMediaType].includes(input.mediaType))return {pages:[],extraction:'original_only',reason:'This format is stored as an original only; no text extraction or OCR is available.'}
   try {
-    const parsed=await extractAgentFile({filename:input.filename,mediaType:input.mediaType as 'application/pdf'|'text/plain'|'text/markdown'|'text/csv',contentBase64:input.contentBase64} as Parameters<typeof extractAgentFile>[0],signal)
+    const parsed=await extractAgentFile({filename:input.filename,mediaType:input.mediaType,contentBase64:input.contentBase64} as Parameters<typeof extractAgentFile>[0],signal)
     return {pages:parsed.pages,extraction:'text_extracted',reason:null}
   } catch(error) {
     if(signal?.aborted)fail('INVALID_STATE')

@@ -5,6 +5,7 @@ export const learningTextLimit = 24_000
 export const learningUpsertLimit = 20
 export const learningRemovalLimit = 200
 export const learningListLimit = 100
+export const learningFolderFileLimit = 200
 
 const id = z.uuidv4()
 const fileId = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/)
@@ -18,6 +19,7 @@ const count = z.int().nonnegative()
 export const LearningFileInput = z.strictObject({
   id: fileId,
   revision,
+  originalDigest: revision.optional(),
   relativePath,
   text: z.string().min(1).max(learningTextLimit).refine(value => !!value.trim()),
   truncated: z.boolean().optional(),
@@ -49,9 +51,27 @@ export const LearningSource = z.strictObject({
 export type LearningSource = z.infer<typeof LearningSource>
 export type LearningSourceSync = z.infer<typeof LearningSourceSync>
 
+export const LearningDocumentPurpose = z.enum(['facts','template','example','requirements','method','unclassified'])
+export const LearningDocumentDesignation = z.enum(['unconfirmed','formal','reference'])
+const LearningDocumentReference = z.strictObject({
+  sourceId:id, sourceName:name, fileId, revision, relativePath, uploadedAt:Instant,
+  latest:z.boolean(), designation:LearningDocumentDesignation,
+})
+export const LearningDocument = z.strictObject({
+  id, purpose:LearningDocumentPurpose, truncated:z.boolean(),
+  liveSourceCount:count,
+  references:z.array(LearningDocumentReference).min(1).max(40),
+  related:z.array(z.strictObject({ id, relativePath })).max(5),
+})
+export type LearningDocument = z.infer<typeof LearningDocument>
+export type LearningDocumentPurpose = z.infer<typeof LearningDocumentPurpose>
+export type LearningDocumentDesignation = z.infer<typeof LearningDocumentDesignation>
+
 export const LearnedSkillSummary = z.strictObject({
   id,
   sourceId: id,
+  sourceIds: z.array(id).min(2).optional(),
+  reviewedRevision: z.literal(true).optional(),
   version: Version,
   title: z.string().trim().min(1).max(100),
   description: z.string().trim().min(1).max(300),
@@ -63,6 +83,7 @@ export type LearnedSkillSummary = z.infer<typeof LearnedSkillSummary>
 
 export const LearnedSkillSource = z.strictObject({
   fileId, revision, relativePath,
+  sourceId: id.optional().describe('Source directory for this anchor when it differs from the primary directory.'),
   start: count.max(learningTextLimit - 1),
   end: z.int().positive().max(learningTextLimit),
 })
@@ -83,6 +104,11 @@ const LearnedSkillReference = z.strictObject({
   title: z.string().trim().min(1).max(100),
   text: z.string().trim().min(1).max(500),
 })
+export const LearnedSkillCorrection = LearnedSkillSummary.pick({ title:true, description:true, appliesWhen:true }).extend({
+  guidelines: z.array(z.string().trim().min(1).max(450)).min(1).max(16),
+})
+export type LearnedSkillCorrection = z.infer<typeof LearnedSkillCorrection>
+export const LearnedSkillRevision = z.strictObject({ version:Version, updatedAt:Instant, corrected:z.boolean() })
 export const LearnedSkill = LearnedSkillSummary.extend({
   guidelines: z.array(z.string().trim().min(1).max(450)).min(1).max(16),
   examples: z.array(LearnedSkillExample).max(8),
@@ -111,6 +137,13 @@ export const libraryLearningRoutes = {
     'Current owner only. Sorted by opaque ID; use after for the next page.'),
   learningSource: route('GET', '/sources/{id}', params, empty, z.null(), data(LearningSource),
     'Current owner only. A revoked source reports status without former file or skill content.'),
+  learningDocuments: route('GET', '/sources/{id}/documents', params,
+    pagination.extend({ query:z.string().trim().min(1).max(200).optional() }), z.null(),
+    data(z.array(LearningDocument).max(learningListLimit)),
+    'Search an owner-authorized folder by relative path, purpose and indexed extract terms. One indexed document per identical original with independently authorized references and version metadata.'),
+  setLearningDocumentDesignation: route('POST', '/sources/{id}/documents/designation', params, empty,
+    z.strictObject({ expectedVersion:Version, fileId, revision, designation:LearningDocumentDesignation }), data(LearningSource),
+    'Record the owner-confirmed purpose of a particular version as formal, reference or unconfirmed. This designation never follows later uploads automatically.'),
   syncLearningSource: route('POST', '/sources/{id}/sync', params, empty, LearningSourceSync, data(LearningSource),
     'Explicit owner authorization on expectedVersion 0. Resend only changed extracts and removed file IDs. Changes are versioned and learning is asynchronous through the owner model. Reject absolute paths, originals and stale writes. Exact idempotent replay returns current status.'),
   revokeLearningSource: route('POST', '/sources/{id}/revoke', params, empty, z.strictObject({ expectedVersion: count }), data(LearningSource),
@@ -124,4 +157,12 @@ export const libraryLearningRoutes = {
   setLearnedSkillEnabled: route('POST', '/skills/{id}/enabled', params, empty,
     z.strictObject({ expectedVersion: Version, enabled: z.boolean() }), data(LearnedSkillSummary),
     'Current owner only; version checked. Disabling prevents automatic use and invalidates older bindings.'),
+  learnedSkillRevisions: route('GET', '/skills/{id}/revisions', params, empty, z.null(), data(z.array(LearnedSkillRevision).max(40)),
+    'Current owner only. Lists up to 40 prior versions whose exact evidence remains authorized.'),
+  correctLearnedSkill: route('POST', '/skills/{id}/correct', params, empty,
+    z.strictObject({ expectedVersion:Version, correction:LearnedSkillCorrection }), data(LearnedSkillSummary),
+    'Current owner only. Correct the method against its existing authorized evidence; increment the version and keep the prior valid state.'),
+  restoreLearnedSkill: route('POST', '/skills/{id}/restore', params, empty,
+    z.strictObject({ expectedVersion:Version, revision:Version }), data(LearnedSkillSummary),
+    'Current owner only. Restore the selected method wording and evidence when all original evidence is still current; preserve enabled state.'),
 } as const

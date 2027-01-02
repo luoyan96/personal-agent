@@ -11,12 +11,33 @@ import {serviceFor} from './execution-worker.js'
 import type {Config} from './config.js'
 import {isGroupAssistant} from './group-governance.js'
 import {groupBoundary,groupDerivedMessageCurrent,groupMessageInScope,groupSourceMessagesCurrent,storeGroupMessageSources} from './group-sharing-sources.js'
+import { groupReplyLabSourceCurrent, type GroupReplyLabSource } from './group-assistant-context.js'
+import { unquotedOwnerText } from './assistant-workbench-intent.js'
 import type {GroupSharedReference} from '@research-agent-platform/contracts'
 
 function joinedHuman(db:DatabaseSync,groupId:string,memberId:string){
   return !!db.prepare(`SELECT 1 FROM chat_members m JOIN chat_contacts c ON c.id=m.contact_id AND c.kind='human'
     JOIN auth_accounts a ON a.member_id=c.owner_id AND a.disabled=0
     WHERE m.conversation_id=? AND c.owner_id=? AND m.status='joined'`).get(groupId,memberId)
+}
+function sourceRulesCurrent(s:ChatService,groupId:string,sourceId:string){
+  const rows=s.db.prepare(`SELECT json_extract(request_json,'$.groupReplyLabSource') AS source FROM chat_turns
+    WHERE conversation_id=? AND json_extract(document,'$.inputMessageId')=?
+    AND json_extract(document,'$.agentContactId')=? AND json_extract(request_json,'$.groupReplyLabSource') IS NOT NULL`)
+    .all(groupId,sourceId,`group_assistant_${groupId}`)
+  return rows.every(row=>groupReplyLabSourceCurrent(s,s.rawConversation(groupId),JSON.parse(String(row.source)) as GroupReplyLabSource))
+}
+export function groupNoticeRulesCurrent(s:ChatService,id:string){
+  const row=s.db.prepare('SELECT conversation_id,source_message_id FROM group_notices WHERE id=?').get(id)
+  return !row||sourceRulesCurrent(s,String(row.conversation_id),String(row.source_message_id))
+}
+function requestsRelay(text:string){
+  const current=unquotedOwnerText(text).replace(/^@[^\s，、,]+[\s，、,]*/u,'')
+  return current.split(/[。！？\n]|[.!?](?:\s|$)/u).some(part=>{
+    const request=part.trim()
+    return /^(?:(?:请(?:你)?|麻烦(?:你)?|帮我|替我|代我|能否|能不能|可以)\s*){0,2}(?:把[^，,]{1,50})?(?:转告|转达|转发|通知|提醒|问(?:一下|问))(?=\S|\s+\S)/u.test(request)||
+      /^(?:(?:please|could you|can you|would you)\s+)*(?:tell|notify|forward|relay|message|ask)\s+\S/iu.test(request)
+  })
 }
 export function noticeView(s:ChatService,id:string,recipient=false){
   const row=s.db.prepare(`SELECT n.*,f.display_name from_name,t.display_name to_name FROM group_notices n
@@ -27,7 +48,8 @@ export function noticeView(s:ChatService,id:string,recipient=false){
   const boundary=groupBoundary(s.db,groupId,s.c.actor.id)
   const metadata=s.db.prepare('SELECT sequence FROM chat_messages WHERE id=?').get(sourceId)
   if(!groupMessageInScope(s.db,sourceId,Number(metadata?.sequence),boundary))fail('NOT_FOUND')
-  const sourceCurrent=groupSourceMessagesCurrent(s.db,groupId,[sourceId])&&(!row.receipt_message_id||groupDerivedMessageCurrent(s.db,String(row.receipt_message_id),s.c.actor.id))
+  const sourceCurrent=groupSourceMessagesCurrent(s.db,groupId,[sourceId])&&sourceRulesCurrent(s,groupId,sourceId)&&
+    (!row.receipt_message_id||groupDerivedMessageCurrent(s.db,String(row.receipt_message_id),s.c.actor.id))
   return GroupNotice.parse({id:row.id,conversationId:row.conversation_id,fromMemberId:row.from_member_id,toMemberId:row.to_member_id,
     fromName:row.from_name,toName:row.to_name,kind:row.kind,text:row.status==='withdrawn'?'发起人已撤回这条转达。':sourceCurrent?row.text:'来源已不可读取。',sourceMessageId:row.source_message_id,messageId:row.message_id,
     status:row.status,createdAt:row.created_at,deliveredAt:row.delivered_at,respondedAt:row.responded_at,
@@ -43,6 +65,7 @@ export function queueGroupNotice(s:ChatService,groupId:string,sourceId:string,ag
   if(from!==s.c.actor.id||!joinedHuman(s.db,groupId,from)||!joinedHuman(s.db,groupId,request.to))fail('FORBIDDEN')
   if(request.kind==='assign')fail('GROUP_ASSIGN_NOT_AVAILABLE')
   if(request.taskId)fail('VALIDATION_ERROR')
+  if(!source.text||!requestsRelay(source.text))fail('FORBIDDEN')
   const now=new Date(s.clock()).toISOString(),since=new Date(s.clock()-86400000).toISOString()
   const digest=createHash('sha256').update(request.text).digest('hex')
   const duplicate=s.db.prepare(`SELECT id FROM group_notices WHERE conversation_id=? AND to_member_id=? AND content_hash=? AND created_at>? AND status NOT IN ('withdrawn','cancelled') ORDER BY created_at DESC LIMIT 1`).get(groupId,request.to,digest,since)
@@ -86,9 +109,13 @@ export class GroupNoticeWorker{
     const valid=joinedHuman(this.db,groupId,from)&&joinedHuman(this.db,groupId,to)&&!this.db.prepare('SELECT 1 FROM chat_message_retractions WHERE message_id=?').get(row.source_message_id!)&&
       (!row.receipt_message_id||groupDerivedMessageCurrent(this.db,String(row.receipt_message_id),to))
     if(!valid){this.db.prepare("UPDATE group_notices SET status='cancelled',failure='permission_changed' WHERE id=?").run(row.id!);return true}
+    const sender=new Service(serviceFor(this.db,from,this.config).c,this.config)
+    if(!sourceRulesCurrent(sender,groupId,String(row.source_message_id))){
+      this.db.prepare("UPDATE group_notices SET status='cancelled',failure='permission_changed' WHERE id=?").run(row.id!);return true
+    }
     const target=new Service(serviceFor(this.db,to,this.config).c,this.config)
     const result=target.handle('personalConversation',{params:{},query:{},headers:{},body:{}}) as {data:{conversation:{id:string};agent:{id:string}}}
-    const sender=new Service(serviceFor(this.db,from,this.config).c,this.config),view=noticeView(sender,String(row.id)),group=sender.conversation(groupId,false)
+    const view=noticeView(sender,String(row.id)),group=sender.conversation(groupId,false)
     const message=target.message(result.data.conversation.id,{noticeId:String(row.id),senderContactId:result.data.agent.id,origin:'service',text:`群「${group.title}」中，${view.fromName}托群助理${view.kind==='ask'?'询问':'转告'}你：\n${view.text}\n引用回复这条通知后，群里只显示“已回应”，不会转发你的私聊正文。`,mentions:[],resources:[],actionIds:[],turnId:null})
     storeGroupMessageSources(this.db,message.id,groupId,[String(row.receipt_message_id??row.source_message_id)],[])
     const now=new Date().toISOString()

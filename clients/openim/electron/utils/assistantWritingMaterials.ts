@@ -1,12 +1,13 @@
 const originalRoles = ["template", "instructions", "checklist", "worked_example"] as const;
 export type WritingReferenceRole = typeof originalRoles[number];
 export type WritingEvidenceRole = WritingReferenceRole | "requirement" | "original";
-export type WritingRevision = { relativePath: string; revision: string };
+export type WritingRevision = { relativePath: string; revision: string; sourceId?: string };
 type Anchor = WritingRevision & { start: number; end: number; excerpt: string; sourceRole: WritingReferenceRole };
 export type WritingOriginal = { text: string; truncated?: boolean; sha256: string; docx?: Buffer };
 type Row = Record<string, unknown>;
 
-export const writingRevisionKey = ({ relativePath, revision }: WritingRevision) => JSON.stringify([relativePath, revision]);
+export const writingRevisionKey = ({ relativePath, revision, sourceId }: WritingRevision) =>
+  JSON.stringify(sourceId ? [sourceId, relativePath, revision] : [relativePath, revision]);
 const row = (value: unknown): Row | undefined => value && typeof value === "object" && !Array.isArray(value) ? value as Row : undefined;
 const rows = (value: unknown): Row[] => Array.isArray(value)
   ? value.map(row).filter((item): item is Row => item !== undefined) : [];
@@ -14,23 +15,51 @@ const role = (value: unknown) => originalRoles.find(item => item === value);
 const wordSectionMarker = "@deepchat-word-section-headers-v1 ";
 const localPath = /(?:file:\/\/[^\s<>"']+|\b[a-z]:[\\/][^\r\n<>"']+|\\\\[^\s<>"']+|\/(?:Users|home|mnt|private|Volumes|root|tmp)\/[^\s<>"']+)/giu;
 
+// Verify exact original anchors before preparing model-facing guidance.
+export function redactWritingExampleValues(guidance: readonly unknown[]) {
+  const masked = (value: unknown, example: boolean) => !example || typeof value !== "string" ? value : value
+    .replace(/\p{N}|[零〇一二两三四五六七八九十百千万亿点]+(?=\s*(?:%|％|毫秒|秒|分钟|小时|毫米|厘米|米|克|毫升|升|摄氏度|个样本|倍))/gu,
+      part => "□".repeat(part.length));
+  return rows(guidance).map(skill => {
+    const example = skill.sourceRole === "worked_example";
+    return {
+      ...skill, title:masked(skill.title, example),
+      guidelines:Array.isArray(skill.guidelines) ? skill.guidelines.map(text => masked(text, example)) : undefined,
+      examples:rows(skill.examples).map(item => ({ input:masked(item.input, true), output:masked(item.output, true) })),
+      references:rows(skill.references).map(ref => {
+        const sourceList = rows(ref.sources);
+        const fromExample = example || sourceList.some(source => source.sourceRole === "worked_example");
+        return {
+          ...ref, title:masked(ref.title, fromExample), summary:masked(ref.summary, fromExample),
+          sources:sourceList.map(source => ({
+            ...source, excerpt:masked(source.excerpt, (source.sourceRole ?? skill.sourceRole) === "worked_example"),
+          })),
+        };
+      }),
+    };
+  });
+}
+
 function sourceAnchors(skill: Row): Anchor[] {
   return rows(skill.references).flatMap(reference => rows(reference.sources).flatMap(source => {
-    const { relativePath, revision, start, end, excerpt } = source;
+    const { relativePath, revision, start, end, excerpt, sourceId } = source;
     const sourceRole = role(source.sourceRole ?? skill.sourceRole);
     if (typeof relativePath !== "string" || relativePath.length > 512 ||
       !relativePath.split("/").every(name => name.trim() && !/^\.{1,2}$/u.test(name.trim()) && !/[\\:\x00-\x1f\x7f]/u.test(name)) ||
       typeof revision !== "string" || !/^[a-f0-9]{64}$/u.test(revision) || !sourceRole ||
+      (sourceId !== undefined && (typeof sourceId !== "string" || !/^[0-9a-f-]{36}$/u.test(sourceId))) ||
       typeof start !== "number" || !Number.isSafeInteger(start) || start < 0 ||
       typeof end !== "number" || end > 24000 || typeof excerpt !== "string" ||
       !excerpt.trim() || end !== start + excerpt.length) return [];
-    return [{ relativePath, revision, start, end, excerpt, sourceRole }];
+    return [{ relativePath, revision, start, end, excerpt, sourceRole, ...(typeof sourceId === "string" ? { sourceId } : {}) }];
   }));
 }
 
 export function writingOriginalRevisions(guidance: unknown) {
-  return [...new Map(rows(guidance).flatMap(sourceAnchors).map(({ relativePath, revision }) =>
-    [writingRevisionKey({ relativePath, revision }), { relativePath, revision }] as const)).values()];
+  return [...new Map(rows(guidance).flatMap(sourceAnchors).map(({ relativePath, revision, sourceId }) => {
+    const original = { relativePath, revision, ...(sourceId ? { sourceId } : {}) };
+    return [writingRevisionKey(original), original] as const;
+  })).values()];
 }
 
 const visibleText = (text: string) => text.replace(localPath, path => "█".repeat(path.length));
@@ -125,13 +154,14 @@ export function enrichAssistantWritingGuidance(
         const text = visibleText(original.text);
         if (text.slice(anchor.start, anchor.end) !== anchor.excerpt || !isUnredacted(anchor.excerpt)) return [];
         seen.add(cacheKey);
-        const { relativePath, revision, sourceRole } = anchor;
-        checked.set(key, { relativePath, revision, sha256: original.sha256, truncated: original.truncated });
+        const { relativePath, revision, sourceRole, sourceId } = anchor;
+        const reference = { relativePath, revision, ...(sourceId ? { sourceId } : {}) };
+        checked.set(key, { ...reference, sha256: original.sha256, truncated: original.truncated });
         const anchors = sourceAnchors(skill).filter(source => source.sourceRole === sourceRole &&
           writingRevisionKey(source) === key && text.slice(source.start, source.end) === source.excerpt);
         const sources = originalParts(text, sourceRole, anchors).flatMap(excerpt => {
           remaining -= excerpt.excerpt.length;
-          return remaining >= 0 ? [{ relativePath, revision, sourceRole, ...excerpt }] : [];
+          return remaining >= 0 ? [{ ...reference, sourceRole, ...excerpt }] : [];
         });
         if (!sources.length) return [];
         const summary = {

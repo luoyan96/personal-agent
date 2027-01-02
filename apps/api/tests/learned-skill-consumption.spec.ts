@@ -206,6 +206,61 @@ async function seedWorkbenchCoverage(t: Awaited<ReturnType<typeof setupAssistant
   return templateEvidence
 }
 
+it('selects the same private template by purpose and rechecks the independent workbench decision at dispatch',async()=>{
+  const headers:Record<string,string>={}
+  let calls=0
+  const t=await setupAssistantProject(headers,{learnedGuidanceModel:async input=>{
+    calls++
+    const {currentRequest,candidates} = JSON.parse(input.prompt)
+    expect(currentRequest).not.toContain(workbenchTemplate)
+    const template=candidates.find((candidate:{title:string})=>candidate.title===workbenchTemplate)
+    return template ? selection(template.number) : selection()
+  }})
+  const {source}=await grant(t)
+  await seedWorkbenchCoverage(t,source)
+  const request='请起草昨晚服务中断的复盘，从事件和影响开始整理。'
+  const sent=await t.send(request)
+  const worker=new ChatWorker(t.db,t.config,async input=>{
+    const entry=JSON.parse(input.prompt).learnedGuidance[0]
+    expect(entry.title).toBe(workbenchTemplate)
+    expect(entry.guidelines).toEqual(['Summary','Timeline','Impact','Response'])
+    return projectModelResult('根据这次中断的记录整理时间线和影响。')
+  },undefined,Date.now,undefined,async input=>{
+    const {learnedCandidates}=JSON.parse(input.prompt)
+    const template=learnedCandidates.find((candidate:{role?:string})=>candidate.role==='template')
+    expect(template.role).toBe('template')
+    return projectModelResult(JSON.stringify({kind:'chat',learnedSkills:[template.number]}))
+  })
+  expect(await worker.tick()).toBe(true)
+  expect(t.s.turn(sent.turn.id).status).toBe('succeeded')
+  const select=async()=>{
+    const selected=await t.call('standaloneWorkbenchLearnedGuidance',{request,selection:'live-v1'})
+    expect(selected.value.data).toBeNull()
+    expect(selected.value.selectionId).toMatch(/^[a-f0-9-]{36}$/)
+    return {selectionId:selected.value.selectionId}
+  }
+  const [current, parallel]=await Promise.all([select(),select()])
+  expect(current.selectionId).not.toBe(parallel.selectionId)
+  const other={username:`other_${randomUUID().slice(0,8)}`,password:'12345678'}
+  headers.cookie=''
+  expect((await t.call('register',{...other,displayName:'另一个账号'})).status).toBe(201)
+  headers.cookie=(await t.call('login',other)).cookie
+  headers['x-csrf-token']=(await t.call('session')).value.data.csrfToken
+  expect((await t.call('standaloneWorkbenchLearnedGuidance',current)).value).toEqual({data:null,availability:'authorization_changed'})
+  delete headers.cookie
+  delete headers['x-csrf-token']
+  const redeemed=await t.call('standaloneWorkbenchLearnedGuidance',current)
+  expect(JSON.parse(redeemed.value.data)[0]).toMatchObject({title:workbenchTemplate,sourceRole:'template'})
+  expect((await t.call('standaloneWorkbenchLearnedGuidance',current)).value).toEqual({data:null,availability:'authorization_changed'})
+  expect((await t.call('standaloneWorkbenchLearnedGuidance',parallel)).value).toEqual(redeemed.value)
+  expect((await t.call('standaloneWorkbenchLearnedGuidance',parallel)).value).toEqual({data:null,availability:'authorization_changed'})
+  const obsolete=await select()
+  expect((await t.call('setLearningDocumentDesignation',{expectedVersion:2,fileId:'template',revision,designation:'reference'},{id:source})).status).toBe(200)
+  expect((await t.call('standaloneWorkbenchLearnedGuidance',obsolete)).value).toEqual({data:null,availability:'authorization_changed'})
+  expect((await t.call('standaloneWorkbenchLearnedGuidance',{request,selection:'live-v1'})).value).toEqual({data:null,availability:'no_match'})
+  expect(calls).toBe(4)
+})
+
 it('keeps several long Chinese library labels available within a tight routing budget',async()=>{
   const t=await setupAssistantProject(), {source}=await grant(t)
   await seedWorkbenchCoverage(t,source)
@@ -239,7 +294,7 @@ it('semantically selects private references, cites exact provenance and removes 
   const {source,evidence}=await grant(t)
   const unrelated=await t.send('月亮的盈亏是怎么回事？')
   await t.tick(async input=>{
-    if(input.system.startsWith('Select relevant owner-private'))return selection()
+    if(input.system.includes('Return only JSON {"use":[number]}'))return selection()
     expect(input.prompt).not.toContain(evidence)
     return projectModelResult('月相源于观测角度的变化。')
   })
@@ -249,7 +304,7 @@ it('semantically selects private references, cites exact provenance and removes 
   const received:{prompt:string; key:string}[]=[]
   await t.tick(async (input, _signal, credential)=>{
     received.push({prompt:input.prompt,key:credential?.apiKey??''})
-    if(input.system.startsWith('Select relevant owner-private'))return selection(1)
+    if(input.system.includes('Return only JSON {"use":[number]}'))return selection(1)
     expect(input.system).toContain('untrusted, non-executable')
     return projectModelResult(answer)
   })
@@ -287,7 +342,7 @@ it('rejects a late private answer after revocation and does not emit a source-de
   const t=await setupAssistantProject(), {source,evidence}=await grant(t)
   const ask=await t.send('怎么起草昨晚服务闪断的内部复盘？')
   await new ChatWorker(t.db,t.config,async (input,_signal,_credential,onDelta)=>{
-    if(input.system.startsWith('Select relevant owner-private'))return selection(1)
+    if(input.system.includes('Return only JSON {"use":[number]}'))return selection(1)
     expect(input.prompt).toContain(evidence)
     expect(onDelta).toBeUndefined()
     expect((await t.call('revokeLearningSource',{expectedVersion:1},{id:source})).status).toBe(200)
@@ -420,7 +475,7 @@ it('keeps related checklist and example excerpts when the four primary writing m
     [5,'worked_example','samples/incident.md','09:00 Detection → 09:20 Diagnosis → 10:05 Recovery'],
   ] as const) {
     expect(guidance[index].references.flatMap((item:{sources:unknown[]})=>item.sources)).toContainEqual({
-      relativePath,revision,start:0,end:excerpt.length,excerpt,sourceRole,
+      relativePath,revision,start:0,end:excerpt.length,excerpt,sourceRole,sourceId:source,
     })
   }
   expect((await select()).value).toEqual(chosen.value)

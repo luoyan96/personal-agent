@@ -77,6 +77,7 @@ export function researchFileMediaType(file: File) {
     txt: "text/plain",
     csv: "text/csv",
     pdf: "application/pdf",
+    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   };
   return types[extension || ""] || file.type || "application/octet-stream";
 }

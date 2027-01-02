@@ -13,6 +13,7 @@ export type TopicEntryRow = {
   status: EntryStatus
   resolution: Resolution
   position: number
+  decision_option?: 'considering' | 'rejected' | null
 }
 
 /** The four prompt slices; caps mirror the previous body-based rendering. */
@@ -32,6 +33,9 @@ export type StoredEntry = {
   position: number
   source_kind: string | null
   source_id: string | null
+  decision_option?: TopicEntryRow['decision_option']
+  resolution_reason?: string | null
+  resolution_message_id?: string | null
 }
 
 const normalize = (text: string) => text.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase()
@@ -52,7 +56,7 @@ export function legacyTopicNotes(bodyJson: string): AssistantTopicBody['notes'] 
  */
 export function topicSliceRows<T extends TopicEntryRow>(entries: readonly T[]) {
   const active = (section: Section) => entries
-    .filter(entry => entry.section === section && entry.status === 'active')
+    .filter(entry => entry.section === section && entry.status === 'active' && !entry.decision_option)
     .sort((left, right) => Number(left.position) - Number(right.position))
   return {
     decisions: active('decision').slice(-3),
@@ -73,39 +77,45 @@ export function topicSlices(entries: readonly TopicEntryRow[]): TopicSlices {
 }
 
 /** Every row, retired included: the verb planner needs stable ids and positions. */
+const entryColumns = 'id,section,text,status,resolution,position,source_kind,source_id,decision_option,resolution_reason,resolution_message_id'
+
 export function topicEntries(db: DatabaseSync, topicId: string): StoredEntry[] {
-  return db.prepare('SELECT id,section,text,status,resolution,position,source_kind,source_id FROM assistant_topic_entries WHERE topic_id=? ORDER BY section,position,id')
+  return db.prepare(`SELECT ${entryColumns} FROM assistant_topic_entries WHERE topic_id=? ORDER BY section,position,id`)
     .all(topicId) as StoredEntry[]
 }
 
 /** Upsert planned rows by id. A new row carries an empty id and gets a fresh one here. */
 export function saveTopicEntries(db: DatabaseSync, topicId: string, entries: readonly StoredEntry[], version: number, at: string) {
-  const existing = new Map(db.prepare('SELECT id,section,text,status,resolution,position,source_kind,source_id FROM assistant_topic_entries WHERE topic_id=?').all(topicId)
+  const existing = new Map(db.prepare(`SELECT ${entryColumns} FROM assistant_topic_entries WHERE topic_id=?`).all(topicId)
     .map(row => [String(row.id), row]))
   for (const entry of entries) {
+    const option = entry.decision_option ?? null, reason = entry.resolution_reason ?? null, message = entry.resolution_message_id ?? null
     const current = existing.get(entry.id)
     if (current) {
       const unchanged = current.section === entry.section && String(current.text) === entry.text && String(current.status) === entry.status &&
         (current.resolution === null ? null : String(current.resolution)) === (entry.resolution ?? null) &&
         Number(current.position) === entry.position &&
         (current.source_kind === null ? null : String(current.source_kind)) === (entry.source_kind ?? null) &&
-        (current.source_id === null ? null : String(current.source_id)) === (entry.source_id ?? null)
+        (current.source_id === null ? null : String(current.source_id)) === (entry.source_id ?? null) &&
+        current.decision_option === option && current.resolution_reason === reason && current.resolution_message_id === message
       if (unchanged) continue
-      db.prepare('UPDATE assistant_topic_entries SET section=?,text=?,status=?,resolution=?,position=?,source_kind=?,source_id=?,version=?,updated_at=? WHERE id=?')
-        .run(entry.section, entry.text, entry.status, entry.resolution, entry.position, entry.source_kind, entry.source_id, version, at, entry.id)
+      db.prepare(`UPDATE assistant_topic_entries SET section=?,text=?,status=?,resolution=?,position=?,source_kind=?,source_id=?,
+        decision_option=?,resolution_reason=?,resolution_message_id=?,version=?,updated_at=? WHERE id=?`)
+        .run(entry.section, entry.text, entry.status, entry.resolution, entry.position, entry.source_kind, entry.source_id, option, reason, message, version, at, entry.id)
       continue
     }
     db.prepare(`INSERT INTO assistant_topic_entries
-      (id,topic_id,section,text,status,resolution,superseded_by,version,source_kind,source_id,position,created_at,updated_at)
-      VALUES (?,?,?,?,?,?,NULL,?,?,?,?,?,?)`)
-      .run(randomUUID(), topicId, entry.section, entry.text, entry.status, entry.resolution, version, entry.source_kind, entry.source_id, entry.position, at, at)
+      (id,topic_id,section,text,status,resolution,superseded_by,version,source_kind,source_id,position,created_at,updated_at,
+       decision_option,resolution_reason,resolution_message_id)
+      VALUES (?,?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?)`)
+      .run(randomUUID(), topicId, entry.section, entry.text, entry.status, entry.resolution, version, entry.source_kind, entry.source_id, entry.position, at, at, option, reason, message)
   }
 }
 
 /** The active body is the byte budget for entry operations. */
 export function activeTopicBody(context: string, entries: readonly StoredEntry[], notes: AssistantTopicBody['notes']): AssistantTopicBody {
   const ordered = (section: Section) => entries
-    .filter(entry => entry.section === section && entry.status === 'active')
+    .filter(entry => entry.section === section && entry.status === 'active' && !entry.decision_option)
     .sort((left, right) => Number(left.position) - Number(right.position))
   return AssistantTopicBody.parse({
     context,
@@ -121,7 +131,7 @@ export function activeTopicBody(context: string, entries: readonly StoredEntry[]
 export function legacyTopicProjection(context: string, entries: readonly StoredEntry[], notes: AssistantTopicBody['notes']) {
   const body = activeTopicBody(context, entries, notes)
   const decisions = entries
-    .filter(entry => entry.section === 'decision' && (entry.status === 'active' || (entry.status === 'resolved' && entry.resolution === 'superseded')))
+    .filter(entry => entry.section === 'decision' && !entry.decision_option && (entry.status === 'active' || (entry.status === 'resolved' && entry.resolution === 'superseded')))
     .sort((left, right) => left.position - right.position)
   const included = new Set(decisions.filter(entry => entry.status === 'active'))
   let bytes = topicBodyBytes(body)
@@ -137,7 +147,7 @@ export function legacyTopicProjection(context: string, entries: readonly StoredE
     text: entry.text,
     status: entry.status === 'active' ? 'confirmed' : 'superseded',
   }))
-  return { body, entries: entries.filter(entry => entry.status === 'active' || included.has(entry)) }
+  return { body, entries: entries.filter(entry => !entry.decision_option && (entry.status === 'active' || included.has(entry))) }
 }
 
 /** Translate a full legacy document into proposed rows, retaining ids for kept items. */
@@ -152,6 +162,7 @@ export function planLegacyTopicEntries(entries: readonly StoredEntry[], body: As
       id: prior?.id ?? '', section, text, position, status,
       resolution: superseded ? 'superseded' : null,
       source_kind: prior?.source_kind ?? null, source_id: prior?.source_id ?? null,
+      resolution_reason: superseded ? prior?.resolution_reason : null, resolution_message_id: superseded ? prior?.resolution_message_id : null,
     }
   }
   return [

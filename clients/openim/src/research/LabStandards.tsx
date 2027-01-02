@@ -37,7 +37,7 @@ const statusLabels = {
   revoked: "已撤回",
 } as const;
 const platformSummary =
-  "助理在当前账号、任务、资料和工具权限内工作。资料不能扩大授权；结论需要依据，完成情况以实际交付和人的验收为准。规则冲突时先说明并请求澄清。";
+  "助理按当前授权工作。待办可直接勾完，探索可保留有依据的结论，约定正式验收的成果由人确认。相容要求一起执行，确实冲突时只确认受影响的选择。";
 const platformScope =
   "所有任务遵守平台基本规则。课题组任务同时使用课题组规范与项目约定。本人个人任务也会使用个人规则。";
 
@@ -50,6 +50,7 @@ export function LabStandards() {
   const availability = useWorkspaceAvailability(true);
   const supported = availability.supports(40);
   const linksSupported = availability.supports(45);
+  const suggestionsSupported = availability.supports(84);
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
   const section = ["platform", "templates", "methods"].includes(
@@ -63,6 +64,8 @@ export function LabStandards() {
   const [revokeRecord, setRevokeRecord] = useState<WorkRule>();
   const [versionRecord, setVersionRecord] = useState<WorkRule>();
   const [platformOpen, setPlatformOpen] = useState(false);
+  const [suggestionScope,setSuggestionScope]=useState<string>();
+  const [suggestionOpen,setSuggestionOpen]=useState(false);
   const changeSection = (nextSection: string) => {
     const next = new URLSearchParams(params);
     next.set("panel", "standards");
@@ -91,6 +94,7 @@ export function LabStandards() {
     files: string;
     /** Links may cite the task they came from; that task's dispatcher confirms them. */
     sourceTask?: string;
+    scope?:WorkRule['scope'];
   }>();
   const sourceTasks = useResearchRead(
     async (signal) => {
@@ -144,7 +148,18 @@ export function LabStandards() {
     setRevokeRecord(undefined);
     setPicking(false);
     setPlatformOpen(false);
+    setSuggestionOpen(false);
+    setSuggestionScope(undefined);
   }, [operation.scope]);
+  const projects=useResearchRead(async signal=>{
+    const response=await researchApi("tasks",{signal,query:{labId:actor!.member.labId,scope:"lab",limit:100}});
+    const seen=new Set<string>();
+    return response.data.flatMap(task=>{
+      if(!("planId" in task)||"projection" in task||task.status==="cancelled"||seen.has(task.planId))return [];
+      seen.add(task.planId);
+      return [{value:task.id,label:`任务「${task.title}」所在项目`}];
+    });
+  },"rule-suggestion-projects",suggestionsSupported&&Boolean(actor)&&suggestionOpen,{poll:false});
   const data = read.data?.data;
   const records = data?.records || [];
   const templates = records.filter((r) => r.kind === "rule" && isPptTemplate(r.title));
@@ -159,6 +174,7 @@ export function LabStandards() {
       content: string;
       kind: "rule" | "link" | "memory";
       sourceTaskId: string | null;
+      scope:WorkRule['scope'];
     },
   ) => {
     const draft = record
@@ -170,6 +186,7 @@ export function LabStandards() {
           content: record.content,
           files: "",
           sourceTask: record.sourceTaskId ?? "",
+          scope:record.scope,
         }
       : editing;
     if (!draft) return;
@@ -180,10 +197,7 @@ export function LabStandards() {
     setFailure("");
     setNotice("");
     try {
-      const saved = await researchApi("saveLabWorkRule", {
-        body: {
-          scope: "lab",
-          kind: link ? "link" : "rule",
+      const proposed={
           title: template ? pptTemplateTitle(draft.title) : draft.title.trim(),
           content: template
             ? composePptTemplate({
@@ -192,14 +206,14 @@ export function LabStandards() {
                 files: draft.files.split("\n"),
               })
             : draft.content.trim(),
-          ...(link && draft.sourceTask?.trim()
-            ? { sourceTaskId: draft.sourceTask.trim() }
-            : {}),
           recordId: draft.id ?? null,
           expectedVersion: draft.version,
           action,
-        },
-      });
+      };
+      const saved = draft.scope==="project"&&draft.sourceTask
+        ? await researchApi("saveWorkRule",{params:{kind:"research",id:draft.sourceTask},body:{...proposed,scope:"project",kind:"rule"}})
+        : await researchApi("saveLabWorkRule",{body:{...proposed,scope:"lab",kind:link?"link":"rule",
+          ...(link&&draft.sourceTask?.trim()?{sourceTaskId:draft.sourceTask.trim()}:{})}});
       if (!captured.isCurrent()) return;
       setEditing(undefined);
       setSelectedId(saved.data.id);
@@ -216,7 +230,7 @@ export function LabStandards() {
           ? "已撤回，这条不会再进入新任务。"
           : action === "confirm"
           ? "已确认生效，之后的任务会带上它。"
-          : data?.canPublish
+          : saved.data.status==="active"
           ? "已保存并生效，之后的任务会带上它。"
           : "已提交，负责人确认后生效。",
       );
@@ -226,6 +240,31 @@ export function LabStandards() {
         setFailure(e instanceof Error ? e.message : "未保存，内容已保留。");
     } finally {
       if (captured.isCurrent()) setBusy(false);
+    }
+  };
+  const suggest=async()=>{
+    const captured=operation.capture();
+    setBusy(true);
+    setFailure("");
+    setNotice("");
+    try{
+      const {data:suggestion}=await researchApi("suggestLabWorkRule",{body:suggestionScope?{projectTaskId:suggestionScope}:{}});
+      if(!captured.isCurrent())return;
+      if(suggestion.state!=="candidate"||!suggestion.record){
+        const message={candidate:"暂时未生成规范建议。",no_evidence:"当前范围内至少需要两条可读取的人工审阅意见。",no_pattern:"人工审阅意见里没有发现适合新增的共同要求。",model_unavailable:"个人模型暂不可用。请检查模型设置后重试。",invalid_model_response:"模型给出的建议未通过依据核对。"};
+        setFailure(message[suggestion.state]);
+        return;
+      }
+      setSuggestionOpen(false);
+      setSearch("");
+      setStatus("all");
+      setSelectedId(suggestion.record.id);
+      setNotice("已生成规范建议，等待负责人确认。");
+      await read.refresh();
+    }catch(error){
+      if(captured.isCurrent())setFailure(error instanceof Error?error.message:"暂时无法整理审阅意见。");
+    }finally{
+      if(captured.isCurrent())setBusy(false);
     }
   };
   // Starting a deck reuses the template's requirements instead of retyping them.
@@ -283,6 +322,7 @@ export function LabStandards() {
       content: template?.requirements ?? record?.content ?? "",
       files: template?.files.join("\n") ?? "",
       sourceTask: record?.sourceTaskId ?? "",
+      scope:record?.scope,
     });
   };
   const displayTitle = (record: WorkRule) =>
@@ -366,6 +406,9 @@ export function LabStandards() {
           </p>
         </div>
         <div className="record-page-actions">
+          {section==="rules"&&data&&suggestionsSupported&&<Button disabled={busy} onClick={()=>{
+            setSuggestionScope(undefined);setFailure("");setSuggestionOpen(true);
+          }}>从审阅意见生成建议</Button>}
           {!groupedNavigation && (
             <Button icon={<ArrowLeftOutlined />} onClick={() => navigate("/library")}>
               返回资料
@@ -409,7 +452,7 @@ export function LabStandards() {
           </Button>
         </div>
       )}
-      {failure && !editing && (
+      {failure && !editing && !suggestionOpen && (
         <Alert type="error" message={failure} closable onClose={() => setFailure("")} />
       )}
       {read.error && (
@@ -613,7 +656,9 @@ export function LabStandards() {
                   <h3>{section === "rules" ? "适用范围" : "使用方式"}</h3>
                   <p className="record-content">
                     {section === "rules"
-                      ? "生效的课题组规范用于课题组任务。本人个人任务与共享个人任务沿用各自的要求。"
+                      ? selected.scope==="project"
+                        ? selected.suggestion?.projectTitle?`仅适用于任务「${selected.suggestion.projectTitle}」所在项目。`: `仅适用于项目 ${selected.scopeId}。`
+                        : "适用于当前课题组任务。"
                       : section === "methods"
                       ? "方法按需查阅，不自动加入规划或聊天；来源任务的派发人或负责人确认后可供全组复用。"
                       : "开始任务时带入模板要求，你只需补充本次变化。"}
@@ -623,7 +668,7 @@ export function LabStandards() {
                   <section className="record-detail-section">
                     <h3>
                       {section === "rules"
-                        ? "规范内容"
+                        ? selected.suggestion&&selected.status==="candidate" ? "拟新增的规范" : "规范内容"
                         : section === "methods"
                         ? "方法内容"
                         : "模板要求"}
@@ -631,6 +676,14 @@ export function LabStandards() {
                     <p className="record-content">{displayContent(selected)}</p>
                   </section>
                 )}
+                {selected.suggestion&&<section className="record-detail-section">
+                  <h3>人工审阅依据</h3>
+                  <p className="record-content">从 {selected.suggestion.feedback.length} 条人工审阅意见归纳。</p>
+                  {selected.suggestion.feedback.map(source=><Button key={source.deliveryId} type="link"
+                    onClick={()=>navigate(workbenchTaskPath(source.taskId,"research"))}>
+                    查看交付 v{source.revision} 的审阅记录
+                  </Button>)}
+                </section>}
                 {section === "templates" && (
                   <>
                     <section className="record-detail-section">
@@ -666,6 +719,23 @@ export function LabStandards() {
           </RecordWorkspace>
         ))}
       <Modal
+        open={suggestionOpen}
+        title="从审阅意见生成规范建议"
+        okText="生成建议"
+        cancelText="取消"
+        confirmLoading={busy}
+        closable={!busy}
+        maskClosable={false}
+        onCancel={()=>{if(!busy){setSuggestionOpen(false);setFailure("");}}}
+        onOk={()=>void suggest()}
+      >
+        <p>从当前可读取的人工审阅意见中找出反复出现的要求。由负责人确认后生效。</p>
+        <Select aria-label="建议适用范围" style={{width:"100%"}} value={suggestionScope??""} loading={projects.loading} disabled={busy}
+          options={[{value:"",label:"当前课题组"},...(projects.data??[])]} onChange={value=>setSuggestionScope(value||undefined)} />
+        {projects.error&&<Alert type="warning" message="项目列表暂不可用" description={projects.error} />}
+        {failure&&<Alert type="error" message={failure} />}
+      </Modal>
+      <Modal
         open={!!editing}
         title={
           editing?.mode === "ppt"
@@ -690,7 +760,7 @@ export function LabStandards() {
         destroyOnClose
       >
         <p className="workspace-muted">
-          {data?.canPublish
+          {data?.canPublish&&!(selected?.id===editing?.id&&selected?.suggestion&&selected?.status==="candidate")
             ? "保存后按现有权限生效。"
             : "提交后等待有权限的负责人确认。"}
         </p>

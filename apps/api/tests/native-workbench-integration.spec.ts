@@ -17,26 +17,33 @@ import { migrate, openDatabase, seed } from '../src/database.js'
 import { provisionTestAccounts } from '../src/auth.js'
 import { createServer } from '../src/server.js'
 import { LibraryLearningWorker } from '../src/library-learning-worker.js'
-import { ScopedMemorySnapshot, TaskExecutionConfig, WorkContext, WorkbenchSetupGrant, WorkspaceSetupChatOriginal, agentWordMediaType, workbenchHtmlEditMaxBytes } from '@research-agent-platform/contracts'
+import { ScopedMemorySnapshot, TaskExecutionConfig, WorkContext, WorkbenchSetupGrant, WorkspaceSetupChatOriginal, agentWordMediaType, taskWorkingFileLimit, workbenchHtmlEditMaxBytes } from '@research-agent-platform/contracts'
 
 const cleanup: Array<() => unknown | Promise<unknown>> = []
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn() })
 const repo = fileURLToPath(new URL('../../../', import.meta.url))
 const client = path.join(repo, 'clients/openim')
 const loadDesktop = (name: string) => import(pathToFileURL(path.join(repo, 'integrations/deepseek-harness/desktop', name)).href)
-const nativeRuntime: any = { WorkContext, ScopedMemorySnapshot, TaskExecutionConfig, WorkbenchSetupGrant, WorkspaceSetupChatOriginal, workbenchHtmlEditMaxBytes,
+// The installed CJS runtime is built with browser-polyfill definitions. Load its
+// server-test dependencies here without requiring an isolated desktop install.
+const nativeRuntime: any = { WorkContext, ScopedMemorySnapshot, TaskExecutionConfig, WorkbenchSetupGrant, WorkspaceSetupChatOriginal,
+  taskWorkingFileLimit, workbenchHtmlEditMaxBytes,
   ...await loadDesktop('task-workspace.ts'), ...await loadDesktop('work-memory.ts'), ...await loadDesktop('assistant-day-workspace.ts'),
   ...await loadDesktop('team-execution.ts'), ...await loadDesktop('native-task-context.ts'), ...await loadDesktop('local-material-files.ts'),
   ...await loadDesktop('task-file-preview.ts'),
   ...await loadDesktop('device-identity.ts'),
   ...await loadDesktop('native-task-context-plugin.ts'),
   ...await loadDesktop('assistant-word-review.ts'),
+  ...await loadDesktop('assistant-word-revision.ts'),
   ...await loadDesktop('assistant-word-layout.ts'),
   ...await loadDesktop('assistant-document-composer.ts'),
+  ...await loadDesktop('account-profile.ts'),
+  ...await loadDesktop('workbench-research-skills.ts'),
   ...await import(pathToFileURL(path.join(repo, 'packages/research-core/src/personal-preferences.ts')).href),
 }
 const require = createRequire(path.join(client, 'electron/main/taskDshManage.ts'))
-const AdmZip = createRequire(import.meta.url)('adm-zip')
+const requireApi = createRequire(import.meta.url)
+const AdmZip = requireApi('adm-zip')
 const officeArchive = path.join(client, 'tools/plugins/dsh-research-workbench-0.7.2-deepchat-cordis.tgz')
 const desktopPdfInstalled = (() => {
   try { return Boolean(require.resolve('pdfjs-dist/build/pdf.js')) } catch { return false }
@@ -137,12 +144,17 @@ class FixtureWindow {
 
 // Exercise actual main-process handlers without loading Electron or installing
 // client dev dependencies in Foundation CI. Only the OS host is controlled.
+const compiledNativeSources = new Map<string, string>()
 function nativeModule(file: string, dependencies: Record<string, unknown>, timers: ReturnType<typeof setInterval>[] = []) {
   const module = { exports: {} as any }
-  const source = ts.transpileModule(readFileSync(path.join(client, 'electron/main', file), 'utf8'), {
-    fileName: file + '.cts',
-    compilerOptions: { module: ts.ModuleKind.Node16, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
-  }).outputText
+  let source = compiledNativeSources.get(file)
+  if (source === undefined) {
+    source = ts.transpileModule(readFileSync(path.join(client, 'electron/main', file), 'utf8'), {
+      fileName: file + '.cts',
+      compilerOptions: { module: ts.ModuleKind.Node16, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
+    }).outputText
+    compiledNativeSources.set(file, source)
+  }
   vm.runInNewContext(source, {
     module, exports: module.exports, process, Buffer, ReadableStream, TextEncoder, TextDecoder, URL, URLSearchParams, AbortSignal, AbortController, setTimeout, clearTimeout,
     setInterval: (fn: () => void, ms: number) => { const timer = setInterval(fn, ms); timers.push(timer); return timer }, clearInterval,
@@ -288,6 +300,11 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
     }
   }
   const wordTemplate = nativeModule('assistantWordTemplate.ts', { 'adm-zip': AdmZip })
+  const formatReview = nativeModule('workbenchFormatReview.ts', {
+    'adm-zip': AdmZip,
+    // This API suite can exercise task and TeX paths without desktop packages.
+    ...(!desktopXmlInstalled ? { saxes: { get SaxesParser() { throw Error('Office format inspection requires the desktop XML parser') } } } : {}),
+  })
   const output = nativeModule('assistantWorkbenchOutput.ts', {
     electron, './localDshRuntime': nativeRuntime, 'adm-zip': AdmZip,
     '../../../../integrations/deepseek-harness/desktop/assistant-word-layout': nativeRuntime,
@@ -305,8 +322,11 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
   })
   const bridge = nativeModule('taskDshManage.ts', {
     electron, './localDshRuntime': nativeRuntime,
+    '@research-agent-platform/research-skills/import': requireApi('@research-agent-platform/research-skills/import'),
     '../../../../integrations/deepseek-harness/desktop/assistant-word-layout': nativeRuntime,
     './taskExecutionConfiguration': nativeModule('taskExecutionConfiguration.ts', {}),
+    './externalWorkRevision': nativeModule('externalWorkRevision.ts', {}),
+    './workbenchFormatReview': formatReview,
     './libraryLearningManage': learning,
     '../utils/assistantWritingMaterials': writingMaterials,
     './localFolderManage': { authority: (event: any) => ({ contents: event.sender }),
@@ -615,7 +635,7 @@ it('loads the matching learned guide before the model writes a fileless private 
       checks:{scope:'观察简报在要求范围内。',structure:'对照模板一级标题 Observation period。',evidence:'只使用本轮的模板体例。',
         quantitative:reviews===4?null:'已核对本段出现的数量与单位。'.repeat(30),figures:'委托与稿件均无图示。',providerExtra:true},
       templateHeadings:[{ref:heading.id,part:1}],
-      issues:reviews===4?[finding('24 hours','删除没有任务原件支持的 24 小时时长，注明有待核对。')]:
+      issues:[3,4].includes(reviews)?[finding('24 hours','删除没有任务原件支持的 24 小时时长，注明有待核对。')]:
         reviews===6?[finding(sentence,'删除本句多余的句点。')]:[], verdict:'report'}
     return reply(report)
   })
@@ -662,7 +682,11 @@ it('loads the matching learned guide before the model writes a fileless private 
     diagnostics:[{field:'coverage.C1',problem:'missing_coverage_check'},{field:'coverage.C2',problem:'missing_coverage_check'}]})
   expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'unavailable',failure:'report_shape',
     diagnostics:[{problem:'expected_review_patch_targets'}]})
-  expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'revise',issues:[{area:'structure',part:1,evidence:'Observation period'}]})
+  // Fixing the title must reduce the number of open findings before the next revision.
+  expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'revise',issues:[{part:1,findings:expect.arrayContaining([
+    expect.objectContaining({area:'structure',evidence:'Observation period'}),
+    expect.objectContaining({area:'evidence',anchorRef:'P1.2'}),
+  ])}]})
   await stage({action:'revise',changes:[{part:1,section:'Observation period'}]})
   expect(JSON.parse(await stage({action:'finish'}))).toMatchObject({review:'unavailable',failure:'report_shape',
     diagnostics:[{field:'checks.quantitative',problem:'expected_note'}]})
@@ -692,12 +716,18 @@ it('loads the matching learned guide before the model writes a fileless private 
   expect(incomplete).toMatchObject({result:'unavailable',changedParts:[],objections:[objection]})
   expect(truncated).toMatchObject({result:'unavailable',failure:'report_truncated',changedParts:[],objections:[objection]})
   expect(accepted).toMatchObject({result:'pass',draft:disputed.draft,partDigests:disputed.partDigests,changedParts:[],
-    objections:[objection],report:{objectionDecisions:decisions}})
+    rulesFingerprint:expect.stringMatching(/^[a-f0-9]{64}$/),objections:[objection],report:{objectionDecisions:decisions}})
   expect(audit.assistantOutput.sha256).toBe(accepted.renderedSha256)
   expect(accepted.renderedSha256).toBe(audit.assistantWordDraft.sha256)
   expect(incomplete.renderedSha256).toBe(accepted.renderedSha256)
   expect(Buffer.byteLength(JSON.stringify(audit.assistantWordReview))).toBeLessThan(nativeRuntime.assistantWordReviewMaxAuditBytes)
   expect(JSON.stringify(audit)).not.toContain('synthetic private text')
+  const reviewedDocument={title:document.title,sections:document.sections.map(({title,body,group})=>({title,body,group}))}
+  await expect(f.hooks.taskOutput(sessionId,reviewedDocument)).resolves.toMatchObject({filename:'合成观察简报.docx'})
+  const rule=await f.call('personal/work-rules',{kind:'rule',title:'观察简报后续要求',content:'标记样本的观察时段。',recordId:null,expectedVersion:0,action:'save'})
+  expect(rule.statusCode,rule.body).toBe(200)
+  await expect(f.hooks.taskOutput(sessionId,reviewedDocument)).rejects.toThrow('通过审稿的 Word 草稿或使用的原件、任务要求已变化')
+  expect((await readFile(path.join(audit.directory,audit.assistantWordDraft.name))).length).toBeGreaterThan(0)
 })
 
 it('requires task-page confirmation for a pending assistant job on a 0.77 service and resumes the same request',async()=>{
@@ -724,7 +754,7 @@ it('requires task-page confirmation for a pending assistant job on a 0.77 servic
 })
 const delegationHeaders = { ...editHeaders, 'x-acceptcat-file-delegation': 'files-v1' }
 
-it.skipIf(!desktopPdfInstalled || !existsSync(officeArchive))('reads the full authorized PDF and returns every staged Word paragraph to the original chat', async () => {
+it.skipIf(!desktopPdfInstalled || !desktopXmlInstalled || !existsSync(officeArchive))('reads the full authorized PDF and returns every staged Word paragraph to the original chat', async () => {
   type ReviewPayload = { instructions: string; acceptance: string; files: unknown[]; coverageEvidence: { id: string; kind: string; excerpt: string }[];
     parts: { part: number; body: string; section: string; figures: unknown[] }[] }
   const reviewed: ReviewPayload[] = []
@@ -1353,7 +1383,7 @@ it.each([
   await expect(f.htmlSource(sessionId, 2, true)).rejects.toMatchObject({ status: 403 })
 })
 
-it('an interrupted automatic edit returns one short failure receipt without a submitted file', async () => {
+it('an interrupted automatic edit reports once and retries the same task without overwriting the earlier file', async () => {
   const f = await fixture()
   const sent = await f.call(`chat/conversations/${f.conversation.id}/agent-files`, {
     filename: '进度.html', mediaType: 'text/html', contentBase64: Buffer.from('<h1>项目进度</h1>').toString('base64'),
@@ -1366,6 +1396,13 @@ it('an interrupted automatic edit returns one short failure receipt without a su
   await expect.poll(() => f.relay.workbenchReady()).toBe(true)
   await f.poll()
   expect(f.prompts).toHaveLength(1)
+  const firstSession = f.prompts[0].sessionId
+  const directory = f.sessions.get(firstSession)!
+  const editor = f.tools.get('acceptcat_workbench_edit')
+  const signal = new AbortController().signal
+  await editor.execute({ replacements: [{ oldText: '项目进度', newText: '阶段成果' }] }, { agent: { session: { id: firstSession } }, signal })
+  const previousOutput = path.join(directory, '修订稿-进度.html')
+  expect(await readFile(previousOutput, 'utf8')).toBe('<h1>阶段成果</h1>')
   const { execution } = (await f.call(executionPath)).json().data
   const failure = { phase: 'failed', requestId, executionId: execution.id, deviceId: execution.deviceId }
   expect((await f.call(`${executionPath}/report`, failure, 1)).statusCode).toBe(404)
@@ -1377,12 +1414,34 @@ it('an interrupted automatic edit returns one short failure receipt without a su
   const stored = f.db.prepare("SELECT json_extract(document,'$.workspaceSetup.automaticEdit.failureMessageId') failureId FROM personal_work_tasks WHERE id=?").get(taskId)!
   const failurePath = `chat/conversations/${f.conversation.id}/messages/${stored.failureId}`
   const detail = (await f.call(`${failurePath}/details`)).json().data
-  expect(detail).toMatchObject({ message: { text: '这次修改中断了，还没有交付文件。可以打开任务查看原因。' },
+  expect(detail).toMatchObject({ message: { text: '这次处理没有完成，还没有交付文件。回复「重试」可以在原任务再试。' },
     replyTo: { messageId: sent.json().data.message.id } })
   expect((await f.call(`${failurePath}/project-notice?workbench=result-v2`)).json().data).toEqual({ taskId, kind: 'workbench_failure' })
   expect(f.db.prepare("SELECT COUNT(*) count FROM chat_messages WHERE conversation_id=? AND json_extract(document,'$.text')=?")
     .get(f.conversation.id, detail.message.text)?.count).toBe(1)
   expect(f.businessCalls.filter(call => call.url.endsWith(`/work/tasks/${taskId}/result`))).toHaveLength(0)
+
+  f.set({ running: false })
+  const retry = await f.call(`chat/conversations/${f.conversation.id}/agent-messages`, {
+    text: '重试。', replyToMessageId: stored.failureId,
+  }, 0, editHeaders)
+  expect(retry.statusCode, retry.body).toBe(201)
+  expect(retry.json().data.turn.assistantReceipt.taskId).toBe(taskId)
+  const [{ requestId: newRequestId }] = (await f.call('me/workbench-jobs?edit=html-v1')).json().data
+  expect(newRequestId).not.toBe(requestId)
+  await expect.poll(async () => { await f.poll(); return f.prompts.length }, { interval: 125, timeout: 7500 }).toBe(2)
+  const secondSession = f.prompts[1].sessionId
+  await editor.execute({ replacements: [{ oldText: '项目进度', newText: '阶段成果' }] }, { agent: { session: { id: secondSession } }, signal })
+  expect(await readFile(previousOutput, 'utf8')).toBe('<h1>阶段成果</h1>')
+  expect(await readFile(path.join(directory, `output-${newRequestId}`, '修订稿-进度.html'), 'utf8')).toBe('<h1>阶段成果</h1>')
+  f.events.push({ type: 'turn/start', seq: 1, data: { turn: 1 } },
+    { type: 'user/message', seq: 2, data: { source: { kind: 'user-rpc', rpcId: newRequestId } } },
+    { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } })
+  f.set({ running: false })
+  await expect.poll(async () => (await f.call(executionPath)).json().data.execution.phase, { interval: 250, timeout: 7_500 }).toBe('finished')
+  await f.poll()
+  const result = (await f.call(`work/tasks/${taskId}`, undefined, 0, editHeaders)).json().data
+  expect(result.result.sources).toMatchObject([{ label: '修订稿-进度.html' }])
 })
 
 it('automatic native attachment reaches the real pre-step hook with verified discussion, material path and applicable private habit', async () => {
@@ -1468,4 +1527,25 @@ it('uses legacy task context on a host with the same contract version without th
   expect(text).toContain('PRIVATE APPLICABLE HABIT')
   expect(text).not.toContain('PRIVATE SCOPED METHOD NOTE')
   expect(f.businessCalls.some(item => item.url.endsWith('/scoped-memory'))).toBe(false)
+})
+
+it('blocks reopening a native session and reading its cached original after source withdrawal',async()=>{
+  const f=await fixture(false)
+  await f.ipc('task-dsh-open',true)
+  const collection=await f.call('research-library/collections',{name:'合成工作资料',scope:'task_scoped',taskIds:[f.target.taskId]})
+  expect(collection.statusCode,collection.body).toBe(201)
+  const {id,version}=collection.json().data
+  const imported=await f.call(`research-library/collections/${id}/files`,{expectedCollectionVersion:version,
+    filename:'synthetic.txt',mediaType:'text/plain',contentBase64:Buffer.from('REVOKABLE_NATIVE_TEXT').toString('base64')})
+  expect(imported.statusCode,imported.body).toBe(201)
+  const file=imported.json().data
+  await f.ipc('task-dsh-import',{kind:'library',id:file.id,version:file.version})
+  const current=await f.ipc('task-dsh-status')
+  const cached=current.binding.sources.find((item:any)=>item.id===file.id).localName
+  expect((await f.ipc('task-dsh-output',cached)).preview).toBe('REVOKABLE_NATIVE_TEXT')
+  f.set({route:`#/workbench?task=${f.target.taskId}&taskKind=personal`})
+  const revoked=await f.call(`research-library/files/${file.id}/withdraw`,{expectedVersion:file.version})
+  expect(revoked.statusCode,revoked.body).toBe(200)
+  await expect(f.ipc('task-dsh-open',false)).rejects.toThrow()
+  await expect(f.ipc('task-dsh-output',cached)).rejects.toThrow()
 })

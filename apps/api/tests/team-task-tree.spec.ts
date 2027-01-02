@@ -9,6 +9,7 @@ import { readConfig } from '../src/config.js'
 import { migrate, openDatabase, seed } from '../src/database.js'
 import { createServer } from '../src/server.js'
 import type { ModelCall } from '../src/execution-worker.js'
+import { authorizedLearnedCandidates, readLearnedSkills } from '../src/learned-skill-context.js'
 
 const lab = { id: 'lab_synthetic' }
 const actors = ['A', 'B', 'C'] as const
@@ -28,9 +29,10 @@ type CallOptions = {
   body?: unknown
   query?: Record<string, string | number>
   key?: string
+  progress?: boolean
 }
 
-async function setup(teamTreeModel?: ModelCall, projectInsightModel?: ModelCall) {
+async function setup(teamTreeModel?: ModelCall, projectInsightModel?: ModelCall, learnedGuidanceModel?: ModelCall) {
   const directory = mkdtempSync(join(tmpdir(), 'team-task-tree-'))
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }))
   const master = join(directory, 'synthetic.key')
@@ -38,7 +40,7 @@ async function setup(teamTreeModel?: ModelCall, projectInsightModel?: ModelCall)
   const config = readConfig({
     NODE_ENV: 'test', DATABASE_PATH: join(directory, 'db.sqlite'),
     BLOB_ROOT: join(directory, 'blobs'), APP_ORIGIN: 'http://127.0.0.1:4498',
-    ...((teamTreeModel || projectInsightModel) && { B3_AI_ENABLED: '1', LAB_CREDENTIAL_KEY_FILE: master }),
+    ...((teamTreeModel || projectInsightModel || learnedGuidanceModel) && { B3_AI_ENABLED: '1', LAB_CREDENTIAL_KEY_FILE: master }),
   })
   mkdirSync(config.blobRoot)
   const db = openDatabase(config.databasePath, true)
@@ -47,11 +49,11 @@ async function setup(teamTreeModel?: ModelCall, projectInsightModel?: ModelCall)
   seed(db, 'test')
   await provisionTestAccounts(db, 'test', credentials)
   const clients = new Map<Actor, { cookie: string; csrf: string }>()
-  let app = createServer(config, {teamTreeModel, projectInsightModel})
+  let app = createServer(config, {teamTreeModel, projectInsightModel, learnedGuidanceModel})
   cleanups.push(() => app.close())
   const restart = async () => {
     await app.close()
-    app = createServer(config, {teamTreeModel, projectInsightModel})
+    app = createServer(config, {teamTreeModel, projectInsightModel, learnedGuidanceModel})
   }
   async function call<K extends RouteName>(name: K, options: CallOptions = {}) {
     const route = routes[name]
@@ -63,6 +65,7 @@ async function setup(teamTreeModel?: ModelCall, projectInsightModel?: ModelCall)
       headers: {
         origin: config.origin, 'idempotency-key': options.key ?? randomUUID(),
         ...(client && { cookie: client.cookie, 'x-csrf-token': client.csrf }),
+        ...(options.progress && { 'x-acceptcat-task-progress': 'progress-v1' }),
         ...(route.method !== 'GET' && { 'content-type': 'application/json' }),
       },
       ...(route.method !== 'GET' && { payload: JSON.stringify(options.body ?? {}) }),
@@ -70,6 +73,7 @@ async function setup(teamTreeModel?: ModelCall, projectInsightModel?: ModelCall)
     const value = response.statusCode < 300 ? route.response.parse(response.json()) : route.errors.parse(response.json())
     return {
       status: response.statusCode,
+      headers: response.headers,
       value: value as ResponseFor<K> & { error?: { code: string } },
       cookie: response.cookies[0] ? `${response.cookies[0].name}=${response.cookies[0].value}` : '',
     }
@@ -99,6 +103,235 @@ const insightModelResult = (value: unknown) => ({
   text: JSON.stringify(value), failure: null, inputTokens: 100, outputTokens: 50, elapsedMs: 10,
 })
 const syntheticPersonalModel = { name: '合成分析模型', provider: 'deepseek', model: 'deepseek-flash', enabled: true, apiKey: 'synthetic-analysis-only' }
+
+async function activateSelfTask(s: Awaited<ReturnType<typeof setup>>, projectId: string, title: string) {
+  const node = await s.create('task',title,projectId)
+  const params = { ...lab,nodeId:node.id }
+  const draft = await s.edit(node.id, { expectedVersion:node.version,
+    draft:{ memberId:'member_A',deliverable:'核对记录',acceptanceCriteria:'说明样本和证据' } })
+  const { data } = await s.ok('activateTeamTaskNode', { params,body:{ expectedVersion:draft.version } })
+  return data.taskId!
+}
+
+async function acceptedOutcome(s: Awaited<ReturnType<typeof setup>>, id: string) {
+  const params = { id }
+  const taskVersion = async () => {
+    const { data } = await s.ok('task',{ params })
+    if (!('task' in data)) throw new Error('Expected full task')
+    return data.task.version
+  }
+  const start = await s.ok('start',{ params,body:{ expectedVersion:await taskVersion() } })
+  const { data:delivery } = await s.ok('submit', { params,body:{
+    expectedVersion:start.data.version,summary:'保留对照样本和实测结论',artifactRefs:[],sources:[],
+  } })
+  const { data:accepted } = await s.ok('review', { params:{ id:delivery.id },body:{
+    expectedVersion:delivery.version,expectedTaskVersion:await taskVersion(),revision:delivery.revision,
+    decision:'accepted',comment:'已核对记录',
+  } })
+  const { data:archive } = await s.ok('archiveTaskOutcome',{ params:{ kind:'research',id },body:{
+    expectedTaskVersion:await taskVersion(),source:{ id:accepted.id,version:accepted.version },scope:'task_scoped',confirm:true,
+  } })
+  return { accepted,archive }
+}
+
+it('keeps one source task, deduplicates project progress and leaves the accepted version intact when references change', async () => {
+  const s = await setup()
+  const direction = await s.create('direction','成像',null)
+  const first = await s.create('project','合成论文',direction.id)
+  const other = await s.create('project','合成专利',null)
+  const unrelated = await s.create('project','缺少进展的项目',null)
+  const id = await activateSelfTask(s,first.id,'显微测量验证')
+  const params = { id }
+  const attach = { params,body:{ kind:'project',targetId:other.id,linked:true },key:randomUUID() }
+  await s.ok('changeTaskResearchReference',attach)
+  await s.ok('changeTaskResearchReference',attach)
+  await s.ok('changeTaskResearchReference',{ ...attach,key:randomUUID() })
+  expect((await s.ok('taskResearchReferences',{ params })).data).toMatchObject({
+    primaryProject:{ id:first.id },projects:expect.arrayContaining([{ id:other.id,title:other.title,linked:true,canChange:true }]),
+  })
+  const before = await s.tree()
+  expect(before.data.filter(node => node.taskId === id)).toHaveLength(1)
+  expect((await s.ok('labProjectTaskReferences',{ params:lab,query:{ snapshot:before.snapshot.token } })).data.references)
+    .toEqual([{ taskId:id,projectId:other.id }])
+  expect((await s.ok('labProjectTaskReferences',{ actor:'B',params:lab,query:{ snapshot:(await s.tree('B')).snapshot.token } })).data.references)
+    .toEqual([])
+
+  const { accepted,archive } = await acceptedOutcome(s,id)
+  const reuse = { params,body:{ kind:'outcome',targetId:archive.id,linked:true },key:randomUUID() }
+  await s.ok('changeTaskResearchReference',reuse)
+  const changes = (await s.ok('teamProjectChanges',{ params:lab })).data
+  expect(changes.since).toBeNull()
+  expect(changes.projects).toEqual(expect.arrayContaining([
+    { id:first.id,title:first.title,progress:'recorded' },
+    { id:other.id,title:other.title,progress:'recorded' },
+    { id:unrelated.id,title:unrelated.title,progress:'unknown' },
+  ]))
+  expect(changes.changes.filter(item => item.kind === 'accepted_outcome')).toMatchObject([{
+    taskId:id,projectIds:expect.arrayContaining([first.id,other.id]),
+    source:{ id:accepted.id,revision:accepted.revision,version:accepted.version },
+  }])
+  await s.ok('markTeamProjectChangesViewed', { params:lab,body:{ snapshot:changes.snapshot } })
+  const later = (await s.ok('teamProjectChanges',{ params:lab })).data
+  expect(later.since).toBe(changes.checkedAt)
+  expect(later.changes).toEqual([])
+  expect((await s.ok('teamProjectChanges',{ actor:'B',params:lab })).data.since).toBeNull()
+
+  await s.ok('changeTaskResearchReference',{ params,body:{ ...attach.body,linked:false } })
+  expect((await s.ok('taskResearchReferences',{ params })).data.outcomes).toEqual([
+    { id:archive.id,title:'显微测量验证',revision:accepted.revision,linked:true,canChange:true },
+  ])
+  expect((await s.ok('teamProjectChanges',{ params:lab,query:{ projectId:other.id } })).data.changes).toEqual([])
+  expect((await s.ok('teamProjectChanges',{ params:lab,query:{ projectId:first.id } })).data.changes)
+    .toEqual(expect.arrayContaining([expect.objectContaining({ kind:'accepted_outcome',taskId:id })]))
+  await s.ok('withdrawArchivedOutcome',{ params:{ id:archive.id } })
+  expect((await s.ok('taskResearchReferences',{ params })).data.outcomes).toEqual([])
+  expect((await s.call('changeTaskResearchReference',reuse)).status).toBe(404)
+  expect(s.db.prepare('SELECT count(*) n FROM tasks').get()?.n).toBe(1)
+  expect(s.db.prepare('SELECT version FROM deliverables WHERE id=?').get(accepted.id)?.version).toBe(accepted.version)
+})
+
+it('keeps progress private while a legacy handoff gives the former lead full task access', async () => {
+  const s = await setup()
+  const project = await s.create('project', '项目交接', null)
+  const node = await s.create('task', '待交接的研究任务', project.id)
+  const draft = await s.edit(node.id, { expectedVersion: node.version, draft: {
+    memberId: 'member_B', deliverable: '对照记录', acceptanceCriteria: '核对实验条件',
+  } })
+  const { data: activated } = await s.ok('activateTeamTaskNode', {
+    params: { ...lab, nodeId: node.id }, body: { expectedVersion: draft.version },
+  })
+  const params = { id: activated.taskId! }
+  const pending = (await s.ok('task', { actor: 'B', params })).data
+  if (!('projection' in pending) || !pending.pendingInvitation) throw new Error('Expected an invitation')
+  await s.ok('invitationDecision', { actor: 'B', params: { id: pending.pendingInvitation.id }, body: {
+    expectedVersion: pending.pendingInvitation.version, expectedTaskVersion: pending.version, decision: 'accepted', comment: null,
+  } })
+  const current = (await s.ok('task', { actor: 'B', params })).data
+  if (!('task' in current)) throw new Error('Expected full task access')
+  await s.ok('withdraw', { actor: 'B', params, body: {
+    expectedVersion: current.task.version, transferToMemberId: 'member_C', remainingScope: '交接实验条件', reason: '合成交接',
+  } })
+  const requested = (await s.ok('task', { params })).data
+  if (!('task' in requested)) throw new Error('Expected a replacement proposal')
+  const proposal = requested.changes?.find(change => change.status === 'pending')
+  if (!proposal) throw new Error('Expected a pending replacement proposal')
+  await s.ok('decideChange', { params: { id: proposal.id }, body: { expectedVersion: proposal.version, decision: 'accepted' } })
+
+  // Older handoffs relinquished the lead immediately but retained full task access while the offer was pending.
+  s.db.prepare(`UPDATE assignments SET status='withdrawn',
+    document=json_set(document,'$.status','withdrawn','$.transferToMemberId','member_C') WHERE id=?`)
+    .run(pending.pendingInvitation.id)
+  s.db.prepare(`UPDATE tasks SET lead_id=NULL,status='awaiting_acceptance',
+    document=json_set(document,'$.leadId',NULL,'$.status','awaiting_acceptance') WHERE id=?`).run(params.id)
+
+  const progress = '仅当前参与人可读的合成进展'
+  await s.ok('createTeamTaskProgress', { params, body: { text: progress } })
+  const formerLead = (await s.ok('task', { actor: 'B', params, progress: true })).data
+  expect(formerLead).toHaveProperty('task.leadId', null)
+  expect(formerLead).not.toHaveProperty('progressEntries')
+  const query = { projectId: project.id }
+  const hidden = (await s.ok('teamProjectChanges', { actor: 'B', params: lab, query })).data
+  expect(hidden.changes).toEqual([])
+  expect(hidden.projects).toMatchObject([{ id: project.id, progress: 'unknown' }])
+  const visible = (await s.ok('teamProjectChanges', { params: lab, query })).data
+  expect(visible.changes).toMatchObject([{ detail: progress, source: { kind: 'progress_entry' } }])
+  expect(visible.projects).toMatchObject([{ id: project.id, progress: 'recorded' }])
+})
+
+it('scopes project group links and group-derived evidence to the current group membership', async () => {
+  const s = await setup()
+  const projects = [await s.create('project','项目一',null),await s.create('project','项目二',null)]
+  const contacts = (await s.ok('chatContacts')).data
+  const createGroup = async (name: string, member: 'B'|'C') => {
+    const contact = contacts.find(item => item.identity.kind === 'human' && item.identity.memberId === `member_${member}`)!
+    return (await s.ok('imCreateGroup',{ body:{ title:name,contactIds:[contact.id],labId:lab.id,
+      plan:null,sharedContext:{ selectedText:null,artifactRefs:[] } } })).data
+  }
+  const first = await createGroup('论文小群','B')
+  const second = await createGroup('课题组群','C')
+  const project = { ...lab,projectId:projects[0]!.id }
+  for (const group of [first,second])
+    await s.ok('changeProjectGroupReference',{ params:project,body:{ targetId:group.id,linked:true } })
+  await s.ok('changeProjectGroupReference',{ params:{ ...lab,projectId:projects[1]!.id },body:{ targetId:first.id,linked:true } })
+  expect((await s.ok('groupProjectReferences',{ params:{ id:first.id } })).data).toHaveLength(2)
+  expect((await s.ok('projectGroupReferences',{ actor:'C',params:project })).data)
+    .toEqual([{ id:second.id,title:second.title,linked:true,canChange:false }])
+  expect((await s.call('groupProjectReferences',{ actor:'C',params:{ id:first.id } })).status).toBe(404)
+  expect((await s.call('changeProjectGroupReference',{ actor:'B',params:project,body:{ targetId:first.id,linked:false } })).status).toBe(403)
+
+  const taskId = await activateSelfTask(s,projects[0]!.id,'仅源群可用的合成结论')
+  const taskParams = { id:taskId }
+  for (const group of [first,second]) {
+    const current = (await s.ok('chatConversation',{ params:{ id:group.id } })).data
+    await s.ok('changeTaskCommunication',{ params:taskParams,body:{
+      action:'link',groupId:group.id,expectedVersion:current.version,
+    } })
+  }
+  expect((await s.ok('taskCommunication',{ params:taskParams })).data.groups.filter(group => group.linked)).toHaveLength(2)
+  expect((await s.call('taskCommunication',{ actor:'C',params:taskParams })).status).toBe(404)
+  const planId = String(s.db.prepare('SELECT plan_id FROM tasks WHERE id=?').get(taskId)!.plan_id)
+  const message = (await s.ok('sendChatMessage',{ params:{ id:first.id },body:{ intent:'chat',text:'合成讨论原文' } })).data.message
+  const shared = (await s.ok('changeGroupSharing',{ params:{ id:first.id },body:{
+    action:'publish',kind:'decision',text:'合成决定',sourceMessageIds:[message.id],
+  } })).data
+  s.db.prepare('INSERT INTO group_shared_plan_sources(plan_id,entry_id,entry_version) VALUES (?,?,1)').run(planId,shared.id)
+  const source = (await s.ok('task', { params: taskParams })).data
+  if (!('task' in source)) throw new Error('Expected full task access')
+  const { data: offers } = await s.ok('dispatchTeamAssignments', { params: lab, body: { tasks: [{
+    taskId, expectedVersion: source.task.version,
+    invitations: [{ memberId: 'member_B', role: 'collaborator', scope: '核对群讨论进展', schedule }],
+  }] } })
+  const invite = (await s.ok('task', { actor: 'B', params: taskParams })).data
+  if (!('projection' in invite)) throw new Error('Expected an invitation')
+  await s.ok('invitationDecision', { actor: 'B', params: { id: offers.assignments[0]!.id }, body: {
+    expectedVersion: offers.assignments[0]!.version, expectedTaskVersion: invite.version, decision: 'accepted', comment: null,
+  } })
+  const reference = { params:taskParams,body:{ kind:'project',targetId:projects[1]!.id,linked:true } }
+  await s.ok('changeTaskResearchReference',reference)
+  await s.ok('createTeamTaskProgress',{ params:taskParams,body:{ text:'源群任务的自有进展' } })
+  const before = (await s.ok('teamProjectChanges',{ actor:'B',params:lab })).data.changes
+  expect(before.find(item => item.taskId === taskId)?.detail).toBe('源群任务的自有进展')
+  const live = (await s.ok('chatConversation',{ actor:'B',params:{ id:first.id } })).data
+  await s.ok('leaveChatGroup',{ actor:'B',params:{ id:first.id },body:{ expectedVersion:live.version } })
+  expect((await s.call('taskResearchReferences',{ actor:'B',params:taskParams })).status).toBe(404)
+  expect((await s.ok('teamProjectChanges',{ actor:'B',params:lab })).data.changes).toEqual([])
+  expect((await s.ok('labProjectTaskReferences',{ actor:'B',params:lab,query:{ snapshot:(await s.tree('B')).snapshot.token } })).data.references).toEqual([])
+  expect((await s.ok('projectGroupReferences',{ actor:'B',params:project })).data).toEqual([])
+  expect((await s.ok('groupProjectReferences',{ params:{ id:second.id } })).data).toEqual([{ id:projects[0]!.id,title:projects[0]!.title }])
+})
+
+it('reports a confirmed deadline and an explicit research pause and open question after the previous view',async () => {
+  const s = await setup()
+  const project = await s.create('project','待决定项目',null)
+  const node = await s.create('task','选择对照条件',project.id)
+  const at = new Date(Date.now() + 86_400_000).toISOString()
+  const draft = await s.edit(node.id,{ expectedVersion:1,draft:{ memberId:'member_A',
+    deliverable:'对照结果',acceptanceCriteria:'记录条件',deadline:{ kind:'instant',at },
+  } })
+  const { data:taskNode } = await s.ok('activateTeamTaskNode',{ params:{ ...lab,nodeId:node.id },body:{ expectedVersion:draft.version } })
+  const params = { id:taskNode.taskId! }
+  const query = { projectId:project.id }
+  const previous = (await s.ok('teamProjectChanges',{ params:lab,query })).data
+  expect(previous.projects[0]?.progress).toBe('unknown')
+  expect(previous.changes).toMatchObject([{ kind:'deadline',deadline:{ kind:'instant',at } }])
+  await s.ok('markTeamProjectChangesViewed',{ params:lab,query,body:{ snapshot:previous.snapshot } })
+  const notes = (await s.ok('saveTeamTaskResearch',{ params,body:{
+    expectedVersion:0,question:'比较两个合成条件',conditions:'单次测量',findingKind:null,finding:'',
+    decisions:'',openQuestions:'需决定是否增加独立对照',nextStep:'复核条件',materials:[],
+  } })).data
+  const task = (await s.ok('task',{ params })).data
+  if (!('task' in task)) throw new Error('Expected full task access')
+  const pause = (await s.ok('setTeamTaskResearchPause',{ params,body:{
+    action:'pause',reason:'等待对照条件确认',expectedVersion:notes.version,expectedTaskVersion:task.task.version,
+  } })).data
+  const current = (await s.ok('teamProjectChanges',{ params:lab,query })).data
+  expect(current.since).toBe(previous.checkedAt)
+  expect(current.changes).toMatchObject([
+    { kind:'dependency',detail:'已暂停研究：等待对照条件确认',source:{ kind:'research_record',id:params.id,version:pause.version } },
+    { kind:'decision',detail:'需决定是否增加独立对照',source:{ kind:'research_record',id:params.id,version:pause.version } },
+    { kind:'deadline',deadline:{ kind:'instant',at } },
+  ])
+})
 
 it('analyzes a selected project from current visible facts and rejects unissued citation keys without changing work', async () => {
   const model = vi.fn<ModelCall>().mockResolvedValueOnce(insightModelResult({
@@ -427,6 +660,155 @@ it('archives only an explicitly selected accepted team version and withholds der
   await s.ok('revokeArtifact', { params: { id: artifact.id }, body: { expectedVersion: artifact.version, reason: '撤回来源附件' } })
   expect((await s.call('archivedOutcome', { params: { id: fresh.data.id } })).status).toBe(404)
   expect((await s.ok('archivedOutcomes')).data).toEqual([])
+})
+
+it('freezes approved archive links and learns only from live attested human corrections', async () => {
+  const draftMethod = {
+    title: 'State comparison conditions', appliesWhen: 'Benchmark reports',
+    method: 'Describe which conditions were held constant before reporting the comparison.',
+  }
+  const model = vi.fn<ModelCall>().mockResolvedValue(insightModelResult({ draft: draftMethod }))
+  const s = await setup(undefined, undefined, model)
+  await s.ok('createPersonalModel', { body: syntheticPersonalModel })
+  const project = await s.create('project', 'Synthetic linked project', null)
+  const previous = await acceptedOutcome(s, await activateSelfTask(s, project.id, 'Earlier accepted validation'))
+  const node = await s.create('task', 'Synthetic corrected report', project.id)
+  const edited = await s.edit(node.id, { expectedVersion: node.version,
+    draft: { deliverable: 'Synthetic report', acceptanceCriteria: 'State what was measured', memberId: 'member_B' } })
+  const taskId = (await s.ok('activateTeamTaskNode', { params: { ...lab, nodeId: node.id }, body: { expectedVersion: edited.version } })).data.taskId!
+  const taskParams = { id: taskId }
+  const invitation = (await s.ok('task', { actor: 'B', params: taskParams })).data
+  if (!('projection' in invitation) || !invitation.pendingInvitation) throw new Error('Expected invitation')
+  await s.ok('invitationDecision', { actor: 'B', params: { id: invitation.pendingInvitation.id }, body: {
+    expectedVersion: invitation.pendingInvitation.version, expectedTaskVersion: invitation.version, decision: 'accepted', comment: null,
+  } })
+  const taskVersion = async () => {
+    const { data } = await s.ok('task', { params: taskParams })
+    if (!('task' in data)) throw new Error('Expected full task')
+    return data.task.version
+  }
+  await s.ok('start', { actor: 'B', params: taskParams, body: { expectedVersion: await taskVersion() } })
+  const submitted = (await s.ok('submit', { actor: 'B', params: taskParams, body: {
+    expectedVersion: await taskVersion(), summary: 'Results accepted in a separate review', artifactRefs: [], sources: [],
+  } })).data
+  const accepted = (await s.ok('review', { params: { id: submitted.id }, body: {
+    expectedVersion: submitted.version, expectedTaskVersion: await taskVersion(), revision: submitted.revision,
+    decision: 'accepted', comment: 'Approved trial report',
+  } })).data
+  expect((await s.ok('archivedOutcomes')).data.map(item => item.id)).toEqual([previous.archive.id])
+  const codeSettings = { name: 'Synthetic code', scope: 'owner_private', taskIds: [] }
+  const codeCollection = (await s.ok('createResearchCollection', { body: codeSettings })).data
+  const reportSettings = { name: 'Synthetic revision originals', scope: 'task_scoped', taskIds: [taskId] }
+  const reportCollection = (await s.ok('createResearchCollection', { actor: 'B', body: reportSettings })).data
+  const importFile = async (actor: Actor, collectionId: string, collectionVersion: number, filename: string, text: string,
+    existing?: { id: string; version: number }) => (await s.ok('importResearchFile', {
+    actor, params: { id: collectionId }, body: { expectedCollectionVersion: collectionVersion, filename,
+      mediaType: 'text/plain', contentBase64: Buffer.from(text).toString('base64'), metadata: {},
+      ...(existing ? { fileId: existing.id, expectedVersion: existing.version } : {}) },
+  })).data
+  const longParagraph = 'Synthetic setup descriptions in the opening of the same paragraph. '.repeat(10)
+  const beforeText = `Benchmark results.\n${longParagraph}The test improved by 42 percent.`
+  const afterText = `Benchmark results.\n${longParagraph}With equal run duration, the test improved by 42 percent.`
+  const modelText = `Benchmark results.\n${longParagraph}With equal samples, throughput changed by 55 percent.`
+  const beforeFile = await importFile('B', reportCollection.id, reportCollection.version, 'report.txt', beforeText)
+  const afterFile = await importFile('B', reportCollection.id, reportCollection.version + 1, 'report.txt', afterText, beforeFile)
+  const modelFile = await importFile('B', reportCollection.id, reportCollection.version + 2, 'report.txt', modelText, afterFile)
+  const code = await importFile('A', codeCollection.id, codeCollection.version, 'synthetic-script.txt', 'fake-code-v1')
+  const ref = ({ id, version, sha256 }: typeof code) => ({ id, version, sha256 })
+  const before = ref(beforeFile), after = ref(afterFile), generated = ref(modelFile)
+  expect((await s.call('compareOutcomeRevisionVersions', { params: { id: previous.archive.id }, body: { before, after } })).status).toBe(403)
+  s.db.prepare('INSERT INTO outcome_model_versions VALUES (?,?)').run('member_B', generated.sha256)
+  const archiveBody = { expectedTaskVersion: await taskVersion(), source: { id: accepted.id, version: accepted.version },
+    scope: 'task_scoped', confirm: true, allowRevisionLearning: true, links: [
+      { kind: 'code', ...ref(code) }, { kind: 'result', ...after },
+      { kind: 'revision', ...before }, { kind: 'revision', ...generated },
+      { kind: 'outcome', id: previous.archive.id, version: previous.accepted.version },
+    ] }
+  const archive = (await s.ok('archiveTaskOutcome', { params: { ...taskParams, kind: 'research' }, body: archiveBody })).data
+  await importFile('A', codeCollection.id, codeCollection.version + 1, 'synthetic-script.txt', 'fake-code-v2', code)
+  const params = { id: archive.id }, query = { evidence: '1' }
+  const evidence = (await s.ok('archivedOutcome', { params, query })).data.evidence!
+  expect(evidence.links).toEqual(expect.arrayContaining([
+    expect.objectContaining({ kind: 'project', id: project.id }),
+    expect.objectContaining({ kind: 'outcome', id: previous.archive.id, version: previous.accepted.version }),
+    expect.objectContaining({ kind: 'code', id: code.id, version: code.version, sha256: code.sha256 }),
+  ]))
+  expect((await s.ok('archivedOutcome', { actor: 'B', params, query })).data.evidence?.links.some(link => link.kind === 'code')).toBe(false)
+  expect((await s.call('archivedOutcome', { actor: 'C', params, query })).status).toBe(404)
+  const pair = (await s.ok('compareOutcomeRevisionVersions', { actor: 'B', params, body: { before, after } })).data!
+  expect(pair.after.quote).toContain('With equal run duration')
+  expect(pair.after.quote.length).toBeLessThan(450)
+  expect((await s.call('recordOutcomeRevision', { params, body: { ...pair, origin: 'human', personallyEdited: true, confirm: true } })).status).toBe(403)
+  const modelPair = (await s.ok('compareOutcomeRevisionVersions', { actor: 'B', params, body: { before: after, after: generated } })).data!
+  expect((await s.call('recordOutcomeRevision', { actor: 'B', params, body: {
+    ...modelPair, origin: 'human', personallyEdited: true, confirm: true,
+  } })).status).toBe(403)
+  const machine = (await s.ok('recordOutcomeRevision', { actor: 'B', params, body: { ...modelPair, origin: 'model', confirm: true } })).data
+  expect((await s.call('previewOutcomeRevisionMethod', { params: { ...params, revisionId: machine.id }, body: { confirm: true } })).status).toBe(403)
+  const recordKey = randomUUID()
+  const record = { actor: 'B' as const, params, key: recordKey, body: { ...pair, origin: 'human', personallyEdited: true, confirm: true } }
+  const attested = (await s.ok('recordOutcomeRevision', record)).data
+  expect(attested.actorId).toBe('member_B')
+  expect((await s.ok('recordOutcomeRevision', record)).data.id).toBe(attested.id)
+  expect((await s.call('recordOutcomeRevision', { ...record, key: randomUUID() })).status).toBe(409)
+  const methodParams = { ...params, revisionId: attested.id }
+  const preview = await s.call('previewOutcomeRevisionMethod', { params: methodParams, body: { confirm: true } })
+  expect(preview.value.data.draft).toEqual(draftMethod)
+  expect(preview.headers['cache-control']).toBe('no-store')
+  expect(model).toHaveBeenCalledTimes(1)
+  expect(model.mock.calls[0]?.[0].prompt).not.toContain('42')
+  expect((await s.ok('learnedSkills')).data).toEqual([])
+  let notifyStarted!: () => void
+  const started = new Promise<void>(resolve => { notifyStarted = resolve })
+  let completeModel!: (value: ReturnType<typeof insightModelResult>) => void
+  const result = new Promise<ReturnType<typeof insightModelResult>>(resolve => { completeModel = resolve })
+  model.mockImplementationOnce(async () => {
+    notifyStarted()
+    return result
+  })
+  const inFlight = s.call('previewOutcomeRevisionMethod', { params: methodParams, body: { confirm: true } })
+  await started
+  const privateReport = (await s.ok('updateResearchCollection', { actor: 'B', params: { id: reportCollection.id }, body: {
+    expectedVersion: reportCollection.version + 3, settings: { ...reportSettings, scope: 'owner_private', taskIds: [] },
+  } })).data
+  completeModel(insightModelResult({ draft: draftMethod }))
+  expect((await inFlight).status).toBe(404)
+  await s.ok('updateResearchCollection', { actor: 'B', params: { id: reportCollection.id }, body: {
+    expectedVersion: privateReport.version, settings: reportSettings,
+  } })
+  const adopt = { ...draftMethod, rationale: 'Matched conditions are relevant in comparable trial reports.', confirm: true }
+  expect((await s.call('adoptOutcomeRevisionMethod', { params: methodParams, body: { ...adopt, method: 'Always include 42 percent.' } })).status).toBe(400)
+  const adoption = (await s.ok('adoptOutcomeRevisionMethod', { params: methodParams, body: adopt })).data.adoption!
+  expect(adoption.adoptedBy).toBe('member_A')
+  const skills = (await s.ok('learnedSkills')).data
+  expect(skills).toMatchObject([{ id: adoption.skillId, appliesWhen: draftMethod.appliesWhen }])
+  expect((await s.ok('learningSources')).data).toEqual([])
+  expect((await s.call('learningSource', { params: { id: skills[0]!.sourceId } })).status).toBe(404)
+  const method = readLearnedSkills(s.db, 'member_A', [{ id: adoption.skillId, version: 1 }])
+  expect(JSON.stringify(method)).not.toContain('42 percent')
+  expect(method?.[0]?.guidelines).toEqual([draftMethod.method])
+  expect((await s.ok('learnedSkills', { actor: 'B' })).data).toEqual([])
+  expect((await s.ok('archivedOutcome', { actor: 'B', params, query })).data.evidence?.revisions?.find(r => r.id === attested.id)?.adoption).toBeNull()
+
+  const teamMethod = (await s.ok('createArchivedOutcomeReuse', { params, body: {
+    kind: 'method', title: 'Review comparison context', content: 'Check the stated comparison conditions.',
+    teamSkillAppliesWhen: 'Benchmark reports', confirm: true,
+  } })).data
+  const teamSkill = { id: teamMethod.id, version: 1, scope: 'team' as const }
+  expect(readLearnedSkills(s.db, 'member_B', [teamSkill])).toBeUndefined()
+  await s.ok('updateResearchCollection', { params: { id: codeCollection.id }, body: {
+    expectedVersion: codeCollection.version + 2, settings: { ...codeSettings, scope: 'task_scoped', taskIds: [taskId] },
+  } })
+  expect(readLearnedSkills(s.db, 'member_B', [teamSkill])).toBeUndefined()
+  s.db.prepare("INSERT INTO task_access VALUES (?,'member_B','full')").run(previous.archive.taskId)
+  expect(authorizedLearnedCandidates(s.db, 'member_B', 'Draft the comparison results for the trials.', 8))
+    .toContainEqual(expect.objectContaining(teamSkill))
+  expect(readLearnedSkills(s.db, 'member_B', [teamSkill])).toBeDefined()
+  await s.ok('withdrawResearchFile', { actor: 'B', params: { id: after.id }, body: { expectedVersion: generated.version } })
+  expect(readLearnedSkills(s.db, 'member_B', [teamSkill])).toBeUndefined()
+  expect(readLearnedSkills(s.db, 'member_A', [{ id: adoption.skillId, version: 1 }])).toBeUndefined()
+  expect((await s.call('recordOutcomeRevision', record)).status).toBe(404)
+  expect((await s.ok('archivedOutcome', { params, query })).data.evidence?.links.some(link => link.id === after.id)).toBe(false)
 })
 
 it('expands a task to its authorized plan and separately activated project siblings', async () => {

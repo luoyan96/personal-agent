@@ -17,6 +17,7 @@ import { usePersonalOperation } from "./usePersonalOperation";
 import { useResearchRead } from "./useResearchRead";
 import { workbenchChainTaskPath, workbenchTaskPath } from "./workbench-links";
 import { TaskExecutionRecords } from "./TaskExecutionRecords";
+import { decideTaskInvitation, readOwnInvitation } from "./task-invitation-decision";
 
 export function ResearchTaskPanel({
   taskId,
@@ -32,7 +33,7 @@ export function ResearchTaskPanel({
   const navigate = useNavigate(),
     [params] = useSearchParams();
   const actor = useResearchStore((s) => s.actor);
-  const { data, error, refresh } = useResearchRead(
+  const { data, error, refresh, invalidate } = useResearchRead(
     (signal) => researchApi("task", { params: { id: taskId }, signal }),
     taskId,
     Boolean(actor),
@@ -120,11 +121,13 @@ export function ResearchTaskPanel({
     try {
       await run();
       if (!isCurrent()) return;
+      invalidate();
       await refresh();
       if (isCurrent()) await onChanged?.();
     } catch (err) {
       if (!isCurrent()) return;
       setFailure(err instanceof Error ? err.message : "操作失败");
+      invalidate();
       await refresh();
       if (propagate) throw err;
     } finally {
@@ -143,6 +146,7 @@ export function ResearchTaskPanel({
       />
     );
   const value = data.data;
+  const invitation = actor && readOwnInvitation(value, actor.member.id);
   if (!("task" in value))
     return (
       <div className="space-y-3">
@@ -159,8 +163,7 @@ export function ResearchTaskPanel({
         <p>先看看这项任务是否适合你。接受后即可查看本次获准的材料。</p>
         {failure && <Alert type="error" message={failure} />}
         <Space>
-          {value.pendingInvitation &&
-            value.allowedActions.includes("decide") &&
+          {invitation &&
             (["accepted", "declined"] as const).map((decision) => (
               <Button
                 key={decision}
@@ -171,20 +174,9 @@ export function ResearchTaskPanel({
                       decision === "accepted"
                         ? "愿意按这个范围和时间接下任务吗？"
                         : "这次先不接这项任务？",
-                    content: value.pendingInvitation?.scope,
+                    content: invitation.scope,
                     okText: decision === "accepted" ? "接受任务" : "拒绝邀请",
-                    onOk: () =>
-                      command(() =>
-                        researchApi("invitationDecision", {
-                          params: { id: value.pendingInvitation!.id },
-                          body: {
-                            expectedVersion: value.pendingInvitation!.version,
-                            expectedTaskVersion: value.version,
-                            decision,
-                            comment: null,
-                          },
-                        }),
-                      ),
+                    onOk: () => command(() => decideTaskInvitation(invitation, decision)),
                   })
                 }
               >
@@ -305,12 +297,10 @@ export function ResearchTaskPanel({
         .map((a) => (
           <div key={a.id}>
             已邀请 {name(a.memberId)}，待本人确认{a.role === "collaborator" ? "协作" : "承接"}
-            {a.memberId === actor?.member.id && (["accepted", "declined"] as const).map(decision => (
+            {invitation?.offer.id === a.id && (["accepted", "declined"] as const).map(decision => (
               <Button key={decision} disabled={busy} onClick={() => confirm({
                 title: decision === "accepted" ? "确认承接这项任务？" : "拒绝这次邀请？",
-                onOk: () => command(() => researchApi("invitationDecision", { params: { id: a.id }, body: {
-                  expectedVersion: a.version, expectedTaskVersion: task.version, decision, comment: null,
-                } })),
+                onOk: () => command(() => decideTaskInvitation(invitation, decision)),
               })}>{decision === "accepted" ? "接受任务" : "拒绝邀请"}</Button>
             ))}
             {(a.role === "collaborator" ? task.initiatorId === actor?.member.id : allowed("cancel_invitation")) && (

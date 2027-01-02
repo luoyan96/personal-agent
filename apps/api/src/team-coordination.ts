@@ -68,8 +68,7 @@ export class TeamCoordination {
 
   canReplaceDelivery(task: TaskModel) {
     const latest = this.latestDelivery(task.id)
-    return task.status === 'in_review' && Boolean(latest && !this.reviewBinding(String(latest.id)) &&
-      this.c.deliverable(String(latest.id)).submittedBy === this.c.actor.id)
+    return task.status === 'in_review' && this.isLead(task) && Boolean(latest && !this.reviewBinding(String(latest.id)))
   }
 
   canSetParent(task: TaskModel) {

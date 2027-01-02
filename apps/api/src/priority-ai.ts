@@ -67,11 +67,11 @@ function brief(item: PriorityAIItem) {
 }
 
 function currentMemory(service: ChatService, scope: MemoryScope, assistantId?: string): MemoryEvent[] {
-  // Use the same current ledger and source authorization as the owner's chat.
-  // A failed or inaccessible ledger must never be replaced with unchecked history.
+  // Use the same current revisions and source authorization as the owner's chat.
+  // A failed or inaccessible memory store must never be replaced with unchecked history.
   try {
     syncScopedMemory(service.db, service.config, scope)
-    return readMemoryCurrent(service.config, scope).filter(event => {
+    return readMemoryCurrent(service.db, scope).filter(event => {
       if (event.status !== 'active') return false
       // If the primary assistant has never been initialized, do not inherit a
       // different specialist's private topic, relationship or note.

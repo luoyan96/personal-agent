@@ -44,7 +44,7 @@ async function fixture(t, readLearningOriginal) {
   contents.getURL = () => "https://example.test/library";
   const cookies = new EventEmitter();
   const handlers = new Map(), posts = [], learned = new Map();
-  let interval, owner = "first", nextPlan, gate;
+  let interval, owner = "first", nextPlan, gate, contractVersion = "0.86.0";
   const traversal = [];
   const event = {};
   const mockRequest = options => {
@@ -60,6 +60,7 @@ async function fixture(t, readLearningOriginal) {
         if (aborted) return;
         const response = new EventEmitter();
         response.statusCode = statusCode;
+        response.headers = { "x-contract-version": contractVersion };
         request.emit("response", response);
         response.emit("data", Buffer.from(JSON.stringify({ data: body })));
         response.emit("end");
@@ -97,6 +98,11 @@ async function fixture(t, readLearningOriginal) {
     "../utils/windowsOcr": {},
     "../utils/assistantWritingMaterials": writingMaterials,
     "../utils/libraryLearningFiles": {
+      learningExtractionVersion: 7,
+      extractLearningFile: async (_folder, _file, _parse, _ocr, _signal, originalFingerprint) => ({
+        id:"file1",relativePath:"example.txt",text:"Synthetic sample",revision:(originalFingerprint?"e":"f").repeat(64),
+        ...(originalFingerprint ? {originalDigest:"d".repeat(64)} : {}),
+      }),
       authorizeLearningFolder: async selected => ({ root: selected, name: "research", identity: "stable" }),
       scanLearningFolder: async (grant, signal) => {
         traversal.push(grant.id);
@@ -108,8 +114,8 @@ async function fixture(t, readLearningOriginal) {
       readLearningOriginal,
     },
     "../utils/libraryLearningSync": {
-      planLearningChanges: async () => ({
-        next: {}, upserts: [{ id: "file1", relativePath: "example.txt", text: "Synthetic sample", revision: "f".repeat(64) }],
+      planLearningChanges: async (_files, _previous, extract) => ({
+        next: {}, upserts: [await extract({})],
         removeIds: [], waiting: false, unreadable: 0,
       }),
     },
@@ -132,7 +138,9 @@ async function fixture(t, readLearningOriginal) {
     pick: () => handlers.get("library-learning-pick-source")(event),
     list: () => handlers.get("library-learning-local-sources")(event),
     revoke: id => handlers.get("library-learning-revoke-source")(event, id),
+    refresh: id => handlers.get("library-learning-refresh-source")(event, id),
     tick: () => interval(),
+    setVersion: value => { contractVersion = value; },
     switchAccount: next => { owner = next; cookies.emit("changed", {}, { name: "rap_session" }); },
     holdScan: () => (nextPlan = deferred()),
     holdSync: () => (gate = deferred()),
@@ -159,9 +167,25 @@ test("workbench accepts an exact original only from an unambiguous active accoun
   assert.equal((await read([{ ...ref, relativePath: "../sample.docx" }])).size, 0);
   await fs.writeFile(file, JSON.stringify([source, { ...source, id: randomUUID() }]));
   assert.equal((await read()).size, 0);
+  const selected = { ...ref, sourceId:source.id };
+  assert.equal((await read([selected])).get(writingMaterials.writingRevisionKey(selected)).docx.toString("hex"),"504b0304");
+  assert.equal(opened.at(-1).source.id,source.id);
   await fs.writeFile(file, JSON.stringify([{ ...source, revoking: true }]));
   assert.equal((await read()).size, 0);
-  assert.equal(opened.length, 1);
+  assert.equal((await read([selected])).size, 0);
+  assert.equal(opened.length, 2);
+});
+
+test("the desktop adds complete original fingerprints only after the service advertises support", async t => {
+  const f = await fixture(t);
+  const id = await f.pick();
+  await waitFor(async () => f.posts.length === 1 && (await f.list())[0]?.status === "ready");
+  assert.equal(f.posts[0].body.upserts[0].originalDigest,undefined);
+  f.setVersion("0.87.0");
+  await f.refresh(id);
+  await waitFor(() => f.posts.length === 2);
+  assert.equal(f.posts[1].body.upserts[0].originalDigest,"d".repeat(64));
+  assert.notEqual(f.posts[1].body.upserts[0].revision,f.posts[0].body.upserts[0].revision);
 });
 
 test("background work cancels when the login changes and resumes only under the owner", async t => {

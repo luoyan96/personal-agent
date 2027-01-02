@@ -70,7 +70,7 @@ describe('规划链路的规则上下文', () => {
     expect(context.bytes).toBe(Buffer.byteLength(context.text, 'utf8'))
     // 回执要能说清每条规则来自哪一层、哪个版本，人工判断冲突才有依据。
     expect(context.rules.map(rule => [rule.layer, rule.kind, rule.title, rule.version])).toEqual([
-      ['system', 'rule', '平台规则', '2'],
+      ['system', 'rule', '平台规则', '3'],
       ['lab', 'rule', '交付须附证据', 2],
     ])
     expect(layerCounts(context.rules)).toBe('system:1/lab:1/personal:0')
