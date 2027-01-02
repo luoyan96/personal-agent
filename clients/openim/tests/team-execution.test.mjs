@@ -6,6 +6,8 @@ import path from 'node:path';
 import vm from 'node:vm';
 import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
+import {createHash} from 'node:crypto';
+import ts from 'typescript';
 import {buildLocalDshRuntime} from '../../../integrations/deepseek-harness/desktop/build.mjs';
 const module={exports:{}};
 vm.runInNewContext(buildLocalDshRuntime(fileURLToPath(new URL('../',import.meta.url))).outputFiles[0].text,{module,exports:module.exports,require:createRequire(import.meta.url),process,Buffer,TextEncoder,URL,setTimeout,clearTimeout,setInterval,clearInterval});
@@ -180,6 +182,84 @@ test('scoped execution stages only selected files and continues a question in th
  await f.coordinator.tick();
  assert.equal(f.execution().phase,'finished');
  assert.equal(f.prompts(),2);
+});
+
+test('follow-up execution stages the archived manuscript, data and outcome summary in its own directory', async t => {
+ const f = await fixture(t), followUp = { ...target, kind: 'personal', taskId: 'frozen_follow_up' };
+ const requestId = 'frozen_request';
+ await f.store.open(followUp);
+ const frozen = [
+  ['outcome_artifact', 'manuscript', 3, 'manuscript.txt', 'Accepted manuscript v3'],
+  ['outcome_library', 'experiment', 7, 'data.csv', 'Archived experiment v7'],
+  ['outcome_summary', 'earlier_study', 2, 'outcome-earlier_study-v2.json', '{"summary":"Accepted evidence"}'],
+ ];
+ const materials = [];
+ for (const [kind, id, version, filename, text] of frozen) {
+  const bytes = Buffer.from(text), sha256 = createHash('sha256').update(bytes).digest('hex');
+  await f.store.importSource(followUp, { kind, id, version, filename, sha256 }, bytes);
+  materials.push({kind,id,version});
+ }
+ const original = await f.store.load(followUp);
+ await fs.writeFile(path.join(original.directory, 'latest-data.csv'), 'Unapproved experiment v8');
+ const scope = { fingerprint: 'a'.repeat(64), goal: followUp.goal, taskVersion: followUp.version, materials, writes: 'task_workspace', tools: [] };
+ const prepare = () => f.store.prepareExecutionWorkspace(followUp, requestId, materials);
+ const cachedData = path.join(original.directory, original.sources[1].localName);
+ await fs.writeFile(cachedData, 'Modified source cache');
+ await assert.rejects(prepare, /材料/);
+ await fs.writeFile(cachedData, frozen[1][4]);
+ const receipt = await f.coordinator.prompt(followUp, scope.goal, requestId, inputs, undefined,
+  { scope, fingerprint: scope.fingerprint, prepare, verify: binding => f.store.verifyTaskExecutionPermissions(binding) });
+ assert.equal(JSON.stringify(receipt.scope.materials), JSON.stringify(materials));
+ const { executionWorkspace } = await f.store.load(followUp);
+ assert.deepEqual(await fs.readdir(executionWorkspace.directory), ['input-1-manuscript.txt', 'input-2-data.csv', 'input-3-outcome-earlier_study-v2.json']);
+ for (const [index, [, , , filename, text]] of frozen.entries()) {
+  assert.equal(await fs.readFile(path.join(executionWorkspace.directory, `input-${index + 1}-${filename}`), 'utf8'), text);
+ }
+ assert.doesNotMatch(f.promptArgs[0].content[0].text, /latest-data/);
+ await fs.writeFile(path.join(executionWorkspace.directory, 'input-2-data.csv'), 'Modified copy');
+ await assert.rejects(prepare, /输入|材料/);
+ assert.equal(f.prompts(), 1);
+});
+
+test('the Electron follow-up resolver uses the frozen file routes and rejects changed or withdrawn inputs', async () => {
+ const bridge = {exports:{}};
+ const code = await fs.readFile(new URL('../electron/main/frozenOutcomeInputs.ts', import.meta.url), 'utf8');
+ vm.runInNewContext(ts.transpileModule(code,{compilerOptions:{module:ts.ModuleKind.CommonJS}}).outputText,{
+  module:bridge,exports:bridge.exports,Buffer,require:name=>name==='./localDshRuntime'?module.exports:createRequire(import.meta.url)(name),
+ });
+ const {readFrozenOutcomeInput} = bridge.exports;
+ const followUp = {kind:'personal',taskId:'follow_up'};
+ const createdAt = '2026-09-01T00:00:00.000Z';
+ const artifact = {id:'manuscript',taskId:'source_task',version:3,sha256:'a'.repeat(64),filename:'paper.txt',mediaType:'text/plain',size:42,createdAt};
+ const data = {kind:'data',id:'experiment',version:7,sha256:'b'.repeat(64),title:'statistics.csv'};
+ const earlier = {kind:'outcome',id:'linked_outcome',version:2,title:'Earlier study'};
+ const frozen = {archiveId:'main_archive',taskId:'source_task',taskKind:'research',title:'Accepted paper',sourceVersion:8,
+  manuscript:{kind:'artifact',id:artifact.id,version:artifact.version,sha256:artifact.sha256,filename:artifact.filename,artifact},
+  experiments:[data,earlier],unavailableExperiments:0,submission:null,fileLengths:[{id:data.id,version:data.version,sha256:data.sha256,byteLength:28}]};
+ let visible = true, summaryVersion = 2;
+ const paths = [];
+ const read = async url => {
+  paths.push(url);
+  if (url==='/api/v1/outcome-archive/follow-up-tasks/follow_up?execution=v1') return {kind:'derivative',source:visible?frozen:null};
+  if (url==='/api/v1/outcome-archive/linked_outcome') return {id:earlier.id,taskId:'earlier_task',taskKind:'personal',scope:'owner_private',createdAt,
+   canWithdraw:true,title:earlier.title,source:{id:'result',version:summaryVersion,revision:null},summary:'Exact accepted evidence.',artifacts:[],originals:[],reuses:[]};
+  throw Error(`unexpected lookup ${url}`);
+ };
+ const paper = await readFrozenOutcomeInput(read,followUp,{kind:'outcome_artifact',id:artifact.id,version:3});
+ assert.equal(paper.url,'/api/v1/artifacts/manuscript/content');
+ assert.equal(paper.metadata.sha256,artifact.sha256);
+ const experiment = {kind:'outcome_library',id:data.id,version:7};
+ assert.equal((await readFrozenOutcomeInput(read,followUp,experiment)).url,'/api/v1/research-library/files/experiment/content?version=7');
+ const related = {kind:'outcome_summary',id:earlier.id,version:2};
+ const {bytes} = await readFrozenOutcomeInput(read,followUp,related);
+ assert.equal(JSON.parse(bytes.toString('utf8')).summary,'Exact accepted evidence.');
+ assert.equal(paths.filter(path=>path.includes('linked_outcome')).length,1);
+ await assert.rejects(readFrozenOutcomeInput(read,followUp,{...experiment,version:8}),/冻结依据/);
+ await assert.rejects(readFrozenOutcomeInput(read,followUp,{...experiment,sha256:'c'.repeat(64)}),/校验值/);
+ summaryVersion=3;
+ await assert.rejects(readFrozenOutcomeInput(read,followUp,related),/冻结版本/);
+ visible=false;
+ await assert.rejects(readFrozenOutcomeInput(read,followUp,experiment),/当前不可读取/);
 });
 test('pause keeps the run before a terminal device event and resumes the same local workspace',async t=>{
  const f=await fixture(t),requestId='447f9440-3c17-471b-96db-a02587ff6c1b';

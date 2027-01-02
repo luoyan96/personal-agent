@@ -1,5 +1,5 @@
 import {personalWorkProjection} from "./personal-work-compat.js"
-import {runTeamWork, notifyTeamDecision} from './team-work.js'
+import {frozenOutcomeExecutionProjection, runTeamWork, notifyTeamDecision} from './team-work.js'
 import { taskHomeProjection, taskWorkflowProjection, teamCoordinationProjection } from './task-workflow-compat.js'
 import { taskProgressProjection } from './task-progress-compat.js'
 import { teamProgressCommands } from './task-progress.js'
@@ -31,7 +31,7 @@ import { FeishuClient, type FeishuTransport } from './integrations/feishu-client
 import { z } from 'zod'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { AgentFileUploadMediaType, contractVersion, data, Health, ErrorResponse, errorStatus, routes, personalModelCapabilityHeader, personalModelCapabilityVersion, teamHandoffCapabilityHeader, teamHandoffCapabilityVersion } from '@research-agent-platform/contracts'
+import { AgentFileUploadMediaType, contractVersion, data, Health, ErrorResponse, errorStatus, routes, outcomeFollowUpCapabilityHeader, outcomeFollowUpCapabilityVersion, personalModelCapabilityHeader, personalModelCapabilityVersion, teamHandoffCapabilityHeader, teamHandoffCapabilityVersion } from '@research-agent-platform/contracts'
 import { openDatabase, openReadDatabase, readTransaction, checkDatabase, transaction } from './database.js'
 import { checkStorage } from './storage.js'
 import type { Config } from './config.js'
@@ -570,7 +570,13 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
         collaboration = new Collaboration(connection,actor,config.blobRoot,labAi,request.headers['x-acceptcat-task-execution']==='v1')
         reconcile(connection,config)
         reconcileChat(connection,config)
-        if(route.stage==='TEAM1')return route.response.parse(runTeamWork(new ChatService(collaboration,config),name as keyof typeof import('@research-agent-platform/contracts').teamWorkRoutes,parsed.data as RequestFor<keyof typeof import('@research-agent-platform/contracts').teamWorkRoutes>))
+        const outcomeFollowUp = request.headers[outcomeFollowUpCapabilityHeader.toLowerCase()] === outcomeFollowUpCapabilityVersion
+        if(route.stage==='TEAM1'){
+          const command=name as keyof typeof import('@research-agent-platform/contracts').teamWorkRoutes
+          const service=new ChatService(collaboration,config)
+          const result=runTeamWork(service,command,parsed.data as RequestFor<typeof command>)
+          return route.response.parse(outcomeFollowUp?result:frozenOutcomeExecutionProjection(service,command,result))
+        }
         if(route.stage==='INDEX1')return route.response.parse(runLibraryIndex(new ChatService(collaboration,config),name as keyof typeof import('@research-agent-platform/contracts').libraryIndexRoutes,parsed.data as RequestFor<keyof typeof import('@research-agent-platform/contracts').libraryIndexRoutes>))
         if(route.stage==='GITLIB1')return route.response.parse(runTeamLibrary(new ChatService(collaboration,config),name as keyof typeof import('@research-agent-platform/contracts').teamLibraryRoutes,parsed.data as RequestFor<keyof typeof import('@research-agent-platform/contracts').teamLibraryRoutes>))
         if(route.stage==='GROUP2')return route.response.parse(runGroupSharing(new ChatService(collaboration,config),name as GroupSharingCommand,parsed.data as RequestFor<GroupSharingCommand>))
@@ -594,7 +600,7 @@ export function createServer(config: Config, options:{imClient?:OpenImClient;ext
           const todoEditing = personalTodos && request.headers['x-acceptcat-personal-todo-editing'] === 'todo-v2'
           const taskAware = taskHomeProjection(name,result,request.headers['x-acceptcat-task-home']==='v1'||name==='expandPersonalTodo'||
             name==='workbench'&&(parsed.data.query as {taskHome?:string}).taskHome==='v1')
-          return chatTextProjection(name,teamTreeReceiptProjection(name,personalWorkProjection(name,taskProgressProjection(name,taskAware,request.headers['x-acceptcat-task-progress']==='progress-v1'),request.headers['x-acceptcat-task-files']==='files-v1',request.headers['x-acceptcat-workbench-jobs']==='jobs-v1',automaticWorkbenchEdit,personalFileDelegation,personalTodos,todoEditing,request.headers['x-acceptcat-workbench-source-read']==='local-v1'),request.headers['x-acceptcat-team-tree']==='preview-v1'),longChatText)
+          return chatTextProjection(name,teamTreeReceiptProjection(name,personalWorkProjection(name,taskProgressProjection(name,taskAware,request.headers['x-acceptcat-task-progress']==='progress-v1'),request.headers['x-acceptcat-task-files']==='files-v1',request.headers['x-acceptcat-workbench-jobs']==='jobs-v1',automaticWorkbenchEdit,personalFileDelegation,personalTodos,todoEditing,request.headers['x-acceptcat-workbench-source-read']==='local-v1',outcomeFollowUp),request.headers['x-acceptcat-team-tree']==='preview-v1'),longChatText)
         }
         if((reuseCommands as readonly string[]).includes(name)){const result=new ReuseService(collaboration).run(name as ReuseCommand,parsed.data as RequestFor<ReuseCommand>);reconcile(connection,config);return result}
         if((aiCommands as readonly string[]).includes(name)){

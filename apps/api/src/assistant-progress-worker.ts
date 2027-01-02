@@ -248,7 +248,7 @@ export class AssistantProgressWorker {
         if (blocked) return { skip: blocked }
         const hints = reviewHints(ownerChat, target, at)
         const context = contextFor(ownerChat, target, at, hints)
-        const events = progressEvents(ownerChat, context, target.conversation.id, at)
+        const events = progressEvents(ownerChat, context, target.conversation.id, at, target.progress.resumedAt ?? 0)
         const activeRefs = availableEvidence(context, target, events)
         if (!activeRefs.length) return { skip: later('no_context'), prune: true }
         const key = reviewKey(target, context, events)
@@ -282,7 +282,8 @@ export class AssistantProgressWorker {
             const now = Math.max(at, this.clock()), current = chat(), target = scope(current, now)
             if (target) {
               const context = contextFor(current, target, now, reviewHints(current, target, now))
-              pruneStaleProgressEvents(current, target.conversation.id, progressEvents(current, context, target.conversation.id, now), now)
+              const events = progressEvents(current, context, target.conversation.id, now, target.progress.resumedAt ?? 0)
+              pruneStaleProgressEvents(current, target.conversation.id, events, now)
             }
           }
           settle(prepared.skip!)
@@ -308,7 +309,7 @@ export class AssistantProgressWorker {
         const blocked = checkOpportunity(current, currentTarget, now)
         if (blocked) return settle(blocked)
         const refreshed = contextFor(current, currentTarget, now, reviewHints(current, currentTarget, now))
-        const refreshedEvents = progressEvents(current, refreshed, currentTarget.conversation.id, now)
+        const refreshedEvents = progressEvents(current, refreshed, currentTarget.conversation.id, now, currentTarget.progress.resumedAt ?? 0)
         if (refreshed.fingerprint !== context.fingerprint || refreshedEvents.eventKey !== events.eventKey)
           return settle({ reason: 'context_changed', nextAt: now + minimumReviewGap })
         if (decision.kind === 'unavailable') {
@@ -316,14 +317,15 @@ export class AssistantProgressWorker {
           const retry = { ...later(decision.reason, now), resultAt: now }
           if (failures === maxFailures) settleProgressEvents(current, currentTarget.conversation.id, refreshedEvents, now)
           const observed = failures === maxFailures
-            ? reviewKey(currentTarget, refreshed, progressEvents(current, refreshed, currentTarget.conversation.id, now)) : key
+            ? reviewKey(currentTarget, refreshed, progressEvents(current, refreshed, currentTarget.conversation.id, now, currentTarget.progress.resumedAt ?? 0)) : key
           return settle(failures === maxFailures
             ? { ...retry, reviewed: observed, attempt: key, failures, nextCheckAt: null }
             : { ...retry, nextAt: now + hour * 2 ** (failures - 1), attempt: key, failures })
         }
         const reason = this.applyDecision(current, currentTarget, refreshed, refreshedEvents, decision, hints, at, now)
         const observedContext = contextFor(current, currentTarget, now, reviewHints(current, currentTarget, now))
-        const observed = reviewKey(currentTarget, observedContext, progressEvents(current, observedContext, currentTarget.conversation.id, now))
+        const observed = reviewKey(currentTarget, observedContext,
+          progressEvents(current, observedContext, currentTarget.conversation.id, now, currentTarget.progress.resumedAt ?? 0))
         const requested = (decision.kind === 'message' || decision.kind === 'defer') && decision.nextCheckAt !== null
           ? Date.parse(decision.nextCheckAt) : null
         const nextCheckAt = requested === null ? null : Math.max(now + minimumReviewGap, requested)

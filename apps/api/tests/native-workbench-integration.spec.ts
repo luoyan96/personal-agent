@@ -17,7 +17,7 @@ import { migrate, openDatabase, seed } from '../src/database.js'
 import { provisionTestAccounts } from '../src/auth.js'
 import { createServer } from '../src/server.js'
 import { LibraryLearningWorker } from '../src/library-learning-worker.js'
-import { ScopedMemorySnapshot, TaskExecutionConfig, WorkContext, WorkbenchSetupGrant, WorkspaceSetupChatOriginal, agentWordMediaType, taskWorkingFileLimit, workbenchHtmlEditMaxBytes } from '@research-agent-platform/contracts'
+import { ArchivedOutcome, FrozenOutcomeMaterialKind, OutcomeFollowUpDetail, ScopedMemorySnapshot, TaskExecutionConfig, WorkContext, WorkbenchSetupGrant, WorkspaceSetupChatOriginal, agentWordMediaType, outcomeFollowUpCapabilityHeader, outcomeFollowUpCapabilityVersion, outcomeFollowUpMaterials, taskWorkingFileLimit, workbenchHtmlEditMaxBytes } from '@research-agent-platform/contracts'
 
 const cleanup: Array<() => unknown | Promise<unknown>> = []
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn() })
@@ -27,7 +27,8 @@ const loadDesktop = (name: string) => import(pathToFileURL(path.join(repo, 'inte
 // The installed CJS runtime is built with browser-polyfill definitions. Load its
 // server-test dependencies here without requiring an isolated desktop install.
 const nativeRuntime: any = { WorkContext, ScopedMemorySnapshot, TaskExecutionConfig, WorkbenchSetupGrant, WorkspaceSetupChatOriginal,
-  taskWorkingFileLimit, workbenchHtmlEditMaxBytes,
+  taskWorkingFileLimit, workbenchHtmlEditMaxBytes, ArchivedOutcome, FrozenOutcomeMaterialKind, OutcomeFollowUpDetail,
+  outcomeFollowUpCapabilityHeader, outcomeFollowUpCapabilityVersion, outcomeFollowUpMaterials,
   ...await loadDesktop('task-workspace.ts'), ...await loadDesktop('work-memory.ts'), ...await loadDesktop('assistant-day-workspace.ts'),
   ...await loadDesktop('team-execution.ts'), ...await loadDesktop('native-task-context.ts'), ...await loadDesktop('local-material-files.ts'),
   ...await loadDesktop('task-file-preview.ts'),
@@ -322,6 +323,7 @@ async function fixture(advertiseScopedMemory = true, renderWord?: (title: string
   })
   const bridge = nativeModule('taskDshManage.ts', {
     electron, './localDshRuntime': nativeRuntime,
+    './frozenOutcomeInputs': nativeModule('frozenOutcomeInputs.ts', { './localDshRuntime': nativeRuntime }),
     '@research-agent-platform/research-skills/import': requireApi('@research-agent-platform/research-skills/import'),
     '../../../../integrations/deepseek-harness/desktop/assistant-word-layout': nativeRuntime,
     './taskExecutionConfiguration': nativeModule('taskExecutionConfiguration.ts', {}),

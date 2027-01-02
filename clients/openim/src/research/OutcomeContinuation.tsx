@@ -148,13 +148,18 @@ export function OutcomeContinuation({ archive }: { archive: ArchivedOutcome }) {
   </section>;
 }
 
-export function OutcomeFollowUpSource({ taskId }: { taskId: string }) {
+export function OutcomeFollowUpSource({ taskId, known }: { taskId: string; known?: boolean }) {
   const service = useWorkspaceAvailability(true);
   const params = { id: taskId };
   const read = useResearchRead(signal => researchApi('getOutcomeFollowUpSource', { params, signal }),
-    `outcome-follow-up-source:${taskId}`, service.supports(88), { poll: value => value?.data !== null });
+    `outcome-follow-up-source:${taskId}`, Boolean(known) || (service.supports(88) && !service.supports(89)), { poll: value => value?.data !== null });
   const detail = read.data?.data;
-  if (!detail) return null;
+  if (!detail) return known ? <section className="personal-todo-source" aria-label="科研任务来源">
+    <h3>冻结来源</h3>
+    {read.error ? <Alert type="warning" message="暂时无法读取冻结来源" description={read.error}
+      action={<Button size="small" onClick={() => void read.refresh()}>重试</Button>} />
+      : <p role="status">{read.loading ? '正在核对冻结来源…' : '冻结来源当前不可读取。'}</p>}
+  </section> : null;
   const { source } = detail;
   const authorize = async (ref: ExperimentRef | ManuscriptRef, signal: AbortSignal) => {
     const latest = await researchApi('getOutcomeFollowUpSource', { params, signal });

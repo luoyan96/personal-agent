@@ -1,6 +1,6 @@
 import { Alert, Button, Checkbox, Collapse, Input, Modal, Select, Space } from "antd";
 import { useRef, useState } from "react";
-import type { ProjectHandoffModel, ProjectHandoffTask } from "@research-agent-platform/contracts";
+import type { PendingProjectHandoff, ProjectHandoffModel, ProjectHandoffTask } from "@research-agent-platform/contracts";
 import { researchApi } from "./api";
 import { ResearchRecord } from "./TeamTaskResearch";
 import { usePersonalOperation } from "./usePersonalOperation";
@@ -10,6 +10,7 @@ const states: Record<ProjectHandoffModel["state"], string> = {
   pending: "等接收", accepted: "已接收", declined: "已拒绝", cancelled: "已取消", expired: "已过期",
 };
 type Member = { id: string; displayName: string };
+type HandoffAction = "accept" | "decline" | "cancel";
 type Props = {
   labId: string;
   projectId: string;
@@ -32,6 +33,57 @@ export function ProjectHandoffs(props: Props) {
   </>;
 }
 
+export function PendingProjectHandoffDialog({ handoff, labId, members, onClose, onOpenTask, onChanged }: {
+  handoff: PendingProjectHandoff;
+  labId: string;
+  members: Member[];
+  onClose: () => void;
+  onOpenTask: (id: string) => void;
+  onChanged: () => Promise<void>;
+}) {
+  const { projectId, id } = handoff;
+  const params = { id: labId, projectId };
+  const scope = `pending-project-handoff:${labId}:${projectId}:${id}`;
+  const read = useResearchRead(async signal => (await researchApi("projectHandoffs", {
+    params, query: { handoffId: id }, signal,
+  })).data.offers[0], scope);
+  const operation = usePersonalOperation(true, scope);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const flight = useRef(false);
+  const offer = read.data;
+  const decide = async (action: HandoffAction) => {
+    const { isCurrent } = operation.capture();
+    if (flight.current || !isCurrent() || !offer?.canDecide || action === "cancel") return;
+    flight.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      await researchApi("decideProjectHandoff", {
+        params: { ...params, handoffId: id }, body: { expectedVersion: offer.version, action },
+      });
+    } catch (failure) {
+      if (isCurrent()) setError(failure instanceof Error ? failure.message : "交接未更新。");
+    } finally {
+      if (isCurrent()) {
+        read.invalidate();
+        await Promise.all([read.refresh(), onChanged()]);
+        if (isCurrent()) setBusy(false);
+      }
+      flight.current = false;
+    }
+  };
+  return <Modal open title={`研究交接 · ${handoff.projectTitle}`} footer={null} width={680} onCancel={onClose}>
+    {(error || read.error) && <Alert type="error" showIcon message={error || read.error}
+      action={<Button size="small" onClick={() => void read.refresh()}>刷新</Button>} />}
+    {offer && <HandoffOffer offer={offer} memberName={memberLabel(members)} busy={busy}
+      onOpenTask={onOpenTask} onDecide={action => void decide(action)} />}
+    {!offer && !read.error && <p role="status">正在读取交接…</p>}
+  </Modal>;
+}
+
+const memberLabel = (members: Member[]) => (id: string) => members.find(member => member.id === id)?.displayName ?? id;
+
 function Handoffs({ labId, projectId, actorId, members, onOpenTask, onChanged }: Props) {
   const [receiverId, setReceiver] = useState<string>();
   const [chosen, setChosen] = useState<Pick<ProjectHandoffTask, "taskId" | "taskVersion" | "researchVersion">[]>([]);
@@ -45,7 +97,7 @@ function Handoffs({ labId, projectId, actorId, members, onOpenTask, onChanged }:
     params, query: receiverId ? { receiverId } : {}, signal,
   })).data, `project-handoffs:${labId}:${projectId}:${receiverId || ""}`, true);
   const operation = usePersonalOperation(true, `handoff:${labId}:${projectId}:${receiverId || ""}`);
-  const memberName = (id: string) => members.find(member => member.id === id)?.displayName ?? id;
+  const memberName = memberLabel(members);
   const selected = new Map(chosen.map(task => [task.taskId, task]));
   const transfer = read.data?.candidates.filter(task => {
     const captured = selected.get(task.taskId);
@@ -84,7 +136,7 @@ function Handoffs({ labId, projectId, actorId, members, onOpenTask, onChanged }:
       },
     }), () => { setChosen([]); setNote(""); });
   };
-  const decide = (offer: ProjectHandoffModel, action: "accept" | "decline" | "cancel") => {
+  const decide = (offer: ProjectHandoffModel, action: HandoffAction) => {
     void command(() => researchApi("decideProjectHandoff", {
       params: { ...params, handoffId: offer.id }, body: { expectedVersion: offer.version, action },
     }));
@@ -94,20 +146,8 @@ function Handoffs({ labId, projectId, actorId, members, onOpenTask, onChanged }:
     {(error || read.error) && <Alert type="error" showIcon message={error || read.error}
       action={<Button size="small" onClick={() => void read.refresh()}>刷新</Button>} />}
     {!read.data && !read.error && <p role="status">正在读取交接…</p>}
-    {read.data?.offers.map(offer => <section key={offer.id}>
-      <h3>{memberName(offer.createdBy)} → {memberName(offer.receiverId)} · {states[offer.state]}</h3>
-      {offer.state === "pending" && <p>有效至 {new Date(offer.expiresAt).toLocaleString()}</p>}
-      {offer.note && <p className="whitespace-pre-wrap">{offer.note}</p>}
-      <Collapse items={offer.tasks.map(task => ({
-        key: task.taskId, label: task.title,
-        children: <HandoffTask task={task} memberName={memberName} onOpenTask={onOpenTask} />,
-      }))} />
-      <Space wrap>
-        {offer.canDecide && offer.tasks.length > 0 && <Button type="primary" disabled={busy} onClick={() => decide(offer, "accept")}>接收任务</Button>}
-        {offer.canDecide && <Button disabled={busy} onClick={() => decide(offer, "decline")}>拒绝</Button>}
-        {offer.canCancel && <Button disabled={busy} onClick={() => decide(offer, "cancel")}>取消交接</Button>}
-      </Space>
-    </section>)}
+    {read.data?.offers.map(offer => <HandoffOffer key={offer.id} offer={offer} memberName={memberName}
+      busy={busy} onOpenTask={onOpenTask} onDecide={action => decide(offer, action)} />)}
     <details>
       <summary>准备交接</summary>
       <form className="project-insight-form" onSubmit={event => { event.preventDefault(); send(); }}>
@@ -137,6 +177,29 @@ function Handoffs({ labId, projectId, actorId, members, onOpenTask, onChanged }:
       </form>
     </details>
   </Space>;
+}
+
+function HandoffOffer({ offer, memberName, busy, onOpenTask, onDecide }: {
+  offer: ProjectHandoffModel;
+  memberName: (id: string) => string;
+  busy: boolean;
+  onOpenTask: (id: string) => void;
+  onDecide: (action: HandoffAction) => void;
+}) {
+  return <section>
+    <h3>{memberName(offer.createdBy)} → {memberName(offer.receiverId)} · {states[offer.state]}</h3>
+    {offer.state === "pending" && <p>有效至 {new Date(offer.expiresAt).toLocaleString()}</p>}
+    {offer.note && <p className="whitespace-pre-wrap">{offer.note}</p>}
+    <Collapse items={offer.tasks.map(task => ({
+      key: task.taskId, label: task.title,
+      children: <HandoffTask task={task} memberName={memberName} onOpenTask={onOpenTask} />,
+    }))} />
+    <Space wrap>
+      {offer.canDecide && offer.tasks.length > 0 && <Button type="primary" disabled={busy} onClick={() => onDecide("accept")}>接收任务</Button>}
+      {offer.canDecide && <Button disabled={busy} onClick={() => onDecide("decline")}>拒绝</Button>}
+      {offer.canCancel && <Button disabled={busy} onClick={() => onDecide("cancel")}>取消交接</Button>}
+    </Space>
+  </section>;
 }
 
 function HandoffTask({ task, memberName, onOpenTask }: {

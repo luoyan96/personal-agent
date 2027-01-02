@@ -4,12 +4,13 @@ import { hostname, tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { teamLibraryContext } from './teamLibraryManage';
+import { readFrozenOutcomeInput, readFrozenOutcomeSource } from './frozenOutcomeInputs';
 import type { TeamLibraryPathSelection, TeamLibrarySelection } from '../../src/types/teamLibrary';
 import { parseImportedSkill } from '@research-agent-platform/research-skills/import';
 import type { WorkInputs, HandoffInput } from '../../../../integrations/deepseek-harness/desktop/work-memory';
 import { app, BrowserWindow, dialog, ipcMain, net, shell } from "electron";
 import type { ArchiveSelection } from '../../../../integrations/deepseek-harness/desktop/material-archive';
-import type { ExecutionScope, PersonalWorkTask, RequestFor, WorkbenchJob, WorkbenchResultReceipt, WorkExecution } from '@research-agent-platform/contracts';
+import type { ExecutionScope, PersonalWorkTask, RequestFor, ResponseFor, WorkbenchJob, WorkbenchResultReceipt, WorkExecution } from '@research-agent-platform/contracts';
 import type { AssistantDocumentComposer } from "../../../../integrations/deepseek-harness/desktop/assistant-document-composer";
 import type { AssistantWordRenderedDraft, AssistantWordReviewRepair, AssistantWordReviewDiagnostic, AssistantWordReviewFailure, AssistantWordReviewRecord } from '../../../../integrations/deepseek-harness/desktop/assistant-word-review';
 import type { AssistantWordDraftRecovery, AssistantWordReviewRun, AssistantWordReviewStop } from '../../../../integrations/deepseek-harness/desktop/assistant-word-revision';
@@ -34,10 +35,10 @@ const { taskFileContents, taskFilePreviewLimit, assistantWordMaxFigures, assista
   assistantWordPartLocations, assistantWordSubstantiveLocations, assistantWordPunctuationCounts, assistantWordNumberedFacts, refutedAssistantWordNumberedFinding,
   assistantWordRenderedHeadingFacts, refutedAssistantWordHeadingFinding,
   assistantWordReviewReply, assistantWordTemplateTitles, assistantWordCoverageEvidence, assistantWordCoverageLocations, applyAssistantWordReviewRepair,
-  validateAssistantWordReviewObjections,
+  validateAssistantWordReviewObjections, assistantWordIssueSeverity, assistantWordReviewSeverities,
   verifiedAssistantWordSectionHeaders, verifiedAssistantWordSectionSequence,
   assistantWordRevisionTimeMs, assistantWordReviewOutputTokens, assistantWordReviewRunStop, assistantWordReviewStopText,
-  assistantWordRevisionProgress, assistantWordIssueDifference, assistantWordChangedParts, comparableAssistantWordReviews, completeAssistantWordReview,
+  assistantWordRevisionProgress, assistantWordIssueDifference, assistantWordIssueCounts, assistantWordChangedParts, comparableAssistantWordReviews, completeAssistantWordReview,
 } = require("./localDshRuntime") as typeof import("../../../../integrations/deepseek-harness/desktop/local-runtime");
 import { taskExecutionConfiguration } from './taskExecutionConfiguration';
 import { rankRevisionCandidates, revisionFormat, revisionTextEvidence, sameRevisionName } from './externalWorkRevision';
@@ -59,6 +60,9 @@ import type {
   DshTaskState,
 } from "../../../../integrations/deepseek-harness/desktop/task-workspace";
 const { DshTaskWorkspace, TeamExecution, taskKey, localDeviceId, hashLocalFile, originalLimit, digestContext, greetingOnly, WorkContext, ScopedMemorySnapshot, verifiedTaskDiscussion, effectivePersonalPreferences, nativePreferenceInput, WorkbenchSetupGrant, WorkspaceSetupChatOriginal, workbenchHtmlEditMaxBytes, assistantDocumentSource, assistantDocumentComposer, assistantDayKey, localDelegationDate, formatAssistantHtmlPrompt, taskWorkingFileLimit, TaskExecutionConfig:TaskExecutionConfigSchema } =
+  require("./localDshRuntime") as typeof import("../../../../integrations/deepseek-harness/desktop/local-runtime");
+const { FrozenOutcomeMaterialKind, outcomeFollowUpMaterials,
+  outcomeFollowUpCapabilityHeader, outcomeFollowUpCapabilityVersion } =
   require("./localDshRuntime") as typeof import("../../../../integrations/deepseek-harness/desktop/local-runtime");
 type Connection = {
   account: Awaited<ReturnType<typeof dshAccount>>;
@@ -150,6 +154,7 @@ export function registerTaskDshBridge(
       req.setHeader('X-AcceptCat-Task-Files','files-v1');
       req.setHeader('X-AcceptCat-Task-Home','v1');
       req.setHeader('X-AcceptCat-Task-Execution','v1');
+      req.setHeader(outcomeFollowUpCapabilityHeader,outcomeFollowUpCapabilityVersion);
       req.setHeader('X-AcceptCat-Workbench-Jobs','jobs-v1');
       req.setHeader('X-AcceptCat-Workbench-Edit','html-v1');
       req.setHeader('X-AcceptCat-File-Delegation','files-v1');
@@ -407,13 +412,15 @@ export function registerTaskDshBridge(
     c: Connection,
     selected: Pick<TaskSource, 'kind' | 'id' | 'version'> & { sha256?: string; filename?: string },
     target: TaskTarget,
-  ) {
+  ): Promise<{ metadata: { filename: string; sha256: string; byteLength: number }; url: string;
+    preview?: ResponseFor<'researchFile'>['data']['preview']; bytes?: Buffer }> {
     if (
       !selected ||
       !/^[A-Za-z0-9_-]{1,128}$/.test(selected.id) ||
       !Number.isInteger(selected.version)
     )
       throw Error("资料标识无效。");
+    if (FrozenOutcomeMaterialKind.safeParse(selected.kind).success) return readFrozenOutcomeInput(url=>business(c,url),target,selected);
     if (selected.kind === 'chat') {
       if (target.kind !== 'personal' || selected.version !== 1 || !selected.sha256) throw Error('原件不属于当前任务。');
       const protocol = /\.html?$/i.test(selected.filename ?? '') ? '?originals=chat-v2' : '';
@@ -431,7 +438,7 @@ export function registerTaskDshBridge(
         a.accessStatus === "revoked"
       )
         throw Error("资料不属于当前任务或已变化。");
-      return { metadata: a, url: `/api/v1/artifacts/${selected.id}/content` };
+      return { metadata: { ...a, byteLength: a.size }, url: `/api/v1/artifacts/${selected.id}/content` };
     }
     if (selected.kind !== "library") throw Error("资料类型无效。");
     const detail = await business(c, `/api/v1/research-library/files/${selected.id}`);
@@ -548,7 +555,7 @@ export function registerTaskDshBridge(
   }
   async function importTaskSource(a: Awaited<ReturnType<typeof authorized>>,
     selected: Pick<TaskSource, "kind" | "id" | "version">, check: () => Promise<unknown>, expectedSha?: string) {
-      if (selected.kind !== 'library' && selected.kind !== 'artifact') throw Error('资料类型无效。');
+      if (selected.kind === 'chat') throw Error('资料类型无效。');
       const target = a.context;
       const s = await source(a.c, selected, target);
       if (expectedSha && s.metadata.sha256 !== expectedSha) throw Error("任务资料版本的校验值已变化。");
@@ -558,12 +565,12 @@ export function registerTaskDshBridge(
         const temporary=path.join(a.store.root,randomUUID()+'.download');
         try {
           await downloadOriginal(a.c,s.url,temporary,s.metadata.byteLength);
-          await source(a.c,selected,target);await check();await a.coordinator.idle(target);
+          await source(a.c,{...selected,sha256:s.metadata.sha256},target);await check();await a.coordinator.idle(target);
           return await a.store.importOriginal(target,{...selected,sha256:s.metadata.sha256,filename:s.metadata.filename},temporary);
         } finally {await unlink(temporary).catch(()=>{});}
       }
-      const bytes = await business(a.c, s.url, undefined, undefined, true);
-      await source(a.c, selected, target);
+      const bytes = s.bytes ?? await business(a.c, s.url, undefined, undefined, true);
+      await source(a.c, { ...selected, sha256: s.metadata.sha256 }, target);
       await check();
       return a.store.importSource(
         target,
@@ -609,6 +616,11 @@ export function registerTaskDshBridge(
     const details = await business(a.c, `/api/v1/chat/conversations/${ref.conversationId}/messages/${ref.messageId}/details`);
     return assistantDocumentComposer(a.task, state, details);
   }
+  function bindNativeContext(event: Electron.IpcMainInvokeEvent, a: Authorized, sessionId: string) {
+    const {kind,taskId}=a.context;
+    nativeBindings.set(sessionId,{event,target:{kind,taskId},identity:a.c.account.identity,lease:a.c.account.lease});
+    while(nativeBindings.size>100)nativeBindings.delete(nativeBindings.keys().next().value!);
+  }
   ipcMain.handle('task-dsh-attach-context',async(event,target:TaskTarget,chat?:TaskChatContext)=>{
     const a=await authorized(event,target);
     if (fileDelegationProtocol(a.task.workbenchJob)) return a.store.status(target);
@@ -633,10 +645,7 @@ export function registerTaskDshBridge(
         throw Error("工作台连接已变化。");
       await a.c.account.valid();
       const state=await a.store.attachContext(a.context,work.inputs,work.discussion.refs);
-      if(state){
-        nativeBindings.set(state.binding.sessionId,{event,target,identity:a.c.account.identity,lease:a.c.account.lease});
-        while(nativeBindings.size>100)nativeBindings.delete(nativeBindings.keys().next().value!);
-      }
+      if(state)bindNativeContext(event,a,state.binding.sessionId);
       if (state && taskPageMatches(event, target, ["/dsh"])) {
         const composer = await readAssistantDocument(latest, state);
         if (composer) {
@@ -690,6 +699,8 @@ export function registerTaskDshBridge(
   }
   ipcMain.handle("task-dsh-open", async (event, target: TaskTarget, pick = false) => {
     const a = await authorized(event, target);
+    if (target.kind === 'personal' && a.task.personalWorkspace && !a.task.outcomeFollowUp)
+      await scopedExecutionSupported(a.c,a);
     await verifyBoundSources(a,await a.store.load(target));
     if (fileDelegationProtocol(a.task.workbenchJob)) {
       const state = await a.store.status(target);
@@ -1449,11 +1460,13 @@ export function registerTaskDshBridge(
         if (placementProblem) {
           const section = input.document.sections[placementProblem.sectionIndex - 1];
           const part = input.parts.findIndex(({ sectionIndex }) => sectionIndex === placementProblem.sectionIndex) + 1;
-          conflicts.push({ area: 'figures', part, anchor: section.title, evidence: placementProblem.message,
+          conflicts.push({ area: 'figures', severity: 'required', part, anchor: section.title, evidence: placementProblem.message,
             correction: '对照该章节在稿件中声明的图号，补齐或明确引用已有定义，并核对同号图内容一致。' });
         }
         for (const conflict of conflicts) {
-          if (!report.issues.some(issue => issue.area === 'figures' && issue.part === conflict.part && issue.anchor === conflict.anchor))
+          const priority = assistantWordReviewSeverities.indexOf(assistantWordIssueSeverity(conflict));
+          if (!report.issues.some(issue => issue.area === 'figures' && issue.part === conflict.part && issue.anchor === conflict.anchor &&
+            assistantWordReviewSeverities.indexOf(assistantWordIssueSeverity(issue)) <= priority))
             report.issues.push(conflict);
         }
       }
@@ -2028,7 +2041,8 @@ export function registerTaskDshBridge(
       receipt.sha256 === entry.renderedSha256 && receipt.draft === entry.draft &&
       (entry.draftVersion === undefined || receipt.version === entry.draftVersion);
     const best = assistantWordRevisionProgress(entries.filter(entry => available.some(({ receipt }) => matches(receipt, entry)))).best;
-    const draft = available.find(({ receipt }) => best && matches(receipt, best)) ?? available.at(-1);
+    const recommended = available.find(({ receipt }) => best && matches(receipt, best));
+    const draft = recommended ?? available.at(-1);
     if (!draft) return;
     const stillHere = async () => {
       await c.account.valid();
@@ -2044,10 +2058,11 @@ export function registerTaskDshBridge(
         const matching = entries.filter(entry => matches(receipt, entry));
         return matching.filter(completeAssistantWordReview).at(-1) ?? matching.at(-1);
       });
-      return { filename, recommendedVersion: draft.version,
+      return { filename, ...(recommended ? { recommendedVersion: recommended.version } : {}),
         ...(run?.stop ? { stopMessage: run.message ?? assistantWordReviewStopText[run.stop] } : {}),
         versions: available.map(({ version, receipt }) => {
           const entry = byVersion[version - 1];
+          const issues = Array.isArray(entry?.report?.issues) ? entry.report.issues : undefined;
           const priorEntry = byVersion[version - 2];
           const currentParts = receipt.partDigests ?? entry?.partDigests;
           const priorParts = stored[version - 2]?.partDigests ?? priorEntry?.partDigests;
@@ -2057,8 +2072,9 @@ export function registerTaskDshBridge(
           return { version, filename: receipt.filename,
             changedParts: priorParts && currentParts ? assistantWordChangedParts(priorParts, currentParts) : undefined,
             issueDifference: difference,
+            issueCounts: issues && assistantWordIssueCounts(issues),
             review: entry && completeAssistantWordReview(entry) ? 'complete' : entry?.report?.partial ? 'partial' : 'unavailable',
-            issues: entry?.report?.issues.map(({ part, correction }) => ({ part, correction })) ?? [] };
+            issues: issues?.map(({ part, correction }) => ({ part, correction })) ?? [] };
         }) };
     }
     const picker = action === 'recover' ? await dialog.showSaveDialog(BrowserWindow.fromWebContents(auth.contents)!, {
@@ -2121,8 +2137,12 @@ export function registerTaskDshBridge(
     return result.slice(0,100);
   }
   async function scopedInputs(a:Authorized, config?: TaskExecutionConfig){
+    const frozen = a.task.outcomeFollowUp ? await readFrozenOutcomeSource(url=>business(a.c,url),a.context) : undefined;
+    const frozenMaterials = frozen ? outcomeFollowUpMaterials(frozen) : [];
     const work=await workInputs({...a,context:{...a.context}},a.context.goal,false,false,false,true);
     const entries=work.inputs.entries.filter(e=>e.kind==="platform"||e.kind==="rule"&&e.layer!=="personal");
+    if (frozen) entries.push({ id: frozen.archiveId, version: frozen.sourceVersion, kind: 'source', title: `冻结成果 · ${frozen.title}`,
+      content: JSON.stringify({ manuscript: frozen.manuscript.filename, submission: frozen.submission, materials: frozenMaterials }) });
     const latest=a.context.kind==="research"?(a.data.deliverables||[]).reduce((current:any,item:any)=>
       !current||item.revision>current.revision?item:current,undefined):a.task.result;
     const review=a.context.kind==="research"
@@ -2141,13 +2161,15 @@ export function registerTaskDshBridge(
     const catalog=await a.store.executionCatalog();
     const resolved=taskExecutionConfiguration(TaskExecutionConfigSchema.parse(config??{}),a.context.goal,account,agents,await builtinSkills(),catalog,team?.agentContactId);
     entries.push(...resolved.entries);
-    return {...resolved,entries,omitted:[],fingerprint:digestContext({entries,config:resolved.config})} satisfies WorkInputs & typeof resolved;
+    return {...resolved,entries,omitted:[],frozenMaterials,fingerprint:digestContext({entries,config:resolved.config})} satisfies
+      WorkInputs & typeof resolved & { frozenMaterials: typeof frozenMaterials };
   }
   function executionTools(config:TaskExecutionConfig){
     return ["工作目录读写",...(config.mode==="multi_agent"?["工作台智能体团队"]:[]),...(config.pluginIds??[])];
   }
   async function executionPreview(a: Authorized, scoped: boolean, config?:TaskExecutionConfig): Promise<TaskExecutionPreview> {
     if (a.task.workbenchJob) throw Error("请从任务页查看这份已有的助理委托。");
+    if (a.task.outcomeFollowUp && !scoped) throw Error('请在后续任务中预览并确认冻结依据。');
     const binding = await a.store.load(a.context);
     const directory = await a.store.previewDirectory(a.context, binding);
     if(scoped){
@@ -2155,7 +2177,9 @@ export function registerTaskDshBridge(
         `/api/v1/work-execution/${a.context.kind}/${a.context.taskId}`)).execution:null;
       const original=current?.scope&&current.requestId===binding?.pending?.requestId
         ? {requestId:current.requestId,materials:current.scope.materials,expiresAt:current.expiresAt,config:current.scope.config}:undefined;
-      const policy=await scopedInputs(a,original?.config??config), materials=executionMaterialCandidates(a,binding);
+      const policy=await scopedInputs(a,original?.config??config);
+      const materials=[...policy.frozenMaterials.map(({kind,id,version,title})=>({kind,id,version,title,required:true as const})),
+        ...executionMaterialCandidates(a,binding)].slice(0,100);
       await a.c.account.valid();
       return {version:a.context.version,goal:a.context.goal,device:hostname(),directory,inputs:policy.entries,
         materials,tools:executionTools(policy.config),original,
@@ -2181,13 +2205,21 @@ export function registerTaskDshBridge(
     await a.c.account.valid();
     return { version: a.context.version, goal: a.context.goal, device: hostname(), directory, inputs, fingerprint };
   }
-  async function scopedExecutionSupported(c:Connection) {
+  async function scopedExecutionSupported(c:Connection, a?:Authorized) {
     const ready=await business(c,"/api/v1/health/ready").catch(()=>undefined);
-    return /^0\.(\d+)\.\d+$/.test(ready?.contractVersion??"")&&Number(ready.contractVersion.split(".")[1])>=78;
+    const minor=Number(/^0\.(\d+)\.\d+$/.exec(ready?.contractVersion??"")?.[1]);
+    if(a?.context.kind==='personal'&&a.task.personalWorkspace){
+      if(!Number.isFinite(minor))throw Error('科研服务当前无法核对本轮授权，请重试。');
+      if(minor===88){
+        const previous=await business(c,`/api/v1/outcome-archive/follow-up-tasks/${a.context.taskId}`);
+        if(previous)throw Error('科研服务更新后方可在工作台使用冻结依据。');
+      }
+    }
+    return minor>=78;
   }
   ipcMain.handle("task-dsh-execution-preview", async (event, target: TaskTarget, config?:TaskExecutionConfig) => {
     const a=await authorized(event,target,true);
-    const preview = await executionPreview(a,await scopedExecutionSupported(a.c),config);
+    const preview = await executionPreview(a,await scopedExecutionSupported(a.c,a),config);
     if (!taskPageMatches(event, target, ["/workbench", "/dsh"])) throw Error("请从对应任务重新预览授权。");
     return preview;
   });
@@ -2204,7 +2236,11 @@ export function registerTaskDshBridge(
       if(material.kind==="local")continue;
       if(typeof material.version!=="number")throw Error("材料版本无效。");
       const selected={kind:material.kind,id:material.id,version:material.version};
-      if(initial?.sources.some(s=>s.kind===selected.kind&&s.id===selected.id&&s.version===selected.version))continue;
+      const cached = initial?.sources.find(s=>s.kind===selected.kind&&s.id===selected.id&&s.version===selected.version);
+      if(cached){
+        if(FrozenOutcomeMaterialKind.safeParse(cached.kind).success) await source(a.c,cached,target);
+        continue;
+      }
       await importTaskSource(a,selected,()=>authorized(event,target,true));
     }
     const verify=async (binding:TaskBinding)=>{
@@ -2215,11 +2251,17 @@ export function registerTaskDshBridge(
       for(const material of scope.materials){
         if(material.kind==="local")continue;
         if (typeof material.version!=="number") throw Error("材料版本无效。");
-        await source(latest.c,{kind:material.kind,id:material.id,version:material.version},target);
+        const bound = binding.sources.find(item => item.kind===material.kind&&item.id===material.id&&item.version===material.version);
+        if(!bound)throw Error('本机未找到获准的输入版本。');
+        await source(latest.c,bound,target);
       }
       await latest.store.verifyTaskExecutionPermissions(binding);
     };
-    return {fingerprint:scope.fingerprint,scope,verify,prepare:()=>a.store.prepareExecutionWorkspace(target,requestId,scope.materials)};
+    return {fingerprint:scope.fingerprint,scope,verify,prepare:async()=>{
+      const binding=await a.store.prepareExecutionWorkspace(target,requestId,scope.materials);
+      if(a.task.outcomeFollowUp)bindNativeContext(event,a,binding.sessionId);
+      return binding;
+    }};
   }
   ipcMain.handle("task-dsh-execute", async (
     event, target: TaskTarget, text: string, requestId: string,
@@ -2236,11 +2278,13 @@ export function registerTaskDshBridge(
       const a=await authorized(event,target,true);
       const previous:WorkExecution|null=(await business(a.c,`/api/v1/work-execution/${target.kind}/${target.taskId}`)).execution;
       const original=previous?.requestId===requestId?previous.scope:undefined;
+      if(!await scopedExecutionSupported(a.c,a))throw Error('科研服务当前无法核对本轮授权，请重试。');
       const inputs=await scopedInputs(a,approval.config),preview=await executionPreview(a,true,approval.config),materials=approval.materials;
       if(!inputs.modelSelection)throw Error("当前 DeepChat 模型不可用，请检查账号模型设置。");
       const key=(m:ExecutionScope["materials"][number])=>m&&JSON.stringify([m.kind,m.id,m.version]);
       if(preview.version!==approval.version||!original&&preview.fingerprint!==approval.fingerprint||
           new Set(materials.map(key)).size!==materials.length||
+          preview.materials?.some(p=>p.required&&!materials.some(m=>key(m)===key(p)))||
           materials.some(m=>!preview.materials?.some(p=>key(p)===key(m))))
         throw Error("任务或所选资料已变化，请重新预览授权。");
       const scope=scopedGrant(a,text.trim(),materials.map(({kind,id,version})=>({kind,id,version})),inputs);
@@ -2253,6 +2297,7 @@ export function registerTaskDshBridge(
     }
     const check = async () => {
       const grant = await authorized(event, target, true);
+      if (target.kind === 'personal' && grant.task.personalWorkspace) await scopedExecutionSupported(grant.c,grant);
       const preview = await executionPreview(grant,false);
       if (!taskPageMatches(event, target, ["/workbench", "/dsh"]) ||
           preview.version !== approval.version || preview.fingerprint !== approval.fingerprint)
@@ -2327,6 +2372,8 @@ export function registerTaskDshBridge(
     async (event, target: TaskTarget, text: string, requestId: string) => {
       const a = await authorized(event, target, true),
         b = await a.store.load(target);
+      if (a.task.outcomeFollowUp) throw Error('请从后续任务的「交给 AI」核对冻结依据并确认执行。');
+      if (target.kind === 'personal' && a.task.personalWorkspace) await scopedExecutionSupported(a.c,a);
       const job = a.task.workbenchJob;
       if (job && (job.requestId === requestId || ['pending_device', 'running'].includes(job.status)))
         throw Error('个人助理委托由工作台领取，请在任务中查看进度。');
@@ -3124,6 +3171,15 @@ export function registerTaskDshBridge(
       if(a.c.account.identity!==entry.identity||a.c.account.lease!==entry.lease)throw Error('工作台账号已变化。');
       try{
         const b=await a.store.load(entry.target);if(b?.sessionId!==sessionId) return {content:''};
+        if(a.task.outcomeFollowUp){
+          const {execution}=await business(a.c,`/api/v1/work-execution/personal/${entry.target.taskId}`) as {execution:WorkExecution|null};
+          if(!b.executionWorkspace||execution?.requestId!==b.executionWorkspace.requestId||!execution.scope||
+              execution.deviceId!==b.deviceId||!['claimed','running'].includes(execution.phase)||execution.revokedAt||
+              Date.parse(execution.deadlineAt)<=Date.now()||(execution.expiresAt&&Date.parse(execution.expiresAt)<=Date.now()))
+            throw Error('请从后续任务的「交给 AI」核对冻结依据并确认执行。');
+          await readFrozenOutcomeSource(url=>business(a.c,url),entry.target);
+          return {content:''};
+        }
         const work=await nativeInputs(a);
         const packed=await a.store.nativeContext(a.context,work.inputs);
         await a.c.account.valid();return {content:packed.content};

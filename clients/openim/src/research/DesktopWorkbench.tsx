@@ -2,7 +2,7 @@ import { Alert, Button, Drawer, Dropdown, Input, Modal, Segmented, Select } from
 import { ArrowLeftOutlined, EllipsisOutlined, PlusOutlined, SettingOutlined } from "@ant-design/icons";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link, Navigate, useLocation, useSearchParams } from "react-router-dom";
-import type { PersonalFollowup, TeamTaskNodeModel, WorkbenchCard } from "@research-agent-platform/contracts";
+import type { PendingProjectHandoff, PersonalFollowup, TeamTaskNodeModel, WorkbenchCard } from "@research-agent-platform/contracts";
 import { useResearchRead } from "./useResearchRead";
 import { useBrowserOnline } from "./useBrowserOnline";
 import { useResearchStore } from "./store";
@@ -35,6 +35,7 @@ import { useOwnAssistantConversation } from "./useOwnAssistantConversation";
 import { workbenchTaskPath, workbenchTaskTarget } from "./workbench-links";
 import { workbenchView, teamProjectView, personalTaskTitle, type WorkbenchTab, type WorkbenchLayout } from "./workbench-view";
 import { PersonalTaskList, type TaskSort } from "./PersonalTaskList";
+import { PendingProjectHandoffDialog } from "./ProjectHandoffs";
 import { PersonalTaskRecord } from "./PersonalTaskRecord";
 import { PersonalTaskDelivery } from "./PersonalTaskDelivery";
 import { DeliveryDetails } from "./DeliverySummary";
@@ -260,6 +261,26 @@ export function DesktopWorkbench() {
   }, `inbox-task-decisions:${actor?.member.labId}`,
   tab === "tasks" && actor?.spaceKind === "laboratory" && availability.supports(23),
   { keepDataOnError: transientReadFailure });
+  const pendingHandoffs = useResearchRead(async signal => {
+    const offers: PendingProjectHandoff[] = [];
+    const cursors = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const result = await researchApi("pendingProjectHandoffs", {
+        params: { id: actor!.member.labId }, query: { cursor, limit: 100 }, signal,
+      });
+      offers.push(...result.data);
+      cursor = result.nextCursor ?? undefined;
+      if (!cursor) return { offers, truncated: false };
+      if (cursors.has(cursor)) throw new Error("研究交接分页重复，请重新读取。");
+      cursors.add(cursor);
+    } while (cursors.size < 10);
+    return { offers, truncated: true };
+  }, `pending-project-handoffs:${actor?.member.labId}`,
+  tab === "tasks" && layout === "list" && actor?.spaceKind === "laboratory" && availability.supports(89),
+  { timeoutMs: 10000 });
+  const [selectedHandoff, setSelectedHandoff] = useState<{ generation: number; handoff: PendingProjectHandoff }>();
+  const handoff = selectedHandoff?.generation === generation ? selectedHandoff?.handoff : undefined;
   const members = useResearchRead(
     (signal) => researchApi("members", {
       params: { id: actor!.member.labId },
@@ -464,7 +485,8 @@ export function DesktopWorkbench() {
   const refreshCards = async () => {
     read.invalidate();
     changeDecisions.invalidate();
-    await Promise.all([read.refresh(), changeDecisions.refresh()]);
+    pendingHandoffs.invalidate();
+    await Promise.all([read.refresh(), changeDecisions.refresh(), pendingHandoffs.refresh()]);
   };
   const updateHomePreference = async (setting: {layout: PersonalTaskHome} | {task: string; planned: boolean}) => {
     const memberId = actor?.member.id;
@@ -701,6 +723,13 @@ export function DesktopWorkbench() {
   const primaryView = tab === "team" ? "team" : layout === "matrix" ? "matrix" : "list";
   return (
     <div className={`social-workspace workspace-workbench blue-task-page${matrixHeader ? " personal-matrix-page" : ""}`}>
+      {actor && handoff && tab === "tasks" && layout === "list" && !completed &&
+        <PendingProjectHandoffDialog key={handoff.id} handoff={handoff} labId={actor.member.labId}
+          members={members.data?.data ?? []} onClose={() => setSelectedHandoff(undefined)} onChanged={refreshCards}
+          onOpenTask={taskId => {
+            setSelectedHandoff(undefined);
+            setParams(new URLSearchParams(workbenchTaskPath(taskId, "research").split("?")[1]));
+          }} />}
       {creatingPersonalWorkspace && actor && <CreatePersonalWorkspace key={generation} selectedTask={requestedTask??undefined}
         onCreated={task=>{
           const next=new URLSearchParams(workbenchTaskPath(task.id).split("?")[1]);
@@ -849,6 +878,9 @@ export function DesktopWorkbench() {
             cards={cards}
             researchRows={read.data?.researchRows}
             changeDecisions={changeDecisions.data?.taskIds}
+            pendingHandoffs={pendingHandoffs.data?.offers.filter(offer =>
+              offer.projectTitle.toLocaleLowerCase().includes(taskSearch.trim().toLocaleLowerCase()))}
+            onOpenHandoff={handoff => setSelectedHandoff({ generation, handoff })}
             localApprovals={localApprovals.data}
             executionStatusAvailable={online && !read.error}
             today={day}
@@ -889,6 +921,9 @@ export function DesktopWorkbench() {
               {changeDecisions.data?.truncated && <Alert type="warning" message="当前仅显示已读取的变更待处理事项。" />}
               {changeDecisions.error && <TaskReadNotice error={changeDecisions.error} stale={!!changeDecisions.data}
                 loading={changeDecisions.loading} onRetry={changeDecisions.refresh} />}
+              {!completed && pendingHandoffs.data?.truncated && <Alert type="warning" message="当前仅显示已读取的待接收研究交接。" />}
+              {!completed && pendingHandoffs.error && <TaskReadNotice error={pendingHandoffs.error} stale={false}
+                loading={pendingHandoffs.loading} onRetry={pendingHandoffs.refresh} />}
               <TaskReadNotice error={read.error} stale={!!read.data} loading={read.loading} onRetry={read.refresh} />
               {!read.data && !read.error && <p className="workspace-task-list-note" role="status">正在读取任务…</p>}
             </>}

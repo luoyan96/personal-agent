@@ -30,9 +30,21 @@ const followUp = z.strictObject({ taskId: Id, kind: OutcomeFollowUpKind, title: 
 const continuation = z.strictObject({ manuscripts: z.array(manuscript).max(200), experiments: z.array(visibleExperiment).max(100),
   submissions: z.array(submission).max(100), followUps: z.array(followUp).max(100) })
 const followUpSource = z.strictObject({ archiveId: Id, taskId: Id, taskKind, title: Title, sourceVersion: Version,
-  manuscript, submission: submission.omit({ manuscript: true }).nullable(), experiments: z.array(visibleExperiment).max(25), unavailableExperiments: z.number().int().min(0) })
-const followUpDetail = z.strictObject({ kind: OutcomeFollowUpKind, source: followUpSource.nullable() })
-export type OutcomeFollowUpDetail = z.infer<typeof followUpDetail>
+  manuscript, submission: submission.omit({ manuscript: true }).nullable(), experiments: z.array(visibleExperiment).max(25), unavailableExperiments: z.number().int().min(0),
+  fileLengths: z.array(InputRef.extend({ byteLength: z.int().positive() })).max(26).optional() })
+export const OutcomeFollowUpDetail = z.strictObject({ kind: OutcomeFollowUpKind, source: followUpSource.nullable() })
+export type OutcomeFollowUpDetail = z.infer<typeof OutcomeFollowUpDetail>
+export const outcomeFollowUpCapabilityHeader = 'X-AcceptCat-Outcome-Follow-Up'
+export const outcomeFollowUpCapabilityVersion = 'execution-v1'
+
+export function outcomeFollowUpMaterials(source: NonNullable<OutcomeFollowUpDetail['source']>) {
+  const manuscript = { kind: source.manuscript.kind === 'artifact' ? 'outcome_artifact' as const : 'outcome_library' as const,
+    id: source.manuscript.id, version: source.manuscript.version, sha256: source.manuscript.sha256, title: source.manuscript.filename }
+  const materials = [manuscript, ...source.experiments.map(item => item.kind === 'outcome'
+    ? { kind: 'outcome_summary' as const, id: item.id, version: item.version, title: item.title, sha256: undefined }
+    : { kind: 'outcome_library' as const, id: item.id, version: item.version, title: item.title, sha256: item.sha256 })]
+  return materials.filter((item, index) => materials.findIndex(ref => ref.kind === item.kind && ref.id === item.id && ref.version === item.version) === index)
+}
 
 const revisionQuote = InputRef.extend({
   pageNumber: z.int().positive(),
@@ -114,7 +126,7 @@ export const outcomeArchiveRoutes = {
     experiments: z.array(experiment).max(25), title: Title.trim().min(1), instructions: Text.trim().min(1), confirm: z.literal(true),
   }).refine(item => item.kind === 'derivative' || !!item.submissionId), data(followUp),
     'Creates an owner-private task with frozen, currently authorized references. Peer revision and resubmission require a recorded external submission.', keyed),
-  getOutcomeFollowUpSource: route('GET', '/outcome-archive/follow-up-tasks/{id}', id, empty, z.null(), data(followUpDetail.nullable()),
+  getOutcomeFollowUpSource: route('GET', '/outcome-archive/follow-up-tasks/{id}', id, z.strictObject({ execution: z.literal('v1').optional() }), z.null(), data(OutcomeFollowUpDetail.nullable()),
     'The follow-up owner reads frozen inputs after each original permission and version check, with withdrawn source details omitted.'),
   archiveTaskOutcome: route('POST', '/outcome-archive/tasks/{kind}/{id}', task, empty, z.strictObject({
     expectedTaskVersion: Version, source: ObjectRef, scope, confirm: z.literal(true),

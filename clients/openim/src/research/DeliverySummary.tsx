@@ -25,13 +25,15 @@ export function DeliverySummary({
 
 export function DeliveryDetails({
   label,
+  open,
   children,
 }: {
   label: ReactNode;
+  open?: boolean;
   children: ReactNode;
 }) {
   return (
-    <details className="delivery-details">
+    <details className="delivery-details" open={open}>
       <summary>{label}</summary>
       <div className="delivery-details-content">{children}</div>
     </details>

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { TeamWorkItem, WorkExecution, type ExecutionScope, type RequestFor, type WorkbenchJob, type teamWorkRoutes } from '@research-agent-platform/contracts'
+import { FrozenOutcomeMaterialKind, TeamWorkItem, WorkExecution, outcomeFollowUpMaterials, type ExecutionScope, type RequestFor, type WorkbenchJob, type teamWorkRoutes } from '@research-agent-platform/contracts'
 import type { ChatService } from './chat.js'
 import { personalWork } from './workspace.js'
 import { isMessageRetracted, linkMessageReply } from './chat-message-actions.js'
@@ -9,6 +9,7 @@ import { authorizeAssistantWorkbenchExecution } from './assistant-workbench.js'
 import { authorizeAutomaticEditExecution, notifyAutomaticEditFailure } from './assistant-automatic-edit.js'
 import { ResearchLibraryService } from './research-library.js'
 import { runTaskWorkingFiles } from './task-working-files.js'
+import { OutcomeArchive } from './outcome-archive.js'
 
 type Command = keyof typeof teamWorkRoutes
 type TeamRow = {id:string;conversation_id:string;source_message_id:string;task_id:string;agent_id:string;owner_id:string;document:string}
@@ -30,6 +31,15 @@ function projectExecution(s:ChatService,value:WorkExecution|null,group=false):Wo
   const {id,requestId,deviceId,actorId,phase,startedAt,heartbeatAt,deadlineAt,rounds,maxRounds}=value
   const projectedPhase=s.c.taskExecutionV1 ? phase : ['claimed','running','uncertain','finished','failed','stopped'].includes(phase) ? phase : 'uncertain'
   return {id,requestId,deviceId,actorId,phase:projectedPhase,startedAt,heartbeatAt,deadlineAt,rounds,maxRounds}
+}
+
+type WorkExecutionResponse = { data: WorkExecution | { execution: WorkExecution | null } }
+export function frozenOutcomeExecutionProjection(s: ChatService, name: Command, result: unknown) {
+  const body = result as WorkExecutionResponse
+  const execution = name === 'workExecution' ? (body.data as { execution: WorkExecution | null }).execution : body.data as WorkExecution
+  if (!execution?.scope?.materials.some(item => FrozenOutcomeMaterialKind.safeParse(item.kind).success)) return result
+  const projected = projectExecution(s, execution, true)
+  return { data: name === 'workExecution' ? { ...body.data, execution: projected } : projected }
 }
 
 function lastExecution(s:ChatService,kind:string,id:string,persist=true):WorkExecution|null {
@@ -92,12 +102,20 @@ function authorizeTask(s:ChatService,kind:string,id:string,write=false) {
 
 function authorizeExecution(s:ChatService,kind:string,id:string,requestId:string,deviceId:string,scope?:ExecutionScope,bind=false) {
   const team=authorizeTask(s,kind,id,true)
+  const frozenMaterials=scope?.materials.filter(item=>FrozenOutcomeMaterialKind.safeParse(item.kind).success)??[]
   let workbenchJob:WorkbenchJob|undefined
   if(kind==='personal'){
+    const task=personalWork(s,id)
+    if(task.outcomeFollowUp){
+      const source=new OutcomeArchive(s).followUpSource(id)?.source
+      if(!scope||!source||source.unavailableExperiments)fail('FORBIDDEN')
+      const expected=outcomeFollowUpMaterials(source)
+      if(frozenMaterials.length!==expected.length||!expected.every(ref=>frozenMaterials.some(item=>
+          item.kind===ref.kind&&item.id===ref.id&&item.version===ref.version)))fail('FORBIDDEN')
+    }else if(frozenMaterials.length)fail('FORBIDDEN')
     const saved=s.db.prepare("SELECT json_extract(document,'$.firstExecution') AS execution FROM personal_work_tasks WHERE id=?").get(id)?.execution
     const first=saved?decode(saved) as {requestId:string;taskVersion:number}:undefined
     if(first?.requestId===requestId){
-      const task=personalWork(s,id)
       s.c.checkVersion(task.version,first.taskVersion)
       if(!scope||scope.taskVersion!==first.taskVersion||scope.goal!==task.goal||scope.materials.length)
         fail('FORBIDDEN')
@@ -105,6 +123,7 @@ function authorizeExecution(s:ChatService,kind:string,id:string,requestId:string
     const assistantJob=authorizeAssistantWorkbenchExecution(s,id,requestId)
     workbenchJob=authorizeAutomaticEditExecution(s,id,requestId,deviceId)??assistantJob
   }else{
+    if(frozenMaterials.length)fail('FORBIDDEN')
     const task=s.c.task(id)
     s.c.coordination.runnable(task,bind)
   }
@@ -201,7 +220,8 @@ export function runTeamWork(s:ChatService,name:Command,input:RequestFor<Command>
     const live = b.phase==='running'
     const hold = value.phase==='paused' || value.phase==='waiting_input'
     const closing = value.phase==='stop_requested' || value.phase==='revoked'
-    if(value.phase===b.phase&&!live&&b.phase!=='claimed'&&!value.revokedAt)return {data:projectExecution(s,value)}
+    const frozen=value.scope?.materials.some(item=>FrozenOutcomeMaterialKind.safeParse(item.kind).success)
+    if(value.phase===b.phase&&!live&&b.phase!=='claimed'&&!value.revokedAt&&(!frozen||stopped))return {data:projectExecution(s,value)}
     // An old device may acknowledge stopping its own turn after revocation.
     if(!stopped&&b.phase!=='uncertain'){
       if(closing || value.revokedAt)fail('FORBIDDEN')

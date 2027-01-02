@@ -41,7 +41,7 @@ const {
   parseAssistantWordReviewInput,
   parseAssistantWordReview,
   applyAssistantWordReviewRepair,
-  assistantWordRevisionProgress, assistantWordReviewRunStop, assistantWordReviewCostUnits, assistantWordRevisionTimeMs,
+  assistantWordRevisionProgress, assistantWordIssueCounts, assistantWordReviewRunStop, assistantWordReviewCostUnits, assistantWordRevisionTimeMs,
   validateAssistantWordReviewObjections,
 } = module.exports;
 
@@ -67,13 +67,42 @@ test('bounded Word rework keeps the best complete version and stops after two dr
   assert.equal(assistantWordReviewRunStop(run, startedAt + assistantWordRevisionTimeMs), 'time_limit');
 });
 
+test('Word progress ranks facts, required content and polish in that order', () => {
+  const review = (draft, ...issues) => ({ draft, evidence: 'source', model: 'fixture', result: 'revise', report: { issues } });
+  const template = { part: 1, area: 'structure', severity: 'required', correction: 'Restore the required summary heading.' };
+  const wording = { part: 2, area: 'structure', severity: 'editorial', correction: 'Smooth the transition.' };
+  const punctuation = { part: 3, area: 'structure', textCount: { token: '.', observed: 2, expected: 1 }, correction: 'Remove the extra period.' };
+  const fabrication = { part: 1, area: 'evidence', correction: 'Remove the fabricated result.' };
+  const original = review('original', template, punctuation);
+  const shorter = review('shorter', fabrication);
+  const repaired = review('repaired', wording, punctuation);
+  const newRequiredGap = review('required gap', template, wording);
+  assert.equal(assistantWordRevisionProgress([original, shorter]).best.draft, 'original');
+  assert.equal(assistantWordRevisionProgress([shorter, original]).withoutImprovement, 0);
+  assert.equal(assistantWordRevisionProgress([original, shorter, repaired]).best.draft, 'repaired');
+  assert.equal(assistantWordRevisionProgress([original, shorter, repaired]).withoutImprovement, 0);
+  assert.equal(assistantWordRevisionProgress([original, repaired, newRequiredGap, shorter]).withoutImprovement, 2);
+  assert.equal(assistantWordRevisionProgress([original, { ...original, draft: 'reworded' }]).withoutImprovement, 1);
+  assert.equal(assistantWordRevisionProgress([original, { ...original }]).withoutImprovement, 0);
+  assert.equal(assistantWordRevisionProgress([original, { ...shorter, report: { ...shorter.report, partial: true } }]).best.draft, 'original');
+  assert.equal(assistantWordRevisionProgress([original, { ...shorter, report: {} }]).best.draft, 'original');
+  assert.deepEqual({ ...assistantWordIssueCounts([fabrication, template, wording, { ...wording }, punctuation]) },
+    { factual: 1, required: 1, editorial: 2 });
+  for (const area of ['evidence', 'quantitative']) {
+    const mislabeled = review('mislabeled', { ...fabrication, area, severity: 'editorial' });
+    const progress = assistantWordRevisionProgress([repaired, mislabeled]);
+    assert.equal(progress.best.draft, 'repaired');
+    assert.equal(progress.withoutImprovement, 1);
+  }
+});
+
 test("the Word review prompt shows supported evidence and a strictly valid report with one numeric part per issue", () => {
   const parts = [
     {part:1,section:'检查地点',heading:'检查地点',body:'检查地点为东侧通道。',figures:[]},
     {part:2,section:'检查数据',heading:'检查数据',body:'平均时长为 7 ms。',figures:[]},
   ];
   const evidence = [
-    {id:'E1',text:'现场评估应写明检查地点。'},
+    {id:'E1',text:'现场评估应写明检查地点。',role:'requirement'},
     {id:'E2',text:'原件仅限白天可进入的场景。'},
     {id:'E3',text:'平均时长为 70 ms。'},
     {id:'E4',text:'本示例面向运行日志。'},
@@ -116,12 +145,19 @@ test("the Word review prompt shows supported evidence and a strictly valid repor
   const checked = parse(report);
   assert.deepEqual(Array.from(checked.issues, ({part,area,anchorRef}) => [part,area,anchorRef]),
     [[2,'quantitative','P2.2'],[2,'scope','P2.0']]);
+  assert.deepEqual(Array.from(checked.issues, ({severity}) => severity), ['factual', 'factual']);
   assert.equal(checked.issues[0].evidenceRef,'E3');
   const issue = {...report.issues[0],observed:'7 ms',expected:'70 ms'};
   assert.equal(parse({...report,issues:[issue]}).issues[0].expected,'70 ms');
+  assert.equal(parse({...report,issues:[{...issue,severity:'editorial'}]}).issues[0].severity,'factual');
+  const style = {part:1, area:'structure', anchor:'P1.2', severity:'editorial', correction:'润色这句的衔接。'};
+  assert.equal(parse({...report,issues:[style]}).issues[0].severity,'editorial');
+  const required = { ...style, evidence:'E1', correction:'按任务要求列明检查地点。' };
+  assert.equal(parse({...report,issues:[required]}).issues[0].severity,'required');
   for (const [badFields, field, problem] of [
     [{part:[1,2]},'issues[0].part','invalid_part'],
     [{area:'source_fidelity'},'issues[0].area','invalid_area'],
+    [{severity:4},'issues[0].severity','invalid_severity'],
     [{anchor:undefined},'issues[0].anchor','missing_location'],
     [{anchor:'P1.2'},'issues[0].anchor','not_in_part'],
     [{observed:'11 ms'},'issues[0].observed','not_in_part'],
@@ -332,8 +368,9 @@ test('review verifies exact Word punctuation and retains a separate title findin
   const actualMismatch={...punctuation,correction:'此条目只有一个句号，模板要求两个。',
     textCount:{quote:body,token:'。',observed:1,expected:2}};
   const numericRequirement=[{id:'E1',role:'instructions',text:'每个检查条目必须使用两个句号。'}];
-  assert.equal(parseAssistantWordReview(JSON.stringify({...report,issues:[actualMismatch]}),parts,numericRequirement,[],[],context)
-    .issues[0].textCount.observed,1);
+  const [punctuationIssue] = parseAssistantWordReview(JSON.stringify({...report,issues:[actualMismatch]}),parts,numericRequirement,[],[],context).issues;
+  assert.equal(punctuationIssue.textCount.observed,1);
+  assert.equal(punctuationIssue.severity,'editorial');
   const caption='图 1 检查记录布置';
   const withDiagram=[{...parts[0],figures:[{caption,nodes:['核对设备','记录结果']}]}];
   const layoutReport={...report,issues:[{part:1,area:'figures',anchor:caption,correction:'图 1 的宽度超过模板要求。'}]};
@@ -354,6 +391,7 @@ test('review counts one numbered entry across the actual Word paragraphs in its 
       paragraphSections:[0,0,0,0,1,1],sectionHeaders:['检查条目','附录']}});
   const issues=parse(paragraphs).issues;
   assert.deepEqual(Array.from(issues,({part,evidenceRef})=>[part,evidenceRef]),[[1,'E1']]);
+  assert.equal(issues[0].severity,'editorial');
   assert.match(issues[0].correction,/编号 1.*第 1 至 3 段，合计 3 个句号.*恰好 1 个句号/);
   assert.equal(parse(paragraphs,[{...source,role:'worked_example'}]).issues.length,0);
   assert.equal(parse(paragraphs,[{...source,text:'建议每个检查项使用一个句号。'}]).issues.length,0);
