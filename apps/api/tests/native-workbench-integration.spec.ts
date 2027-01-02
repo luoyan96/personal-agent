@@ -544,7 +544,7 @@ it('refuses empty findings when checks call for changes, and catches missing tem
   const parse=(input:unknown,parts=draft)=>nativeRuntime.parseAssistantWordReview(JSON.stringify(input),parts,evidence,titles,[],context)
   expect(parse(report).issues).toEqual(expect.arrayContaining([
     expect.objectContaining({area:'structure',evidence:'Conditions'}),
-    expect.objectContaining({area:'evidence',part:2,anchor:'Drafting note: add source before release.'}),
+    expect.objectContaining({area:'scope',severity:'required',part:2,anchor:'Drafting note: add source before release.'}),
     expect.objectContaining({area:'figures',part:3,correction:expect.stringContaining('1 号图')}),
   ]))
   const repaired=[draft[0]!,{...draft[1]!,section:'Conditions',heading:'Conditions',body:'Both policies were measured under the same conditions.'},
